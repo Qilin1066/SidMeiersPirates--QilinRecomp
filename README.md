@@ -2,6 +2,10 @@
 
 A C++23 launcher for the original 32-bit Windows release of Sid Meier’s Pirates! (2004). It starts a copy you supply and provides display settings, Vulkan translation through DXVK, and optional AMD FidelityFX Super Resolution through Magpie.
 
+## Download
+
+Open a successful run of the [Windows launcher workflow](https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/actions/workflows/windows-launcher.yml) for `main` and download **PiratesLauncher-Windows-x86** under **Artifacts**. Extract the archive and run `PiratesLauncher.exe`.
+
 ## Build
 
 Use Visual Studio 2022 Build Tools with the Desktop development with C++ workload and a recent CMake. Build the launcher for Win32 so the Vulkan check uses the same 32-bit driver as the game. CMake uses installed Vulkan headers when available and fetches a pinned Khronos revision otherwise.
