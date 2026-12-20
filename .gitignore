@@ -1,0 +1,6 @@
+/build/
+/ROMs/
+/installed/
+/.vs/
+/out/
+CMakeUserPresets.json
