@@ -1,0 +1,22 @@
+#include <windows.h>
+#include "graphics_resource.h"
+
+IDD_GRAPHICS DIALOGEX 0, 0, 248, 151
+STYLE DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Vulkan graphics options"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "With DXVK active, changes apply the next time Pirates! starts.", -1, 10, 9, 229, 19
+    LTEXT "&Vertical sync", -1, 10, 34, 105, 10
+    COMBOBOX IDC_VSYNC, 121, 31, 116, 70, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT "&Frame rate limit", -1, 10, 51, 105, 10
+    COMBOBOX IDC_FRAME_LIMIT, 121, 48, 116, 95, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL
+    LTEXT "&Anisotropic filtering", -1, 10, 68, 105, 10
+    COMBOBOX IDC_ANISOTROPY, 121, 65, 116, 95, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL
+    LTEXT "&Multisample anti-aliasing", -1, 10, 85, 105, 10
+    COMBOBOX IDC_MSAA, 121, 82, 116, 85, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL
+    CONTROL "Show &FPS counter", IDC_FPS_COUNTER, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 105, 105, 12
+    PUSHBUTTON "&Restore defaults", IDC_DEFAULTS, 10, 128, 81, 14
+    DEFPUSHBUTTON "&Save", IDOK, 130, 128, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 187, 128, 50, 14
+END

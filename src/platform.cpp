@@ -4,7 +4,10 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <memory>
+#include <string_view>
+#include <vector>
 #include <stdexcept>
 #include <system_error>
 
@@ -21,6 +24,45 @@ void check(HRESULT result, const char* action) {
     if (FAILED(result)) {
         report_error(action, result);
     }
+}
+
+std::wstring game_environment(const std::filesystem::path& executable, const std::wstring& dxvk_config) {
+    if (dxvk_config.empty()) {
+        return {};
+    }
+
+    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)>
+        inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
+    if (!inherited) {
+        report_error("Read the launcher environment", GetLastError());
+    }
+
+    std::vector<std::wstring> environment;
+    std::wstring config = L"DXVK_CONFIG=";
+    constexpr std::wstring_view key = L"DXVK_CONFIG=";
+    for (auto current = inherited.get(); *current;) {
+        const std::wstring_view variable(current);
+        if (variable.size() >= key.size() && CompareStringOrdinal(
+                current, static_cast<int>(key.size()), key.data(), static_cast<int>(key.size()), TRUE) == CSTR_EQUAL) {
+            config.append(variable.substr(key.size()));
+            config += L";[" + executable.filename().wstring() + L"];";
+        } else {
+            environment.emplace_back(variable);
+        }
+        current += variable.size() + 1;
+    }
+    environment.push_back(config + dxvk_config);
+    std::ranges::sort(environment, [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    });
+
+    std::wstring block;
+    for (const auto& variable : environment) {
+        block += variable;
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
 }
 
 }
@@ -98,14 +140,16 @@ void open_media(HWND window, const std::filesystem::path& path) {
     }
 }
 
-PROCESS_INFORMATION start_game(const std::filesystem::path& executable) {
+PROCESS_INFORMATION start_game(const std::filesystem::path& executable, const std::wstring& dxvk_config) {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
     const auto directory = executable.parent_path();
     auto command = L"\"" + executable.wstring() + L"\"";
-    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr,
-            FALSE, 0, nullptr, directory.c_str(), &startup, &process)) {
+    auto environment = game_environment(executable, dxvk_config);
+    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+            environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT,
+            environment.empty() ? nullptr : environment.data(), directory.c_str(), &startup, &process)) {
         report_error("Start Pirates!", GetLastError());
     }
     CloseHandle(process.hThread);
