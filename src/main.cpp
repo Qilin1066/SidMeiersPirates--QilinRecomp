@@ -1,6 +1,7 @@
 #include "display.hpp"
 #include "dxvk.hpp"
 #include "fsr.hpp"
+#include "graphics.hpp"
 #include "platform.hpp"
 #include "steam.hpp"
 
@@ -22,7 +23,7 @@ enum Control {
     source_edit = 100, source_file, source_folder, source_steam, source_media,
     config_edit, config_file, display_presets, display_width, display_height, display_mode,
     display_read, display_save, dxvk_edit, dxvk_file, dxvk_install, dxvk_remove,
-    fsr_edit, fsr_file, fsr_start, fsr_auto, game_play, game_return
+    fsr_edit, fsr_file, fsr_start, fsr_auto, game_play, game_return, graphics_options
 };
 
 struct Launcher {
@@ -135,7 +136,7 @@ struct Launcher {
         SendMessageW(mode, CB_SETCURSEL, 0, 0);
         button(L"Read config", display_read, 27, 226, 115);
         button(L"Save display settings", display_save, 150, 226, 156);
-        label(L"4:3 preserves the original framing. Changes apply at game start.", 319, 231, 410);
+        label(L"4:3 preserves framing. Ultrawide can clip the HUD.", 319, 231, 410);
 
         group(L"Vulkan via DXVK", 275, 114);
         vulkan_line = add(L"STATIC", L"", 0, 0, 27, 297, 705, 20);
@@ -143,7 +144,8 @@ struct Launcher {
         button(L"Select DLL...", dxvk_file, 628, 319, 105);
         button(L"Install DXVK", dxvk_install, 27, 351, 115);
         button(L"Remove DXVK", dxvk_remove, 150, 351, 118);
-        label(L"Select x32\\d3d9.dll from DXVK 2.6.2.", 281, 356, 415);
+        button(L"Graphics options...", graphics_options, 281, 351, 146);
+        label(L"Use x32\\d3d9.dll from DXVK 2.6.2.", 440, 356, 280);
 
         group(L"AMD FSR via Magpie", 398, 115);
         label(L"Select Magpie.exe and use its FSR mode with the game in windowed mode.", 27, 420, 700);
@@ -218,6 +220,11 @@ struct Launcher {
         for (const auto resolution : {Resolution{800, 600}, Resolution{1024, 768},
                 Resolution{1280, 960}, Resolution{1600, 1200}, Resolution{1920, 1440}}) {
             add_mode(L"4:3  ", resolution);
+        }
+        for (const auto resolution : {Resolution{2560, 1080}, Resolution{3440, 1440}, Resolution{5120, 2160}}) {
+            if (std::ranges::find(presets, resolution) == presets.end()) {
+                add_mode(L"Ultrawide  ", resolution);
+            }
         }
         for (const auto resolution : modes.supported) {
             if (std::ranges::find(presets, resolution) == presets.end()) {
@@ -362,7 +369,7 @@ struct Launcher {
         if (auto_magpie) {
             open_upscaler();
         }
-        game = start_game(executable);
+        game = start_game(executable, graphics_config());
         text(source_edit, executable.wstring());
         set_running(true);
         status(L"Game running. Press F1 with the game focused to open settings.");
@@ -398,7 +405,7 @@ struct Launcher {
         ShowWindow(window, SW_RESTORE);
         SetForegroundWindow(window);
         status(game.hProcess
-            ? L"Display and Vulkan changes are available after the game exits."
+            ? L"Graphics options can be saved now and take effect next launch."
             : L"Display and compatibility settings.");
     }
 
@@ -460,6 +467,11 @@ struct Launcher {
         case dxvk_file: select(dxvk_edit, false, L"Direct3D 9 DLL", L"d3d9.dll"); break;
         case dxvk_install: change_dxvk(true); break;
         case dxvk_remove: change_dxvk(false); break;
+        case graphics_options:
+            if (edit_graphics_options(window)) {
+                status(L"Graphics options saved for the next DXVK launch.");
+            }
+            break;
         case fsr_file: select(fsr_edit, false, L"Magpie executable", L"Magpie.exe"); break;
         case fsr_start: open_upscaler(); break;
         case game_play: play(); break;

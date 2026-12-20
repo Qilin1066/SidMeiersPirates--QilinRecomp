@@ -27,6 +27,23 @@ The preset list offers the nearest monitor’s reported native resolution, the c
 
 Download [DXVK 2.6.2](https://github.com/doitsujin/dxvk/releases/tag/v2.6.2), extract it, and select its x32\d3d9.dll. Choose **Install DXVK** to enable Vulkan for that installed copy. This copies the selected DLL beside Pirates!.exe and preserves any pre-existing wrapper. The game folder must be writable and on a volume that supports named file streams, such as NTFS. Keep the original DLL from the package for **Remove DXVK**, which checks the launcher’s ownership marker and verifies the DLL against the selected source before removal. The launcher checks for a 32-bit Vulkan 1.3 GPU. DXVK also has driver feature requirements. [DXVK on Windows](https://github.com/doitsujin/dxvk/wiki/Windows), [DXVK driver support](https://github.com/doitsujin/dxvk/wiki/Driver-support).
 
+## Vulkan graphics options
+
+Open **F1 → Graphics options** to set vertical sync, the frame-rate limit, anisotropic filtering, swapchain MSAA, or an FPS overlay. The options apply at the next game launch through DXVK. **Restore defaults** clears the launcher's overrides and leaves DXVK's own configuration in effect. [DXVK options](https://github.com/doitsujin/dxvk/blob/v2.6.2/dxvk.conf).
+
+## Ultrawide
+
+Choose your monitor's native mode or one of the explicit ultrawide presets and save the display settings. Original Pirates! menus and HUD have a 4:3 layout, and some widescreen settings can stretch or clip them. Use a 4:3 window with aspect-preserving scaling in Magpie for the original layout on an ultrawide monitor. [Widescreen behavior](https://www.wsgf.org/dr/sid-meiers-pirates-2004).
+
+## Linux with Wine or Proton
+
+For a standalone PC installation under Wine, copy the built Windows launcher to Linux and use the same Wine prefix you used to install the game. The helper accepts the installed game folder or executable and the built Windows launcher.
+
+    WINEPREFIX="$HOME/.wine-pirates" sh linux/run-pirates.sh \
+        "/path/to/Pirates!/Pirates!.exe" "/path/to/PiratesLauncher.exe"
+
+Configure the Wine prefix for DXVK to use Vulkan and the launcher graphics options. Use a DXVK build appropriate for your 32-bit Vulkan driver. For the Steam edition, use Steam's compatibility settings to select Proton, which manages its own DXVK and prefix. [DXVK setup for Wine](https://github.com/doitsujin/dxvk/tree/v2.6.2), [Valve Proton](https://github.com/ValveSoftware/Proton).
+
 ## AMD FSR
 
 Extract a [Magpie release](https://github.com/Blinue/Magpie/releases/latest), select Magpie.exe, and choose **Open Magpie**. Use a game profile with the **FSR** scaling mode or select it in Magpie’s default profile. Save the game in windowed mode at a resolution below the target display resolution, launch, then use Magpie’s configured scaling shortcut. In Magpie 0.13, Alt+Shift+Q toggles windowed scaling and Alt+Shift+A toggles fullscreen scaling. Magpie performs spatial FSR on the game window, including the interface. [Magpie documentation](https://github.com/Blinue/Magpie).

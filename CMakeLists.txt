@@ -18,7 +18,7 @@ endif()
 
 add_executable(PiratesLauncher WIN32
     src/main.cpp src/platform.cpp src/vulkan.cpp src/display.cpp
-    src/dxvk.cpp src/fsr.cpp src/steam.cpp
+    src/dxvk.cpp src/fsr.cpp src/steam.cpp src/graphics.cpp src/graphics.rc
 )
 target_compile_features(PiratesLauncher PRIVATE cxx_std_23)
 target_compile_definitions(PiratesLauncher PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
