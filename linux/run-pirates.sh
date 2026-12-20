@@ -12,7 +12,10 @@ if ! command -v wine >/dev/null 2>&1 || ! command -v winepath >/dev/null 2>&1; t
 fi
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-launcher=${2:-"$script_dir/../build/Release/PiratesLauncher.exe"}
+launcher=${2:-"$script_dir/../PiratesLauncher.exe"}
+if [ "$#" -eq 1 ] && [ ! -f "$launcher" ]; then
+    launcher=$script_dir/../build/Release/PiratesLauncher.exe
+fi
 game=$1
 if [ -d "$game" ]; then
     game=$game/Pirates!.exe

@@ -27,3 +27,7 @@ if(MSVC)
     set_property(TARGET PiratesLauncher PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(PiratesLauncher PRIVATE /W4 /permissive- /utf-8)
 endif()
+
+install(TARGETS PiratesLauncher RUNTIME DESTINATION . COMPONENT Launcher)
+install(FILES README.md DESTINATION . COMPONENT Launcher)
+install(PROGRAMS linux/run-pirates.sh DESTINATION linux COMPONENT Launcher)
