@@ -17,7 +17,7 @@ Run build\Release\PiratesLauncher.exe. The recommended hosts are Windows 10 and 
 
 ## Select your copy
 
-- **Steam.** Choose **Find Steam install** to locate app 3920 across registered Steam libraries. You can also choose the game’s folder, its executable, or the Steam library root. Keep the Steam client available if your game needs it. [Steam app configuration](https://steamdb.info/app/3920/config/).
+- **Steam or GOG.** Choose **Find installed game** to locate app 3920 across registered Steam libraries, or a GOG copy (registered by GOG's installer or GOG Galaxy, or in their default folders); the launcher also looks at its first start. You can also choose the game’s folder, its executable, or the Steam library root. Keep the Steam client available if your game needs it. [Steam app configuration](https://steamdb.info/app/3920/config/).
 - **GOG or an installed PC disc copy.** Paste, browse to, or drop the folder containing Pirates!.exe or the executable itself. A quoted path on the command line also preselects the source.
 - **PC release media.** Choose an ISO or ZIP and select **Open ISO or ZIP**. Windows mounts the ISO or opens the ZIP. Install from the mounted disc or extract the archive and use the installer it contains, then select the installed game folder. [Windows ISO mounting](https://devblogs.microsoft.com/scripting/use-powershell-to-work-with-windows-explorer/).
 

@@ -117,7 +117,7 @@ struct Launcher {
         edit(source_edit, 27, 54, 705);
         button(L"Browse file...", source_file, 27, 83, 115);
         button(L"Browse folder...", source_folder, 150, 83, 118);
-        button(L"Find Steam install", source_steam, 276, 83, 137);
+        button(L"Find installed game", source_steam, 276, 83, 137);
         button(L"Open ISO or ZIP", source_media, 421, 83, 137);
 
         group(L"Game display settings", 127, 139);
@@ -175,9 +175,9 @@ struct Launcher {
         if (argv && argc > 1) {
             text(source_edit, argv[1]);
         } else if (text(source_edit).empty()) {
-            if (const auto steam = find_steam_install()) {
-                text(source_edit, steam->wstring());
-                status(L"Steam installation found.");
+            if (const auto installed = find_installed_game()) {
+                text(source_edit, installed->wstring());
+                status(L"Installed copy of Pirates! found.");
             }
         }
         if (argv) {
@@ -452,12 +452,12 @@ struct Launcher {
         case source_file: select(source_edit, false, L"PC executable, ISO or ZIP", L"*.exe;*.iso;*.zip"); break;
         case source_folder: select(source_edit, true); break;
         case source_steam:
-            if (const auto steam = find_steam_install()) {
-                text(source_edit, steam->wstring());
+            if (const auto installed = find_installed_game()) {
+                text(source_edit, installed->wstring());
                 refresh_config_path();
-                status(L"Steam installation found.");
+                status(L"Installed copy of Pirates! found.");
             } else {
-                status(L"Steam app 3920 was not found. Browse to an installed PC copy or select an ISO or ZIP.");
+                status(L"No Steam or GOG install of Pirates! was found on this PC. Use Browse folder... for the folder with Pirates!.exe, or Browse file... for it or your ISO or ZIP.");
             }
             break;
         case source_media: open_selected_media(); break;

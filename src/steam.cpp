@@ -159,8 +159,7 @@ path vdf_path(const std::optional<std::string>& value) {
     return path(decoded);
 }
 
-path steam_registry_path(HKEY hive, const wchar_t* name, DWORD view = 0) {
-    constexpr wchar_t key[] = L"Software\\Valve\\Steam";
+path registry_path(HKEY hive, const wchar_t* key, const wchar_t* name, DWORD view = 0) {
     const DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | view;
     DWORD bytes = 0;
     if (RegGetValueW(hive, key, name, flags, nullptr, nullptr, &bytes) != ERROR_SUCCESS || !bytes) {
@@ -171,6 +170,24 @@ path steam_registry_path(HKEY hive, const wchar_t* name, DWORD view = 0) {
         return {};
     }
     return path(value.c_str());
+}
+
+path steam_registry_path(HKEY hive, const wchar_t* name, DWORD view = 0) {
+    return registry_path(hive, L"Software\\Valve\\Steam", name, view);
+}
+
+path environment_path(const wchar_t* variable) {
+    const DWORD size = GetEnvironmentVariableW(variable, nullptr, 0);
+    if (!size) {
+        return {};
+    }
+    std::wstring value(size, L'\0');
+    const DWORD copied = GetEnvironmentVariableW(variable, value.data(), size);
+    if (!copied || copied >= size) {
+        return {};
+    }
+    value.resize(copied);
+    return path(value);
 }
 
 path default_steam_path(const wchar_t* variable) {
@@ -270,6 +287,45 @@ std::optional<std::filesystem::path> find_steam_install() {
         }
     }
     return std::nullopt;
+}
+
+std::optional<std::filesystem::path> find_gog_install() {
+    // GOG's installer and GOG Galaxy register the game under its product ID (the same ID as the
+    // goggame-1445250653 files in the folder), with its folder as "path".
+    constexpr wchar_t key[] = L"Software\\GOG.com\\Games\\1445250653";
+    std::vector<path> candidates{
+        registry_path(HKEY_LOCAL_MACHINE, key, L"path", RRF_SUBKEY_WOW6432KEY),
+        registry_path(HKEY_LOCAL_MACHINE, key, L"path", RRF_SUBKEY_WOW6464KEY),
+        registry_path(HKEY_CURRENT_USER, key, L"path"),
+    };
+    // The installers' default folders, for a copy whose registration is gone (a reinstalled Windows).
+    for (const auto* variable : {L"ProgramFiles(x86)", L"ProgramFiles"}) {
+        if (const auto base = environment_path(variable); !base.empty()) {
+            candidates.push_back(base / L"GOG Galaxy" / L"Games" / L"Sid Meier's Pirates!");
+            candidates.push_back(base / L"GOG.com" / L"Sid Meier's Pirates!");
+        }
+    }
+    if (const auto drive = environment_path(L"SystemDrive"); !drive.empty()) {
+        candidates.push_back(drive / L"GOG Games" / L"Sid Meier's Pirates!");
+    }
+    for (const auto& folder : candidates) {
+        if (!folder.is_absolute()) {
+            continue;
+        }
+        const auto executable = folder / L"Pirates!.exe";
+        std::error_code error;
+        if (std::filesystem::is_regular_file(executable, error)) {
+            return executable;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> find_installed_game() {
+    if (auto executable = find_steam_install()) {
+        return executable;
+    }
+    return find_gog_install();
 }
 
 }  // namespace pirates
