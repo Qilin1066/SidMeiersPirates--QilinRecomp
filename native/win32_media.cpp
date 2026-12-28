@@ -292,14 +292,17 @@ constexpr std::array<std::uint16_t, 10> gamepad_buttons{
 };
 constexpr std::uint32_t joystick_bytes = 80;
 constexpr std::uint32_t joystick_extended_bytes = 272;
+constexpr std::array gamepad_offsets{0u, 4u, 8u, 12u, 16u, 32u, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u};
+constexpr std::size_t first_gamepad_button = 6;
+using GamepadControls = std::array<std::uint32_t, gamepad_offsets.size()>;
 
-void write_gamepad(std::span<std::byte> output, const Win32GamepadState& pad) {
+GamepadControls gamepad_controls(const Win32GamepadState& pad) {
     constexpr std::uint32_t neutral_pov = 0xffffffffu;
     const auto forward_axis = [](std::int16_t value) { return static_cast<std::uint32_t>(32768 + value); };
     const auto inverted_axis = [](std::int16_t value) { return static_cast<std::uint32_t>(32767 - value); };
     // DirectInput exposes the two Xbox triggers on one centered Z axis.
     const auto triggers = static_cast<std::uint32_t>(255 + pad.left_trigger - pad.right_trigger);
-    const std::array axes{
+    GamepadControls controls{
         forward_axis(pad.left_x), inverted_axis(pad.left_y), (triggers * 65535u + 255u) / 510u,
         forward_axis(pad.right_x), inverted_axis(pad.right_y),
     };
@@ -312,16 +315,23 @@ void write_gamepad(std::span<std::byte> output, const Win32GamepadState& pad) {
         std::array{27000u, neutral_pov, 9000u},
         std::array{22500u, 18000u, 13500u},
     };
-    std::ranges::fill(output, std::byte{});
-    for (std::size_t index = 0; index < axes.size(); ++index) {
-        write32(output, index * 4, axes[index]);
-    }
-    write32(output, 32, pov_angles[vertical][horizontal]);
-    for (std::size_t index = 1; index < 4; ++index) {
-        write32(output, 32 + index * 4, neutral_pov);
-    }
+    controls[5] = pov_angles[vertical][horizontal];
     for (std::size_t index = 0; index < gamepad_buttons.size(); ++index) {
-        output[48 + index] = pad.buttons & gamepad_buttons[index] ? std::byte{0x80} : std::byte{};
+        controls[first_gamepad_button + index] = pad.buttons & gamepad_buttons[index] ? 0x80u : 0u;
+    }
+    return controls;
+}
+
+void write_gamepad(std::span<std::byte> output, const GamepadControls& controls) {
+    std::ranges::fill(output, std::byte{});
+    for (std::size_t index = 0; index < first_gamepad_button; ++index) {
+        write32(output, gamepad_offsets[index], controls[index]);
+    }
+    for (const auto offset : {36u, 40u, 44u}) {
+        write32(output, offset, 0xffffffffu);
+    }
+    for (std::size_t index = first_gamepad_button; index < controls.size(); ++index) {
+        output[gamepad_offsets[index]] = static_cast<std::byte>(controls[index]);
     }
 }
 
@@ -339,6 +349,36 @@ TraceResult capture_buffered_input(std::uint32_t eax, std::uint32_t last_error, 
     return result;
 }
 
+void restore_gamepad_events(const TraceResult& result, Args args, std::uint32_t slots, const X86Memory& memory) {
+    if (result.eax != DI_OK && result.eax != DI_BUFFEROVERFLOW) {
+        if (!result.writes.empty()) {
+            throw std::runtime_error("Failed gamepad replay contains guest writes");
+        }
+        return;
+    }
+    const auto stride = args[1];
+    if ((stride != 16 && stride != 20) || (args[4] & ~DIGDD_PEEK) ||
+        result.writes.empty() || result.writes[0].address != args[3] || result.writes[0].bytes.size() != 4) {
+        throw std::runtime_error("Invalid buffered gamepad replay count output");
+    }
+    const auto count_out = memory.write(args[3], 4);
+    const auto count = read32(result.writes[0].bytes);
+    const bool has_records = args[2] && count;
+    const auto bytes = std::size_t{count} * stride;
+    if (count > read32(count_out) || count >= std::min(slots, max_input_buffer_slots) ||
+        result.writes.size() != (has_records ? 2u : 1u)) {
+        throw std::runtime_error("Buffered gamepad replay count exceeds the requested window");
+    }
+    if (has_records) {
+        if (result.writes[1].address != args[2] || result.writes[1].bytes.size() != bytes) {
+            throw std::runtime_error("Invalid buffered gamepad replay event output");
+        }
+        const auto output = memory.write(args[2], bytes);
+        std::ranges::copy(result.writes[1].bytes, output.begin());
+    }
+    write32(count_out, 0, count);
+}
+
 struct Device {
     InputDevice kind{InputDevice::keyboard};
     bool acquired{};
@@ -347,10 +387,28 @@ struct Device {
     std::uint32_t buffer_size{};
     std::deque<BufferedInputEvent> events;
     bool overflow{};
+    bool gamepad_lost{};
+    std::array<bool, gamepad_offsets.size()> gamepad_objects{};
+    std::optional<GamepadControls> previous_gamepad;
 
     void discard_events() noexcept {
         events.clear();
         overflow = false;
+        gamepad_lost = false;
+        previous_gamepad.reset();
+    }
+
+    void enqueue(BufferedInputEvent event) {
+        // DirectInput reserves one slot and retains the oldest events when full.
+        if (events.size() >= std::min(buffer_size, max_input_buffer_slots) - 1) {
+            overflow = true;
+            return;
+        }
+        try {
+            events.push_back(event);
+        } catch (const std::bad_alloc&) {
+            overflow = true;
+        }
     }
 };
 
@@ -465,16 +523,7 @@ public:
                 if (!device.acquired || device.kind != kind || !device.buffer_size || offset >= device.format_bytes) {
                     continue;
                 }
-                // DirectInput reserves one slot and retains the oldest events when full.
-                if (device.events.size() >= std::min(device.buffer_size, max_input_buffer_slots) - 1) {
-                    device.overflow = true;
-                    continue;
-                }
-                try {
-                    device.events.push_back({offset, value, message.time, *sequence});
-                } catch (const std::bad_alloc&) {
-                    device.overflow = true;
-                }
+                device.enqueue({offset, value, message.time, *sequence});
             }
         });
         if (state_.focus_epoch != old_epoch) {
@@ -488,6 +537,19 @@ public:
     }
 
     void render(std::span<std::int16_t> samples, std::uint32_t padding, bool headless);
+    std::uint32_t gamepad_buffer_size(std::uint32_t address) {
+        const std::lock_guard lock(mutex_);
+        const auto found = objects_.find(address);
+        if (found == objects_.end() || found->second.type != Interface::device ||
+            found->second.device.kind != InputDevice::gamepad) {
+            return 0;
+        }
+        return found->second.device.buffer_size;
+    }
+    void reserve_gamepad_sequence() {
+        const std::lock_guard lock(mutex_);
+        ++input_sequence_;
+    }
     void service(const X86Memory& memory) {
         const std::lock_guard lock(mutex_);
         for (auto& [handle, wave] : waves_) { refresh_headers(wave, memory); }
@@ -502,6 +564,7 @@ private:
     std::uint32_t buffer(Buffer& buffer, std::uint32_t slot, Args args, const X86Memory& memory);
     std::uint32_t input(std::uint32_t slot, Args args, const X86Memory& memory);
     std::uint32_t device(Device& device, std::uint32_t slot, Args args, const X86Memory& memory);
+    GamepadControls sample_gamepad(Device& device, std::optional<std::uint32_t> sequence = {});
     std::uint32_t create(Object obj, std::span<std::byte> result, const X86Memory& memory);
 
     Arena arena_;
@@ -883,6 +946,29 @@ std::uint32_t Win32Media::Impl::input(std::uint32_t slot, Args args, const X86Me
     return create(Object{.type = Interface::device, .device = Device{.kind = *kind}}, result, memory);
 }
 
+GamepadControls Win32Media::Impl::sample_gamepad(Device& device, std::optional<std::uint32_t> sequence) {
+    const auto state = poll_gamepad_ ? poll_gamepad_() : physical_gamepad_.poll();
+    if (!state) {
+        device.discard_events();
+        device.gamepad_lost = true;
+        reject(DIERR_INPUTLOST);
+    }
+    device.gamepad_lost = false;
+    const auto controls = gamepad_controls(*state);
+    if (sequence) {
+        if (device.previous_gamepad) {
+            const auto timestamp = static_cast<std::uint32_t>(timing_.counter() / 1'000'000);
+            for (std::size_t index = 0; index < controls.size(); ++index) {
+                if (device.gamepad_objects[index] && controls[index] != (*device.previous_gamepad)[index]) {
+                    device.enqueue({gamepad_offsets[index], controls[index], timestamp, *sequence});
+                }
+            }
+        }
+        device.previous_gamepad = controls;
+    }
+    return controls;
+}
+
 std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args args, const X86Memory& memory) {
     const bool mouse = device.kind == InputDevice::mouse;
     const bool gamepad = device.kind == InputDevice::gamepad;
@@ -891,7 +977,8 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         auto bytes = memory.write(args[1], 44);
         if (read32(bytes) != 44) { reject(DIERR_INVALIDPARAM); }
         std::ranges::fill(bytes.subspan(4), std::byte{});
-        write32(bytes, 4, DIDC_ATTACHED | DIDC_EMULATED);
+        const auto polling = gamepad ? DIDC_POLLEDDEVICE | DIDC_POLLEDDATAFORMAT : 0;
+        write32(bytes, 4, DIDC_ATTACHED | DIDC_EMULATED | polling);
         if (gamepad) {
             write32(bytes, 8, DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8));
             write32(bytes, 12, 5);
@@ -919,7 +1006,6 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (get) {
             write32(memory.write(args[2], 20), 16, device.buffer_size);
         } else if (property_id == buffer_size_property) {
-            if (gamepad && read32(property, 16)) { reject(DIERR_UNSUPPORTED); }
             device.buffer_size = read32(property, 16);
             device.discard_events();
         } else if (read32(property, 16) != static_cast<std::uint32_t>(gamepad ? DIPROPAXISMODE_ABS : DIPROPAXISMODE_REL)) {
@@ -944,9 +1030,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (args[1] != device.format_bytes) { reject(DIERR_INVALIDPARAM); }
         const auto bytes = memory.write(args[2], args[1]);
         if (gamepad) {
-            const auto state = poll_gamepad_ ? poll_gamepad_() : physical_gamepad_.poll();
-            if (!state) { reject(DIERR_INPUTLOST); }
-            write_gamepad(bytes, *state);
+            write_gamepad(bytes, sample_gamepad(device));
             return DI_OK;
         }
         if (!mouse) {
@@ -966,6 +1050,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
     case 10: { // GetDeviceData, x86 DIDEVICEOBJECTDATA and its pre-DirectInput 8 form
         if (!device.buffer_size) { reject(DIERR_NOTBUFFERED); }
         if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
+        if (device.gamepad_lost) { reject(DIERR_INPUTLOST); }
         const auto stride = args[1];
         if ((stride != 16 && stride != 20) || (args[4] & ~DIGDD_PEEK)) { reject(DIERR_INVALIDPARAM); }
         const auto count_field = memory.write(args[3], 4);
@@ -1023,6 +1108,11 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
             }
             seen[offset] = true;
         }
+        if (gamepad) {
+            for (std::size_t index = 0; index < gamepad_offsets.size(); ++index) {
+                device.gamepad_objects[index] = seen[gamepad_offsets[index]];
+            }
+        }
         device.format_bytes = size;
         return DI_OK;
     }
@@ -1035,7 +1125,13 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         // Virtual devices accept exclusive requests without locking host devices or excluding guest peers.
         return DI_OK;
     }
-    case 25: return device.acquired ? DI_NOEFFECT : DIERR_NOTACQUIRED;
+    case 25: // Poll
+        if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
+        if (gamepad && device.buffer_size) {
+            static_cast<void>(sample_gamepad(device, input_sequence_++));
+            return DI_OK;
+        }
+        return DI_NOEFFECT;
     default: reject(E_NOTIMPL);
     }
 }
@@ -1209,6 +1305,9 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
         };
         constexpr auto read_device_state = 9u;
         constexpr auto read_device_data = 10u;
+        constexpr auto poll_device = 25u;
+        const auto gamepad_slots = trace && type == Interface::device && (slot == read_device_data || slot == poll_device)
+            ? impl_->gamepad_buffer_size(args[0]) : 0u;
         std::uint32_t result{};
         if (trace && type == Interface::device && slot == read_device_state) {
             constexpr auto name = "dinput8.dll!IDirectInputDevice8A::GetDeviceState";
@@ -1223,6 +1322,14 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
                     }
                     return x86_abi::TraceOutput{args[2], args[1]};
                 });
+        } else if (trace && gamepad_slots && slot == poll_device) {
+            result = x86_abi::observe(*trace, "dinput8.dll!IDirectInputDevice8A::Poll", args, thread, memory, live,
+                                      [](std::uint32_t) -> std::optional<x86_abi::TraceOutput> { return {}; });
+            // A sampled poll reserves one sequence even when the state did not change or the pad disconnected.
+            if (trace->playback() && (result == DI_OK || result == static_cast<std::uint32_t>(DIERR_INPUTLOST) ||
+                                     result == static_cast<std::uint32_t>(E_OUTOFMEMORY))) {
+                impl_->reserve_gamepad_sequence();
+            }
         } else if (trace && type == Interface::device && slot == read_device_data) {
             constexpr auto name = "dinput8.dll!IDirectInputDevice8A::GetDeviceData";
             const auto playback = trace->playback();
@@ -1242,6 +1349,9 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
                     if (!recorded.writes.empty()) {
                         throw std::runtime_error("Legacy buffered input replay unexpectedly contains writes");
                     }
+                } else if (gamepad_slots) {
+                    // Physical inputs are already captured in the recorded output buffers.
+                    restore_gamepad_events(recorded, args, gamepad_slots, memory);
                 } else {
                     // Consume the queue reconstructed by dispatching the recorded messages.
                     const auto actual = capture();

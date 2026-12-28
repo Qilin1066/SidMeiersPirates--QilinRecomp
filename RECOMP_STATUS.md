@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- E29 buffered gamepad input passed the isolated Windows x64 MSVC /W4 /WX media suite (exit 0). It verified polling, bounded FIFO and overflow, input sequencing across keyboard and gamepad, disconnect/reconnect, 16- and 20-byte guest records, and replay address validation before guest writes. Gamepad enumeration and physical-device validation remain open. Diff stat: native/win32_media.cpp (160 changed lines), tests/win32_media_tests.cpp (158 added lines), 2 files changed, 293 insertions, 25 deletions.
+
 - The initial checkpoint used `9061b49` and the existing local work in `D:/Recompilation Projects/SidMeiersPirates project`. Verification builds run on C: because D: has limited free space.
 - Windows x64 Release passed 18 of 18 CTest entries. The run included Vulkan 1.3 queue readback, offscreen pixel checks, translated legacy shader rendering, presentation, and resize on the GTX 1080 Ti. Separately, the Win32 compatibility launcher built and staged successfully.
 - New PCM tests passed 1,024 named-by-configuration combinations plus a queued rate change, seek, and stop. WinMM pause and restart passed through the x86 multimedia thunk fixture.
@@ -101,7 +103,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Playback retirement and write cursors pass, as do automatic reopen simulations and silent endpoint playback. Physical disconnect/reopen and hardware overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, and all three partial-playback position units. |
-| E29 | Partial | Immediate and buffered keyboard and mouse passed, as did gamepad polling through a known virtual instance and deterministic replay. Gamepad enumeration, buffered events, custom formats and physical-device proof remain. |
+| E29 | Partial | Immediate and buffered keyboard and mouse passed, as did gamepad polling through a known virtual instance and deterministic replay. Buffered gamepad polling and replay also pass. Gamepad enumeration, custom formats and physical-device proof remain. |
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | Shader compiler tests and Vulkan pixel fixture pass for the supported subset. Complete model coverage and stage linkage. |
 | F32 | Partial | Fixed-function GLSL normalizes unused color state and reuses validated SPIR-V through a bounded LRU. Equivalence, active variants, eviction and GPU readback passed. Pipeline object caching and other state families remain. |

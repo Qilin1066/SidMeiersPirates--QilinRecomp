@@ -857,6 +857,163 @@ void replay_gamepad() {
     std::puts("PASS: DirectInput gamepad axes, buttons, POV, disconnect, 80/272-byte layouts and replay");
 }
 
+void buffered_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) {
+    const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "Could not create buffered DirectInput");
+    const auto input = guest.get(out);
+    const auto create = [&](const GUID& id) {
+        guest.copy(format, std::span(&id, 1));
+        check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not create a device for gamepad buffering");
+        return guest.get(out);
+    };
+    const auto gamepad = create(win32_gamepad_instance);
+    const auto keyboard = create(GUID_SysKeyboard);
+    configure_device(guest, keyboard, 256, hwnd);
+    check(guest.method(keyboard, 8, {}) == DI_OK, "Could not prepare the keyboard buffer");
+
+    // Only these mapped controls may enter the gamepad buffer.
+    struct ObjectFormat {
+        std::uint32_t offset;
+        std::uint32_t type;
+    };
+    constexpr std::array objects{
+        ObjectFormat{0, DIDFT_ABSAXIS}, ObjectFormat{32, DIDFT_POV},
+        ObjectFormat{48, DIDFT_PSHBUTTON}, ObjectFormat{49, DIDFT_PSHBUTTON},
+    };
+    constexpr auto entries = Fixture::data + 0x400;
+    for (unsigned index = 0; index < objects.size(); ++index) {
+        guest.put(entries + 16 * index + 4, objects[index].offset);
+        guest.put(entries + 16 * index + 8, objects[index].type);
+    }
+    guest.put(desc, 24);
+    guest.put(desc + 4, 16);
+    guest.put(desc + 8, DIDF_ABSAXIS);
+    guest.put(desc + 12, 80);
+    guest.put(desc + 16, static_cast<std::uint32_t>(objects.size()));
+    guest.put(desc + 20, entries);
+    check(guest.method(gamepad, 11, {desc}) == DI_OK, "Could not configure buffered gamepad controls");
+    constexpr auto caps = Fixture::data + 0x2a0;
+    guest.put(caps, 44);
+    check(guest.method(gamepad, 3, {caps}) == DI_OK && (guest.get(caps + 4) & DIDC_POLLEDDATAFORMAT),
+          "Buffered gamepad did not advertise polling");
+
+    constexpr auto property = Fixture::data + 0x140;
+    guest.put(property, 20);
+    guest.put(property + 4, 16);
+    guest.put(property + 8, 0);
+    guest.put(property + 12, DIPH_DEVICE);
+    guest.put(property + 16, 4);
+    for (const auto device : {gamepad, keyboard}) {
+        check(guest.method(device, 6, {1, property}) == DI_OK && guest.method(device, 7, {}) == DI_OK,
+              "Could not configure and acquire a buffered input device");
+    }
+    constexpr auto output = Fixture::data + 0x181;
+    constexpr auto count_field = Fixture::data + 0x2e1;
+    constexpr std::uint32_t sentinel = 0x2abcf031;
+    const auto read = [&](std::uint32_t device, std::uint32_t requested, std::uint32_t destination,
+                          std::uint32_t flags, std::uint32_t stride = 20) {
+        guest.put(count_field, requested);
+        return guest.method(device, 10, {stride, destination, count_field, flags});
+    };
+    const auto pending = [&](std::uint32_t status, unsigned expected) {
+        check(read(gamepad, INFINITE, 0, DIGDD_PEEK) == status && guest.get(count_field) == expected,
+              "Unexpected buffered gamepad count or overflow status");
+    };
+    const auto poll = [&] {
+        check(guest.method(gamepad, 25, {}) == DI_OK, "Buffered gamepad Poll failed");
+    };
+    source = Win32GamepadState{};
+    poll();
+    pending(DI_OK, 0);
+    source = Win32GamepadState{.left_x = 100, .right_trigger = 255, .buttons = XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_UP};
+    poll();
+    poll();
+    pending(DI_OK, 3);
+    guest.put(output - 4, sentinel);
+    guest.put(output, sentinel);
+    guest.put(output + 60, sentinel);
+    check(read(gamepad, 8, output, DIGDD_PEEK) == DI_OK && guest.get(count_field) == 3 &&
+          guest.get(output - 4) == sentinel && guest.get(output + 60) == sentinel,
+          "Buffered gamepad wrote past the actual returned events");
+    constexpr std::array offsets{0u, 32u, 48u};
+    constexpr std::array values{32868u, 0u, 0x80u};
+    const auto sequence = guest.get(output + 12);
+    const auto time = guest.get(output + 8);
+    for (unsigned index = 0; index < offsets.size(); ++index) {
+        const auto address = output + index * 20;
+        check(guest.get(address) == offsets[index] && guest.get(address + 4) == values[index] &&
+              guest.get(address + 8) == time && guest.get(address + 12) == sequence,
+              "Buffered gamepad controls changed order, timestamp, sequence, or value");
+    }
+    source = Win32GamepadState{.left_x = 200, .buttons = XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_DPAD_LEFT};
+    poll();
+    pending(DI_BUFFEROVERFLOW, 3);
+
+    post(guest, hwnd, WM_KEYDOWN, 'A', 0x001e0001);
+    check(read(keyboard, 1, output, 0) == DI_OK && guest.get(count_field) == 1 &&
+          guest.get(output) == DIK_A && guest.get(output + 12) > sequence,
+          "Interleaved keyboard buffer did not preserve the shared sequence");
+    check(read(gamepad, 1, output, 0) == DI_BUFFEROVERFLOW && guest.get(output) == 0 &&
+          guest.get(output + 4) == values[0], "Overflow or PEEK lost the oldest gamepad event");
+    guest.put(output + 32, sentinel);
+    check(read(gamepad, 2, output, 0, 16) == DI_OK && guest.get(count_field) == 2 &&
+          guest.get(output) == 32 && guest.get(output + 16) == 48 && guest.get(output + 32) == sentinel,
+          "Legacy buffered gamepad records were truncated or out of order");
+    poll();
+    pending(DI_OK, 0);
+
+    source->buttons = XINPUT_GAMEPAD_DPAD_LEFT;
+    poll();
+    pending(DI_OK, 1);
+    source.reset();
+    constexpr auto lost = static_cast<std::uint32_t>(DIERR_INPUTLOST);
+    check(guest.method(gamepad, 25, {}) == lost && read(gamepad, 5, output, 0) == lost &&
+          guest.get(count_field) == 5, "Disconnect did not invalidate the buffered gamepad");
+    source = Win32GamepadState{.buttons = XINPUT_GAMEPAD_A};
+    poll();
+    pending(DI_OK, 0);
+    check(guest.method(gamepad, 8, {}) == DI_OK, "Could not unacquire buffered gamepad");
+    constexpr auto no_acquire = static_cast<std::uint32_t>(DIERR_NOTACQUIRED);
+    check(guest.method(gamepad, 25, {}) == no_acquire && read(gamepad, 1, output, 0) == no_acquire,
+          "Unacquired gamepad exposed buffered input");
+}
+
+void replay_buffered_gamepad() {
+    InputTrace trace;
+    std::optional<Win32GamepadState> source;
+    Fixture recording(true, {.trace = &trace}, [&] { return source; });
+    buffered_gamepad(recording, source);
+    trace.replay = true;
+    Fixture playback(true, {.trace = &trace}, []() -> std::optional<Win32GamepadState> {
+        throw std::runtime_error("Buffered gamepad replay polled the live source");
+    });
+    buffered_gamepad(playback, source);
+    check(trace.cursor == trace.entries.size(), "Buffered gamepad replay did not consume its recorded events");
+
+    const auto event = std::ranges::find_if(trace.entries, [](const auto& entry) {
+        return entry.api == "dinput8.dll!IDirectInputDevice8A::GetDeviceData" && entry.result.writes.size() == 2;
+    });
+    check(event != trace.entries.end(), "Buffered gamepad recording omitted event output");
+    ++event->result.writes[1].address;
+    trace.cursor = 0;
+    Fixture altered(true, {.trace = &trace}, []() -> std::optional<Win32GamepadState> {
+        throw std::runtime_error("Altered gamepad replay polled the live source");
+    });
+    bool rejected = false;
+    try {
+        buffered_gamepad(altered, source);
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "Invalid buffered gamepad replay event output") {
+            throw;
+        }
+        rejected = true;
+    }
+    check(rejected && altered.get(Fixture::data + 0x181) == 0x2abcf031 && altered.get(Fixture::data + 0x2e1) == 8,
+          "A changed replay address wrote guest bytes or count before failing");
+    std::puts("PASS: buffered gamepad controls, queue overflow, interleaving, disconnect and replay");
+}
+
 void replay_legacy_buffered_input() {
     InputTrace trace;
     trace.replay = true;
@@ -934,6 +1091,7 @@ int main(int argc, char* argv[]) {
         replay_buffered_input();
         replay_legacy_buffered_input();
         replay_gamepad();
+        replay_buffered_gamepad();
         check(guest.call("timeGetDevCaps", {out, 8}) == TIMERR_NOERROR && guest.get(out) <= guest.get(out + 4),
               "WinMM timer capability marshaling failed");
         std::puts("PASS: multimedia guest ABI, PCM wraparound, waveform position units and DirectInput transitions");
