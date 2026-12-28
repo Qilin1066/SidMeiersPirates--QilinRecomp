@@ -61,6 +61,47 @@ def verify(tool, folder, scenario, parts, expected, pc, write, precise, manifest
         assert state["code_fallback_steps"] >= 2, state
 
 
+def verify_tail_dispatch(tool, root):
+    caller, callee = 0x1100, 0x2000
+    patch = b"\xc7\x05" + dword(BASE + callee + 1) + dword(VALUE)
+    driver = b"\x8b\x4c\x24\x04\x85\xc9\x74" + bytes([len(patch)]) + patch
+    driver += call(ENTRY + len(driver), caller)
+    driver += b"\x50"  # Park the result of the tail call before the direct call.
+    driver += call(ENTRY + len(driver), callee)
+    driver += b"\x59\x39\xc8\x75\x01\xc3\x31\xc0\xc3"  # Return zero if results differ.
+    jump = b"\xe9" + struct.pack("<i", callee - caller - 5)
+    target, build = root / "tail.exe", root / "tail"
+    make_pe(target, {ENTRY: driver, caller: jump, callee: b"\xb8\x01\x00\x00\x00\xc3"})
+    subprocess.run([tool, target, "--build-dir", build, "--shard-size", "1"], check=True, timeout=240)
+
+    generated = build / "generated"
+    shards = [file.read_text(encoding="utf-8") for file in generated.glob("lift_[0-9]*.cpp")]
+    assert any(f"ctx.tail_dispatch = {{ctx.eip, &step, &xrc_block_{callee:08x}}};" in shard for shard in shards)
+    assert any(f"void xrc_block_{callee:08x}(GuestContext& ctx) {{" in shard for shard in shards)
+    assert "tail.block(ctx);" in (generated / "lift_dispatch.cpp").read_text(encoding="utf-8")
+
+    def run(arg, *options):
+        report = build / "tail-watch.json"
+        result = subprocess.run([build / "recompiled.exe", "--arg", str(arg), "--coverage-dump", report, *options],
+                                cwd=build, capture_output=True, text=True, timeout=30)
+        return result, json.loads(report.read_text(encoding="utf-8"))
+
+    result, state = run(0)
+    assert result.returncode == 0 and "EAX=0x00000001" in result.stdout, result
+    assert state["code_fallback_steps"] == 0, state
+    assert any(row["address"] == BASE + callee and row["hits"] == 2 for row in state["function_hits"]), state
+
+    result, state = run(0, "--step-limit", "3")
+    assert result.returncode and state["stop_reason"] == "step_limit", (result, state)
+    assert state["fault"]["eip"] == BASE + callee, state
+    assert not any(row["address"] == BASE + callee for row in state["function_hits"]), state
+
+    result, state = run(1)
+    assert result.returncode == 0 and f"EAX=0x{VALUE:08X}" in result.stdout, result
+    assert state["code_fallback_steps"] == 4, state  # Only MOV and RET in each of the two visits to the patched target.
+    assert any(row["address"] == BASE + callee + 1 for row in state["code_writes"]), state
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
@@ -85,11 +126,16 @@ def main():
         verify(tool, root, "raw-override", {ENTRY: call(ENTRY, 0x1040) + call(ENTRY + 5, 0x2000) + b"\xc3",
                                            0x1040: b"\xc3", 0x2000: b"\xb8\x01\x00\x00\x00\xc3"},
                0x72, 0x1040, 0x2000, False, manifest)
+        body.write_text("ctx.memory[0x2000] = std::byte{0xcc};\n", encoding="utf-8")
+        verify(tool, root, "raw-unsupported", {ENTRY: call(ENTRY, 0x1040) + call(ENTRY + 5, 0x2000) + b"\xc3",
+                                              0x1040: b"\xc3", 0x2000: b"\xb8\x01\x00\x00\x00\xc3"},
+               None, 0x1040, 0x2000, False, manifest)
 
         next_pc = ENTRY + 7
         verify(tool, root, "unsupported", {ENTRY: b"\xc6\x05" + dword(BASE + next_pc) + b"\xcc\x90\xc3"},
                None, ENTRY, next_pc, True)
-    print("PASS: executable writes yield immediately, invalidate dispatch, and use bounded fallback")
+        verify_tail_dispatch(tool, root)
+    print("PASS: executable writes invalidate dispatch, including optimized tail targets, and use bounded fallback")
 
 
 if __name__ == "__main__":

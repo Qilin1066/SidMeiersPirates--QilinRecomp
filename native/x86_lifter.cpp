@@ -509,8 +509,11 @@ private:
     std::uint32_t virtual_address(Rva rva) const;
     std::set<Rva> select(std::optional<Rva> root, const Overrides& overrides = {}) const;
     std::map<Rva, ReturnAbi> block_return_abis(const FunctionAbi& abi, const Overrides& overrides) const;
+    const Pe32AnalysisSection& code_section(Rva start, Rva end) const;
+    bool ends_with_direct_jump(const Block& block, Rva target);
     void emit_block(Rva start, const Block& block, std::string_view linkage, const FunctionAbi& abi,
-                    ReturnAbi return_abi, bool guard_code_writes, const auto& append_helper);
+                    ReturnAbi return_abi, bool guard_code_writes, const auto& append_helper,
+                    bool tail_entry = false, std::optional<Rva> tail_target = {});
     void emit_jump_override(std::ostream& output, Rva rva, const cs_insn& instruction, const Block& block,
                             std::span<const Rva> targets) const;
     void emit_dispatch(std::ostream& output, std::string_view name, const auto& dispatch, bool inline_definition) const;
@@ -685,20 +688,38 @@ void Lifter::emit_jump_override(std::ostream& output, Rva rva, const cs_insn& in
                           address_register(operand.mem.index, rva, instruction), targets.size(), rva);
 }
 
-void Lifter::emit_block(Rva start, const Block& block, std::string_view linkage, const FunctionAbi& abi,
-                        ReturnAbi return_abi, bool guard_code_writes, const auto& append_helper) {
-    if (block.instructions.empty() || block.instructions.front() != start || block.end <= start) {
-        throw std::runtime_error(std::format("Invalid CFG block at RVA 0x{:08x}", start));
-    }
-
+const Pe32AnalysisSection& Lifter::code_section(Rva start, Rva end) const {
     const auto section = std::ranges::find_if(image_.sections, [&](const Pe32AnalysisSection& candidate) {
         return candidate.executable && candidate.name == ".text" && start >= candidate.rva &&
-               block.end - candidate.rva <= candidate.bytes.size();
+               end - candidate.rva <= candidate.bytes.size();
     });
     if (section == image_.sections.end()) {
         throw std::runtime_error(std::format("CFG block at RVA 0x{:08x} lies outside executable .text", start));
     }
 
+    return *section;
+}
+
+bool Lifter::ends_with_direct_jump(const Block& block, Rva target) {
+    if (block.instructions.empty() || block.instructions.back() >= block.end) {
+        return false;
+    }
+    const auto site = block.instructions.back();
+    const auto& section = code_section(site, block.end);
+    const auto& decoded = decoder_.decode(section.bytes.subspan(site - section.rva, block.end - site),
+                                          virtual_address(site), site);
+    const auto& x86 = decoded.detail->x86;
+    return decoded.id == X86_INS_JMP && x86.op_count == 1 && x86.operands[0].type == X86_OP_IMM &&
+           static_cast<std::uint32_t>(x86.operands[0].imm) == virtual_address(target);
+}
+
+void Lifter::emit_block(Rva start, const Block& block, std::string_view linkage, const FunctionAbi& abi,
+                        ReturnAbi return_abi, bool guard_code_writes, const auto& append_helper,
+                        bool tail_entry, std::optional<Rva> tail_target) {
+    if (block.instructions.empty() || block.instructions.front() != start || block.end <= start) {
+        throw std::runtime_error(std::format("Invalid CFG block at RVA 0x{:08x}", start));
+    }
+    const auto& section = code_section(start, block.end);
     std::ostringstream output;
     Rva helper_rva{};
     std::size_t count{};
@@ -708,7 +729,7 @@ void Lifter::emit_block(Rva start, const Block& block, std::string_view linkage,
             throw std::runtime_error(std::format("CFG instruction RVA 0x{:08x} lies outside its block", rva));
         }
         const auto va = virtual_address(rva);
-        const auto& decoded = decoder_.decode(section->bytes.subspan(rva - section->rva, block.end - rva), va, rva);
+        const auto& decoded = decoder_.decode(section.bytes.subspan(rva - section.rva, block.end - rva), va, rva);
         const bool last = i + 1 == block.instructions.size();
         const auto next = last ? block.end : block.instructions[i + 1];
         if (std::uint64_t{rva} + decoded.size != next) {
@@ -716,7 +737,8 @@ void Lifter::emit_block(Rva start, const Block& block, std::string_view linkage,
         }
         if (!count) {
             helper_rva = rva;
-            output << std::format("{}void {}(GuestContext& ctx) {{\n", linkage, mangle("block", rva));
+            output << std::format("{}void {}(GuestContext& ctx) {{\n",
+                                  tail_entry && rva == start ? "" : linkage, mangle("block", rva));
         }
         output << std::format("    ctx.eip = {};\n", hex(va));
         const x86::CallSignature* callee = nullptr;
@@ -737,6 +759,10 @@ void Lifter::emit_block(Rva start, const Block& block, std::string_view linkage,
         }
         const bool terminated = jump_override != jump_overrides_.end() ||
                                 emit_instruction(output, rva, decoded, virtual_address(next), callee, return_abi);
+        if (last && tail_target) {
+            output << std::format("    ctx.tail_dispatch = {{ctx.eip, &step, &{}}};\n",
+                                  mangle("block", *tail_target));
+        }
         if (terminated && !last) {
             if (decoded.id != X86_INS_CALL) {
                 unsupported(rva, decoded, "terminal instruction appears before the end of a CFG block");
@@ -893,12 +919,28 @@ std::vector<LiftShard> Lifter::run_sharded(std::optional<Rva> root, std::size_t 
         }
     }
 
+    std::map<Rva, Rva> tail_transfers;
+    std::set<Rva> tail_entries;
+    for (const auto& [source, owner] : block_owners) {
+        const auto& successors = blocks_.at(source).successors;
+        if (!owner || successors.size() != 1 || replacements.contains(source)) {
+            continue;
+        }
+        const auto target = successors.front();
+        if (target != *owner && selected.contains(target) && functions_.contains(target) &&
+            !replacements.contains(target) && ends_with_direct_jump(blocks_.at(source), target)) {
+            tail_transfers.emplace(source, target);
+            tail_entries.insert(target);
+        }
+    }
+
     std::vector<Route> routes;
     std::ostringstream body;
     std::vector<Rva> dispatch;
     std::vector<std::pair<Rva, Rva>> owned_sites;
     std::vector<std::pair<Rva, Rva>> helper_ranges;
     std::vector<Rva> replacement_sites;
+    std::set<Rva> tail_references;
     std::optional<Rva> last_target;
     std::size_t instruction_count = 0;
     const auto helper_limit = std::min(blocks_per_shard, helpers_per_shard);
@@ -911,8 +953,14 @@ std::vector<LiftShard> Lifter::run_sharded(std::optional<Rva> root, std::size_t 
         std::ostringstream code;
         emit_shard_includes(code, body.view());
         code << generated_source_begin
-             << "using x86::Alu;\nusing x86::Condition;\nusing x86::Operand;\nusing x86::Reg;\n\n"
-             << body.view();
+             << "using x86::Alu;\nusing x86::Condition;\nusing x86::Operand;\nusing x86::Reg;\n\n";
+        if (!tail_references.empty()) {
+            code << "bool step(GuestContext& ctx);\n";
+            for (const auto target : tail_references) {
+                code << std::format("void {}(GuestContext& ctx);\n", mangle("block", target));
+            }
+        }
+        code << body.view();
         emit_dispatch(code, symbol, dispatch, false);
         if (owned_sites.empty()) {
             code << std::format("std::uint32_t {}_function_at(std::uint32_t) {{ return 0; }}\n\n", symbol);
@@ -947,12 +995,14 @@ std::vector<LiftShard> Lifter::run_sharded(std::optional<Rva> root, std::size_t 
         owned_sites.clear();
         helper_ranges.clear();
         replacement_sites.clear();
+        tail_references.clear();
         instruction_count = 0;
         body = std::ostringstream{};
     };
 
     const auto append_helper = [&](Rva target, Rva end, std::size_t count, const std::string& helper,
-                                   std::optional<Rva> owner, bool watches_raw_writes = false) {
+                                   std::optional<Rva> owner, bool watches_raw_writes = false,
+                                   std::optional<Rva> outgoing_tail = {}) {
         if (last_target && target <= *last_target) {
             throw std::runtime_error(std::format("Duplicate or unordered lifted target at RVA 0x{:08x}", target));
         }
@@ -964,6 +1014,9 @@ std::vector<LiftShard> Lifter::run_sharded(std::optional<Rva> root, std::size_t 
         helper_ranges.emplace_back(target, end);
         if (watches_raw_writes) {
             replacement_sites.push_back(target);
+        }
+        if (outgoing_tail) {
+            tail_references.insert(*outgoing_tail);
         }
         if (functions_.contains(target)) {
             owned_sites.emplace_back(target, target);
@@ -980,11 +1033,15 @@ std::vector<LiftShard> Lifter::run_sharded(std::optional<Rva> root, std::size_t 
             const auto info = return_abis.find(rva);
             const auto owner = block_owners.find(rva);
             const auto unique_owner = owner != block_owners.end() ? owner->second : std::nullopt;
-            emit_block(rva, blocks_.at(rva), "static ", function_abi,
+            const auto transfer = tail_transfers.find(rva);
+            const auto tail_target = transfer != tail_transfers.end() ? std::optional{transfer->second} : std::nullopt;
+            const auto& block = blocks_.at(rva);
+            emit_block(rva, block, "static ", function_abi,
                        info != return_abis.end() ? info->second : ReturnAbi{}, true,
                        [&](Rva target, Rva end, std::size_t count, const std::string& helper) {
-                           append_helper(target, end, count, helper, unique_owner);
-                       });
+                           append_helper(target, end, count, helper, unique_owner, false,
+                                         end == block.end ? tail_target : std::nullopt);
+                       }, tail_entries.contains(rva), tail_target);
         } else {
             const auto known = function_abi.find(rva);
             const auto& override = replacement->second;
@@ -1039,6 +1096,14 @@ std::vector<LiftShard> Lifter::run_sharded(std::optional<Rva> root, std::size_t 
             }
         }
         code << std::format("\nbool {}(GuestContext& ctx) {{\n", symbol);
+        if (root_route && !tail_transfers.empty()) {
+            code << "    const auto tail = ctx.tail_dispatch;\n"
+                    "    ctx.tail_dispatch = {};\n"
+                    "    if (tail.program == &step && tail.eip == ctx.eip) {\n"
+                    "        tail.block(ctx);\n"
+                    "        return true;\n"
+                    "    }\n";
+        }
         for (const auto& child : children) {
             code << std::format("    if (ctx.eip <= {}) return {}(ctx);\n", hex(virtual_address(child.last)),
                                 child.symbol);

@@ -207,6 +207,8 @@ The analyzer recognizes unsigned `JA` and `JAE` guards before indexed DWORD poin
 
 `unclaimed_text_ranges` lists half-open RVA ranges in file-backed executable `.text` beyond the union of discovered function blocks. These ranges can contain padding, inline data, and code missed by static discovery.
 
+In sharded builds, a direct jump from a uniquely owned block to another known function can dispatch directly to that function's generated entry helper. The runtime still observes the boundary for step limits, coverage, and executable-write invalidation. The shortcut preserves the guest stack and applies only to selected entries backed by generated code.
+
 ```powershell
 cmake -S . -B out/native-x64 -G "Visual Studio 17 2022" -A x64 -DPIRATES_BUILD_PE32_ANALYZER=ON
 cmake --build out/native-x64 --config Release --target PiratesPe32Analyze

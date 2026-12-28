@@ -395,6 +395,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
     const auto start_next = [&] {
         guest.gpr[esp] = arena_address;
         guest.last_control_pc = 0;
+        guest.tail_dispatch = {};
         fallback_active = false;
         if (next_callback < callbacks.size()) {
             const auto rva = callbacks[next_callback++];
@@ -482,6 +483,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                 }
                 guest.code_write_pending = false;
                 if (interpret) {
+                    guest.tail_dispatch = {};
                     const auto bytes = watch.instruction_bytes(address);
                     bool handled = false;
                     if (!bytes.empty()) {

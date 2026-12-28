@@ -53,6 +53,12 @@ struct ControlTransfer {
 };
 
 struct GuestContext {
+    struct TailDispatch {
+        std::uint32_t eip{};
+        bool (*program)(GuestContext&){};
+        void (*block)(GuestContext&){};
+    };
+
     std::array<std::uint32_t, 8> gpr{};
     std::uint32_t eip{};
     std::uint32_t eflags{2};
@@ -70,6 +76,7 @@ struct GuestContext {
     bool (*observe_write)(void*, std::uint32_t pc, std::uint32_t address, std::size_t size) = nullptr;
     std::uint32_t last_control_pc{};
     bool code_write_pending{};
+    TailDispatch tail_dispatch{};
 };
 
 struct Operand {
