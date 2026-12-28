@@ -3,8 +3,10 @@
 #include "win32_swapchain.hpp"
 
 #include <windows.h>
+#include <windowsx.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -66,10 +68,11 @@ private:
 
 class PresentationWindow {
 public:
-    PresentationWindow() {
+    explicit PresentationWindow(std::function<void(const HostWindowMessage&)> input_sink = {})
+        : input_sink_(std::move(input_sink)), ex_style_(input_sink_ ? 0 : WS_EX_NOACTIVATE) {
         const auto module = GetModuleHandleW(nullptr);
         static const auto registered_class = register_class(module);
-        window_ = CreateWindowExW(WS_EX_NOACTIVATE, registered_class, L"Pirates Vulkan presentation",
+        window_ = CreateWindowExW(ex_style_, registered_class, L"Pirates Vulkan presentation",
                                   WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 480, 320,
                                   nullptr, nullptr, module, this);
         if (!window_) {
@@ -99,10 +102,17 @@ public:
         for (unsigned count = 0; count != 64 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++count) {
             if (message.message == WM_QUIT) {
                 closed_ = true;
-                return;
+                break;
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+        check_input_failure();
+    }
+
+    void check_input_failure() const {
+        if (input_failure_) {
+            std::rethrow_exception(input_failure_);
         }
     }
 
@@ -110,7 +120,7 @@ public:
         switch (request.action) {
         case WindowAction::resize: {
             RECT rect{0, 0, static_cast<LONG>(request.width), static_cast<LONG>(request.height)};
-            if (!AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_NOACTIVATE,
+            if (!AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, FALSE, ex_style_,
                                           GetDpiForWindow(window_))) {
                 win32_error("AdjustWindowRectExForDpi");
             }
@@ -144,6 +154,49 @@ private:
         return details.lpszClassName;
     }
 
+    void forward_input(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+        if (!input_sink_ || input_failure_) {
+            return;
+        }
+        const auto position = GetMessagePos();
+        POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+        switch (message) {
+        case WM_SETFOCUS: case WM_KILLFOCUS:
+            wparam = 0; // The other HWND has no guest token.
+            break;
+        case WM_ACTIVATE: case WM_ACTIVATEAPP:
+            lparam = 0; // Host window and thread identifiers are not guest identifiers.
+            break;
+        case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+        case WM_SIZE: case WM_CLOSE:
+            break;
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+            point = POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            break;
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+        case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_XBUTTONDBLCLK: {
+            POINT client{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (ClientToScreen(window, &client)) {
+                point = client;
+            }
+            break;
+        }
+        default:
+            return;
+        }
+        const HostWindowMessage event{message, static_cast<std::uint32_t>(wparam),
+                                     std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(lparam)),
+                                     static_cast<std::uint32_t>(GetMessageTime()), point.x, point.y};
+        try {
+            input_sink_(event);
+        } catch (...) {
+            input_failure_ = std::current_exception();
+        }
+    }
+
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         if (message == WM_NCCREATE) {
             const auto& create = *reinterpret_cast<const CREATESTRUCTW*>(lparam);
@@ -151,6 +204,7 @@ private:
         }
         const auto self = reinterpret_cast<PresentationWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (self) {
+            self->forward_input(window, message, wparam, lparam);
             switch (message) {
             case WM_SIZE: {
                 RECT rect{};
@@ -192,6 +246,9 @@ private:
     }
 
     WindowDpiAwareness dpi_awareness_;
+    const std::function<void(const HostWindowMessage&)> input_sink_;
+    const DWORD ex_style_;
+    std::exception_ptr input_failure_;
     HWND window_{};
     std::uint32_t width_{};
     std::uint32_t height_{};
@@ -368,6 +425,47 @@ void run_swapchain_recovery_diagnostic() {
         }
         verify_dpi_resize(window, validation);
     }
+    {
+        std::deque<HostWindowMessage> events;
+        PresentationWindow window([&](const HostWindowMessage& event) { events.push_back(event); });
+        window.pump();
+        events.clear();
+        const auto hwnd = window.handle();
+        POINT screen{-13, 27};
+        if (!ClientToScreen(hwnd, &screen)) {
+            win32_error("ClientToScreen");
+        }
+        const auto client_mouse = MAKELPARAM(-13, 27);
+        const auto screen_wheel = MAKELPARAM(-651, -17);
+        SendMessageW(hwnd, WM_KEYDOWN, 'Q', 1);
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_SHIFT, client_mouse);
+        SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), screen_wheel);
+        SendMessageW(hwnd, WM_KILLFOCUS, reinterpret_cast<WPARAM>(hwnd), 0);
+        SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 12345);
+        window.check_input_failure();
+        if (events.size() != 5 ||
+            events[0].message != WM_KEYDOWN || events[0].wparam != 'Q' || events[0].lparam != 1 ||
+            events[1].message != WM_MOUSEMOVE || events[1].wparam != MK_SHIFT ||
+            events[1].lparam != static_cast<std::int32_t>(client_mouse) ||
+            events[1].screen_x != screen.x || events[1].screen_y != screen.y ||
+            events[2].message != WM_MOUSEWHEEL || events[2].wparam != MAKEWPARAM(0, WHEEL_DELTA) ||
+            events[2].lparam != std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(screen_wheel)) ||
+            events[2].screen_x != -651 || events[2].screen_y != -17 ||
+            events[3].message != WM_KILLFOCUS || events[3].wparam ||
+            events[4].message != WM_ACTIVATEAPP || events[4].wparam || events[4].lparam) {
+            throw std::runtime_error("Host input forwarding lost order, payload or signed screen coordinates");
+        }
+        events.clear();
+        window.apply({WindowAction::resize, 367, 251});
+        window.check_input_failure();
+        if (std::ranges::none_of(events, [](const HostWindowMessage& event) {
+                return event.message == WM_SIZE && event.wparam == SIZE_RESTORED &&
+                       event.lparam == MAKELPARAM(367, 251);
+            })) {
+            throw std::runtime_error("Host input forwarding missed the client resize");
+        }
+        std::puts("PASS: real HWND keyboard, mouse, focus and resize forwarding");
+    }
     validation.require_clean();
     std::puts("PASS: all injected Vulkan swapchain results recovered with two and three frame slots");
 }
@@ -462,7 +560,7 @@ private:
     }
 
     void run(std::stop_token stop, VulkanValidationLog& validation) {
-        PresentationWindow window;
+        PresentationWindow window(options_.input_sink);
         WindowSwapchain renderer(window.handle(), options_.frames_in_flight, validation);
         {
             const std::lock_guard lock(mutex_);
@@ -490,6 +588,7 @@ private:
             for (const auto& request : requests) {
                 window.apply(request);
             }
+            window.check_input_failure();
             if (window.revision() != last_revision) {
                 last_revision = window.revision();
                 timing.discontinuity();

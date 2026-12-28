@@ -1,9 +1,11 @@
 #pragma once
 
 #include "graphics_debug.hpp"
+#include "host_window_message.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -13,6 +15,8 @@ struct PresentationOptions {
     std::uint32_t frames_in_flight = 3;
     std::uint32_t max_fps = 0;
     bool histogram = false;
+    // Runs on the presenter thread. Captured state must outlive finish().
+    std::function<void(const HostWindowMessage&)> input_sink{};
 };
 
 struct PresentationFrame {

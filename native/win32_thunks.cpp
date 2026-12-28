@@ -467,6 +467,8 @@ public:
     std::uint32_t call(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                        const X86Memory& memory);
 
+    bool post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
+
     Win32Trace* trace() const noexcept { return trace_; }
 
     std::optional<Win32ThunkDescription> describe_media(std::uint32_t address) const noexcept {
@@ -484,6 +486,8 @@ public:
     }
 
 private:
+    static constexpr std::size_t message_limit = 10000;
+
     struct QueuedMessage {
         std::thread::id owner;
         X86WindowMessage message;
@@ -704,6 +708,17 @@ std::uint32_t Win32Thunks::Impl::critical_section(Api api, std::uint32_t address
     return 0;
 }
 
+bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
+    const std::lock_guard lock(mutex_);
+    const auto window = windows_.find(guest_window);
+    if (window == windows_.end() || messages_.size() >= message_limit) {
+        return false;
+    }
+    messages_.push_back({window->second, {guest_window, message.message, message.wparam, message.lparam,
+                                         message.time, message.screen_x, message.screen_y}});
+    return true;
+}
+
 std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint32_t> args,
                                             const X86Memory& memory) {
     const auto caller = std::this_thread::get_id();
@@ -728,7 +743,7 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         if (args[0] && window == windows_.end()) {
             api_error(ERROR_INVALID_WINDOW_HANDLE);
         }
-        if (messages_.size() >= 10000) {
+        if (messages_.size() >= message_limit) {
             api_error(ERROR_NOT_ENOUGH_QUOTA);
         }
         messages_.push_back({window == windows_.end() ? caller : window->second,
@@ -921,6 +936,10 @@ Win32Thunks::Win32Thunks(const std::filesystem::path& data_directory, MessageHan
     : impl_(std::make_unique<Impl>(data_directory, std::move(handler), std::move(media), std::move(options))) {}
 
 Win32Thunks::~Win32Thunks() = default;
+
+bool Win32Thunks::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
+    return impl_->post_host_window_message(guest_window, message);
+}
 
 std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {
     static const auto entries = [] {

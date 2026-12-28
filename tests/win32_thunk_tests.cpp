@@ -16,6 +16,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -299,6 +300,26 @@ void window_calls(Win32Thunks& runtime, const std::optional<X86WindowMessage>& d
           dispatched->time == guest.get(msg + 16), "DispatchMessage did not deserialize guest fields or return LRESULT");
     check(guest.call(runtime, "PeekMessageA", {msg, window, 0, 0, PM_REMOVE}) == FALSE,
           "PM_REMOVE failed to consume the message");
+    constexpr pirates::HostWindowMessage host_event{WM_MOUSEMOVE, MK_LBUTTON, -2, 12345, -840, 217};
+    bool posted = false;
+    bool accepted_invalid_window = true;
+    bool read_from_host_thread = true;
+    std::jthread producer([&] {
+        accepted_invalid_window = runtime.post_host_window_message(0, host_event);
+        posted = runtime.post_host_window_message(window, host_event);
+        Guest unrelated_thread;
+        read_from_host_thread = unrelated_thread.call(runtime, "PeekMessageA", {msg, 0, 0, 0, PM_REMOVE}) != FALSE;
+    });
+    producer.join();
+    check(posted && !accepted_invalid_window && !read_from_host_thread, "Host event did not target guest owner");
+    check(guest.call(runtime, "PeekMessageA", {msg, window, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE}) == TRUE &&
+          guest.get(msg) == window && guest.get(msg + 4) == WM_MOUSEMOVE && guest.get(msg + 8) == MK_LBUTTON &&
+          guest.get(msg + 12) == 0xfffffffeu && guest.get(msg + 16) == 12345 &&
+          guest.get(msg + 20) == static_cast<std::uint32_t>(-840) && guest.get(msg + 24) == 217,
+          "Host event did not preserve signed payload, time and screen coordinates");
+    check(guest.call(runtime, "DispatchMessageA", {msg}) == 0xffffffd6u && dispatched &&
+          dispatched->message == WM_MOUSEMOVE && dispatched->x == -840 && dispatched->y == 217,
+          "Host event did not travel through the guest message pump");
     check(guest.call(runtime, "PostMessageA", {0, WM_QUIT, 12, 0}) == TRUE &&
           guest.call(runtime, "PeekMessageA", {msg, 0xffffffffu, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE}) == TRUE &&
           guest.get(msg) == 0 && guest.get(msg + 4) == WM_QUIT &&
