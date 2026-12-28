@@ -39,6 +39,7 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - B09 matched 1,574 native Win32 and lifted x64 edge cases. The added cases covered observable deferred exceptions, stack and result commit behavior, and WAIT with no pending status. The runtime unit test confirmed that FNSTSW can observe an unmasked stack fault before WAIT delivers it.
 - E30 matched an independent circular PCM model over 1,024 bursts with 482 wrapped writes, 15,401 frames and 57 seeks. Seeded DirectInput matched FIFO and device-state models over 128 bursts with 1,533 messages, 14 focus losses and 12 reacquisitions. Both suites passed strict MSVC x64 and AddressSanitizer and check output sentinel bytes. Each failure reports its seed and burst index.
 - D22 passed the guest registry API matrix. Enumeration returned immediate keys in case-insensitive ordinal order and kept the same names and indices after a JSON reload. Tests covered permission masks, short and read-only buffers, invalid parameters, output guards, end of enumeration, and hive and runtime isolation.
+- D23's guest timing suite passed three consecutive Windows x64 runs. It checks both clock modes, real monotonic delay and timed waits, virtual wrap and fractional time, shared WinMM/performance-counter epochs, and timer-period limits. Virtual infinite Sleep without a scheduler is rejected without advancing the clock.
 - F35 passed all four registered Win32 desktop CTests on the GTX 1080 Ti with synchronization validation enabled. Eight injected acquire/present status cases each rebuilt once and completed a fresh rotation through two or three slots. Real desktop resize, minimize, and restore tests presented 12 frames with each slot count. Present injection substitutes the reported status after the real Vulkan present call.
 - The combined x64 Release build passed all 14 enabled CTest entries. The linked startup, coverage and trap limit, executable write detection and GPU replay suites also passed.
 
@@ -80,7 +81,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | C20 | Queued | Audit allocation coverage and implement the guard-byte and guest-heap ownership cases. |
 | D21 | Partial | Existing thunk tests exercise file operations. Complete case-insensitive enumeration, configured-root isolation, and link escape coverage. |
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
-| D23 | Partial | Virtual clock and replay checks pass. Verify the complete timer API matrix, real clock mode, and wraparound. |
+| D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
 | D25 | Partial | Win32 message and presentation tests pass. Verify full DPI, cursor, focus, and guest dispatch transitions. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |

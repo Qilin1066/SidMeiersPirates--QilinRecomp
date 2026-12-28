@@ -503,12 +503,43 @@ void timing_calls(const std::filesystem::path& root) {
           guest.get(counter_out) == 1 && guest.get(counter_out + 4) == 1000,
           "Virtual WinMM timer capabilities mismatch");
 
+    const auto unchanged = clock->elapsed();
+    try {
+        clock->sleep(INFINITE);
+        throw std::runtime_error("Manual clock accepted an infinite delay without a scheduler");
+    } catch (const std::invalid_argument&) {
+        check(clock->elapsed() == unchanged, "An unsupported delay changed virtual clock time");
+    }
+
     Win32Thunks real(root);
-    check(guest.call(real, "QueryPerformanceCounter", {counter_out}) == TRUE, "Steady clock query failed");
-    const auto before = output();
-    guest.call(real, "Sleep", {1});
-    check(guest.call(real, "QueryPerformanceCounter", {counter_out}) == TRUE && output() >= before + 1'000'000,
-          "Production Sleep did not advance the monotonic clock");
+    check(guest.call(real, "QueryPerformanceFrequency", {counter_out}) == TRUE && output() == 1'000'000'000,
+          "Steady clock performance frequency mismatch");
+    const auto read_counter = [&] {
+        check(guest.call(real, "QueryPerformanceCounter", {counter_out}) == TRUE, "Steady clock query failed");
+        return std::chrono::nanoseconds{output()};
+    };
+    const auto before = read_counter();
+    const auto tick = guest.call(real, "timeGetTime", {});
+    const auto after = read_counter();
+    check(tick >= std::chrono::duration_cast<std::chrono::milliseconds>(before).count() &&
+          tick <= std::chrono::duration_cast<std::chrono::milliseconds>(after).count(),
+          "Real WinMM time did not come from the shared performance counter");
+    check(guest.call(real, "Sleep", {0}) == 0 && read_counter() >= after,
+          "Production zero-delay Sleep did not preserve monotonic time");
+    const auto before_sleep = read_counter();
+    check(guest.call(real, "Sleep", {2}) == 0 && read_counter() >= before_sleep + 2ms,
+          "Production Sleep returned before the requested delay");
+    check(guest.call(real, "timeBeginPeriod", {1000}) == TIMERR_NOERROR &&
+          guest.call(real, "timeBeginPeriod", {1001}) == TIMERR_NOCANDO &&
+          guest.call(real, "timeEndPeriod", {1000}) == TIMERR_NOERROR,
+          "Real clock period boundary was not enforced");
+    const auto event = guest.call(real, "CreateEventA", {0, TRUE, FALSE, 0});
+    check(event && guest.call(real, "WaitForSingleObject", {event, 0}) == WAIT_TIMEOUT &&
+          guest.call(real, "WaitForSingleObject", {event, 5}) == WAIT_TIMEOUT &&
+          guest.call(real, "SetEvent", {event}) == TRUE &&
+          guest.call(real, "WaitForSingleObject", {event, 0}) == WAIT_OBJECT_0 &&
+          guest.call(real, "CloseHandle", {event}) == TRUE,
+          "Guest timed wait or zero-time poll returned an unexpected status");
 }
 
 class InMemoryTrace final : public pirates::Win32Trace {
