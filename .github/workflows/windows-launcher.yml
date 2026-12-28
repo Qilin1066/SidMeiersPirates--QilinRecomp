@@ -33,3 +33,28 @@ jobs:
           name: PiratesLauncher-Windows-x86
           path: build/package/
           if-no-files-found: error
+
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Build the x64 Vulkan smoke target
+        run: |
+          cmake -S . -B out/native-x64 -G 'Visual Studio 17 2022' -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build out/native-x64 --config Release --parallel
+
+      - name: Compare the x86 and x64 parity fixtures
+        run: |
+          foreach ($architecture in 'Win32', 'x64') {
+            $build = "out/parity-$architecture"
+            cmake -S tests/parity -B $build -G 'Visual Studio 17 2022' -A $architecture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build $build --config Release --parallel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python tests/parity/compare.py out/parity-Win32/Release/pilot-reference.exe out/parity-x64/Release/pilot-translated.exe

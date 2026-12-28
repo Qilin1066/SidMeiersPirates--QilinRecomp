@@ -1,11 +1,15 @@
 cmake_minimum_required(VERSION 3.25)
 project(PiratesCompatibility VERSION 0.1.0 LANGUAGES CXX)
 
-if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(FATAL_ERROR "Build for Windows x86 (with Visual Studio, pass -A Win32).")
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(PIRATES_NATIVE_BUILD OFF)
+elseif(CMAKE_SIZEOF_VOID_P EQUAL 8 AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    set(PIRATES_NATIVE_BUILD ON)
+else()
+    message(FATAL_ERROR "Use Windows x86 for the launcher or 64-bit Windows or Linux for the native build.")
 endif()
 
-find_package(VulkanHeaders CONFIG QUIET)
+find_package(VulkanHeaders 1.3 CONFIG QUIET)
 if(NOT TARGET Vulkan::Headers)
     include(FetchContent)
     set(VULKAN_HEADERS_ENABLE_MODULE OFF)
@@ -14,6 +18,12 @@ if(NOT TARGET Vulkan::Headers)
         GIT_TAG 1d9bcc9af77d93ba355b15994b9f82a130e9df3a
     )
     FetchContent_MakeAvailable(vulkan_headers)
+endif()
+
+if(PIRATES_NATIVE_BUILD)
+    include(CTest)
+    add_subdirectory(native)
+    return()
 endif()
 
 add_executable(PiratesLauncher WIN32
@@ -30,4 +40,5 @@ endif()
 
 install(TARGETS PiratesLauncher RUNTIME DESTINATION . COMPONENT Launcher)
 install(FILES README.md DESTINATION . COMPONENT Launcher)
+install(FILES native/README.md DESTINATION native COMPONENT Launcher)
 install(PROGRAMS linux/run-pirates.sh DESTINATION linux COMPONENT Launcher)

@@ -1,0 +1,28 @@
+add_executable(PiratesVulkanSmoke vulkan_smoke.cpp)
+target_compile_features(PiratesVulkanSmoke PRIVATE cxx_std_23)
+set_target_properties(PiratesVulkanSmoke PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_definitions(PiratesVulkanSmoke PRIVATE VULKAN_HPP_NO_CONSTRUCTORS)
+target_link_libraries(PiratesVulkanSmoke PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
+
+if(MSVC)
+    target_compile_options(PiratesVulkanSmoke PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(PiratesVulkanSmoke PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+endif()
+
+option(PIRATES_ENABLE_GPU_TEST "Run the Vulkan smoke test through CTest" OFF)
+if(BUILD_TESTING AND PIRATES_ENABLE_GPU_TEST)
+    add_test(NAME pirates-vulkan-smoke COMMAND PiratesVulkanSmoke)
+    set_tests_properties(pirates-vulkan-smoke PROPERTIES LABELS gpu TIMEOUT 30)
+endif()
+
+if(WIN32)
+    target_compile_definitions(PiratesVulkanSmoke PRIVATE VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(PiratesVulkanSmoke PRIVATE user32)
+
+    option(PIRATES_ENABLE_PRESENT_TEST "Run the Win32 swapchain smoke test through CTest" OFF)
+    if(BUILD_TESTING AND PIRATES_ENABLE_PRESENT_TEST)
+        add_test(NAME pirates-vulkan-present COMMAND PiratesVulkanSmoke --present)
+        set_tests_properties(pirates-vulkan-present PROPERTIES LABELS "gpu;desktop" TIMEOUT 30)
+    endif()
+endif()
