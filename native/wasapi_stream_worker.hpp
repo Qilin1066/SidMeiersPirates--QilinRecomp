@@ -31,7 +31,7 @@ void run_stream_worker(Stream& stream, const Render& render, Publish publish, Wa
         } else {
             stream.close();
             // Give startup one retry after transient invalidation.
-            if (!has_opened && (recovering || open_status != OpenStatus::retry)) {
+            if (open_status == OpenStatus::failed || (!has_opened && recovering)) {
                 break;
             }
         }

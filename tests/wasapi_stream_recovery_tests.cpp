@@ -96,8 +96,9 @@ int main() {
         exercise({Open::opened}, {failed}, {running, stopped}, {}, 0);
         exercise({Open::opened}, {active}, {running, stopped}, {4ms}, 1, true);
         exercise({Open::opened}, {reopen}, {running, recovering, stopped}, {250ms}, 0, true);
-        exercise({Open::opened, Open::failed}, {reopen}, {running, recovering, stopped}, {250ms, 250ms}, 0, true);
-        exercise({Open::opened, Open::failed, Open::retry, Open::opened, Open::opened},
+        exercise({Open::opened, Open::failed}, {reopen}, {running, recovering, stopped}, {250ms}, 0);
+        exercise({Open::opened, Open::retry, Open::failed}, {reopen}, {running, recovering, stopped}, {250ms, 250ms}, 0);
+        exercise({Open::opened, Open::retry, Open::retry, Open::opened, Open::opened},
                  {active, reopen, active, reopen, active, failed},
                  {running, recovering, running, recovering, running, stopped},
                  {4ms, 250ms, 250ms, 250ms, 4ms, 250ms, 4ms}, 3);

@@ -37,6 +37,11 @@ PumpStatus classify_failure(HRESULT result) {
     }
 }
 
+OpenStatus classify_open(HRESULT result) {
+    if (SUCCEEDED(result)) { return OpenStatus::opened; }
+    return classify_failure(result) == PumpStatus::reopen ? OpenStatus::retry : OpenStatus::failed;
+}
+
 struct RenderStream {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> renderer;
@@ -44,12 +49,9 @@ struct RenderStream {
     bool started{};
 
     OpenStatus open() {
-        const auto result = connect();
-        started = SUCCEEDED(result);
-        if (started) {
-            return OpenStatus::opened;
-        }
-        return classify_failure(result) == PumpStatus::reopen ? OpenStatus::retry : OpenStatus::failed;
+        const auto status = connect();
+        started = status == OpenStatus::opened;
+        return status;
     }
 
     void close() {
@@ -93,17 +95,18 @@ struct RenderStream {
     }
 
 private:
-    HRESULT connect() {
+    OpenStatus connect() {
         ComPtr<IMMDeviceEnumerator> enumerator;
         auto result = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&enumerator));
-        if (FAILED(result)) { return result; }
+        if (FAILED(result)) { return classify_open(result); }
         ComPtr<IMMDevice> endpoint;
         result = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint);
-        if (FAILED(result)) { return result; }
+        if (result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) { return OpenStatus::retry; }
+        if (FAILED(result)) { return classify_open(result); }
         result = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
                                     reinterpret_cast<void**>(client.GetAddressOf()));
-        if (FAILED(result)) { return result; }
+        if (FAILED(result)) { return classify_open(result); }
 
         WAVEFORMATEX format{};
         format.wFormatTag = WAVE_FORMAT_PCM;
@@ -114,13 +117,16 @@ private:
         format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
         constexpr DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         result = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 400000, 0, &format, nullptr);
-        if (FAILED(result)) { return result; }
+        if (result == AUDCLNT_E_ENDPOINT_CREATE_FAILED || result == AUDCLNT_E_DEVICE_IN_USE) {
+            return OpenStatus::retry;
+        }
+        if (FAILED(result)) { return classify_open(result); }
         result = client->GetBufferSize(&capacity);
-        if (FAILED(result)) { return result; }
-        if (!capacity) { return E_FAIL; }
+        if (FAILED(result)) { return classify_open(result); }
+        if (!capacity) { return OpenStatus::failed; }
         result = client->GetService(IID_PPV_ARGS(&renderer));
-        if (FAILED(result)) { return result; }
-        return client->Start();
+        if (FAILED(result)) { return classify_open(result); }
+        return classify_open(client->Start());
     }
 };
 
