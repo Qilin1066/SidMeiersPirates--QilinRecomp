@@ -6,6 +6,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <string>
 #include <string_view>
 #include <variant>
 
@@ -30,6 +31,7 @@ public:
 
     std::uint32_t find(std::uint32_t module, Win32ResourceIdentifier name, Win32ResourceIdentifier type);
     [[nodiscard]] Data get(std::uint32_t module, std::uint32_t resource) const;
+    [[nodiscard]] std::wstring load_string(std::uint32_t module, std::uint32_t id);
     void mark_loaded(std::uint32_t data_handle);
     [[nodiscard]] std::uint32_t lock(std::uint32_t data_handle) const;
 

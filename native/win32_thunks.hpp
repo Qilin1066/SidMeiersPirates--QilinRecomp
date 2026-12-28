@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace pirates {
@@ -45,6 +46,7 @@ public:
     [[nodiscard]] std::span<const std::byte> read(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::span<std::byte> write(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::string_view string(std::uint32_t address) const;
+    [[nodiscard]] std::wstring wide_string(std::uint32_t address) const;
 
 private:
     const X86MemoryRegion& region_at(X86FaultAccess access) const;

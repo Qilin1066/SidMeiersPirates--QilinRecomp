@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -45,7 +44,7 @@ enum class Api : std::uint32_t {
     InitializeCriticalSection, EnterCriticalSection, LeaveCriticalSection, DeleteCriticalSection,
     CreateWindow, PostMessage, PeekMessage, DispatchMessage,
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
-    FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey
+    FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi
 };
 
 struct Definition {
@@ -88,8 +87,10 @@ constexpr std::array definitions{
     Definition{"msvcrt.dll", "rand", 0, 0, true},
     Definition{"msvcrt.dll", "srand", 1, 0, true},
     Definition{"advapi32.dll", "RegEnumKeyExA", 8, ERROR_NOACCESS},
+    Definition{"kernel32.dll", "FindResourceW", 3, 0},
+    Definition{"user32.dll", "LoadStringA", 4, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::RegEnumKey) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::LoadStringAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -171,21 +172,51 @@ std::wstring widen(std::string_view name) {
     return result;
 }
 
-Win32ResourceIdentifier resource_identifier(const X86Memory& memory, std::uint32_t value, std::wstring& storage) {
+Win32ResourceIdentifier resource_identifier(const X86Memory& memory, std::uint32_t value,
+                                            bool wide, std::wstring& storage) {
     if (value <= UINT16_MAX) {
         return static_cast<std::uint16_t>(value);
     }
-    const auto name = memory.string(value);
-    if (name.starts_with('#')) {
-        std::uint16_t identifier = 0;
-        const auto [end, error] = std::from_chars(name.data() + 1, name.data() + name.size(), identifier);
-        if (error != std::errc{} || end != name.data() + name.size()) {
+    storage = wide ? memory.wide_string(value) : widen(memory.string(value));
+    const auto name = std::wstring_view(storage);
+    if (name.starts_with(L'#')) {
+        if (name.size() == 1) {
             api_error(ERROR_INVALID_PARAMETER);
         }
-        return identifier;
+        std::uint32_t identifier = 0;
+        for (const auto digit : name.substr(1)) {
+            if (digit < L'0' || digit > L'9') {
+                api_error(ERROR_INVALID_PARAMETER);
+            }
+            identifier = 10 * identifier + static_cast<std::uint32_t>(digit - L'0');
+            if (identifier > UINT16_MAX) {
+                api_error(ERROR_INVALID_PARAMETER);
+            }
+        }
+        return static_cast<std::uint16_t>(identifier);
     }
-    storage = widen(name);
-    return std::wstring_view(storage);
+    return name;
+}
+
+std::string bounded_ansi(std::wstring_view value, std::size_t limit) {
+    std::string result;
+    result.reserve(std::min(limit, value.size()));
+    while (!value.empty() && result.size() < limit) {
+        const bool pair = value.size() >= 2 && IS_HIGH_SURROGATE(value[0]) && IS_LOW_SURROGATE(value[1]);
+        const int units = pair ? 2 : 1;
+        char encoded[8];
+        const auto size = WideCharToMultiByte(CP_ACP, 0, value.data(), units, encoded, sizeof(encoded),
+                                             nullptr, nullptr);
+        if (!size) {
+            api_error(GetLastError());
+        }
+        if (static_cast<std::size_t>(size) > limit - result.size()) {
+            break;
+        }
+        result.append(encoded, static_cast<std::size_t>(size));
+        value.remove_prefix(static_cast<std::size_t>(units));
+    }
+    return result;
 }
 
 struct CloseNative {
@@ -397,6 +428,25 @@ std::string_view X86Memory::string(std::uint32_t address) const {
         throw X86MemoryFault("Unterminated or oversized guest ANSI string", {access.operation, address, limit});
     }
     return {first, static_cast<std::size_t>(last - first)};
+}
+
+std::wstring X86Memory::wide_string(std::uint32_t address) const {
+    static_assert(sizeof(wchar_t) == 2);
+    const X86FaultAccess access{X86MemoryAccess::string, address, sizeof(wchar_t)};
+    const auto& region = region_at(access);
+    const auto bytes = region.bytes.subspan(address - region.address);
+    const auto limit = std::min(bytes.size() / sizeof(wchar_t), std::size_t{UINT16_MAX} + 1);
+    std::wstring output;
+    for (std::size_t index = 0; index < limit; ++index) {
+        wchar_t value;
+        std::memcpy(&value, bytes.data() + index * sizeof(value), sizeof(value));
+        if (!value) {
+            return output;
+        }
+        output.push_back(value);
+    }
+    throw X86MemoryFault("Unterminated or oversized guest UTF-16 string",
+                         {access.operation, address, limit * sizeof(wchar_t)});
 }
 
 class Win32Thunks::Impl {
@@ -732,16 +782,30 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
 
 std::uint32_t Win32Thunks::Impl::resource_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory) {
     if (!resources_) {
-        api_error(api == Api::FindResource ? ERROR_RESOURCE_DATA_NOT_FOUND : ERROR_INVALID_HANDLE);
+        const bool resource_lookup = api == Api::FindResource || api == Api::FindResourceWide || api == Api::LoadStringAnsi;
+        api_error(resource_lookup ? ERROR_RESOURCE_DATA_NOT_FOUND : ERROR_INVALID_HANDLE);
     }
     try {
         switch (api) {
-        case Api::FindResource: {
+        case Api::FindResource:
+        case Api::FindResourceWide: {
+            const bool wide = api == Api::FindResourceWide;
             std::wstring name_storage;
             std::wstring type_storage;
-            const auto name = resource_identifier(memory, args[1], name_storage);
-            const auto type = resource_identifier(memory, args[2], type_storage);
+            const auto name = resource_identifier(memory, args[1], wide, name_storage);
+            const auto type = resource_identifier(memory, args[2], wide, type_storage);
             return resources_->find(args[0], name, type);
+        }
+        case Api::LoadStringAnsi: {
+            const auto capacity = std::bit_cast<std::int32_t>(args[3]);
+            if (capacity <= 0) {
+                api_error(ERROR_INVALID_PARAMETER);
+            }
+            const auto value = bounded_ansi(resources_->load_string(args[0], args[1]),
+                                           static_cast<std::size_t>(capacity) - 1);
+            const auto output = memory.write(args[2], value.size() + 1);
+            std::memcpy(output.data(), value.c_str(), output.size());
+            return static_cast<std::uint32_t>(value.size());
         }
         case Api::LoadResource: {
             const auto data = resources_->get(args[0], args[1]);
@@ -831,6 +895,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         timing_.sleep(args[0]);
         return 0;
     case Api::FindResource:
+    case Api::FindResourceWide:
+    case Api::LoadStringAnsi:
     case Api::LoadResource:
     case Api::LockResource:
     case Api::SizeofResource:

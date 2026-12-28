@@ -9,7 +9,7 @@ import tempfile
 
 
 BASE = 0x42000000
-ENTRY, CRT, CALLBACK1, CALLBACK2, WINMAIN = 0x1000, 0x1020, 0x1050, 0x1070, 0x1100
+ENTRY, CRT, CALLBACK1, CALLBACK2, WINMAIN = 0x1000, 0x1020, 0x1050, 0x1070, 0x1080
 RESOURCE, TLS = 0x3000, 0x4000
 MARKER = 0x00B1600D
 SEH_RETURN_MARKER = 0x5E480007
@@ -24,7 +24,7 @@ def direct_call(site, target):
 
 
 def fixture(path, *, leak_tls_registration=False):
-    image = bytearray(0xC00)
+    image = bytearray(0xE00)
     nt, optional = 0x80, 0x98
     image[:2] = b"MZ"
     struct.pack_into("<I", image, 0x3C, nt)
@@ -34,13 +34,14 @@ def fixture(path, *, leak_tls_registration=False):
     struct.pack_into("<II", image, optional + 56, 0x5000, 0x400)
     struct.pack_into("<H", image, optional + 68, 3)
     struct.pack_into("<I", image, optional + 92, 16)
-    for directory, rva, size in ((1, 0x2000, 60), (2, RESOURCE, 0x180), (9, TLS, 24)):
+    for directory, rva, size in ((1, 0x2000, 80), (2, RESOURCE, 0x1e0), (9, TLS, 24)):
         struct.pack_into("<II", image, optional + 96 + 8 * directory, rva, size)
     sections = ((b".text", ENTRY, 0x60000020), (b".idata", 0x2000, 0xC0000040),
                 (b".rsrc", RESOURCE, 0x40000040), (b".tls", TLS, 0xC0000040))
     for index, (name, rva, flags) in enumerate(sections):
+        size, raw = (0x400, 0x400) if index == 0 else (0x200, 0x600 + 0x200 * index)
         struct.pack_into("<8sIIIIIIHHI", image, optional + 224 + 40 * index,
-                         name, 0x200, rva, 0x200, 0x400 + 0x200 * index, 0, 0, 0, 0, flags)
+                         name, size, rva, size, raw, 0, 0, 0, 0, flags)
 
     def section(raw, offset, data):
         image[raw + offset:raw + offset + len(data)] = data
@@ -61,44 +62,56 @@ def fixture(path, *, leak_tls_registration=False):
     assert CALLBACK1 + len(callback) <= CALLBACK2
     text(CALLBACK1, callback)
     text(CALLBACK2, acquire_tls + b"\x83\x40\x04\x03\xc2\x0c\x00")
-    struct.pack_into("<6I", image, 0xA00, BASE + TLS + 0x40, BASE + TLS + 0x44,
+    struct.pack_into("<6I", image, 0xC00, BASE + TLS + 0x40, BASE + TLS + 0x44,
                      BASE + TLS + 0x50, BASE + TLS + 0x60, 8, 0x00500000)
-    struct.pack_into("<I", image, 0xA40, 7)
-    struct.pack_into("<I", image, 0xA50, 0xFFFFFFFF)
-    struct.pack_into("<3I", image, 0xA60, BASE + CALLBACK1, BASE + CALLBACK2, 0)
+    struct.pack_into("<I", image, 0xC40, 7)
+    struct.pack_into("<I", image, 0xC50, 0xFFFFFFFF)
+    struct.pack_into("<3I", image, 0xC60, BASE + CALLBACK1, BASE + CALLBACK2, 0)
 
-    imports = [("kernel32.dll", ("FindResourceA", "LoadResource", "LockResource", "SizeofResource")),
-               ("fixture.dll", ("NoImplementation",))]
+    imports = [("kernel32.dll", ("FindResourceA", "LoadResource", "LockResource", "SizeofResource", "FindResourceW", "GetLastError")),
+               ("user32.dll", ("LoadStringA",)), ("fixture.dll", ("NoImplementation",))]
     iat = {}
-    string_offset = 0xA0
+    string_offset = 0x110
     for index, (module, names) in enumerate(imports):
-        lookup, slots = 0x40 + 0x10 * index * 2, 0x70 + 0x10 * index * 2
-        struct.pack_into("<5I", image, 0x600 + index * 20, 0x2000 + lookup, 0, 0,
+        lookup, slots = 0x50 + 0x20 * index, 0xB0 + 0x20 * index
+        struct.pack_into("<5I", image, 0x800 + index * 20, 0x2000 + lookup, 0, 0,
                          0x2000 + string_offset, 0x2000 + slots)
         encoded = module.encode("ascii") + b"\0"
-        section(0x600, string_offset, encoded)
+        section(0x800, string_offset, encoded)
         string_offset += len(encoded)
         for slot, name in enumerate(names):
-            struct.pack_into("<I", image, 0x600 + lookup + 4 * slot, 0x2000 + string_offset)
+            struct.pack_into("<I", image, 0x800 + lookup + 4 * slot, 0x2000 + string_offset)
             iat[name] = BASE + 0x2000 + slots + 4 * slot
             encoded = b"\0\0" + name.encode("ascii") + b"\0"
-            section(0x600, string_offset, encoded)
+            section(0x800, string_offset, encoded)
             string_offset += len(encoded)
 
     def resource_directory(offset, named, entries):
-        struct.pack_into("<IIHHHH", image, 0x800 + offset, 0, 0, 0, 0, named, len(entries) - named)
+        struct.pack_into("<IIHHHH", image, 0xA00 + offset, 0, 0, 0, 0, named, len(entries) - named)
         for i, (name, child) in enumerate(entries):
-            struct.pack_into("<II", image, 0x810 + offset + 8 * i, name, child)
+            struct.pack_into("<II", image, 0xA10 + offset + 8 * i, name, child)
 
-    resource_directory(0, 0, [(10, 0x80000020)])
-    resource_directory(0x20, 1, [(0x800000E0, 0x80000050), (7, 0x80000070)])
+    resource_directory(0, 0, [(6, 0x800001A0), (10, 0x80000020)])
+    resource_directory(0x20, 1, [(0x800000E0, 0x80000050), (7, 0x80000070), (8, 0x800001D8)])
     resource_directory(0x50, 0, [(1033, 0xA0)])
-    resource_directory(0x70, 0, [(0, 0xB0)])
-    struct.pack_into("<4I", image, 0x8A0, RESOURCE + 0x104, 4, 0, 0)
-    struct.pack_into("<4I", image, 0x8B0, RESOURCE + 0x100, 4, 0, 0)
-    section(0x800, 0xE0, struct.pack("<H", 6) + "AThing".encode("utf-16le"))
-    section(0x800, 0x100, struct.pack("<2I", 0x12345678, 0x10203040))
-    section(0x800, 0x130, b"athing\0")
+    resource_directory(0x70, 0, [(1033, 0xD0), (0, 0xB0)])
+    resource_directory(0x1A0, 0, [(1, 0x80000110), (2, 0x800001C0)])
+    resource_directory(0x110, 0, [(0, 0xC0)])
+    resource_directory(0x1C0, 0, [(0, 0xF0)])
+    struct.pack_into("<4I", image, 0xAA0, RESOURCE + 0x104, 4, 0, 0)
+    struct.pack_into("<4I", image, 0xAB0, RESOURCE + 0x100, 4, 0, 0)
+    section(0xA00, 0x108, dword(0xAABBCCDD))
+    struct.pack_into("<4I", image, 0xAD0, RESOURCE + 0x108, 4, 0, 0)
+    string_block = b"\0\0\x04\0" + "Test".encode("utf-16le") + bytes(28)
+    struct.pack_into("<4I", image, 0xAC0, RESOURCE + 0x140, len(string_block), 0, 0)
+    struct.pack_into("<4I", image, 0xAF0, RESOURCE + 0x168, 2, 0, 0)
+    section(0xA00, 0x140, string_block)
+    section(0xA00, 0x168, b"\xff\xff")  # truncated string resource claims 65,535 UTF-16 units
+    section(0xA00, 0x170, "athing\0".encode("utf-16le"))
+    section(0xA00, 0x190, "#7\0".encode("utf-16le"))
+    section(0xA00, 0xE0, struct.pack("<H", 6) + "AThing".encode("utf-16le"))
+    section(0xA00, 0x100, struct.pack("<2I", 0x12345678, 0x10203040))
+    section(0xA00, 0x130, b"athing\0")
 
     body = bytearray(acquire_tls)
     failures = []
@@ -125,12 +138,40 @@ def fixture(path, *, leak_tls_registration=False):
         body.extend(b"\x50")
         call_import("LockResource")
         expect(b"\x81\x38" + dword(value))
+    for offset, expected in ((0x170, 0xA0), (0x190, 0xB0)):
+        body.extend(b"\x6a\x0a\x68" + dword(BASE + RESOURCE + offset) + b"\x6a\x00")
+        call_import("FindResourceW")
+        expect(b"\x3d" + dword(BASE + RESOURCE + expected))
+
+    for resource_id, error in ((5, 1814), (8, 193)):
+        body.extend(b"\x6a\x0a\x6a" + bytes((resource_id,)) + b"\x6a\x00")
+        call_import("FindResourceW")
+        expect(b"\x85\xc0")
+        call_import("GetLastError")
+        expect(b"\x3d" + dword(error))
+
+    body.extend(b"\x68\xff\xff\xff\xff\x89\xe2")  # allocate four guarded stack bytes
+    body.extend(b"\x6a\x03\x52\x6a\x01\x6a\x00")
+    call_import("LoadStringA")
+    body.extend(b"\x5a")  # recover output and restore the entry stack before branching
+    expect(b"\x83\xf8\x02")  # "Te" and terminator only
+    expect(b"\x81\xfa" + b"Te\0\xff")
+
+    body.extend(b"\x68\xcd\xab\x34\x12\x89\xe2")
+    body.extend(b"\x6a\x04\x52\x6a\x10\x6a\x00")  # ID 16 requests the truncated string table
+    call_import("LoadStringA")
+    body.extend(b"\x5a")
+    expect(b"\x85\xc0")
+    expect(b"\x81\xfa" + dword(0x1234ABCD))
+    call_import("GetLastError")
+    expect(b"\x3d" + dword(193))
+
     body.extend(b"\x83\x7c\x24\x0c\x00\x74\x06")  # Skip the unresolved import when host arg is zero.
     call_import("NoImplementation")
     body.extend(b"\xb8" + dword(MARKER) + b"\xc3")
     failed = len(body)
     body.extend(b"\xb8\xad\xde\x00\x00\xc3")
-    assert WINMAIN - ENTRY + len(body) <= 0x200
+    assert WINMAIN - ENTRY + len(body) <= 0x400
     for offset in failures:
         struct.pack_into("<i", body, offset, failed - offset - 4)
     text(WINMAIN, body)

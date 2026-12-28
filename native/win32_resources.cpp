@@ -148,6 +148,28 @@ Win32Resources::Data Win32Resources::get(std::uint32_t module, std::uint32_t res
     return found->second;
 }
 
+std::wstring Win32Resources::load_string(std::uint32_t module, std::uint32_t id) {
+    constexpr std::uint16_t string_table_type = 6;
+    constexpr std::uint32_t entries_per_table = 16;
+    const auto table = static_cast<std::uint16_t>((id & UINT16_MAX) / entries_per_table + 1);
+    auto index = id % entries_per_table;
+    const auto data = get(module, find(module, table, string_table_type));
+    auto bytes = image_.subspan(data.address - image_base_, data.size);
+    for (;;) {
+        const auto length = read_integer<std::uint16_t>(bytes, 0);
+        const auto payload = subrange(bytes, sizeof(length), length * sizeof(wchar_t));
+        if (index == 0) {
+            std::wstring value(length, L'\0');
+            if (!payload.empty()) {
+                std::memcpy(value.data(), payload.data(), payload.size());
+            }
+            return value;
+        }
+        --index;
+        bytes = bytes.subspan(sizeof(length) + payload.size());
+    }
+}
+
 void Win32Resources::mark_loaded(std::uint32_t data_handle) {
     const std::lock_guard lock(mutex_);
     loaded_.insert(data_handle);
