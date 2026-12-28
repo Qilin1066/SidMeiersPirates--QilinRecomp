@@ -269,12 +269,13 @@ static bool consume_injection(std::optional<WsiResultInjection>* pending, WsiRes
 
 class WindowSwapchain::Impl {
 public:
-    Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation);
+    Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation, bool allow_present_fences);
     ~Impl();
     FrameOutcome render(vk::Extent2D window, std::uint64_t revision, const std::array<float, 4>& clear,
                         std::span<const std::uint32_t> bins, const GuestDrawLabel& guest,
                         std::optional<WsiResultInjection>* injection);
     std::string_view device_name() const noexcept { return adapter_.graphics.properties.deviceName.data(); }
+    bool uses_present_fences() const noexcept { return adapter_.present_fences; }
 
 private:
     void drain();
@@ -300,8 +301,9 @@ private:
     bool stale_ = true;
 };
 
-WindowSwapchain::Impl::Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation)
-    : instance_maintenance_(loader_.supports_extensions(maintenance_extensions)),
+WindowSwapchain::Impl::Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation,
+                            bool allow_present_fences)
+    : instance_maintenance_(allow_present_fences && loader_.supports_extensions(maintenance_extensions)),
       instance_(create_window_instance(loader_,
           std::span(maintenance_extensions).first(instance_maintenance_ ? maintenance_extensions.size() : 0),
           &debug_utils_enabled_, &validation)),
@@ -315,8 +317,12 @@ WindowSwapchain::Impl::Impl(HWND window, std::uint32_t frames, VulkanValidationL
     for (std::uint32_t slot = 0; slot < frames; ++slot) {
         slots_.push_back(make_slot(device_, adapter_.graphics.queue_family));
         if (debug_.enabled()) {
-            const auto label = std::format("Present command buffer slot {}", slot);
-            debug_.name(device_, *slots_.back().command, label.c_str());
+            const auto label = std::format("Present frame slot {}", slot);
+            const auto& resources = slots_.back();
+            debug_.name(device_, *resources.pool, (label + " command pool").c_str());
+            debug_.name(device_, *resources.command, (label + " command buffer").c_str());
+            debug_.name(device_, *resources.acquired, (label + " acquire semaphore").c_str());
+            debug_.name(device_, *resources.finished, (label + " render fence").c_str());
         }
     }
 }
@@ -378,6 +384,10 @@ bool WindowSwapchain::Impl::rebuild(vk::Extent2D window, std::uint64_t revision)
                 debug_.name(device_, image.image, image_label.c_str());
                 const auto view_label = image_label + " view";
                 debug_.name(device_, *image.view, view_label.c_str());
+                debug_.name(device_, *image.ready, (image_label + " render-complete semaphore").c_str());
+                if (adapter_.present_fences) {
+                    debug_.name(device_, *image.present_done, (image_label + " present fence").c_str());
+                }
             }
         }
         return true;
@@ -401,7 +411,11 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     std::uint32_t index{};
     // A failed acquire supplies neither a usable image nor a semaphore signal.
     auto acquire = vk::Result::eErrorOutOfDateKHR;
-    if (!consume_injection(injection, WsiResultInjection::acquire_out_of_date)) {
+    if (consume_injection(injection, WsiResultInjection::acquire_not_ready)) {
+        acquire = vk::Result::eNotReady;
+    } else if (consume_injection(injection, WsiResultInjection::acquire_timeout)) {
+        acquire = vk::Result::eTimeout;
+    } else if (!consume_injection(injection, WsiResultInjection::acquire_out_of_date)) {
         acquire = static_cast<vk::Result>(device_.getDispatcher()->vkAcquireNextImageKHR(
             static_cast<VkDevice>(*device_), static_cast<VkSwapchainKHR>(*swapchain_->handle), 0,
             static_cast<VkSemaphore>(*slot.acquired), VK_NULL_HANDLE, &index));
@@ -425,8 +439,8 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
         image.pending = false;
     }
     slot.pool.reset({});
-    const auto frame_label = debug_.enabled() ? std::format("Frame {} | swapchain {} | image {}",
-                                                            frame_sequence_ + 1, recreations_, index)
+    const auto frame_label = debug_.enabled() ? std::format("Frame {} | swapchain {} | image {} | slot {}",
+                                                            frame_sequence_ + 1, recreations_, index, submission_slot)
                                              : std::string{};
     record_frame(slot.command, image, swapchain_->extent, clear, bins, debug_, frame_label, guest);
     const vk::SemaphoreSubmitInfo wait{.semaphore = *slot.acquired, .stageMask = color_stage};
@@ -477,8 +491,9 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     return {presented, recreations_, slot_mask_, submission_slot};
 }
 
-WindowSwapchain::WindowSwapchain(void* hwnd, std::uint32_t frames_in_flight, VulkanValidationLog& validation)
-    : impl_(std::make_unique<Impl>(static_cast<HWND>(hwnd), frames_in_flight, validation)) {}
+WindowSwapchain::WindowSwapchain(void* hwnd, std::uint32_t frames_in_flight, VulkanValidationLog& validation,
+                                 bool allow_present_fences)
+    : impl_(std::make_unique<Impl>(static_cast<HWND>(hwnd), frames_in_flight, validation, allow_present_fences)) {}
 WindowSwapchain::~WindowSwapchain() = default;
 
 FrameOutcome WindowSwapchain::render(std::uint32_t width, std::uint32_t height, std::uint64_t revision,
@@ -488,5 +503,6 @@ FrameOutcome WindowSwapchain::render(std::uint32_t width, std::uint32_t height, 
 }
 
 std::string_view WindowSwapchain::device_name() const noexcept { return impl_->device_name(); }
+bool WindowSwapchain::uses_present_fences() const noexcept { return impl_->uses_present_fences(); }
 
 } // namespace pirates::smoke

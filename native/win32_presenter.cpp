@@ -227,12 +227,15 @@ void run_swapchain_recovery_diagnostic() {
         const char* name;
         bool submitted;
         bool presented;
+        bool rebuild;
     };
     constexpr std::array cases{
-        Case{Result::acquire_out_of_date, "acquire OUT_OF_DATE", false, false},
-        Case{Result::acquire_suboptimal, "acquire SUBOPTIMAL", true, true},
-        Case{Result::present_out_of_date, "present OUT_OF_DATE", true, false},
-        Case{Result::present_suboptimal, "present SUBOPTIMAL", true, true},
+        Case{Result::acquire_not_ready, "acquire NOT_READY", false, false, false},
+        Case{Result::acquire_timeout, "acquire TIMEOUT", false, false, false},
+        Case{Result::acquire_out_of_date, "acquire OUT_OF_DATE", false, false, true},
+        Case{Result::acquire_suboptimal, "acquire SUBOPTIMAL", true, true, true},
+        Case{Result::present_out_of_date, "present OUT_OF_DATE", true, false, true},
+        Case{Result::present_suboptimal, "present SUBOPTIMAL", true, true, true},
     };
     constexpr PresentationFrame frame{};
     VulkanValidationLog validation;
@@ -240,8 +243,11 @@ void run_swapchain_recovery_diagnostic() {
         PresentationWindow window;
         window.pump();
         const auto revision = window.revision();
-        const auto verify = [&](std::uint32_t slots, const Case& scenario) {
-            WindowSwapchain renderer(window.handle(), slots, validation);
+        const auto verify = [&](std::uint32_t slots, const Case& scenario, bool allow_present_fences) {
+            WindowSwapchain renderer(window.handle(), slots, validation, allow_present_fences);
+            if (!allow_present_fences && renderer.uses_present_fences()) {
+                throw std::runtime_error("Core WSI recovery accidentally enabled present fences");
+            }
             const auto draw = [&](std::optional<Result>* injection = nullptr) {
                 const auto deadline = Clock::now() + 5s;
                 for (;;) {
@@ -271,11 +277,13 @@ void run_swapchain_recovery_diagnostic() {
             }
 
             std::uint32_t recovered_slots = 0;
+            const auto expected_recreations = before.recreations + static_cast<unsigned>(scenario.rebuild);
+            const auto first_slot = scenario.submitted ? 2u % slots : 1u;
             for (std::uint32_t frame_index = 0; frame_index < slots; ++frame_index) {
                 const auto recovered = draw();
-                if (recovered.recreations != before.recreations + 1 || !recovered.submission_slot ||
-                    *recovered.submission_slot >= slots) {
-                    throw std::runtime_error(std::string("Expected one rebuild and continued rendering after ") +
+                if (recovered.recreations != expected_recreations ||
+                    recovered.submission_slot != (first_slot + frame_index) % slots) {
+                    throw std::runtime_error(std::string("Unexpected rebuild or slot rotation after ") +
                                              scenario.name);
                 }
                 recovered_slots |= 1u << *recovered.submission_slot;
@@ -284,16 +292,19 @@ void run_swapchain_recovery_diagnostic() {
                 throw std::runtime_error(std::string("Recovery did not rotate through all slots after ") +
                                          scenario.name);
             }
-            std::printf("Recovered from injected %s across %u frame slots\n", scenario.name, slots);
+            std::printf("Recovered from injected %s across %u frame slots using %s\n", scenario.name, slots,
+                        renderer.uses_present_fences() ? "present fences" : "core WSI");
         };
-        for (const auto slots : {2u, 3u}) {
-            for (const auto& scenario : cases) {
-                verify(slots, scenario);
+        for (const bool allow_present_fences : {true, false}) {
+            for (const auto slots : {2u, 3u}) {
+                for (const auto& scenario : cases) {
+                    verify(slots, scenario, allow_present_fences);
+                }
             }
         }
     }
     validation.require_clean();
-    std::puts("PASS: all four injected Vulkan swapchain results recovered with two and three frame slots");
+    std::puts("PASS: all injected Vulkan swapchain results recovered with two and three frame slots");
 }
 
 class Win32Presenter::Impl {

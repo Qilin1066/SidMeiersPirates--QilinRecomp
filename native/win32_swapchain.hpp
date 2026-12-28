@@ -14,6 +14,8 @@ namespace pirates::smoke {
 class VulkanValidationLog;
 
 enum class WsiResultInjection {
+    acquire_not_ready,
+    acquire_timeout,
     acquire_out_of_date,
     acquire_suboptimal,
     present_out_of_date,
@@ -29,7 +31,8 @@ struct FrameOutcome {
 
 class WindowSwapchain {
 public:
-    WindowSwapchain(void* hwnd, std::uint32_t frames_in_flight, VulkanValidationLog& validation);
+    WindowSwapchain(void* hwnd, std::uint32_t frames_in_flight, VulkanValidationLog& validation,
+                    bool allow_present_fences = true);
     ~WindowSwapchain();
     WindowSwapchain(const WindowSwapchain&) = delete;
     WindowSwapchain& operator=(const WindowSwapchain&) = delete;
@@ -38,6 +41,7 @@ public:
                         const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
                         const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection = nullptr);
     [[nodiscard]] std::string_view device_name() const noexcept;
+    [[nodiscard]] bool uses_present_fences() const noexcept;
 
 private:
     class Impl;
