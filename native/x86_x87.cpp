@@ -108,12 +108,14 @@ void wait(const X87State& x87) {
     }
 }
 
-void signal(X87State& x87, std::uint16_t flags) {
+bool record_exception(X87State& x87, std::uint16_t flags) noexcept {
     x87.status |= flags;
     if (pending(x87)) {
+        // FNSTSW can observe a pending exception before the next waiting instruction delivers it.
         x87.status |= exception_summary;
-        throw std::runtime_error("Unmasked guest x87 exception");
+        return false;
     }
+    return true;
 }
 
 void pop_top(X87State& x87) noexcept {
@@ -127,10 +129,12 @@ void push_value(X87State& x87, std::optional<Extended> value, std::uint16_t sour
     const bool overflow = !empty(x87, next);
     update_status(x87, c1, overflow ? c1 : 0);
     if (overflow || !value) {
-        signal(x87, invalid | stack_fault);
+        if (!record_exception(x87, invalid | stack_fault)) return;
         value = indefinite;
     } else if (source_exception) {
-        signal(x87, source_exception);
+        const bool masked = record_exception(x87, source_exception);
+        // FLD still pushes the converted value when a memory denormal raises an unmasked exception.
+        if (!masked && source_exception != denormal) return;
     }
     set_top(x87, next);
     to_slot(x87, next, *value);
@@ -183,16 +187,18 @@ void compare_pop(X87State& x87, std::optional<Extended> source, bool source_deno
     const auto first = from_slot(x87, physical);
     const bool incomplete = empty(x87, physical) || !source;
     const bool unordered = incomplete || first.nan() || source->nan() || first.malformed() || source->malformed();
+    bool can_pop = true;
     if (unordered) {
-        signal(x87, static_cast<std::uint16_t>(invalid | (incomplete ? stack_fault : 0)));
+        can_pop = record_exception(x87, static_cast<std::uint16_t>(invalid | (incomplete ? stack_fault : 0)));
         update_status(x87, c0 | c1 | c2 | c3, c0 | c2 | c3);
     } else {
         if (source_denormal || first.denormalized() || source->denormalized()) {
-            signal(x87, denormal);
+            can_pop = record_exception(x87, denormal);
         }
         update_status(x87, c0 | c1 | c2 | c3, compare_values(first, *source));
     }
-    pop_top(x87);
+    // The comparison status is observable even when a pending fault prevents the pop.
+    if (can_pop) pop_top(x87);
 }
 
 Extended encode_integer(std::uint64_t magnitude, bool negative) noexcept {
@@ -203,6 +209,10 @@ Extended encode_integer(std::uint64_t magnitude, bool negative) noexcept {
 }
 
 } // namespace
+
+void x87_wait(GuestContext& ctx) {
+    wait(ctx.x87);
+}
 
 void x87_fld1(GuestContext& ctx) {
     wait(ctx.x87);
@@ -234,7 +244,7 @@ void x87_fstp(GuestContext& ctx, unsigned destination) {
     const auto physical = slot(x87, destination);
     const bool missing = empty(x87, top(x87));
     update_status(x87, c1, 0);
-    if (missing) signal(x87, invalid | stack_fault);
+    if (missing && !record_exception(x87, invalid | stack_fault)) return;
     to_slot(x87, physical, missing ? indefinite : from_slot(x87, top(x87)));
     pop_top(x87);
 }
@@ -276,26 +286,23 @@ void x87_frndint(GuestContext& ctx) {
     const auto physical = top(x87);
     update_status(x87, c1, 0);
     if (empty(x87, physical)) {
-        signal(x87, invalid | stack_fault);
-        to_slot(x87, physical, indefinite);
+        if (record_exception(x87, invalid | stack_fault)) to_slot(x87, physical, indefinite);
         return;
     }
 
     const auto value = from_slot(x87, physical);
     if (value.malformed()) {
-        signal(x87, invalid);
-        to_slot(x87, physical, indefinite);
+        if (record_exception(x87, invalid)) to_slot(x87, physical, indefinite);
         return;
     }
     if (value.exponent() == exponent_mask) {
-        if (value.nan() && !(value.significand & quiet_bit)) {
-            signal(x87, invalid);
+        if (value.nan() && !(value.significand & quiet_bit) && record_exception(x87, invalid)) {
             to_slot(x87, physical, {value.significand | quiet_bit, value.sign_exponent});
         }
         return;
     }
     if (value.zero() || value.exponent() >= bias + 63) return;
-    if (value.denormalized()) signal(x87, denormal);
+    if (value.denormalized() && !record_exception(x87, denormal)) return;
 
     const auto fraction_bits = 63 + bias - value.exponent();
     const auto integer = fraction_bits < 64 ? value.significand >> fraction_bits : 0;
@@ -315,7 +322,7 @@ void x87_frndint(GuestContext& ctx) {
     case 3: break;
     }
     update_status(x87, c1, increment ? c1 : 0);
-    signal(x87, inexact);
+    record_exception(x87, inexact); // The rounded result is written even if precision is unmasked.
     to_slot(x87, physical, encode_integer(integer + increment, value.negative()));
 }
 

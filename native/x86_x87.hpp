@@ -4,6 +4,7 @@
 
 namespace pirates::x86 {
 
+void x87_wait(GuestContext& ctx);
 void x87_fld1(GuestContext& ctx);
 void x87_fldz(GuestContext& ctx);
 void x87_fld(GuestContext& ctx, unsigned source);

@@ -1,4 +1,5 @@
 #include "x86_call_abi.hpp"
+#include "x86_x87.hpp"
 
 #include <array>
 #include <cstdio>
@@ -487,6 +488,20 @@ void abi_entry_cases() {
     }
 }
 
+void x87_wait_cases() {
+    GuestContext ctx;
+    x87_wait(ctx);
+    ctx.x87.control = 0x037e;
+    x87_fstp(ctx, 0);
+    x87_fnstsw(ctx, Operand::reg(Reg::eax, 2));
+    require(ctx.gpr[0] == 0x80c1 && ctx.x87.tag == 0xffff,
+            "No-wait status did not observe the pending x87 stack fault");
+    const auto pending = ctx.x87;
+    expect_fault<std::runtime_error>([&] { x87_wait(ctx); }, "WAIT failed to deliver the pending x87 fault");
+    require(ctx.x87.status == pending.status && ctx.x87.tag == pending.tag &&
+            ctx.x87.registers == pending.registers, "WAIT changed the pending x87 state");
+}
+
 } // namespace
 
 int main() {
@@ -500,6 +515,7 @@ int main() {
         guarded_flat_access_cases();
         seh_cases();
         abi_entry_cases();
+        x87_wait_cases();
         std::puts("PASS: x86 edge flags, guarded stacks, nested page probes, SEH markers and call conventions");
         return 0;
     } catch (const std::exception& error) {

@@ -407,6 +407,10 @@ bool emit_instruction(std::ostream& output, Rva rva, const cs_insn& insn, std::u
         output << std::format("    x86::x87_{}(ctx);\n", helper);
         return false;
     }
+    case X86_INS_WAIT:
+        require(0);
+        output << "    x86::x87_wait(ctx);\n";
+        return false;
     case X86_INS_FLD:
     case X86_INS_FCOMP:
     case X86_INS_FSTP: {

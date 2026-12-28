@@ -46,6 +46,7 @@ def x87_cases():
     fld32, fld64 = b"\xd9\x06", b"\xdd\x46\x08"  # [ESI] and [ESI+8]
     fld1, fldz, pop = b"\xd9\xe8", b"\xd9\xee", b"\xdd\xd8"
     status = b"\xdf\xe0\xdd\x7e\x18\xc3"  # FNSTSW AX / FNSTSW [ESI+24] / RET
+    yield Case("x87/wait/ready", fld1 + b"\x9b" + status, status_mask=X87_STACK_STATUS)
 
     for pushes in range(10):
         code = (fld1 + fldz) * (pushes // 2) + fld1 * (pushes % 2)
@@ -81,6 +82,30 @@ def x87_cases():
             data = with_data((8, "<d", value), (16, "<H", 0x037F | (mode << 10)))
             code = b"\xd9\x6e\x10" + fld64 + b"\xd9\xfc" + status  # FLDCW / FLD / FRNDINT
             yield Case(f"x87/round/{label}/{value.hex()}", code, status_mask=X87_STACK_STATUS, data=data)
+
+    load_control = b"\xd9\x6e\x10"  # FLDCW [ESI+16].
+    pending_status_mask = X87_STACK_STATUS | 0x8000
+    # Processor manuals differ on comparison condition codes when an unmasked FCOMP faults.
+    # Retain the pending exception and stack flags in the snapshots from AX and memory.
+    compare_status = (b"\xdf\xe0\x66\x25" + struct.pack("<H", pending_status_mask)
+                      + b"\x66\x89\x46\x18\xc3")
+    # FNSTSW observes a pending exception without delivering it. Record the native destination,
+    # tags, and status before any subsequent waiting instruction could raise the fault.
+    for name, mask, setup, instruction, operands in (
+        ("empty-store", 1, b"", pop, ()),
+        ("empty-compare", 1, b"", b"\xd8\xd9", ()),
+        ("stack-overflow", 1, fld1 * 8, fld1, ()),
+        ("signaling-nan-load", 1, b"", fld32, ((0, "<I", 0x7F800123),)),
+        ("quiet-nan-compare", 1, fld1 * 2 + b"\xd8\xd9", b"\xdc\x5e\x08", ((8, "<Q", 0x7FF8000000000001),)),
+        ("denormal-load", 2, b"", fld64, ((8, "<Q", 1),)),
+        ("denormal-compare", 2, fldz, b"\xdc\x5e\x08", ((8, "<Q", 1),)),
+        ("rounded-inexact", 0x20, fld64, b"\xd9\xfc", ((8, "<d", 1.75),)),
+    ):
+        data = with_data((16, "<H", 0x037F & ~mask), *operands)
+        compare = name.endswith("-compare")
+        snapshot = compare_status if compare else status
+        yield Case(f"x87/deferred/{name}", setup + load_control + instruction + snapshot,
+                   flags_mask=ARITHMETIC & ~AF if compare else ARITHMETIC, status_mask=pending_status_mask, data=data)
 
 
 def condition_cases():
