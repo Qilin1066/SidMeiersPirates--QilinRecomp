@@ -28,8 +28,8 @@ constexpr std::array reference{
     Rectangle{184, 78, 197, 99, {227, 59, 59, 255}},
 };
 
-Pixel reference_pixel(unsigned x, unsigned y, bool histogram) {
-    auto color = background;
+Pixel reference_pixel(unsigned x, unsigned y, bool histogram, Pixel clear) {
+    auto color = clear;
     if (histogram) {
         for (const auto& rect : reference) {
             if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) {
@@ -40,21 +40,24 @@ Pixel reference_pixel(unsigned x, unsigned y, bool histogram) {
     return color;
 }
 
-void check_pixels(const pirates::smoke::ReplayFrame& frame, bool histogram) {
-    if (frame.width != 280 || frame.height != 128 || frame.rgba.size() != 280 * 128 * 4) {
+void check_pixels(const pirates::smoke::ReplayFrame& frame, bool histogram, unsigned scale = 1,
+                  Pixel clear = background) {
+    const auto width = 280u * scale;
+    const auto height = 128u * scale;
+    if (frame.width != width || frame.height != height || frame.rgba.size() != width * height * 4u) {
         throw std::runtime_error("Unexpected histogram image dimensions");
     }
     for (unsigned y = 0; y < frame.height; ++y) {
         for (unsigned x = 0; x < frame.width; ++x) {
-            const auto expected = reference_pixel(x, y, histogram);
+            const auto expected = reference_pixel(x / scale, y / scale, histogram, clear);
             const auto* actual = frame.rgba.data() + (y * frame.width + x) * 4u;
             const bool matches = std::equal(expected.begin(), expected.end(), actual,
                 [](std::uint8_t want, std::uint8_t got) {
                     return std::abs(static_cast<int>(want) - static_cast<int>(got)) <= 1;
                 });
             if (!matches) {
-                std::fprintf(stderr, "Histogram %s pixel (%u,%u): expected (%u,%u,%u,%u), got (%u,%u,%u,%u)\n",
-                             histogram ? "enabled" : "empty", x, y,
+                std::fprintf(stderr, "Histogram %s at %ux, pixel (%u,%u): expected (%u,%u,%u,%u), got (%u,%u,%u,%u)\n",
+                             histogram ? "enabled" : "empty", scale, x, y,
                              static_cast<unsigned>(expected[0]), static_cast<unsigned>(expected[1]),
                              static_cast<unsigned>(expected[2]), static_cast<unsigned>(expected[3]),
                              static_cast<unsigned>(actual[0]), static_cast<unsigned>(actual[1]),
@@ -73,6 +76,8 @@ int main() {
         check_pixels(pirates::smoke::capture_frame_histogram(bins), true);
         check_pixels(pirates::smoke::capture_frame_histogram({}), false);
         std::puts("PASS: all 71,680 pixels matched the histogram and empty references");
+        check_pixels(pirates::smoke::capture_scaled_histogram(bins), true, 2, {64, 128, 191, 128});
+        std::puts("PASS: 143,360 RGBA pixels matched the 2x nearest BGRA blit reference");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

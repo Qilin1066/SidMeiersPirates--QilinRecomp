@@ -16,12 +16,15 @@ namespace {
 constexpr vk::ImageSubresourceRange color_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1,
 };
+constexpr vk::Format rgba_unorm = vk::Format::eR8G8B8A8Unorm;
 
 struct Capture {
     vk::Extent2D extent;
     vk::Format format;
+    vk::ClearValue clear;
     std::optional<std::uint32_t> replay_state;
     std::span<const std::uint32_t> histogram;
+    std::optional<vk::Extent2D> blit_extent;
 };
 
 using ReplayColor = std::array<std::uint32_t, 4>;
@@ -197,11 +200,51 @@ void draw_replay_bands(const vk::raii::CommandBuffer& command, const DebugUtils&
     }
 }
 
+void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source, vk::Extent2D source_extent,
+                       vk::Image destination, vk::Extent2D destination_extent) {
+    vk::ImageMemoryBarrier2 barrier{
+        .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = destination,
+        .subresourceRange = color_range,
+    };
+    command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    constexpr vk::ImageSubresourceLayers layer{
+        .aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1,
+    };
+    const auto end = [](vk::Extent2D extent) {
+        return vk::Offset3D{static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), 1};
+    };
+    const vk::ImageBlit2 region{
+        .srcSubresource = layer,
+        .srcOffsets = std::array{vk::Offset3D{}, end(source_extent)},
+        .dstSubresource = layer,
+        .dstOffsets = std::array{vk::Offset3D{}, end(destination_extent)},
+    };
+    command.blitImage2(vk::BlitImageInfo2{
+        .srcImage = source, .srcImageLayout = vk::ImageLayout::eTransferSrcOptimal,
+        .dstImage = destination, .dstImageLayout = vk::ImageLayout::eTransferDstOptimal,
+        .regionCount = 1, .pRegions = &region, .filter = vk::Filter::eNearest,
+    });
+    barrier.srcStageMask = vk::PipelineStageFlagBits2::eBlit;
+    barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+    barrier.dstStageMask = vk::PipelineStageFlagBits2::eCopy;
+    barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+    barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+    barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+    command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+}
+
 ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
                    const Capture& capture) {
     const auto extent = capture.extent;
     const auto format = capture.format;
-    const auto pixel_bytes = vk::DeviceSize{extent.width} * extent.height * 4;
+    const auto output_extent = capture.blit_extent.value_or(extent);
+    const auto pixel_bytes = vk::DeviceSize{output_extent.width} * output_extent.height * 4;
     const auto device = create_device(physical, family);
     const auto queue = device.getQueue(family, 0);
     const GuestDrawLabel guest{.state_key = capture.replay_state};
@@ -237,6 +280,21 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
         debug.name(device, *pipeline, "Replay screenshot graphics pipeline", guest);
     }
 
+    vk::raii::DeviceMemory blit_memory{nullptr};
+    vk::raii::Image blit_target{nullptr};
+    if (capture.blit_extent) {
+        blit_target = device.createImage(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D, .format = rgba_unorm,
+            .extent = {output_extent.width, output_extent.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc,
+        });
+        blit_memory = allocate_memory(device, physical, blit_target.getMemoryRequirements(),
+                                      vk::MemoryPropertyFlagBits::eDeviceLocal);
+        blit_target.bindMemory(*blit_memory, 0);
+        debug.name(device, *blit_target, label + " RGBA blit target", guest);
+    }
+
     vk::raii::DeviceMemory readback_memory{nullptr};
     const auto readback = device.createBuffer(vk::BufferCreateInfo{
         .size = pixel_bytes, .usage = vk::BufferUsageFlagBits::eTransferDst,
@@ -254,12 +312,9 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
     command.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     {
         const DebugUtils::ScopedLabel pass_label(debug, command, label + " render pass", guest);
-        const vk::ClearValue clear = capture.replay_state
-            ? vk::ClearValue{.color = vk::ClearColorValue{.uint32 = std::array{0u, 0u, 0u, 0u}}}
-            : vk::ClearValue{.color = vk::ClearColorValue{.float32 = std::array{0.25f, 0.5f, 0.75f, 1.0f}}};
         command.beginRenderPass(vk::RenderPassBeginInfo{
             .renderPass = *pass, .framebuffer = *framebuffer, .renderArea = {.extent = extent},
-            .clearValueCount = 1, .pClearValues = &clear,
+            .clearValueCount = 1, .pClearValues = &capture.clear,
         }, vk::SubpassContents::eInline);
         if (capture.replay_state) {
             draw_replay_bands(command, debug, pipeline, layout, extent, *capture.replay_state);
@@ -269,13 +324,18 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
         }
         command.endRenderPass();
     }
+    if (capture.blit_extent) {
+        const DebugUtils::ScopedLabel blit_label(debug, command, "Scale BGRA to RGBA");
+        blit_for_readback(command, *image, extent, *blit_target, output_extent);
+    }
     {
         const DebugUtils::ScopedLabel readback_label(debug, command, label + " readback", guest);
         const vk::BufferImageCopy copy{
             .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
-            .imageExtent = {extent.width, extent.height, 1},
+            .imageExtent = {output_extent.width, output_extent.height, 1},
         };
-        command.copyImageToBuffer(*image, vk::ImageLayout::eTransferSrcOptimal, *readback, copy);
+        const auto output = capture.blit_extent ? *blit_target : *image;
+        command.copyImageToBuffer(output, vk::ImageLayout::eTransferSrcOptimal, *readback, copy);
         constexpr vk::MemoryBarrier2 to_host{
             .srcStageMask = vk::PipelineStageFlagBits2::eCopy, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead,
@@ -291,7 +351,7 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
         throw std::runtime_error("Timed out during " + label + " readback");
     }
 
-    ReplayFrame frame{extent.width, extent.height, std::vector<std::uint8_t>(pixel_bytes)};
+    ReplayFrame frame{output_extent.width, output_extent.height, std::vector<std::uint8_t>(pixel_bytes)};
     std::memcpy(frame.rgba.data(), readback_memory.mapMemory(0, pixel_bytes), frame.rgba.size());
     readback_memory.unmapMemory();
     return frame;
@@ -308,7 +368,15 @@ ReplayFrame capture(const Capture& settings, VulkanValidationLog& validation) {
             continue;
         }
         const auto features = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>();
-        constexpr auto required = vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eTransferSrc;
+        using Feature = vk::FormatFeatureFlagBits;
+        auto required = Feature::eColorAttachment | Feature::eTransferSrc;
+        if (settings.blit_extent) {
+            required |= Feature::eBlitSrc;
+            constexpr auto output = Feature::eBlitDst | Feature::eTransferDst | Feature::eTransferSrc;
+            if ((physical.getFormatProperties(rgba_unorm).optimalTilingFeatures & output) != output) {
+                continue;
+            }
+        }
         if (!features.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 ||
             (physical.getFormatProperties(settings.format).optimalTilingFeatures & required) != required) {
             continue;
@@ -320,21 +388,34 @@ ReplayFrame capture(const Capture& settings, VulkanValidationLog& validation) {
             }
         }
     }
-    throw std::runtime_error("No Vulkan 1.3 graphics queue supports offscreen readback");
+    throw std::runtime_error(settings.blit_extent
+        ? "No Vulkan 1.3 graphics queue supports BGRA-to-RGBA blit readback"
+        : "No Vulkan 1.3 graphics queue supports offscreen readback");
 }
 
 } // namespace
 
 ReplayFrame capture_replay_frame(std::uint32_t frame_state) {
     VulkanValidationLog validation;
-    auto frame = capture({{64, 64}, vk::Format::eR8G8B8A8Uint, frame_state, {}}, validation);
+    constexpr vk::ClearValue clear{.color = vk::ClearColorValue{.uint32 = std::array{0u, 0u, 0u, 0u}}};
+    auto frame = capture({{64, 64}, vk::Format::eR8G8B8A8Uint, clear, frame_state, {}, std::nullopt}, validation);
     validation.require_clean();
     return frame;
 }
 
 ReplayFrame capture_frame_histogram(std::span<const std::uint32_t> bins) {
     VulkanValidationLog validation;
-    auto frame = capture({{280, 128}, vk::Format::eR8G8B8A8Unorm, std::nullopt, bins}, validation);
+    constexpr vk::ClearValue clear{.color = vk::ClearColorValue{.float32 = std::array{0.25f, 0.5f, 0.75f, 1.0f}}};
+    auto frame = capture({{280, 128}, rgba_unorm, clear, std::nullopt, bins, std::nullopt}, validation);
+    validation.require_clean();
+    return frame;
+}
+
+ReplayFrame capture_scaled_histogram(std::span<const std::uint32_t> bins) {
+    VulkanValidationLog validation;
+    constexpr vk::ClearValue clear{.color = vk::ClearColorValue{.float32 = std::array{0.25f, 0.5f, 0.75f, 0.5f}}};
+    auto frame = capture({{280, 128}, vk::Format::eB8G8R8A8Unorm, clear, std::nullopt, bins, vk::Extent2D{560, 256}},
+                         validation);
     validation.require_clean();
     return frame;
 }

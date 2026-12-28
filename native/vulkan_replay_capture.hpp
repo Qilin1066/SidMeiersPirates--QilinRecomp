@@ -19,6 +19,9 @@ struct ReplayFrame {
 // Renders the same histogram commands as the presenter into a fixed UNORM image for readback.
 [[nodiscard]] ReplayFrame capture_frame_histogram(std::span<const std::uint32_t> bins);
 
+// Reads a 2x nearest-filter blit from BGRA8 UNORM into RGBA8 UNORM.
+[[nodiscard]] ReplayFrame capture_scaled_histogram(std::span<const std::uint32_t> bins);
+
 // FNV-1a over the row-major RGBA bytes read back from the Vulkan image.
 [[nodiscard]] std::uint64_t hash_replay_frame(const ReplayFrame& frame) noexcept;
 void write_replay_ppm(const std::filesystem::path& path, const ReplayFrame& frame);
