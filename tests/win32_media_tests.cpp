@@ -1,5 +1,6 @@
 #include "pcm_ring.hpp"
 #include "win32_media.hpp"
+#include "win32_replay.hpp"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -16,7 +17,9 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -36,9 +39,9 @@ public:
     static constexpr std::uint32_t data = memory_base + 0x200;
     static constexpr std::uint32_t stack = memory_base + 0x20;
 
-    explicit Fixture(bool headless = true)
+    explicit Fixture(bool headless = true, Win32ThunkOptions options = {})
         : media(std::make_shared<Win32Media>(Win32MediaConfig{arena_base, arena_size, headless})),
-          runtime(std::filesystem::temp_directory_path(), {}, media) {}
+          runtime(std::filesystem::temp_directory_path(), {}, media, std::move(options)) {}
 
     std::shared_ptr<Win32Media> media;
     Win32Thunks runtime;
@@ -324,7 +327,8 @@ void wave_position_units(Fixture& guest) {
     check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Could not close the resampled waveform");
 }
 
-void configure_device(Fixture& guest, std::uint32_t device, std::uint32_t bytes, std::uint32_t hwnd) {
+void configure_device(Fixture& guest, std::uint32_t device, std::uint32_t bytes, std::uint32_t hwnd,
+                      std::uint32_t cooperative = DISCL_NONEXCLUSIVE | DISCL_FOREGROUND) {
     const auto entries = Fixture::data + 0x400;
     const bool keyboard = bytes == 256;
     const auto count = keyboard ? 256u : bytes - 9;
@@ -340,7 +344,7 @@ void configure_device(Fixture& guest, std::uint32_t device, std::uint32_t bytes,
         guest.put(entries + 16 * index + 4, offset);
         guest.put(entries + 16 * index + 8, kind);
     }
-    check(guest.method(device, 13, {hwnd, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND}) == DI_OK,
+    check(guest.method(device, 13, {hwnd, cooperative}) == DI_OK,
           "SetCooperativeLevel failed for a DirectInput device");
     check(guest.method(device, 11, {desc}) == DI_OK && guest.method(device, 7, {}) == DI_OK,
           "SetDataFormat or Acquire failed");
@@ -584,6 +588,201 @@ void seeded_input_bursts(Fixture& guest) {
                 seed, burst_count, messages, focus_losses, reacquisitions);
 }
 
+void buffered_input_devices(Fixture& guest, ManualWin32Clock* recording_clock) {
+    constexpr auto property = Fixture::data + 0x140;
+    constexpr auto records = Fixture::data + 0x181;
+    constexpr auto count_field = Fixture::data + 0x2e1;
+    constexpr auto msg = Fixture::data + 0x321;
+    constexpr std::uint32_t buffer_size_property = 1;
+    constexpr std::uint32_t sentinel = 0x6abc70de;
+    const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    check(hwnd != 0, "Could not create a window for buffered input");
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "DirectInput8Create failed");
+    const auto input = guest.get(out);
+    const auto read_events = [&](std::uint32_t device, std::uint32_t count, std::uint32_t destination,
+                                 std::uint32_t flags, std::uint32_t stride = 20) {
+        guest.put(count_field, count);
+        return guest.method(device, 10, {stride, destination, count_field, flags});
+    };
+    const auto pending = [&](std::uint32_t device, std::uint32_t flags, std::uint32_t result, unsigned count) {
+        check(read_events(device, INFINITE, 0, flags) == result && guest.get(count_field) == count,
+              "Unexpected buffered input count or overflow status");
+    };
+    const auto create = [&](const GUID& guid, unsigned format_bytes, unsigned buffer_slots) {
+        guest.copy(format, std::span(&guid, 1));
+        check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not create a buffered device");
+        const auto device = guest.get(out);
+        configure_device(guest, device, format_bytes, hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND);
+        check(read_events(device, 1, records, 0) == static_cast<std::uint32_t>(DIERR_NOTBUFFERED),
+              "A default DirectInput device exposed a buffer");
+        check(guest.method(device, 8, {}) == DI_OK, "Could not unacquire the device for buffer setup");
+        guest.put(property, 20);
+        guest.put(property + 4, 16);
+        guest.put(property + 8, 0);
+        guest.put(property + 12, DIPH_DEVICE);
+        guest.put(property + 16, buffer_slots);
+        check(guest.method(device, 6, {buffer_size_property, property}) == DI_OK, "Could not set input buffer size");
+        guest.put(property + 16, sentinel);
+        check(guest.method(device, 5, {buffer_size_property, property}) == DI_OK &&
+              guest.get(property + 16) == buffer_slots, "Input buffer size did not round-trip");
+        check(read_events(device, 1, records, 0) == static_cast<std::uint32_t>(DIERR_NOTACQUIRED),
+              "An unacquired device exposed buffered input");
+        check(guest.method(device, 7, {}) == DI_OK, "Could not acquire the buffered device");
+        check(guest.method(device, 6, {buffer_size_property, property}) == static_cast<std::uint32_t>(DIERR_ACQUIRED),
+              "A device changed input buffer capacity while acquired");
+        return device;
+    };
+    const auto keyboard = create(GUID_SysKeyboard, 256, 4);
+    const auto second_keyboard = create(GUID_SysKeyboard, 256, 8);
+    const auto mouse = create(GUID_SysMouse, 20, 16);
+    const auto dispatch = [&](std::uint32_t time, std::uint32_t type, std::uint32_t wparam, std::uint32_t lparam) {
+        if (recording_clock) {
+            recording_clock->advance(std::chrono::milliseconds{time} - recording_clock->elapsed());
+        }
+        check(guest.call("PostMessageA", {hwnd, type, wparam, lparam}) != 0 &&
+              guest.call("PeekMessageA", {msg, hwnd, 0, 0, PM_REMOVE}) != 0,
+              "Could not queue the buffered input message");
+        static_cast<void>(guest.call("DispatchMessageA", {msg}));
+    };
+    const auto event = [&](std::uint32_t address, unsigned offset, std::uint32_t value, unsigned time,
+                           bool with_app_data = true) {
+        check(guest.get(address) == offset && guest.get(address + 4) == value && guest.get(address + 8) == time &&
+              (!with_app_data || guest.get(address + 16) == 0xffffffffu), "Buffered guest event payload differs");
+        return guest.get(address + 12);
+    };
+
+    dispatch(10, WM_KEYDOWN, 'A', 0x001e0001);
+    dispatch(11, WM_KEYDOWN, 'A', 0x401e0002);
+    dispatch(12, WM_MOUSEMOVE, 0, 0);
+    dispatch(13, WM_MOUSEMOVE, 0, 0xfff90005);
+    dispatch(14, WM_KEYDOWN, 'B', 0x00300001);
+    dispatch(15, WM_MOUSEWHEEL, 0xff880000, 0);
+    dispatch(16, WM_XBUTTONDOWN, 0x00020000, 0);
+    dispatch(17, WM_KEYUP, 'A', 0xc01e0001);
+    dispatch(18, WM_KEYDOWN, 'W', 0x00110001);
+    pending(keyboard, DIGDD_PEEK, DI_BUFFEROVERFLOW, 3);
+    check(read_events(keyboard, 3, 0xfffffff0u, 0) == static_cast<std::uint32_t>(E_POINTER) &&
+          guest.get(count_field) == 3, "A rejected event output changed the guest count");
+    pending(keyboard, DIGDD_PEEK, DI_BUFFEROVERFLOW, 3);
+    guest.put(records - 4, sentinel);
+    guest.put(records + 40, sentinel);
+    check(read_events(keyboard, 2, records, DIGDD_PEEK) == DI_BUFFEROVERFLOW && guest.get(count_field) == 2,
+          "Reading keyboard events with PEEK lost overflow information");
+    const auto press_a = event(records, DIK_A, 0x80, 10);
+    const auto press_b = event(records + 20, DIK_B, 0x80, 14);
+    check(guest.get(records - 4) == sentinel && guest.get(records + 40) == sentinel,
+          "A buffered read wrote beyond the requested records");
+    check(read_events(keyboard, 1, records, 0) == DI_BUFFEROVERFLOW && guest.get(count_field) == 1 &&
+          event(records, DIK_A, 0x80, 10) == press_a, "PEEK consumed the oldest keyboard event");
+    pending(keyboard, DIGDD_PEEK, DI_OK, 2);
+    guest.put(records + 32, sentinel);
+    check(read_events(keyboard, 2, records, 0, 16) == DI_OK && guest.get(count_field) == 2 &&
+          event(records, DIK_B, 0x80, 14, false) == press_b && guest.get(records + 32) == sentinel,
+          "The 16-byte keyboard event layout or FIFO order differs");
+    static_cast<void>(event(records + 16, DIK_A, 0, 17, false));
+    pending(keyboard, DIGDD_PEEK, DI_OK, 0);
+    check(read_events(second_keyboard, 8, records, 0) == DI_OK && guest.get(count_field) == 4,
+          "Two exclusive keyboard requests did not receive independent buffers through the virtual fallback");
+    check(event(records, DIK_A, 0x80, 10) == press_a && event(records + 20, DIK_B, 0x80, 14) == press_b,
+          "The virtual fallback changed replicated keyboard event metadata");
+    static_cast<void>(event(records + 60, DIK_W, 0x80, 18));
+
+    check(read_events(mouse, 8, records, 0) == DI_OK && guest.get(count_field) == 4,
+          "Buffered mouse omitted motion, wheel, or button events");
+    const auto diagonal = event(records, DIMOFS_X, 5, 13);
+    check(press_a < diagonal && diagonal < press_b && event(records + 20, DIMOFS_Y, 0xfffffff9, 13) == diagonal,
+          "Mouse axes from one message did not share a sequence between keyboard events");
+    static_cast<void>(event(records + 40, DIMOFS_Z, 0xffffff88, 15));
+    static_cast<void>(event(records + 60, 16, 0x80, 16));
+
+    dispatch(19, WM_KEYUP, 'W', 0xc0110001);
+    dispatch(20, WM_LBUTTONDOWN, 0, 0);
+    pending(keyboard, DIGDD_PEEK, DI_OK, 1);
+    pending(mouse, DIGDD_PEEK, DI_OK, 1);
+    dispatch(21, WM_KILLFOCUS, 0, 0);
+    pending(keyboard, DIGDD_PEEK, DI_OK, 0);
+    pending(mouse, DIGDD_PEEK, DI_OK, 0);
+    dispatch(22, WM_LBUTTONDOWN, 0, 0);
+    pending(mouse, 0, DI_OK, 1);
+    pending(mouse, DIGDD_PEEK, DI_OK, 0);
+
+    dispatch(23, WM_KEYDOWN, 'A', 0x001e0001);
+    check(guest.method(keyboard, 8, {}) == DI_OK, "Could not unacquire the buffered keyboard");
+    dispatch(24, WM_KEYUP, 'A', 0xc01e0001);
+    check(read_events(keyboard, 1, records, 0) == static_cast<std::uint32_t>(DIERR_NOTACQUIRED) &&
+          guest.get(count_field) == 1, "An unacquired buffered read did not fail without modifying count");
+    pending(second_keyboard, 0, DI_OK, 2);
+    check(guest.method(keyboard, 7, {}) == DI_OK, "Could not reacquire the buffered keyboard");
+    pending(keyboard, DIGDD_PEEK, DI_OK, 0);
+}
+
+struct InputTrace final : Win32Trace {
+    bool playback() const noexcept override { return replay; }
+
+    TraceResult observe(std::string_view api, std::span<const std::uint32_t> args,
+                        const std::function<TraceResult()>& live) override {
+        if (!replay) {
+            auto result = live();
+            entries.push_back({std::string(api), {args.begin(), args.end()}, result});
+            return result;
+        }
+        const auto& entry = entries.at(cursor++);
+        check(api == entry.api && std::ranges::equal(args, entry.args), "Input trace playback sequence differs");
+        return entry.result;
+    }
+
+    struct Entry {
+        std::string api;
+        std::vector<std::uint32_t> args;
+        TraceResult result;
+    };
+    std::vector<Entry> entries;
+    std::size_t cursor{};
+    bool replay{};
+};
+
+void replay_legacy_buffered_input() {
+    InputTrace trace;
+    trace.replay = true;
+    Fixture guest(true, {.trace = &trace});
+    const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "Could not create legacy replay input");
+    const auto input = guest.get(out);
+    guest.copy(format, std::span(&GUID_SysKeyboard, 1));
+    check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not create legacy replay keyboard");
+    const auto keyboard = guest.get(out);
+    configure_device(guest, keyboard, 256, hwnd);
+    constexpr auto data = Fixture::data + 0x181;
+    constexpr auto count = Fixture::data + 0x2e1;
+    constexpr std::uint32_t unsupported = static_cast<std::uint32_t>(E_NOTIMPL);
+    constexpr std::uint32_t sentinel = 0x6abc70de;
+    guest.put(count, 1);
+    guest.put(data, sentinel);
+    // A version 1 report from before buffering contains this result and no guest writes.
+    trace.entries.push_back({"dinput8.dll!IDirectInputDevice8A::GetDeviceData", {keyboard, 20, data, count, 0},
+                             {unsupported, 0x4321, {}}});
+    check(guest.method(keyboard, 10, {20, data, count, 0}) == unsupported && trace.cursor == 1 &&
+          guest.get(count) == 1 && guest.get(data) == sentinel, "Legacy GetDeviceData replay changed result or guest bytes");
+    std::puts("PASS: legacy unsupported DirectInput buffered replay preserves result and guest memory");
+}
+
+void replay_buffered_input() {
+    InputTrace trace;
+    const auto recording_clock = std::make_shared<ManualWin32Clock>();
+    Fixture recording(true, {.clock = recording_clock, .trace = &trace});
+    buffered_input_devices(recording, recording_clock.get());
+    check(!trace.entries.empty(), "Buffered input test did not record the source messages");
+    trace.replay = true;
+    const auto playback_clock = std::make_shared<ManualWin32Clock>(500ms);
+    Fixture playback(true, {.clock = playback_clock, .trace = &trace});
+    buffered_input_devices(playback, nullptr);
+    check(trace.cursor == trace.entries.size() && playback_clock->elapsed() == 500ms,
+          "Buffered input replay did not consume the recorded messages independently of the live clock");
+    std::puts("PASS: DirectInput buffered keyboard and mouse, exclusive fallback, overflow, and timestamped replay");
+}
+
 void silent_wasapi() {
     Fixture guest(false);
     const auto buffer = make_sound(guest, 192000);
@@ -617,6 +816,8 @@ int main(int argc, char* argv[]) {
         input_transitions(guest);
         Fixture input_bursts;
         seeded_input_bursts(input_bursts);
+        replay_buffered_input();
+        replay_legacy_buffered_input();
         check(guest.call("timeGetDevCaps", {out, 8}) == TIMERR_NOERROR && guest.get(out) <= guest.get(out + 4),
               "WinMM timer capability marshaling failed");
         std::puts("PASS: multimedia guest ABI, PCM wraparound, waveform position units and DirectInput transitions");

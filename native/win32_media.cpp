@@ -33,6 +33,10 @@ constexpr std::uint32_t first_token = 0xf2000000;
 constexpr std::uint32_t table_stride = 0x1000;
 constexpr std::uint32_t slot_stride = 16;
 constexpr std::uint32_t max_audio_bytes = 8 * 1024 * 1024;
+// DirectInput passes these property identifiers as small integer GUID references.
+constexpr std::uint32_t buffer_size_property = 1;
+constexpr std::uint32_t axis_mode_property = 2;
+constexpr std::uint32_t max_input_buffer_slots = 4096;
 
 enum class Interface : std::uint32_t { exports, sound, buffer, input, device };
 enum Export : std::uint32_t {
@@ -236,11 +240,40 @@ struct WaveDevice {
     bool paused{};
 };
 
+struct BufferedInputEvent {
+    std::uint32_t offset;
+    std::uint32_t value;
+    std::uint32_t timestamp;
+    std::uint32_t sequence;
+};
+
+TraceResult capture_buffered_input(std::uint32_t eax, std::uint32_t last_error, Args args, const X86Memory& memory) {
+    TraceResult result{eax, last_error, {}};
+    if (eax != DI_OK && eax != DI_BUFFEROVERFLOW) {
+        return result;
+    }
+    const auto count = memory.read(args[3], 4);
+    result.writes.push_back({args[3], {count.begin(), count.end()}});
+    if (const auto records = read32(count); args[2] && records) {
+        const auto bytes = memory.read(args[2], std::size_t{records} * args[1]);
+        result.writes.push_back({args[2], {bytes.begin(), bytes.end()}});
+    }
+    return result;
+}
+
 struct Device {
     bool mouse{};
     bool acquired{};
     std::uint32_t format_bytes{};
     std::array<std::int64_t, 3> cursor{};
+    std::uint32_t buffer_size{};
+    std::deque<BufferedInputEvent> events;
+    bool overflow{};
+
+    void discard_events() noexcept {
+        events.clear();
+        overflow = false;
+    }
 };
 
 struct Object {
@@ -260,8 +293,24 @@ struct InputState {
     std::uint32_t window{};
     std::uint32_t focus_epoch{};
 
-    void message(const X86WindowMessage& msg) {
+    void message(const X86WindowMessage& msg, const auto& emit) {
         const auto param = signed_bits(msg.lparam);
+        const auto update_button = [&](std::byte& current, bool pressed, bool mouse_device, std::uint32_t offset) {
+            const auto value = pressed ? std::byte{0x80} : std::byte{};
+            if (value != current) {
+                current = value;
+                emit(mouse_device, offset, std::to_integer<std::uint32_t>(value));
+            }
+        };
+        const auto mouse_button = [&](std::uint32_t index, bool pressed) {
+            update_button(buttons[index], pressed, true, 12 + index);
+        };
+        const auto move_axis = [&](std::uint32_t index, std::int32_t delta) {
+            if (delta) {
+                mouse[index] += delta;
+                emit(true, 4 * index, signed_bits(delta));
+            }
+        };
         switch (msg.message) {
         case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
             auto scan = ((param >> 16) & 0xff) | ((param >> 17) & 0x80);
@@ -269,8 +318,7 @@ struct InputState {
             if (msg.wparam == VK_NUMLOCK) { scan = DIK_NUMLOCK; }
             if (msg.wparam == VK_SNAPSHOT) { scan = DIK_SYSRQ; }
             if (scan) {
-                keys[scan] = (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) ?
-                            std::byte{0x80} : std::byte{};
+                update_button(keys[scan], msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN, false, scan);
             }
             return;
         }
@@ -278,27 +326,27 @@ struct InputState {
             const auto x = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(param));
             const auto y = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(param >> 16));
             if (previous && msg.window == window) {
-                mouse[0] += x - previous->first;
-                mouse[1] += y - previous->second;
+                move_axis(0, x - previous->first);
+                move_axis(1, y - previous->second);
             }
             previous = {x, y};
             window = msg.window;
             return;
         }
         case WM_MOUSEWHEEL:
-            mouse[2] += std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(msg.wparam >> 16));
+            move_axis(2, std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(msg.wparam >> 16)));
             return;
-        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: buttons[0] = std::byte{0x80}; return;
-        case WM_LBUTTONUP: buttons[0] = std::byte{}; return;
-        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: buttons[1] = std::byte{0x80}; return;
-        case WM_RBUTTONUP: buttons[1] = std::byte{}; return;
-        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: buttons[2] = std::byte{0x80}; return;
-        case WM_MBUTTONUP: buttons[2] = std::byte{}; return;
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: mouse_button(0, true); return;
+        case WM_LBUTTONUP: mouse_button(0, false); return;
+        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: mouse_button(1, true); return;
+        case WM_RBUTTONUP: mouse_button(1, false); return;
+        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: mouse_button(2, true); return;
+        case WM_MBUTTONUP: mouse_button(2, false); return;
         case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK:
         case WM_XBUTTONUP: {
             const auto xbutton = msg.wparam >> 16;
             if (xbutton == XBUTTON1 || xbutton == XBUTTON2) {
-                buttons[2 + xbutton] = msg.message == WM_XBUTTONUP ? std::byte{} : std::byte{0x80};
+                mouse_button(2 + xbutton, msg.message != WM_XBUTTONUP);
             }
             return;
         }
@@ -327,9 +375,31 @@ public:
     void message(const X86WindowMessage& message) {
         const std::lock_guard lock(mutex_);
         const auto old_epoch = state_.focus_epoch;
-        state_.message(message);
+        std::optional<std::uint32_t> sequence;
+        state_.message(message, [&](bool mouse, std::uint32_t offset, std::uint32_t value) {
+            if (!sequence) {
+                sequence = input_sequence_++;
+            }
+            for (auto& [address, object] : objects_) {
+                auto& device = object.device;
+                if (!device.acquired || device.mouse != mouse || !device.buffer_size || offset >= device.format_bytes) {
+                    continue;
+                }
+                // DirectInput reserves one slot and retains the oldest events when full.
+                if (device.events.size() >= std::min(device.buffer_size, max_input_buffer_slots) - 1) {
+                    device.overflow = true;
+                    continue;
+                }
+                try {
+                    device.events.push_back({offset, value, message.time, *sequence});
+                } catch (const std::bad_alloc&) {
+                    device.overflow = true;
+                }
+            }
+        });
         if (state_.focus_epoch != old_epoch) {
             for (auto& [address, object] : objects_) {
+                object.device.discard_events();
                 if (object.device.mouse) {
                     object.device.cursor = state_.mouse;
                 }
@@ -360,6 +430,7 @@ private:
     std::unordered_map<std::uint32_t, Object> objects_;
     Win32Timing timing_;
     InputState state_;
+    std::uint32_t input_sequence_{};
     std::unordered_map<std::uint32_t, WaveDevice> waves_;
     std::uint32_t next_wave_handle_ = 0xe2000000;
     std::uint64_t submitted_frames_{};
@@ -735,12 +806,24 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         write32(bytes, 16, device.mouse ? 5 : 256);
         return DI_OK;
     }
-    case 6: { // SetProperty(DIPROP_AXISMODE)
-        if (args[1] != 2) { reject(DIERR_UNSUPPORTED); }
-        if (device.acquired) { reject(DIERR_ACQUIRED); }
+    case 5: case 6: { // GetProperty / SetProperty
+        const auto property_id = args[1];
+        const bool get = slot == 5;
+        if (property_id != buffer_size_property && (get || property_id != axis_mode_property)) {
+            reject(DIERR_UNSUPPORTED);
+        }
+        if (!get && device.acquired) { reject(DIERR_ACQUIRED); }
         const auto property = memory.read(args[2], 20);
-        if (read32(property) != 20 || read32(property, 4) != 16 ||
-            read32(property, 8) || read32(property, 12) != DIPH_DEVICE || read32(property, 16) != DIPROPAXISMODE_REL) {
+        if (read32(property) != 20 || read32(property, 4) != 16 || read32(property, 8) ||
+            read32(property, 12) != DIPH_DEVICE) {
+            reject(DIERR_INVALIDPARAM);
+        }
+        if (get) {
+            write32(memory.write(args[2], 20), 16, device.buffer_size);
+        } else if (property_id == buffer_size_property) {
+            device.buffer_size = read32(property, 16);
+            device.discard_events();
+        } else if (read32(property, 16) != DIPROPAXISMODE_REL) {
             reject(DIERR_INVALIDPARAM);
         }
         return DI_OK;
@@ -750,10 +833,12 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (device.acquired) { return S_FALSE; }
         device.acquired = true;
         device.cursor = state_.mouse;
+        device.discard_events();
         return DI_OK;
     case 8: // Unacquire
         if (!device.acquired) { return S_FALSE; }
         device.acquired = false;
+        device.discard_events();
         return DI_OK;
     case 9: { // GetDeviceState
         if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
@@ -772,6 +857,35 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         std::ranges::copy(std::span(state_.buttons).first(bytes.size() - 12), bytes.begin() + 12);
         device.cursor = state_.mouse;
         return DI_OK;
+    }
+    case 10: { // GetDeviceData, x86 DIDEVICEOBJECTDATA and its pre-DirectInput 8 form
+        if (!device.buffer_size) { reject(DIERR_NOTBUFFERED); }
+        if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
+        const auto stride = args[1];
+        if ((stride != 16 && stride != 20) || (args[4] & ~DIGDD_PEEK)) { reject(DIERR_INVALIDPARAM); }
+        const auto count_field = memory.write(args[3], 4);
+        const auto count = std::min(read32(count_field), static_cast<std::uint32_t>(device.events.size()));
+        if (args[2] && count) {
+            const auto output = memory.write(args[2], count * stride);
+            for (std::uint32_t index = 0; index < count; ++index) {
+                const auto& event = device.events[index];
+                const auto record = output.subspan(index * stride, stride);
+                write32(record, 0, event.offset);
+                write32(record, 4, event.value);
+                write32(record, 8, event.timestamp);
+                write32(record, 12, event.sequence);
+                if (stride == 20) { write32(record, 16, 0xffffffffu); }
+            }
+        }
+        write32(count_field, 0, count);
+        const auto result = device.overflow ? DI_BUFFEROVERFLOW : DI_OK;
+        if (!(args[4] & DIGDD_PEEK)) {
+            for (std::uint32_t index = 0; index < count; ++index) {
+                device.events.pop_front();
+            }
+            device.overflow = false;
+        }
+        return result;
     }
     case 11: { // SetDataFormat, x86 DIDATAFORMAT and DIOBJECTDATAFORMAT
         if (device.acquired) { reject(DIERR_ACQUIRED); }
@@ -806,6 +920,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (!std::has_single_bit(args[2] & access) || !std::has_single_bit(args[2] & focus)) {
             reject(DIERR_INVALIDPARAM);
         }
+        // Virtual devices accept exclusive requests without locking host devices or excluding guest peers.
         return DI_OK;
     }
     case 25: return device.acquired ? DI_NOEFFECT : DIERR_NOTACQUIRED;
@@ -983,12 +1098,11 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
         constexpr auto read_device_state = 9u;
         constexpr auto read_device_data = 10u;
         std::uint32_t result{};
-        if (trace && type == Interface::device && (slot == read_device_state || slot == read_device_data)) {
-            const auto name = slot == read_device_state ? "dinput8.dll!IDirectInputDevice8A::GetDeviceState"
-                                                        : "dinput8.dll!IDirectInputDevice8A::GetDeviceData";
+        if (trace && type == Interface::device && slot == read_device_state) {
+            constexpr auto name = "dinput8.dll!IDirectInputDevice8A::GetDeviceState";
             result = x86_abi::observe(*trace, name, args, thread, memory, live,
                 [&](std::uint32_t eax) -> std::optional<x86_abi::TraceOutput> {
-                    if (slot != read_device_state || eax != DI_OK) {
+                    if (eax != DI_OK) {
                         return std::nullopt;
                     }
                     if (args[1] != 16 && args[1] != 20 && args[1] != 256) {
@@ -996,6 +1110,38 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
                     }
                     return x86_abi::TraceOutput{args[2], args[1]};
                 });
+        } else if (trace && type == Interface::device && slot == read_device_data) {
+            constexpr auto name = "dinput8.dll!IDirectInputDevice8A::GetDeviceData";
+            const auto playback = trace->playback();
+            const auto capture = [&] {
+                const auto eax = live();
+                return capture_buffered_input(eax, thread.last_error, args, memory);
+            };
+            const auto recorded = trace->observe(name, args, [&] {
+                if (playback) {
+                    throw std::logic_error("Replay requested live buffered input");
+                }
+                return capture();
+            });
+            if (playback) {
+                // Version 1 traces made before buffering recorded the unsupported call with no writes.
+                if (recorded.eax == static_cast<std::uint32_t>(E_NOTIMPL)) {
+                    if (!recorded.writes.empty()) {
+                        throw std::runtime_error("Legacy buffered input replay unexpectedly contains writes");
+                    }
+                } else {
+                    // Consume the queue reconstructed by dispatching the recorded messages.
+                    const auto actual = capture();
+                    const auto same_write = [](const TraceWrite& lhs, const TraceWrite& rhs) {
+                        return lhs.address == rhs.address && lhs.bytes == rhs.bytes;
+                    };
+                    if (actual.eax != recorded.eax || !std::ranges::equal(actual.writes, recorded.writes, same_write)) {
+                        throw std::runtime_error("Buffered DirectInput result differs from the replay trace");
+                    }
+                }
+            }
+            thread.last_error = recorded.last_error;
+            result = recorded.eax;
         } else {
             result = live();
         }
