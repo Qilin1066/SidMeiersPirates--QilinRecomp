@@ -235,8 +235,8 @@ struct WaveJob {
 };
 struct WaveDevice {
     PcmFormat format;
-    std::unordered_map<std::uint32_t, WaveHeader> headers;
-    std::deque<WaveJob> jobs;
+    std::unordered_map<std::uint32_t, WaveHeader> headers{};
+    std::deque<WaveJob> jobs{};
     std::uint64_t completed_bytes{};
     std::uint32_t queued_bytes{};
     bool paused{};
@@ -478,11 +478,11 @@ struct Device {
     std::uint32_t format_bytes{};
     std::array<std::int64_t, 3> cursor{};
     std::uint32_t buffer_size{};
-    std::deque<BufferedInputEvent> events;
+    std::deque<BufferedInputEvent> events{};
     bool overflow{};
     bool gamepad_lost{};
     GamepadFormat gamepad_format{};
-    std::optional<GamepadControls> previous_gamepad;
+    std::optional<GamepadControls> previous_gamepad{};
 
     void discard_events() noexcept {
         events.clear();
@@ -511,11 +511,11 @@ struct TraceInputFormat {
 };
 
 struct Object {
-    Arena::Block guest;
+    Arena::Block guest{};
     Interface type;
     bool version8{};
     std::uint32_t refs{1};
-    std::optional<Buffer> buffer;
+    std::optional<Buffer> buffer{};
     Device device{};
 };
 

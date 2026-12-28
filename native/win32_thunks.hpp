@@ -82,10 +82,10 @@ struct Win32ThunkDescription {
 
 struct Win32ThunkOptions {
     // A relative path is resolved from the configured data directory.
-    std::filesystem::path registry_file;
-    std::shared_ptr<Win32Clock> clock;
+    std::filesystem::path registry_file{};
+    std::shared_ptr<Win32Clock> clock{};
     bool headless_diagnostics = false;
-    std::shared_ptr<Win32Resources> resources;
+    std::shared_ptr<Win32Resources> resources{};
     // Optional per-run trace. The caller keeps it alive for this thunk table.
     Win32Trace* trace{};
 };
