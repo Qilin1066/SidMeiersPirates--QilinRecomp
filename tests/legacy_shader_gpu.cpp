@@ -118,8 +118,25 @@ vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format dept
     });
 }
 
-GraphicsPipelineCache create_cache(const vk::raii::Device& device, const DebugUtils& debug,
-                                   vk::RenderPass pass, vk::PipelineLayout layout) {
+GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPass pass, vk::PipelineLayout layout,
+                                   LegacyShaderModule vertex, LegacyShaderModule pixel) {
+    if (vertex.stage != pirates::shader::Stage::vertex || pixel.stage != pirates::shader::Stage::fragment) {
+        throw std::runtime_error("The translated shaders have unexpected stages");
+    }
+    const std::array bindings{vk::VertexInputBindingDescription{.stride = sizeof(Vertex)}};
+    const std::array attributes{
+        vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                            .offset = offsetof(Vertex, position)},
+        vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32A32Sfloat,
+                                            .offset = offsetof(Vertex, color)},
+    };
+    return GraphicsPipelineCache(device, std::move(vertex.module), std::move(pixel.module), GraphicsPipelineFamily{
+        .layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes,
+    }, 2);
+}
+
+GraphicsPipelineCache create_combiner_cache(const vk::raii::Device& device, const DebugUtils& debug,
+                                            vk::RenderPass pass, vk::PipelineLayout layout) {
     // Original synthetic VS 3.0: DCL POSITION0/COLOR0 for each interface, then MOV each input.
     constexpr std::uint32_t dcl = 0x0200001F;
     constexpr std::uint32_t mov = 0x02000001;
@@ -143,22 +160,9 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, const DebugUt
     stage.alpha = {TextureOp::select1, {TextureArgument{TextureSource::diffuse}}};
     stage.texture_bound = false;
     pixel_state.stages.push_back(stage);
-    auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
-    auto pixel = create_fixed_function_shader(device, pixel_state, debug, "Synthetic D3D9 diffuse combiner PS");
-    if (vertex.stage != Stage::vertex || pixel.stage != Stage::fragment) {
-        throw std::runtime_error("The translated shaders have unexpected stages");
-    }
-
-    const std::array bindings{vk::VertexInputBindingDescription{.stride = sizeof(Vertex)}};
-    const std::array attributes{
-        vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32A32Sfloat,
-                                            .offset = offsetof(Vertex, position)},
-        vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32A32Sfloat,
-                                            .offset = offsetof(Vertex, color)},
-    };
-    return GraphicsPipelineCache(device, std::move(vertex.module), std::move(pixel.module), GraphicsPipelineFamily{
-        .layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes,
-    }, 2);
+    return create_cache(device, pass, layout,
+        create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS"),
+        create_fixed_function_shader(device, pixel_state, debug, "Synthetic D3D9 diffuse combiner PS"));
 }
 
 GraphicsPipelineCache::Lease check_cache(GraphicsPipelineCache& cache) {
@@ -253,11 +257,12 @@ struct Attachment {
 };
 
 Attachment create_attachment(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
-                             vk::Format format, vk::ImageUsageFlags usage, vk::ImageSubresourceRange range) {
+                             vk::Format format, vk::ImageUsageFlags usage, vk::ImageSubresourceRange range,
+                             vk::Extent2D extent = target_size) {
     vk::raii::DeviceMemory memory{nullptr};
     auto image = device.createImage(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D, .format = format,
-        .extent = {target_size.width, target_size.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .extent = {extent.width, extent.height, 1}, .mipLevels = range.levelCount, .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
         .usage = usage | vk::ImageUsageFlagBits::eTransferSrc,
     });
@@ -311,6 +316,169 @@ void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format) 
     }
 }
 
+using Texel = std::array<std::uint8_t, 4>;
+constexpr Texel projected_texel{41, 73, 149, 255};
+constexpr Texel other_base_texel{211, 57, 19, 255};
+constexpr Texel biased_texel{23, 195, 62, 255};
+constexpr vk::ImageSubresourceRange texture_range{
+    .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 2, .layerCount = 1,
+};
+
+void upload_texture(const vk::raii::CommandBuffer& command, vk::Image image, const BoundBuffer& upload) {
+    std::array<Texel, 20> texels;
+    for (std::size_t pixel = 0; pixel < 16; ++pixel) {
+        texels[pixel] = pixel % 4 < 2 ? projected_texel : other_base_texel;
+    }
+    for (std::size_t pixel = 16; pixel < texels.size(); ++pixel) {
+        texels[pixel] = biased_texel;
+    }
+    std::memcpy(upload.memory.mapMemory(0, sizeof(texels)), texels.data(), sizeof(texels));
+    upload.memory.unmapMemory();
+
+    vk::ImageMemoryBarrier2 barrier{
+        .dstStageMask = vk::PipelineStageFlagBits2::eCopy, .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image, .subresourceRange = texture_range,
+    };
+    const vk::DependencyInfo dependency{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier};
+    command.pipelineBarrier2(dependency);
+    const std::array regions{
+        vk::BufferImageCopy{.imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+                            .imageExtent = {4, 4, 1}},
+        vk::BufferImageCopy{.bufferOffset = sizeof(Texel) * 16,
+            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = 1, .layerCount = 1},
+            .imageExtent = {2, 2, 1}},
+    };
+    command.copyBufferToImage(*upload.buffer, image, vk::ImageLayout::eTransferDstOptimal, regions);
+    barrier.srcStageMask = barrier.dstStageMask;
+    barrier.srcAccessMask = barrier.dstAccessMask;
+    barrier.dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader;
+    barrier.dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
+    barrier.oldLayout = barrier.newLayout;
+    barrier.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    command.pipelineBarrier2(dependency);
+}
+
+GraphicsPipelineCache texture_cache(const vk::raii::Device& device, const DebugUtils& debug,
+                                    vk::RenderPass pass, vk::PipelineLayout layout, bool sm3, bool biased) {
+    constexpr std::uint32_t dcl = 0x0200001Fu;
+    constexpr std::uint32_t mov = 0x02000001u;
+    constexpr std::array vs2{
+        0xFFFE0200u, dcl, 0x80000000u, 0x900F0000u, dcl, 0x80000005u, 0x900F0001u,
+        mov, 0xC00F0000u, 0x90E40000u, mov, 0xE00F0000u, 0x90E40001u, 0x0000FFFFu,
+    };
+    constexpr std::array vs3{
+        0xFFFE0300u, dcl, 0x80000000u, 0x900F0000u, dcl, 0x80000005u, 0x900F0001u,
+        dcl, 0x80000000u, 0xE00F0000u, dcl, 0x80000005u, 0xE00F0001u,
+        mov, 0xE00F0000u, 0x90E40000u, mov, 0xE00F0001u, 0x90E40001u, 0x0000FFFFu,
+    };
+    const std::array pixel{
+        sm3 ? 0xFFFF0300u : 0xFFFF0200u, dcl, sm3 ? 0x80000005u : 0x80000000u,
+        sm3 ? 0x900F0000u : 0xB00F0000u, dcl, 0x90000000u, 0xA00F0800u,
+        biased ? 0x03020042u : 0x03010042u, 0x800F0000u, sm3 ? 0x90E40000u : 0xB0E40000u, 0xA0E40800u,
+        mov, 0x800F0800u, 0x80E40000u, 0x0000FFFFu,
+    };
+    const auto vertex = sm3 ? std::span<const std::uint32_t>(vs3) : std::span<const std::uint32_t>(vs2);
+    return create_cache(device, pass, layout, create_d3d_shader(device, vertex, debug, "Texture test vertex shader"),
+                        create_d3d_shader(device, pixel, debug, biased ? "TEXLDB test shader" : "TEXLDP test shader"));
+}
+
+void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                             const DebugUtils& debug, DynamicGeometryStaging& staging, vk::RenderPass pass,
+                             vk::Framebuffer framebuffer, vk::Image color, const BoundBuffer& readback) {
+    const auto texture = create_attachment(physical, device, target_format,
+        vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst, texture_range, {4, 4});
+    const auto upload = host_buffer(physical, device, sizeof(Texel) * 20, vk::BufferUsageFlagBits::eTransferSrc);
+    const auto sampler = device.createSampler(vk::SamplerCreateInfo{
+        .magFilter = vk::Filter::eNearest, .minFilter = vk::Filter::eNearest,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest, .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge, .maxLod = 1.0f,
+    });
+    constexpr auto combined = vk::DescriptorType::eCombinedImageSampler;
+    const vk::DescriptorSetLayoutBinding binding{
+        .descriptorType = combined, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment,
+    };
+    const auto set_layout = device.createDescriptorSetLayout({.bindingCount = 1, .pBindings = &binding});
+    const auto set_layouts = std::array{*set_layout};
+    const auto layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = set_layouts.data()});
+    const vk::DescriptorPoolSize pool_size{.type = combined, .descriptorCount = 1};
+    const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size});
+    const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1,
+                                                     .pSetLayouts = set_layouts.data()});
+    const auto descriptor = *sets.front();
+    const vk::DescriptorImageInfo image_info{
+        .sampler = *sampler, .imageView = *texture.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+    };
+    device.updateDescriptorSets(vk::WriteDescriptorSet{
+        .dstSet = descriptor, .descriptorCount = 1, .descriptorType = combined, .pImageInfo = &image_info,
+    }, {});
+
+    const auto slot = staging.begin_frame();
+    if (!slot) throw std::runtime_error("Texture test frame slot was busy");
+    const auto& command = staging.command();
+    upload_texture(command, *texture.image, upload);
+    const auto projected_vertices = make_triangle(0.5f, {0.75f, 0.25f, 1.0f, 2.0f});
+    auto biased_vertices = make_triangle(0.5f, {0.0f, 0.0f, 0.0f, 1.0f});
+    // With a four-pixel viewport, both UV gradients are one base-mip texel per pixel.
+    biased_vertices[4].color[0] = 2.0f;
+    biased_vertices[5].color[1] = 2.0f;
+    const auto index_bytes = std::as_bytes(std::span(indices));
+    const std::array geometry{staging.upload(std::as_bytes(std::span(projected_vertices)), index_bytes),
+                              staging.upload(std::as_bytes(std::span(biased_vertices)), index_bytes)};
+    const std::array clears{
+        vk::ClearValue{.color = vk::ClearColorValue{.float32 = std::array{0.0f, 0.0f, 0.0f, 0.0f}}},
+        vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = 1.0f}},
+    };
+    command.beginRenderPass({.renderPass = pass, .framebuffer = framebuffer, .renderArea = {.extent = target_size},
+                             .clearValueCount = static_cast<std::uint32_t>(clears.size()), .pClearValues = clears.data()},
+                            vk::SubpassContents::eInline);
+    command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 0, descriptor, {});
+    std::array<GraphicsPipelineCache::Lease, 4> pipelines;
+    constexpr auto half = target_size.width / 2;
+    for (unsigned index = 0; index < pipelines.size(); ++index) {
+        const auto row = index / 2;
+        const auto column = index % 2;
+        auto cache = texture_cache(device, debug, pass, *layout, row != 0, column != 0);
+        auto& pipeline = pipelines[index];
+        pipeline = cache.acquire({});
+        command.bindPipeline(vk::PipelineBindPoint::eGraphics, **pipeline);
+        command.setViewport(0, vk::Viewport{.x = static_cast<float>(column * half), .y = static_cast<float>(row * half),
+            .width = static_cast<float>(half), .height = static_cast<float>(half), .maxDepth = 1.0f});
+        command.setScissor(0, vk::Rect2D{.offset = {static_cast<int>(column * half), static_cast<int>(row * half)},
+                                        .extent = {half, half}});
+        const auto& mesh = geometry[column];
+        command.bindVertexBuffers(0, mesh.buffer, mesh.vertex_offset);
+        command.bindIndexBuffer(mesh.buffer, mesh.index_offset, vk::IndexType::eUint16);
+        command.drawIndexed(3, 1, 0, 0, 0);
+    }
+    command.endRenderPass();
+    command.copyImageToBuffer(color, vk::ImageLayout::eTransferSrcOptimal, *readback.buffer,
+        vk::BufferImageCopy{.imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+                            .imageExtent = {target_size.width, target_size.height, 1}});
+    const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+    command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    staging.submit();
+    if (!staging.wait_for_frame(*slot, 5'000'000'000)) throw std::runtime_error("Texture controls draw timed out");
+
+    std::array<Texel, target_pixels> pixels;
+    std::memcpy(pixels.data(), readback.memory.mapMemory(0, sizeof(pixels)), sizeof(pixels));
+    readback.memory.unmapMemory();
+    for (std::uint32_t y = 0; y < target_size.height; ++y) {
+        for (std::uint32_t x = 0; x < target_size.width; ++x) {
+            const bool biased = x >= half;
+            if (pixels[y * target_size.width + x] != (biased ? biased_texel : projected_texel)) {
+                throw std::runtime_error(std::format("PS {} {} produced the wrong texel at ({}, {})",
+                    y < half ? 2 : 3, biased ? "TEXLDB" : "TEXLDP", x, y));
+            }
+        }
+    }
+    std::puts("PASS: 16 RGBA pixels each for PS 2 and PS 3 TEXLDP and TEXLDB");
+}
+
 void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
                  vk::Format depth_stencil_format) {
     const auto device = create_device(physical, family);
@@ -328,7 +496,7 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         .width = target_size.width, .height = target_size.height, .layers = 1,
     });
     const auto layout = device.createPipelineLayout({});
-    auto pipeline_cache = create_cache(device, debug, *pass, *layout);
+    auto pipeline_cache = create_combiner_cache(device, debug, *pass, *layout);
     const auto pipeline = check_cache(pipeline_cache);
     debug.name(device, **pipeline, "D3D9 triangle pipeline", guest);
     const auto readback = host_buffer(physical, device, readback_size, vk::BufferUsageFlagBits::eTransferDst);
@@ -409,6 +577,7 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
     }
 
     check_pixels(readback, depth_stencil_format);
+    verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback);
 }
 
 std::string verify_adapter(VulkanValidationLog& validation) {
