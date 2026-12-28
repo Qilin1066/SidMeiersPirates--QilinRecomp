@@ -12,6 +12,7 @@ BASE = 0x42000000
 ENTRY, CRT, CALLBACK1, CALLBACK2, WINMAIN = 0x1000, 0x1020, 0x1050, 0x1070, 0x1100
 RESOURCE, TLS = 0x3000, 0x4000
 MARKER = 0x00B1600D
+SEH_RETURN_MARKER = 0x5E480007
 
 
 def dword(value):
@@ -22,7 +23,7 @@ def direct_call(site, target):
     return b"\xe8" + struct.pack("<i", target - site - 5)
 
 
-def fixture(path):
+def fixture(path, *, leak_tls_registration=False):
     image = bytearray(0xC00)
     nt, optional = 0x80, 0x98
     image[:2] = b"MZ"
@@ -50,7 +51,15 @@ def fixture(path):
     acquire_tls = b"\x64\xa1\x2c\x00\x00\x00\x8b\x00"  # mov eax,fs:[2c] / mov eax,[eax]
     text(ENTRY, direct_call(ENTRY, CRT) + b"\xc3")
     text(CRT, direct_call(CRT, WINMAIN) + b"\xc3")
-    text(CALLBACK1, acquire_tls + b"\x83\x00\x01\xc2\x0c\x00")
+    callback = acquire_tls + b"\x83\x00\x01"
+    if leak_tls_registration:
+        callback = b"\x68" + dword(BASE + CALLBACK2)  # push handler
+        callback += b"\x64\xff\x35\x00\x00\x00\x00"  # push fs:[0]
+        callback += b"\x64\x89\x25\x00\x00\x00\x00"  # mov fs:[0],esp
+        callback += b"\x83\xc4\x08\xb8" + dword(SEH_RETURN_MARKER)  # discard frame, preserve registration
+    callback += b"\xc2\x0c\x00"  # ret 12
+    assert CALLBACK1 + len(callback) <= CALLBACK2
+    text(CALLBACK1, callback)
     text(CALLBACK2, acquire_tls + b"\x83\x40\x04\x03\xc2\x0c\x00")
     struct.pack_into("<6I", image, 0xA00, BASE + TLS + 0x40, BASE + TLS + 0x44,
                      BASE + TLS + 0x50, BASE + TLS + 0x60, 8, 0x00500000)
@@ -128,6 +137,28 @@ def fixture(path):
     path.write_bytes(image)
 
 
+def check_tls_seh_return(tool, root):
+    target = root / "tls seh leak.exe"
+    fixture(target, leak_tls_registration=True)
+    output = root / "seh"
+    subprocess.run([tool, target, "--build-dir", output], cwd=root, check=True, timeout=240)
+    report_path = root / "tls seh leak.json"
+    result = subprocess.run([output / "recompiled.exe", "--bring-up", report_path, "--arg", "0"],
+                            cwd=root, capture_output=True, text=True, timeout=30)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert result.returncode == report["exit_code"] == 1 and not result.stdout, (result, report)
+    assert report["stop_reason"] == "guest_fault", report
+    fault = report["fault"]
+    assert "active SEH frame" in fault["message"] and fault["message"] in result.stderr, (result, fault)
+
+    startup, = report["startup_call_chains"]
+    assert startup["phase"] == "tls_callback" and startup["address"] == BASE + CALLBACK1, startup
+    frame, = startup["frames"]
+    assert fault["eip"] == frame["return_address"] and fault["eax"] == SEH_RETURN_MARKER, fault
+    assert fault["esp"] == frame["esp"] + 16 and report["call_chain_unmatched_returns"] == 0, report
+    assert "entry_call_chain" not in report and report["thunk_call_count"] == 0, report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
@@ -172,7 +203,8 @@ def main():
             frames = run_report["first_blocker_call_chain"]
             assert [row["address"] for row in frames[:3]] == [BASE + ENTRY, BASE + CRT, BASE + WINMAIN], frames
             assert len(frames) == 4, frames
-    print("PASS: static TLS, process attach callbacks, PE resources, and exact WinMain call chains")
+        check_tls_seh_return(options.tool.resolve(), root)
+    print("PASS: static TLS, process attach callbacks, PE resources, WinMain call chains, and TLS SEH return guard")
 
 
 if __name__ == "__main__":
