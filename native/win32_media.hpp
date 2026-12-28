@@ -2,12 +2,33 @@
 
 #include "win32_thunks.hpp"
 
+#include <guiddef.h>
+
+#include <functional>
+#include <optional>
+
 namespace pirates {
+
+inline constexpr GUID win32_gamepad_instance{
+    0xe921aed1, 0xbbf3, 0x4eb7, {0x9e, 0x05, 0xc0, 0x98, 0x80, 0x22, 0xa6, 0xea},
+};
+
+struct Win32GamepadState {
+    std::int16_t left_x{};
+    std::int16_t left_y{};
+    std::int16_t right_x{};
+    std::int16_t right_y{};
+    std::uint8_t left_trigger{};
+    std::uint8_t right_trigger{};
+    std::uint16_t buttons{}; // XINPUT_GAMEPAD button mask
+};
 
 struct Win32MediaConfig {
     std::uint32_t arena_address{};
     std::uint32_t arena_size{};
     bool headless{};
+    // An injected source replaces the interactive XInput reader. An empty state means disconnected.
+    std::function<std::optional<Win32GamepadState>()> poll_gamepad{};
 };
 
 class Win32Media {

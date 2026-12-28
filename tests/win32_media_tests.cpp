@@ -6,6 +6,7 @@
 #include <mmsystem.h>
 #include <dinput.h>
 #include <dsound.h>
+#include <xinput.h>
 
 #include <algorithm>
 #include <array>
@@ -39,8 +40,9 @@ public:
     static constexpr std::uint32_t data = memory_base + 0x200;
     static constexpr std::uint32_t stack = memory_base + 0x20;
 
-    explicit Fixture(bool headless = true, Win32ThunkOptions options = {})
-        : media(std::make_shared<Win32Media>(Win32MediaConfig{arena_base, arena_size, headless})),
+    explicit Fixture(bool headless = true, Win32ThunkOptions options = {},
+                     std::function<std::optional<Win32GamepadState>()> poll_gamepad = {})
+        : media(std::make_shared<Win32Media>(Win32MediaConfig{arena_base, arena_size, headless, std::move(poll_gamepad)})),
           runtime(std::filesystem::temp_directory_path(), {}, media, std::move(options)) {}
 
     std::shared_ptr<Win32Media> media;
@@ -742,6 +744,119 @@ struct InputTrace final : Win32Trace {
     bool replay{};
 };
 
+void directinput_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) {
+    const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "Could not create gamepad DirectInput");
+    const auto input = guest.get(out);
+    guest.copy(format, std::span(&win32_gamepad_instance, 1));
+    check(guest.method(input, 5, {format}) == DI_OK && guest.method(input, 3, {format, out, 0}) == DI_OK,
+          "The known gamepad instance could not be opened");
+    const auto gamepad = guest.get(out);
+    constexpr auto caps = Fixture::data + 0x2a0;
+    guest.put(caps, 44);
+    check(guest.method(gamepad, 3, {caps}) == DI_OK &&
+          (guest.get(caps + 8) & 0xff) == DI8DEVTYPE_GAMEPAD && guest.get(caps + 12) == 5 &&
+          guest.get(caps + 16) == 10 && guest.get(caps + 20) == 1, "Unexpected virtual gamepad capabilities");
+    check(guest.method(gamepad, 13, {hwnd, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND}) == DI_OK,
+          "Could not set gamepad cooperative mode");
+
+    constexpr auto entries = Fixture::data + 0x400;
+    constexpr auto output = Fixture::data + 0x181;
+    constexpr std::uint32_t sentinel = 0x5483f19e;
+    for (const auto bytes : {80u, 272u}) {
+        unsigned objects = 0;
+        const auto add_object = [&](std::uint32_t offset, std::uint32_t type) {
+            const auto address = entries + 16 * objects++;
+            guest.put(address + 4, offset);
+            guest.put(address + 8, type);
+        };
+        for (unsigned offset = 0; offset < 48; offset += 4) {
+            add_object(offset, offset < 32 ? DIDFT_ABSAXIS : DIDFT_POV);
+        }
+        const auto button_end = bytes == 80 ? 80u : 176u;
+        for (unsigned offset = 48; offset < button_end; ++offset) {
+            add_object(offset, DIDFT_PSHBUTTON);
+        }
+        for (unsigned offset = button_end; offset < bytes; offset += 4) {
+            add_object(offset, DIDFT_ABSAXIS);
+        }
+        guest.put(desc, 24);
+        guest.put(desc + 4, 16);
+        guest.put(desc + 8, DIDF_ABSAXIS);
+        guest.put(desc + 12, bytes);
+        guest.put(desc + 16, objects);
+        guest.put(desc + 20, entries);
+        guest.put(entries + 4, 1);
+        check(guest.method(gamepad, 11, {desc}) == static_cast<std::uint32_t>(DIERR_INVALIDPARAM),
+              "A gamepad format accepted a misaligned axis");
+        guest.put(entries + 4, 0);
+        check(guest.method(gamepad, 11, {desc}) == DI_OK &&
+              guest.method(gamepad, 9, {bytes, output}) == static_cast<std::uint32_t>(DIERR_NOTACQUIRED) &&
+              guest.method(gamepad, 7, {}) == DI_OK, "Could not configure and acquire the gamepad");
+
+        source = Win32GamepadState{-32768, 32767, 32767, -32768, 255, 0,
+                                   XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_START |
+                                   XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_RIGHT};
+        guest.put(output - 4, sentinel);
+        guest.put(output + bytes, sentinel);
+        check(guest.method(gamepad, 25, {}) == DI_NOEFFECT && guest.method(gamepad, 9, {bytes, output}) == DI_OK,
+              "Gamepad state polling failed");
+        constexpr std::array axes{0u, 0u, 65535u, 65535u, 65535u, 0u, 0u, 0u};
+        for (unsigned index = 0; index < axes.size(); ++index) {
+            check(guest.get(output + 4 * index) == axes[index], "Gamepad axis mapping differs");
+        }
+        check(guest.get(output + 32) == 4500 && guest.get(output + 36) == INFINITE &&
+              guest.get(output + 40) == INFINITE && guest.get(output + 44) == INFINITE,
+              "Gamepad diagonal POV or unused hats differ");
+        for (unsigned index = 48; index < bytes; ++index) {
+            const auto pressed = index == 48 || index == 53 || index == 55;
+            check(guest.byte(output + index) == (pressed ? 0x80u : 0u), "Gamepad buttons or unsupported fields differ");
+        }
+        check(guest.get(output - 4) == sentinel && guest.get(output + bytes) == sentinel,
+              "Gamepad poll overwrote guest buffer guards");
+
+        source = Win32GamepadState{.right_trigger = 255};
+        check(guest.method(gamepad, 9, {bytes, output}) == DI_OK &&
+              guest.get(output + 8) == 0 && guest.get(output + 32) == INFINITE && guest.byte(output + 48) == 0,
+              "Updated gamepad did not release its inputs or map the other trigger");
+        source.reset();
+        guest.put(output, sentinel);
+        check(guest.method(gamepad, 9, {bytes, output}) == static_cast<std::uint32_t>(DIERR_INPUTLOST) &&
+              guest.get(output) == sentinel, "Disconnected gamepad changed guest state");
+        check(guest.method(gamepad, 8, {}) == DI_OK, "Could not unacquire the gamepad");
+    }
+}
+
+void replay_gamepad() {
+    Fixture headless_without_gamepad;
+    headless_without_gamepad.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(headless_without_gamepad.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK,
+          "Could not create headless DirectInput without a gamepad source");
+    const auto no_gamepad = headless_without_gamepad.get(out);
+    headless_without_gamepad.copy(format, std::span(&win32_gamepad_instance, 1));
+    check(headless_without_gamepad.method(no_gamepad, 3, {format, out, 0}) ==
+          static_cast<std::uint32_t>(DIERR_DEVICENOTREG) && !headless_without_gamepad.get(out),
+          "Headless mode exposed a gamepad without an injected source");
+
+    InputTrace trace;
+    unsigned polls = 0;
+    std::optional<Win32GamepadState> source;
+    Fixture recording(true, {.trace = &trace}, [&] {
+        ++polls;
+        return source;
+    });
+    directinput_gamepad(recording, source);
+    check(polls == 6 && trace.entries.size() == 8, "Unexpected number of gamepad polls or recorded reads");
+    trace.replay = true;
+    Fixture playback(true, {.trace = &trace}, []() -> std::optional<Win32GamepadState> {
+        throw std::runtime_error("Gamepad replay polled the live controller");
+    });
+    directinput_gamepad(playback, source);
+    check(trace.cursor == trace.entries.size(), "Gamepad replay did not consume all recorded polls");
+    std::puts("PASS: DirectInput gamepad axes, buttons, POV, disconnect, 80/272-byte layouts and replay");
+}
+
 void replay_legacy_buffered_input() {
     InputTrace trace;
     trace.replay = true;
@@ -818,6 +933,7 @@ int main(int argc, char* argv[]) {
         seeded_input_bursts(input_bursts);
         replay_buffered_input();
         replay_legacy_buffered_input();
+        replay_gamepad();
         check(guest.call("timeGetDevCaps", {out, 8}) == TIMERR_NOERROR && guest.get(out) <= guest.get(out + 4),
               "WinMM timer capability marshaling failed");
         std::puts("PASS: multimedia guest ABI, PCM wraparound, waveform position units and DirectInput transitions");

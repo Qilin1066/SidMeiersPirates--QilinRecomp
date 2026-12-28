@@ -9,6 +9,7 @@
 #include <mmsystem.h>
 #include <dinput.h>
 #include <dsound.h>
+#include <xinput.h>
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,7 @@ constexpr std::uint32_t axis_mode_property = 2;
 constexpr std::uint32_t max_input_buffer_slots = 4096;
 
 enum class Interface : std::uint32_t { exports, sound, buffer, input, device };
+enum class InputDevice { keyboard, mouse, gamepad };
 enum Export : std::uint32_t {
     sound_create, sound_create8, time_get, time_begin, time_end, time_caps, input_create,
     wave_count, wave_open, wave_prepare, wave_write, wave_position, wave_reset, wave_unprepare, wave_close,
@@ -162,7 +164,7 @@ void write_pcm(std::span<std::byte> bytes, PcmFormat format) {
 
 class Arena {
 public:
-    explicit Arena(Win32MediaConfig config) {
+    explicit Arena(const Win32MediaConfig& config) {
         if (!config.arena_address || config.arena_address % 4 || !config.arena_size ||
             config.arena_size % 4 || std::uint64_t{config.arena_address} + config.arena_size > first_token) {
             throw std::invalid_argument("Invalid guest multimedia arena");
@@ -247,6 +249,82 @@ struct BufferedInputEvent {
     std::uint32_t sequence;
 };
 
+class XInputGamepad {
+public:
+    explicit XInputGamepad(bool enabled) {
+        if (enabled) {
+            module_ = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (module_) {
+                read_ = std::bit_cast<Read>(GetProcAddress(module_, "XInputGetState"));
+            }
+        }
+    }
+
+    ~XInputGamepad() {
+        if (module_) {
+            FreeLibrary(module_);
+        }
+    }
+    XInputGamepad(const XInputGamepad&) = delete;
+    XInputGamepad& operator=(const XInputGamepad&) = delete;
+
+    [[nodiscard]] bool available() const noexcept { return read_ != nullptr; }
+    [[nodiscard]] std::optional<Win32GamepadState> poll() const {
+        XINPUT_STATE state{};
+        if (!read_ || read_(0, &state) != ERROR_SUCCESS) {
+            return std::nullopt;
+        }
+        const auto& pad = state.Gamepad;
+        return Win32GamepadState{pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY,
+                                pad.bLeftTrigger, pad.bRightTrigger, pad.wButtons};
+    }
+
+private:
+    using Read = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+    HMODULE module_{};
+    Read read_{};
+};
+
+constexpr std::array<std::uint16_t, 10> gamepad_buttons{
+    XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
+    XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+    XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB,
+};
+constexpr std::uint32_t joystick_bytes = 80;
+constexpr std::uint32_t joystick_extended_bytes = 272;
+
+void write_gamepad(std::span<std::byte> output, const Win32GamepadState& pad) {
+    constexpr std::uint32_t neutral_pov = 0xffffffffu;
+    const auto forward_axis = [](std::int16_t value) { return static_cast<std::uint32_t>(32768 + value); };
+    const auto inverted_axis = [](std::int16_t value) { return static_cast<std::uint32_t>(32767 - value); };
+    // DirectInput exposes the two Xbox triggers on one centered Z axis.
+    const auto triggers = static_cast<std::uint32_t>(255 + pad.left_trigger - pad.right_trigger);
+    const std::array axes{
+        forward_axis(pad.left_x), inverted_axis(pad.left_y), (triggers * 65535u + 255u) / 510u,
+        forward_axis(pad.right_x), inverted_axis(pad.right_y),
+    };
+    const auto horizontal = 1 + static_cast<unsigned>(bool(pad.buttons & XINPUT_GAMEPAD_DPAD_RIGHT)) -
+                            static_cast<unsigned>(bool(pad.buttons & XINPUT_GAMEPAD_DPAD_LEFT));
+    const auto vertical = 1 + static_cast<unsigned>(bool(pad.buttons & XINPUT_GAMEPAD_DPAD_DOWN)) -
+                          static_cast<unsigned>(bool(pad.buttons & XINPUT_GAMEPAD_DPAD_UP));
+    constexpr std::array pov_angles{
+        std::array{31500u, 0u, 4500u},
+        std::array{27000u, neutral_pov, 9000u},
+        std::array{22500u, 18000u, 13500u},
+    };
+    std::ranges::fill(output, std::byte{});
+    for (std::size_t index = 0; index < axes.size(); ++index) {
+        write32(output, index * 4, axes[index]);
+    }
+    write32(output, 32, pov_angles[vertical][horizontal]);
+    for (std::size_t index = 1; index < 4; ++index) {
+        write32(output, 32 + index * 4, neutral_pov);
+    }
+    for (std::size_t index = 0; index < gamepad_buttons.size(); ++index) {
+        output[48 + index] = pad.buttons & gamepad_buttons[index] ? std::byte{0x80} : std::byte{};
+    }
+}
+
 TraceResult capture_buffered_input(std::uint32_t eax, std::uint32_t last_error, Args args, const X86Memory& memory) {
     TraceResult result{eax, last_error, {}};
     if (eax != DI_OK && eax != DI_BUFFEROVERFLOW) {
@@ -262,7 +340,7 @@ TraceResult capture_buffered_input(std::uint32_t eax, std::uint32_t last_error, 
 }
 
 struct Device {
-    bool mouse{};
+    InputDevice kind{InputDevice::keyboard};
     bool acquired{};
     std::uint32_t format_bytes{};
     std::array<std::int64_t, 3> cursor{};
@@ -369,6 +447,7 @@ class Win32Media::Impl {
 public:
     explicit Impl(Win32MediaConfig config)
         : arena_(config), headless_(config.headless),
+          poll_gamepad_(std::move(config.poll_gamepad)), physical_gamepad_(!headless_ && !poll_gamepad_),
           output_([this](auto samples, auto padding) { render(samples, padding, false); }) {}
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
@@ -377,12 +456,13 @@ public:
         const auto old_epoch = state_.focus_epoch;
         std::optional<std::uint32_t> sequence;
         state_.message(message, [&](bool mouse, std::uint32_t offset, std::uint32_t value) {
+            const auto kind = mouse ? InputDevice::mouse : InputDevice::keyboard;
             if (!sequence) {
                 sequence = input_sequence_++;
             }
             for (auto& [address, object] : objects_) {
                 auto& device = object.device;
-                if (!device.acquired || device.mouse != mouse || !device.buffer_size || offset >= device.format_bytes) {
+                if (!device.acquired || device.kind != kind || !device.buffer_size || offset >= device.format_bytes) {
                     continue;
                 }
                 // DirectInput reserves one slot and retains the oldest events when full.
@@ -400,7 +480,7 @@ public:
         if (state_.focus_epoch != old_epoch) {
             for (auto& [address, object] : objects_) {
                 object.device.discard_events();
-                if (object.device.mouse) {
+                if (object.device.kind == InputDevice::mouse) {
                     object.device.cursor = state_.mouse;
                 }
             }
@@ -426,6 +506,8 @@ private:
 
     Arena arena_;
     bool headless_;
+    std::function<std::optional<Win32GamepadState>()> poll_gamepad_;
+    XInputGamepad physical_gamepad_;
     std::mutex mutex_;
     std::unordered_map<std::uint32_t, Object> objects_;
     Win32Timing timing_;
@@ -784,26 +866,42 @@ std::uint32_t Win32Media::Impl::buffer(Buffer& value, std::uint32_t slot, Args a
 std::uint32_t Win32Media::Impl::input(std::uint32_t slot, Args args, const X86Memory& memory) {
     if (slot != 3 && slot != 5) { reject(E_NOTIMPL); }
     const auto guid = read_guid(memory, args[1]);
-    const bool mouse = guid == GUID_SysMouse;
-    if (slot == 5) { return mouse || guid == GUID_SysKeyboard ? DI_OK : DIERR_NOTFOUND; }
+    std::optional<InputDevice> kind;
+    if (guid == GUID_SysMouse) {
+        kind = InputDevice::mouse;
+    } else if (guid == GUID_SysKeyboard) {
+        kind = InputDevice::keyboard;
+    } else if (guid == win32_gamepad_instance && (poll_gamepad_ || physical_gamepad_.available())) {
+        kind = InputDevice::gamepad;
+    }
+    if (slot == 5) { return kind ? DI_OK : DIERR_NOTFOUND; }
 
     const auto result = memory.write(args[2], 4);
     write32(result, 0, 0);
     if (args[3]) { reject(CLASS_E_NOAGGREGATION); }
-    if (!mouse && guid != GUID_SysKeyboard) { reject(DIERR_DEVICENOTREG); }
-    return create(Object{.type = Interface::device, .device = Device{.mouse = mouse}}, result, memory);
+    if (!kind) { reject(DIERR_DEVICENOTREG); }
+    return create(Object{.type = Interface::device, .device = Device{.kind = *kind}}, result, memory);
 }
 
 std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args args, const X86Memory& memory) {
+    const bool mouse = device.kind == InputDevice::mouse;
+    const bool gamepad = device.kind == InputDevice::gamepad;
     switch (slot) {
     case 3: { // GetCapabilities
         auto bytes = memory.write(args[1], 44);
         if (read32(bytes) != 44) { reject(DIERR_INVALIDPARAM); }
         std::ranges::fill(bytes.subspan(4), std::byte{});
         write32(bytes, 4, DIDC_ATTACHED | DIDC_EMULATED);
-        write32(bytes, 8, device.mouse ? DI8DEVTYPE_MOUSE : DI8DEVTYPE_KEYBOARD);
-        write32(bytes, 12, device.mouse ? 3 : 0);
-        write32(bytes, 16, device.mouse ? 5 : 256);
+        if (gamepad) {
+            write32(bytes, 8, DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8));
+            write32(bytes, 12, 5);
+            write32(bytes, 16, static_cast<std::uint32_t>(gamepad_buttons.size()));
+            write32(bytes, 20, 1);
+        } else {
+            write32(bytes, 8, mouse ? DI8DEVTYPE_MOUSE : DI8DEVTYPE_KEYBOARD);
+            write32(bytes, 12, mouse ? 3 : 0);
+            write32(bytes, 16, mouse ? 5 : 256);
+        }
         return DI_OK;
     }
     case 5: case 6: { // GetProperty / SetProperty
@@ -821,9 +919,10 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (get) {
             write32(memory.write(args[2], 20), 16, device.buffer_size);
         } else if (property_id == buffer_size_property) {
+            if (gamepad && read32(property, 16)) { reject(DIERR_UNSUPPORTED); }
             device.buffer_size = read32(property, 16);
             device.discard_events();
-        } else if (read32(property, 16) != DIPROPAXISMODE_REL) {
+        } else if (read32(property, 16) != static_cast<std::uint32_t>(gamepad ? DIPROPAXISMODE_ABS : DIPROPAXISMODE_REL)) {
             reject(DIERR_INVALIDPARAM);
         }
         return DI_OK;
@@ -844,7 +943,13 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
         if (args[1] != device.format_bytes) { reject(DIERR_INVALIDPARAM); }
         const auto bytes = memory.write(args[2], args[1]);
-        if (!device.mouse) {
+        if (gamepad) {
+            const auto state = poll_gamepad_ ? poll_gamepad_() : physical_gamepad_.poll();
+            if (!state) { reject(DIERR_INPUTLOST); }
+            write_gamepad(bytes, *state);
+            return DI_OK;
+        }
+        if (!mouse) {
             std::ranges::copy(state_.keys, bytes.begin());
             return DI_OK;
         }
@@ -893,18 +998,25 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         const auto flags = read32(format, 8);
         const auto size = read32(format, 12);
         const auto count = read32(format, 16);
-        if (read32(format) != 24 || read32(format, 4) != 16 ||
-            (device.mouse ? (size != 16 && size != 20) || flags != DIDF_RELAXIS || count != size - 9 :
-                            size != 256 || count != 256 || (flags != DIDF_RELAXIS && flags != DIDF_ABSAXIS))) {
+        if (read32(format) != 24 || read32(format, 4) != 16) { reject(DIERR_INVALIDPARAM); }
+        if (gamepad) {
+            if ((size != joystick_bytes && size != joystick_extended_bytes) || flags != DIDF_ABSAXIS ||
+                !count || count > size) { reject(DIERR_INVALIDPARAM); }
+        } else if (mouse) {
+            if ((size != 16 && size != 20) || flags != DIDF_RELAXIS || count != size - 9) { reject(DIERR_INVALIDPARAM); }
+        } else if (size != 256 || count != 256 || (flags != DIDF_RELAXIS && flags != DIDF_ABSAXIS)) {
             reject(DIERR_INVALIDPARAM);
         }
         const auto entries = memory.read(read32(format, 20), count * 16);
-        std::array<bool, 256> seen{};
+        std::array<bool, joystick_extended_bytes> seen{};
         for (std::size_t index = 0; index < count; ++index) {
             const auto offset = read32(entries, index * 16 + 4);
             const auto type = read32(entries, index * 16 + 8);
             if (offset >= size || seen[offset]) { reject(DIERR_INVALIDPARAM); }
-            if (device.mouse && offset < 12) {
+            if (gamepad && (offset < 48 || offset >= 176)) {
+                const auto expected = offset >= 32 && offset < 48 ? DIDFT_POV : DIDFT_AXIS;
+                if (offset % 4 || !(type & expected)) { reject(DIERR_INVALIDPARAM); }
+            } else if (mouse && offset < 12) {
                 if (offset % 4 || !(type & DIDFT_AXIS)) { reject(DIERR_INVALIDPARAM); }
             } else if (!(type & DIDFT_BUTTON)) {
                 reject(DIERR_INVALIDPARAM);
@@ -1006,7 +1118,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
     }
 }
 
-Win32Media::Win32Media(Win32MediaConfig config) : impl_(std::make_unique<Impl>(config)) {}
+Win32Media::Win32Media(Win32MediaConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
 Win32Media::~Win32Media() = default;
 
 std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_table; }
@@ -1105,7 +1217,8 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
                     if (eax != DI_OK) {
                         return std::nullopt;
                     }
-                    if (args[1] != 16 && args[1] != 20 && args[1] != 256) {
+                    if (args[1] != 16 && args[1] != 20 && args[1] != 256 &&
+                        args[1] != joystick_bytes && args[1] != joystick_extended_bytes) {
                         throw std::runtime_error("Unexpected DirectInput state output size in trace");
                     }
                     return x86_abi::TraceOutput{args[2], args[1]};
