@@ -33,7 +33,8 @@ struct Extended {
     [[nodiscard]] bool negative() const noexcept { return (sign_exponent & sign_bit) != 0; }
     [[nodiscard]] bool zero() const noexcept { return exponent() == 0 && significand == 0; }
     [[nodiscard]] bool denormalized() const noexcept {
-        return exponent() == 0 && significand != 0 && (significand & integer_bit) == 0;
+        // A pseudo-denormal's explicit integer bit is set, but x87 still reports the operand exception.
+        return exponent() == 0 && significand != 0;
     }
     [[nodiscard]] bool malformed() const noexcept { return exponent() != 0 && !(significand & integer_bit); }
     [[nodiscard]] bool nan() const noexcept { return exponent() == exponent_mask && significand != integer_bit; }
@@ -80,14 +81,17 @@ Tag classify(Extended value) noexcept {
     return Tag::valid;
 }
 
-Extended from_slot(const X87State& x87, unsigned physical) noexcept {
-    const auto& bytes = x87.registers[physical];
+Extended decode_extended(std::span<const std::byte, 10> bytes) noexcept {
     std::uint64_t significand = 0;
     for (unsigned index = 0; index < 8; ++index) {
         significand |= std::to_integer<std::uint64_t>(bytes[index]) << (index * 8);
     }
     const auto sign_exponent = std::to_integer<unsigned>(bytes[8]) | (std::to_integer<unsigned>(bytes[9]) << 8);
     return {significand, static_cast<std::uint16_t>(sign_exponent)};
+}
+
+Extended from_slot(const X87State& x87, unsigned physical) noexcept {
+    return decode_extended(x87.registers[physical]);
 }
 
 void to_slot(X87State& x87, unsigned physical, Extended value) noexcept {
@@ -176,8 +180,9 @@ MemoryFloat read_float(const GuestContext& ctx, Operand source) {
 std::uint16_t compare_values(Extended left, Extended right) noexcept {
     if (left.zero() && right.zero()) return c3;
     if (left.negative() != right.negative()) return left.negative() ? c0 : 0;
-    const auto left_exponent = left.exponent();
-    const auto right_exponent = right.exponent();
+    // Encoded exponent zero shares exponent one's scale. The integer bit distinguishes subnormals.
+    const auto left_exponent = left.exponent() ? left.exponent() : 1;
+    const auto right_exponent = right.exponent() ? right.exponent() : 1;
     if (left_exponent == right_exponent && left.significand == right.significand) return c3;
     const bool smaller_magnitude = left_exponent != right_exponent ? left_exponent < right_exponent
                                                                  : left.significand < right.significand;
@@ -253,6 +258,10 @@ void x87_fld(GuestContext& ctx, unsigned source) {
 
 void x87_fld(GuestContext& ctx, Operand source) {
     wait(ctx.x87);
+    if (source.bytes == 10) {
+        push_value(ctx.x87, decode_extended(read_memory_tbyte(ctx, source)));
+        return;
+    }
     auto input = read_float(ctx, source);
     if (input.signaling) input.value.significand |= quiet_bit;
     push_value(ctx.x87, input.value, input.signaling ? invalid : input.denormalized ? denormal : 0);

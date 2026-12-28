@@ -117,8 +117,16 @@ public:
     bool writing;
 };
 
+class GuestIllegalInstruction final : public std::runtime_error {
+public:
+    GuestIllegalInstruction() : std::runtime_error("Guest illegal instruction") {}
+};
+
+void raise_illegal_instruction();
+
 [[nodiscard]] std::uint32_t read(const GuestContext& ctx, Operand src);
 [[nodiscard]] std::uint64_t read_memory_qword(const GuestContext& ctx, Operand src);
+[[nodiscard]] std::span<const std::byte, 10> read_memory_tbyte(const GuestContext& ctx, Operand src);
 void mov(GuestContext& ctx, Operand dst, Operand src);
 void conditional_move(GuestContext& ctx, Condition code, Operand dst, Operand src);
 void set_condition(GuestContext& ctx, Condition code, Operand dst);

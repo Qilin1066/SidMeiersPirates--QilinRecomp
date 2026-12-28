@@ -437,7 +437,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
     std::size_t next_callback = 0;
     bool entry_started = false;
     std::optional<x86::CallSignature> active_signature;
-    std::optional<SoftwareException> exception;
+    std::optional<ExceptionDispatch> exception;
     const auto dispatch_exception = [&] {
         if (!exception->dispatch_next(guest)) {
             if (coverage) {
@@ -489,23 +489,25 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         const NativeGuestFaultGuard native_fault_guard;
         start_next();
         for (std::uint32_t step = 0; step < options.step_limit.value_or(default_step_limit); ++step) {
-            if (guest.eip == SoftwareException::handler_return && exception) {
+            if (guest.eip == ExceptionDispatch::handler_return && exception) {
                 const auto disposition = exception->handler_returned(guest, memory);
-                if (disposition == SoftwareException::Disposition::noncontinuable) {
+                if (disposition == ExceptionDispatch::Disposition::noncontinuable) {
                     if (coverage) {
                         coverage->stop("seh_noncontinuable");
                     }
                     throw std::runtime_error("Guest handler attempted to resume a noncontinuable exception " +
                                              hex(exception->code()));
                 }
-                if (disposition == SoftwareException::Disposition::search) {
+                if (disposition == ExceptionDispatch::Disposition::search) {
                     dispatch_exception();
                 } else {
                     if (!watch.executable(guest.eip)) {
                         throw std::runtime_error("Guest SEH continuation is outside executable memory");
                     }
                     if (coverage) {
-                        coverage->thunk_return(exception->raise_esp(), exception->continuation());
+                        if (const auto thunk_esp = exception->thunk_esp()) {
+                            coverage->thunk_return(*thunk_esp, exception->continuation());
+                        }
                     }
                     exception.reset();
                     fallback_active = false;
@@ -616,7 +618,19 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                     begin_unchecked(address);
                 }
                 LiftedInvocation invocation{program.step, guest};
-                if (const auto fault = native_fault_guard.invoke(run_lifted_step, &invocation)) {
+                std::optional<NativeGuestFault> fault;
+                try {
+                    fault = native_fault_guard.invoke(run_lifted_step, &invocation);
+                } catch (const x86::GuestIllegalInstruction& instruction_fault) {
+                    end_unchecked();
+                    if (exception) {
+                        throw std::runtime_error("Nested guest illegal-instruction exception is unsupported");
+                    }
+                    exception.emplace(guest, memory, instruction_fault);
+                    dispatch_exception();
+                    continue;
+                }
+                if (fault) {
                     if (coverage) {
                         coverage->stop("native_exception");
                     }

@@ -15,9 +15,10 @@ MODE, FLAGS, ORDER, INNER_FRAME, OUTER_FRAME, PARAMETERS = (
     BASE + IDATA + offset for offset in (0x100, 0x104, 0x108, 0x10C, 0x110, 0x114)
 )
 EXCEPTION_CODE = 0xE0427071
+ILLEGAL_INSTRUCTION = 0xC000001D
 ARGUMENTS = (0x12345678, 0xAABBCCDD)
 ORIGINAL_EAX, RESUMED_EAX = 0x5E110001, 0x5E110002
-NONCONTINUABLE, ALL_SEARCH = 1, 2
+NONCONTINUABLE, ALL_SEARCH, NO_CHAIN, RETRY = 1, 2, 3, 4
 
 
 def dword(value):
@@ -44,8 +45,13 @@ def patch_failures(body, branches):
         struct.pack_into("<i", body, displacement, len(body) - displacement - 4)
 
 
-def entry_code():
+def entry_code(illegal_instruction):
     body = bytearray(b"\x8b\x4c\x24\x04\x89\x0d" + dword(MODE))  # mov ecx,[esp+4] / save scenario
+    if illegal_instruction:
+        body.extend(b"\xb8" + dword(ORIGINAL_EAX))
+        body.extend(b"\x83\xf9" + bytes((NO_CHAIN,)) + b"\x0f\x84")
+        unregistered_jump = len(body)
+        body.extend(bytes(4))
     for handler, frame in ((OUTER, OUTER_FRAME), (INNER, INNER_FRAME)):
         body.extend(b"\x68" + dword(BASE + handler))  # push handler
         body.extend(b"\x64\xff\x35\x00\x00\x00\x00")  # push fs:[0]
@@ -53,15 +59,20 @@ def entry_code():
         body.extend(b"\x89\x25" + dword(frame))  # record frame address
 
     body.extend(b"\x89\xe3")  # mov ebx,esp
-    body.extend(b"\x31\xd2\x83\xf9\x01\x75\x03\x83\xc2\x01")  # edx = mode == 1 ? 1 : 0
-    body.extend(b"\x89\x15" + dword(FLAGS))
-    body.extend(b"\x68" + dword(PARAMETERS) + b"\x6a\x02\x52\x68" + dword(EXCEPTION_CODE))
-    body.extend(b"\xb8" + dword(ORIGINAL_EAX) + b"\x85\xc0\xff\x15" + dword(IAT))
-
-    continuation = ENTRY + len(body)
-    # Expose the edited continuation to static discovery. The branch's EAX value
-    # would fail the check at its destination, so normal return cannot pass.
-    body.extend(b"\x3d" + dword(0x0BADF00D) + b"\x74\x06\xb8\x01\x00\xad\x0b\xc3")
+    if illegal_instruction:
+        # Discover the recovery block through a branch that the fixture never takes.
+        body.extend(b"\x85\xc9\x78\x02")  # test ecx,ecx / js past ud2
+        struct.pack_into("<i", body, unregistered_jump, len(body) - unregistered_jump - 4)
+        continuation = ENTRY + len(body)
+        body.extend(b"\x0f\x0b")
+    else:
+        body.extend(b"\x31\xd2\x83\xf9\x01\x75\x03\x83\xc2\x01")  # edx = mode == 1 ? 1 : 0
+        body.extend(b"\x89\x15" + dword(FLAGS))
+        body.extend(b"\x68" + dword(PARAMETERS) + b"\x6a\x02\x52\x68" + dword(EXCEPTION_CODE))
+        body.extend(b"\xb8" + dword(ORIGINAL_EAX) + b"\x85\xc0\xff\x15" + dword(IAT))
+        continuation = ENTRY + len(body)
+        # Expose the edited continuation to static discovery.
+        body.extend(b"\x3d" + dword(0x0BADF00D) + b"\x74\x06\xb8\x01\x00\xad\x0b\xc3")
     edited_continuation = ENTRY + len(body)
     failures = []
     expect(body, failures, b"", b"\x0f\x83")  # jnc failure if CONTEXT.EFlags was ignored
@@ -77,7 +88,7 @@ def entry_code():
     return body, continuation, edited_continuation
 
 
-def handler_code(inner, continuation, edited_continuation):
+def handler_code(inner, continuation, edited_continuation, illegal_instruction):
     body = bytearray(b"\x8b\x4c\x24\x08")  # mov ecx,[esp+8] (EstablisherFrame)
     failures = []
     expect(body, failures, b"\x3b\x0d" + dword(INNER_FRAME if inner else OUTER_FRAME))
@@ -91,8 +102,11 @@ def handler_code(inner, continuation, edited_continuation):
 
     body.extend(b"\x8b\x44\x24\x04\x8b\x0d" + dword(FLAGS))  # eax=ExceptionRecord, ecx=flags
     expect(body, failures, b"\x39\x48\x04")  # cmp [eax+4],ecx
-    for offset, value in ((0, EXCEPTION_CODE), (8, 0), (12, BASE + continuation), (16, len(ARGUMENTS)),
-                          (20, ARGUMENTS[0]), (24, ARGUMENTS[1])):
+    code = ILLEGAL_INSTRUCTION if illegal_instruction else EXCEPTION_CODE
+    parameters = () if illegal_instruction else ARGUMENTS
+    fields = [(0, code), (8, 0), (12, BASE + continuation), (16, len(parameters))]
+    fields.extend((20 + 4 * index, value) for index, value in enumerate(parameters))
+    for offset, value in fields:
         expect(body, failures, cmp_field(0, offset, value))
 
     body.extend(b"\x8b\x54\x24\x0c")  # mov edx,[esp+12] (CONTEXT)
@@ -104,6 +118,9 @@ def handler_code(inner, continuation, edited_continuation):
     body.extend(b"\xc7\x05" + dword(ORDER) + dword(1 if inner else 2))
 
     if not inner:
+        if illegal_instruction:
+            body.extend(cmp_absolute(MODE, RETRY) + b"\x75\x0d")
+            body.extend(b"\xc7\x05" + dword(ORDER) + dword(0) + b"\x31\xc0\xc3")  # resume unchanged
         body.extend(cmp_absolute(MODE, ALL_SEARCH) + b"\x74\x1e")  # skip context edits and ContinueExecution
         body.extend(b"\xc7\x82" + dword(176) + dword(RESUMED_EAX))
         body.extend(b"\xc7\x82" + dword(184) + dword(BASE + edited_continuation))
@@ -115,8 +132,8 @@ def handler_code(inner, continuation, edited_continuation):
     return body
 
 
-def fixture(path, module):
-    code, continuation, edited_continuation = entry_code()
+def fixture(path, module, *, illegal_instruction=False):
+    code, continuation, edited_continuation = entry_code(illegal_instruction)
     text_raw, idata_raw = 0x200, 0x800
     image = bytearray(0xA00)
     nt, optional = 0x80, 0x98
@@ -136,8 +153,8 @@ def fixture(path, module):
         struct.pack_into("<8sIIIIIIHHI", image, optional + 224 + 40 * index,
                          name, size, rva, size, raw, 0, 0, 0, 0, flags)
 
-    routines = (code, handler_code(True, continuation, edited_continuation),
-                handler_code(False, continuation, edited_continuation))
+    routines = (code, handler_code(True, continuation, edited_continuation, illegal_instruction),
+                handler_code(False, continuation, edited_continuation, illegal_instruction))
     for rva, limit, body in zip((ENTRY, INNER, OUTER), (INNER, OUTER, ENTRY + idata_raw - text_raw), routines):
         assert rva + len(body) <= limit, (hex(rva), len(body), hex(limit))
         offset = text_raw + rva - ENTRY
@@ -151,11 +168,12 @@ def fixture(path, module):
     image[idata_raw + 0x80:idata_raw + 0x91] = b"\0\0RaiseException\0"
     struct.pack_into("<2I", image, idata_raw + PARAMETERS - BASE - IDATA, *ARGUMENTS)
     path.write_bytes(image)
+    return BASE + continuation
 
 
-def verify(tool, root, module):
+def verify(tool, root, module, *, illegal_instruction=False):
     target = root / (module + ".exe")
-    fixture(target, module)
+    original_eip = fixture(target, module, illegal_instruction=illegal_instruction)
     if module == "KernelBase.dll":
         manifest = root / "KernelBase.toml"
         manifest.write_text(f"seh_handlers = [{INNER}, {OUTER}]\n", encoding="utf-8")
@@ -166,8 +184,12 @@ def verify(tool, root, module):
     subprocess.run([tool, target, "--manifest", manifest, "--build-dir", output],
                    cwd=root, check=True, timeout=240)
 
-    for mode, reason, message in ((0, "returned", ""), (NONCONTINUABLE, "seh_noncontinuable", "noncontinuable"),
-                                  (ALL_SEARCH, "seh_unhandled", "Unhandled guest exception")):
+    cases = [(0, "returned", ""), (ALL_SEARCH, "seh_unhandled", "Unhandled guest exception")]
+    if illegal_instruction:
+        cases.append((NO_CHAIN, "seh_unhandled", "Unhandled guest exception"))
+    else:
+        cases.append((NONCONTINUABLE, "seh_noncontinuable", "noncontinuable"))
+    for mode, reason, message in cases:
         report = output / f"exception-{mode}.json"
         result = subprocess.run([output / "recompiled.exe", "--bring-up", report, "--arg", str(mode)],
                                 cwd=output, capture_output=True, text=True, timeout=30)
@@ -181,6 +203,26 @@ def verify(tool, root, module):
         else:
             assert result.returncode == 1 and not result.stdout, (module, result, state)
             assert message in state["fault"]["message"] and message in result.stderr, (module, result, state)
+        if illegal_instruction:
+            assert state["thunk_call_count"] == 0, state
+            handlers = state["recent_calls"]
+            assert [frame["call_site"] for frame in handlers] == ([] if mode == NO_CHAIN else [original_eip] * 2), state
+            if mode:
+                fault = state["fault"]
+                assert fault["eip"] == original_eip and fault["eax"] == ORIGINAL_EAX, fault
+                stack_top = state["startup_call_chains"][0]["frames"][0]["esp"]
+                assert fault["esp"] == stack_top - (16 if mode == ALL_SEARCH else 0), fault
+                assert "0xC000001D" in fault["message"], fault
+
+    if illegal_instruction:
+        report = output / "retry.json"
+        result = subprocess.run([output / "recompiled.exe", "--bring-up", report, "--arg", str(RETRY),
+                                 "--step-limit", "120"], cwd=output, capture_output=True, text=True, timeout=30)
+        state = json.loads(report.read_text(encoding="utf-8"))
+        assert result.returncode == 1 and state["stop_reason"] == "step_limit", (result, state)
+        sites = [frame["call_site"] for frame in state["recent_calls"]]
+        assert len(sites) >= 4 and all(site == original_eip for site in sites), state
+        assert state["call_chain_unmatched_returns"] == state["thunk_call_count"] == 0, state
 
 
 def check_duplicate_handler(tool, root):
@@ -204,7 +246,10 @@ def main():
         for module in ("kernel32.dll", "KernelBase.dll"):
             verify(tool, root, module)
         check_duplicate_handler(tool, root)
-    print("PASS: nested guest SEH search/resume, edited CONTEXT, and unhandled/noncontinuable faults")
+        illegal_root = root / "illegal-instruction"
+        illegal_root.mkdir()
+        verify(tool, illegal_root, "kernel32.dll", illegal_instruction=True)
+    print("PASS: guest RaiseException and UD2 dispatch, context resume, and unhandled/noncontinuable faults")
 
 
 if __name__ == "__main__":

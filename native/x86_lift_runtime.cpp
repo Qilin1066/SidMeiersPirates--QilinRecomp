@@ -285,6 +285,10 @@ GuestMemoryFault::GuestMemoryFault(std::uint32_t address_, std::size_t bytes_, b
                                    writing_ ? "write" : "read", address_, bytes_)),
       address(address_), bytes(bytes_), writing(writing_) {}
 
+void raise_illegal_instruction() {
+    throw GuestIllegalInstruction{};
+}
+
 std::uint32_t read(const GuestContext& ctx, Operand src) {
     const auto bits = bit_count(src.bytes);
     switch (src.kind) {
@@ -306,6 +310,14 @@ std::uint64_t read_memory_qword(const GuestContext& ctx, Operand src) {
         throw std::invalid_argument("x86 qword reads require a flat 8-byte memory operand");
     }
     return load<std::uint64_t>(ctx, effective_address(ctx, src), src.bytes);
+}
+
+std::span<const std::byte, 10> read_memory_tbyte(const GuestContext& ctx, Operand src) {
+    if (src.kind != Operand::Kind::memory || src.bytes != 10 || src.segment != Segment::flat) {
+        throw std::invalid_argument("x86 tbyte reads require a flat 10-byte memory operand");
+    }
+    const auto offset = memory_offset(ctx, effective_address(ctx, src), src.bytes, false);
+    return std::span<const std::byte, 10>{ctx.memory.data() + offset, 10};
 }
 
 void mov(GuestContext& ctx, Operand dst, Operand src) {

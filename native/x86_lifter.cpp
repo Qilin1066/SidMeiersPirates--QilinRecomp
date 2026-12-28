@@ -181,9 +181,9 @@ std::string_view address_register(x86_reg reg, Rva rva, const cs_insn& insn) {
     unsupported(rva, insn, "unsupported effective-address register");
 }
 
-std::string operand(const cs_x86_op& op, Rva rva, const cs_insn& insn, bool allow_qword = false) {
+std::string operand(const cs_x86_op& op, Rva rva, const cs_insn& insn, bool allow_wide_memory = false) {
     if (op.size != 1 && op.size != 2 && op.size != 4 &&
-        !(allow_qword && op.type == X86_OP_MEM && op.size == 8)) {
+        !(allow_wide_memory && op.type == X86_OP_MEM && (op.size == 8 || op.size == 10))) {
         unsupported(rva, insn, "unsupported operand width");
     }
     switch (op.type) {
@@ -229,7 +229,8 @@ std::string x87_operand(const cs_x86_op& op, Rva rva, const cs_insn& insn, bool 
     if (op.type == X86_OP_REG && op.reg >= X86_REG_ST0 && op.reg <= X86_REG_ST7) {
         return std::format("{}u", static_cast<unsigned>(op.reg - X86_REG_ST0));
     }
-    if (allow_memory && op.type == X86_OP_MEM && (op.size == 4 || op.size == 8)) {
+    if (allow_memory && op.type == X86_OP_MEM &&
+        (op.size == 4 || op.size == 8 || (op.size == 10 && insn.id == X86_INS_FLD))) {
         return operand(op, rva, insn, true);
     }
     unsupported(rva, insn, "expected a supported x87 register or real memory operand");
@@ -377,6 +378,10 @@ bool emit_instruction(std::ostream& output, Rva rva, const cs_insn& insn, std::u
         return true;
     case X86_INS_NOP:
         return false;
+    case X86_INS_UD2:
+        require(0);
+        output << "    x86::raise_illegal_instruction();\n";
+        return true;
     case X86_INS_SAHF:
         require(0);
         output << "    x86::sahf(ctx);\n";

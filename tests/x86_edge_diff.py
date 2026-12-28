@@ -108,6 +108,68 @@ def x87_cases():
                    flags_mask=ARITHMETIC & ~AF if compare else ARITHMETIC, status_mask=pending_status_mask, data=data)
 
 
+def extended_x87_cases():
+    fld80 = b"\xdb\x2e"  # FLD TBYTE [ESI].
+    load_control, round_integer = b"\xd9\x6e\x10", b"\xd9\xfc"
+    status = b"\xdf\xe0\xdd\x7e\x18\xc3"
+    integer, quiet = 1 << 63, 1 << 62
+    encodings = (
+        ("positive-zero", 0, 0),
+        ("negative-zero", 0, 0x8000),
+        ("below-half", 2**64 - 1, 0x3FFD),
+        ("above-half", integer | 1, 0x3FFE),
+        ("negative-above-half", integer | 1, 0xBFFE),
+        ("wide-integer", integer | 1, 0x403E),
+        ("positive-subnormal", 1, 0),
+        ("negative-subnormal", integer - 1, 0x8000),
+        ("pseudo-denormal", integer | 7, 0),
+        ("negative-pseudo-denormal", integer | 9, 0x8000),
+        ("unnormal", quiet, 0x3FFF),
+        ("pseudo-infinity", 0, 0x7FFF),
+        ("pseudo-nan", quiet | 3, 0x7FFF),
+        ("negative-infinity", integer, 0xFFFF),
+        ("quiet-nan", integer | quiet | 5, 0xFFFF),
+        ("signaling-nan", integer | 9, 0x7FFF),
+    )
+    modes = ("nearest-even", "down", "up", "truncate")
+    for label, significand, exponent in encodings:
+        source = ((0, "<Q", significand), (8, "<H", exponent))
+        yield Case(f"x87/extended/load/{label}", fld80 + status, status_mask=X87_STACK_STATUS,
+                   data=with_data(*source))
+        for mode, rounding in enumerate(modes):
+            control = (16, "<H", 0x037F | (mode << 10))
+            yield Case(f"x87/extended/round/{rounding}/{label}", load_control + fld80 + round_integer + status,
+                       status_mask=X87_STACK_STATUS, data=with_data(*source, control))
+
+    # FRNDINT uses the full extended value even when PC selects a narrower arithmetic precision.
+    for precision, control_bits in ((24, 0x0000), (53, 0x0200), (64, 0x0300)):
+        for mode, rounding in enumerate(modes):
+            data = with_data((0, "<Q", integer | 1), (8, "<H", 0x3FFE),
+                             (16, "<H", 0x007F | control_bits | (mode << 10)))
+            yield Case(f"x87/extended/precision/{precision}/{rounding}", load_control + fld80 + round_integer + status,
+                       status_mask=X87_STACK_STATUS, data=data)
+
+    load_rhs = b"\xdb\x6e\x0c"  # FLD TBYTE [ESI+12].
+    for label, left, left_exponent, right, right_exponent in (
+        ("pseudo-denormal-equal", integer | 7, 0, integer | 7, 1),
+        ("negative-pseudo-denormal-equal", integer | 9, 0x8000, integer | 9, 0x8001),
+        ("subnormal-less", integer - 1, 0, integer, 1),
+        ("pseudo-denormal-greater", integer | 7, 0, integer, 1),
+    ):
+        data = with_data((0, "<Q", left), (8, "<H", left_exponent),
+                         (12, "<Q", right), (20, "<H", right_exponent))
+        yield Case(f"x87/extended/compare/{label}", load_rhs + fld80 + b"\xd8\xd9" + status, data=data)
+
+    for label, significand, exponent, mask in (
+        ("invalid", integer | 9, 0x7FFF, 1),
+        ("denormal", 1, 0, 2),
+        ("pseudo-denormal", integer | 7, 0, 2),
+    ):
+        data = with_data((0, "<Q", significand), (8, "<H", exponent), (16, "<H", 0x037F & ~mask))
+        yield Case(f"x87/extended/deferred/{label}", load_control + fld80 + round_integer + status,
+                   status_mask=X87_STACK_STATUS | 0x8000, data=data)
+
+
 def condition_cases():
     names = ("o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g")
     for index, name in enumerate(names):
@@ -391,7 +453,7 @@ def main():
     if options.max_failures < 1:
         parser.error("--max-failures must be positive")
     options.build_dir = options.build_dir.resolve()
-    groups = (x87_cases(), condition_cases(), shift_cases(), tail_transfer_cases(), nested_cdecl_cases(),
+    groups = (x87_cases(), extended_x87_cases(), condition_cases(), shift_cases(), tail_transfer_cases(), nested_cdecl_cases(),
               callee_cleanup_cases())
     cases = [case for group in groups
              for case in group

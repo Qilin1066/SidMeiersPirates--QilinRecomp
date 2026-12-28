@@ -28,11 +28,17 @@ void write_record(const X86Memory& memory, std::uint32_t address, const T& value
 
 } // namespace
 
-SoftwareException::SoftwareException(x86::GuestContext& guest, const X86Memory& memory)
+ExceptionDispatch::ExceptionDispatch(const x86::GuestContext& guest)
     : registers_(guest.gpr), x87_(guest.x87), sse_(guest.sse), eflags_(guest.eflags),
-      call_site_(guest.last_control_pc), head_(guest.seh_head), next_(head_), raise_esp_(guest.gpr[esp]) {
-    x86::check_stack(guest, raise_esp_, raise_frame_bytes);
-    const auto call = memory.read(raise_esp_, raise_frame_bytes);
+      last_control_pc_(guest.last_control_pc), dispatch_site_(guest.eip), head_(guest.seh_head),
+      next_(head_), interrupted_esp_(guest.gpr[esp]), resume_esp_(interrupted_esp_) {}
+
+ExceptionDispatch::ExceptionDispatch(x86::GuestContext& guest, const X86Memory& memory)
+    : ExceptionDispatch(guest) {
+    x86::check_stack(guest, interrupted_esp_, raise_frame_bytes);
+    const auto call = memory.read(interrupted_esp_, raise_frame_bytes);
+    dispatch_site_ = last_control_pc_;
+    resume_esp_ += raise_frame_bytes;
     continuation_ = x86_abi::read32(call);
     code_ = x86_abi::read32(call, word);
     noncontinuable_ = (x86_abi::read32(call, 2 * word) & EXCEPTION_NONCONTINUABLE) != 0;
@@ -40,20 +46,39 @@ SoftwareException::SoftwareException(x86::GuestContext& guest, const X86Memory& 
         return;
     }
 
+    const auto args = x86_abi::read32(call, 4 * word);
+    std::span<const std::byte> parameters;
+    if (args) {
+        const auto count = x86_abi::read32(call, 3 * word);
+        if (count > EXCEPTION_MAXIMUM_PARAMETERS) {
+            throw std::invalid_argument("Too many guest RaiseException arguments");
+        }
+        if (count) {
+            parameters = memory.read(args, count * word);
+        }
+    }
+    write_frame(guest, memory, parameters);
+}
+
+ExceptionDispatch::ExceptionDispatch(x86::GuestContext& guest, const X86Memory& memory,
+                                     const x86::GuestIllegalInstruction&)
+    : ExceptionDispatch(guest) {
+    continuation_ = guest.eip;
+    code_ = EXCEPTION_ILLEGAL_INSTRUCTION;
+    if (next_ != x86::end_of_seh_chain) {
+        write_frame(guest, memory);
+    }
+}
+
+void ExceptionDispatch::write_frame(x86::GuestContext& guest, const X86Memory& memory,
+                                    std::span<const std::byte> parameters) {
     EXCEPTION_RECORD32 record{};
     record.ExceptionCode = code_;
     record.ExceptionFlags = noncontinuable_ ? EXCEPTION_NONCONTINUABLE : 0;
     record.ExceptionAddress = continuation_;
-    const auto args = x86_abi::read32(call, 4 * word);
-    if (args) {
-        record.NumberParameters = x86_abi::read32(call, 3 * word);
-        if (record.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) {
-            throw std::invalid_argument("Too many guest RaiseException arguments");
-        }
-        if (record.NumberParameters) {
-            const auto values = memory.read(args, record.NumberParameters * word);
-            std::memcpy(record.ExceptionInformation, values.data(), values.size());
-        }
+    record.NumberParameters = static_cast<DWORD>(parameters.size() / word);
+    if (!parameters.empty()) {
+        std::memcpy(record.ExceptionInformation, parameters.data(), parameters.size());
     }
     WOW64_CONTEXT context{};
     context.ContextFlags = context_flags;
@@ -61,7 +86,7 @@ SoftwareException::SoftwareException(x86::GuestContext& guest, const X86Memory& 
     context.Ecx = registers_[1];
     context.Edx = registers_[2];
     context.Ebx = registers_[3];
-    context.Esp = raise_esp_ + raise_frame_bytes;
+    context.Esp = resume_esp_;
     context.Ebp = registers_[ebp];
     context.Esi = registers_[6];
     context.Edi = registers_[7];
@@ -71,32 +96,36 @@ SoftwareException::SoftwareException(x86::GuestContext& guest, const X86Memory& 
     context.SegSs = 0x2b;
 
     constexpr auto scratch_bytes = static_cast<std::uint32_t>(sizeof(context) + sizeof(record));
-    if (raise_esp_ < scratch_bytes + handler_frame_bytes + 15) {
-        throw x86::GuestMemoryFault(raise_esp_, scratch_bytes + handler_frame_bytes, true);
+    if (interrupted_esp_ < scratch_bytes + handler_frame_bytes + 15) {
+        throw x86::GuestMemoryFault(interrupted_esp_, scratch_bytes + handler_frame_bytes, true);
     }
-    record_ = (raise_esp_ - scratch_bytes) & ~15u;
+    record_ = (interrupted_esp_ - scratch_bytes) & ~15u;
     context_ = record_ + static_cast<std::uint32_t>(sizeof(record));
     const auto start = record_ - static_cast<std::uint32_t>(handler_frame_bytes);
-    x86::check_stack(guest, start, raise_esp_ - start, true);
+    x86::check_stack(guest, start, interrupted_esp_ - start, true);
     write_record(memory, record_, record);
     write_record(memory, context_, context);
 }
 
-void SoftwareException::restore_registers(x86::GuestContext& guest) const {
+void ExceptionDispatch::restore_registers(x86::GuestContext& guest) const {
     guest.gpr = registers_;
     guest.x87 = x87_;
     guest.sse = sse_;
     guest.eflags = eflags_;
-    guest.last_control_pc = call_site_;
+    guest.last_control_pc = last_control_pc_;
     guest.tail_dispatch = {};
     guest.code_write_pending = false;
 }
 
-bool SoftwareException::dispatch_next(x86::GuestContext& guest) {
+bool ExceptionDispatch::dispatch_next(x86::GuestContext& guest) {
     if (next_ == x86::end_of_seh_chain) {
+        if (!thunk_esp()) {
+            restore_registers(guest);
+            guest.eip = continuation_;
+        }
         return false;
     }
-    if (dispatched_ == frame_limit || next_ < raise_esp_ + raise_frame_bytes) {
+    if (dispatched_ == frame_limit || next_ < resume_esp_) {
         throw std::runtime_error("Invalid or excessive guest SEH registration chain");
     }
     const auto frame = x86::read_seh_frame(guest, next_);
@@ -108,13 +137,13 @@ bool SoftwareException::dispatch_next(x86::GuestContext& guest) {
     ++dispatched_;
     if (guest.observe_transfer) {
         guest.observe_transfer(guest.transfer_observer,
-                               {x86::ControlTransferKind::call, call_site_, frame.handler,
+                               {x86::ControlTransferKind::call, dispatch_site_, frame.handler,
                                 handler_return, guest.gpr[esp]});
     }
     return true;
 }
 
-SoftwareException::Disposition SoftwareException::handler_returned(x86::GuestContext& guest, const X86Memory& memory) {
+ExceptionDispatch::Disposition ExceptionDispatch::handler_returned(x86::GuestContext& guest, const X86Memory& memory) {
     x86::finish_abi_entry(guest, record_, handler_abi);
     if (guest.seh_head != head_) {
         throw std::runtime_error("Guest SEH handler left a modified registration chain");
