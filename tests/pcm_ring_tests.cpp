@@ -4,6 +4,8 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <deque>
+#include <random>
 #include <stdexcept>
 
 namespace {
@@ -166,6 +168,138 @@ void verify_rate_change() {
           "A stale submission moved the cursor after stopping");
 }
 
+struct StressTotals {
+    unsigned bursts{};
+    unsigned wrapped_writes{};
+    unsigned output_frames{};
+    unsigned seeks{};
+};
+
+void verify_seeded_bursts(StressTotals& totals) {
+    constexpr unsigned seed = 0x50434d30;
+    constexpr unsigned bursts = 256;
+    constexpr float guard = -42.5f;
+    constexpr std::array rates{8000u, 11025u, 22050u, 44100u, 48000u, 96000u, 192000u};
+    struct Retirement {
+        std::uint64_t host_frame;
+        std::uint64_t source_ticks;
+    };
+
+    for (const auto bits : {8u, 16u}) {
+        for (const auto channels : {1u, 2u}) {
+            const auto ring_frames = 19u + bits + channels;
+            const auto sample_bytes = bits / 8;
+            const auto frame_bytes = sample_bytes * channels;
+            const auto ring_bytes = ring_frames * frame_bytes;
+            pirates::PcmRing ring({host_rate, static_cast<std::uint16_t>(channels),
+                                  static_cast<std::uint16_t>(bits)}, ring_bytes);
+            ring.play(true);
+            std::mt19937 random(seed);
+            const auto choose = [&](unsigned limit) { return static_cast<unsigned>(random() % limit); };
+
+            // A circular byte image models Lock/Unlock and independent per-frame records model retirement.
+            std::vector<unsigned> source(ring_bytes, bits == 8 ? 128u : 0u);
+            std::deque<Retirement> timeline;
+            std::uint64_t source_ticks = 0;
+            std::uint64_t played_ticks = 0;
+            std::uint64_t host_end = 100;
+            std::uint64_t host_played = 100;
+            const auto decode = [&](unsigned frame, unsigned channel) {
+                const auto byte = frame * frame_bytes + (channel % channels) * sample_bytes;
+                if (bits == 8) {
+                    return (static_cast<int>(source[byte]) - 128) / 128.0;
+                }
+                const auto packed = static_cast<int>(source[byte] + source[byte + 1] * 256);
+                return (packed < 32768 ? packed : packed - 65536) / 32768.0;
+            };
+
+            for (unsigned burst = 0; burst < bursts; ++burst) {
+                try {
+                    const auto offset = choose(ring_bytes);
+                    const auto length = choose(ring_bytes + 1);
+                    std::vector<std::byte> payload(length);
+                    for (unsigned byte = 0; byte < length; ++byte) {
+                        const auto value = choose(256);
+                        payload[byte] = std::byte(value);
+                        source[(offset + byte) % ring_bytes] = value;
+                    }
+                    const auto lock = ring.split(offset, length);
+                    const auto first_count = std::min(length, ring_bytes - offset);
+                    check(lock.offset == offset && lock.first == first_count && lock.second == length - first_count,
+                          "Incorrect seeded lock spans");
+                    const std::span<const std::byte> data(payload);
+                    ring.write(lock, data.first(first_count), data.subspan(first_count));
+                    totals.wrapped_writes += lock.second != 0;
+
+                    if (choose(17) == 0) {
+                        const auto frame = choose(ring_frames);
+                        ring.seek(frame * frame_bytes);
+                        source_ticks = played_ticks = std::uint64_t{frame} * host_rate;
+                        timeline.clear();
+                        ++totals.seeks;
+                    }
+
+                    const auto rate = rates[choose(static_cast<unsigned>(rates.size()))];
+                    const auto count = choose(32);
+                    const auto leading = 1 + choose(11);
+                    const auto trailing_channel = choose(2);
+                    const auto host_start = host_end + choose(5);
+                    host_end = host_start + count;
+                    ring.frequency = rate;
+                    std::array<float, 80> output;
+                    output.fill(guard);
+                    auto window = std::span(output).subspan(leading, 2 * count + trailing_channel);
+                    std::ranges::fill(window.first(2 * count), previous_mix);
+                    check(ring.mix(window, host_start) == count, "Incorrect seeded burst size");
+                    check(std::ranges::all_of(std::span(output).first(leading),
+                                              [](float sample) { return sample == guard; }) &&
+                          std::ranges::all_of(std::span(output).subspan(leading + 2 * count),
+                                              [](float sample) { return sample == guard; }),
+                          "PCM mix changed an out-of-window sentinel or an unpaired stereo sample");
+
+                    for (unsigned index = 0; index < count; ++index) {
+                        const auto position = static_cast<double>(source_ticks % (ring_frames * host_rate)) / host_rate;
+                        const auto frame = static_cast<unsigned>(position);
+                        const auto weight = position - frame;
+                        const auto next = (frame + 1) % ring_frames;
+                        for (unsigned channel = 0; channel < 2; ++channel) {
+                            const auto expected = previous_mix + decode(frame, channel) * (1.0 - weight) +
+                                                  decode(next, channel) * weight;
+                            if (!(std::abs(window[2 * index + channel] - expected) <= 0.00001)) {
+                                std::fprintf(stderr, "Frame %u channel %u expected %.7f, got %.7f\n",
+                                             index, channel, expected, static_cast<double>(window[2 * index + channel]));
+                                throw std::runtime_error("Seeded burst sample mismatch");
+                            }
+                        }
+                        source_ticks += rate;
+                        timeline.push_back({host_start + index + 1, source_ticks});
+                    }
+
+                    if (choose(4) != 0) {
+                        host_played += choose(static_cast<unsigned>(host_end - host_played + 1));
+                        ring.retire(host_played);
+                        while (!timeline.empty() && timeline.front().host_frame <= host_played) {
+                            played_ticks = timeline.front().source_ticks;
+                            timeline.pop_front();
+                        }
+                    }
+                    const auto played_frames = played_ticks / host_rate;
+                    check(ring.play_cursor() == (played_frames % ring_frames) * frame_bytes &&
+                          ring.played_bytes() == played_frames * frame_bytes &&
+                          ring.write_cursor() == (source_ticks / host_rate % ring_frames) * frame_bytes &&
+                          ring.playing() && ring.looping(), "Seeded retirement order or cursor differs from the timeline");
+                    ++totals.bursts;
+                    totals.output_frames += count;
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "Seed 0x%08x, %u-bit, %u channels, burst %u: %s\n",
+                                 seed, bits, channels, burst, error.what());
+                    throw;
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -206,6 +340,14 @@ int main() {
         std::fprintf(stderr, "Queued rate change, seek, and stop: %s\n", error.what());
         return 1;
     }
+    StressTotals stress;
+    try {
+        verify_seeded_bursts(stress);
+    } catch (const std::exception&) {
+        return 1;
+    }
     std::printf("PASS: %u PCM compatibility scenarios and queued rate change, seek, and stop\n", passed);
+    std::printf("PASS: seeded PCM stress, %u bursts, %u wrapped writes, %u output frames, %u seeks\n",
+                stress.bursts, stress.wrapped_writes, stress.output_frames, stress.seeks);
     return 0;
 }

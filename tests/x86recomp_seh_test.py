@@ -33,8 +33,8 @@ def cmp_absolute(address, value):
     return b"\x81\x3d" + dword(address) + dword(value)
 
 
-def expect(body, branches, compare):
-    body.extend(compare + b"\x0f\x85")  # jne failure
+def expect(body, branches, compare, failure_jump=b"\x0f\x85"):
+    body.extend(compare + failure_jump)
     branches.append(len(body))
     body.extend(bytes(4))
 
@@ -56,7 +56,7 @@ def entry_code():
     body.extend(b"\x31\xd2\x83\xf9\x01\x75\x03\x83\xc2\x01")  # edx = mode == 1 ? 1 : 0
     body.extend(b"\x89\x15" + dword(FLAGS))
     body.extend(b"\x68" + dword(PARAMETERS) + b"\x6a\x02\x52\x68" + dword(EXCEPTION_CODE))
-    body.extend(b"\xb8" + dword(ORIGINAL_EAX) + b"\xff\x15" + dword(IAT))
+    body.extend(b"\xb8" + dword(ORIGINAL_EAX) + b"\x85\xc0\xff\x15" + dword(IAT))
 
     continuation = ENTRY + len(body)
     # Expose the edited continuation to static discovery. The branch's EAX value
@@ -64,6 +64,7 @@ def entry_code():
     body.extend(b"\x3d" + dword(0x0BADF00D) + b"\x74\x06\xb8\x01\x00\xad\x0b\xc3")
     edited_continuation = ENTRY + len(body)
     failures = []
+    expect(body, failures, b"", b"\x0f\x83")  # jnc failure if CONTEXT.EFlags was ignored
     expect(body, failures, b"\x3d" + dword(RESUMED_EAX))  # cmp eax,resumed marker
     expect(body, failures, b"\x39\xdc")  # cmp esp,ebx
     expect(body, failures, b"\x64\x39\x25\x00\x00\x00\x00")  # cmp fs:[0],esp
@@ -103,9 +104,10 @@ def handler_code(inner, continuation, edited_continuation):
     body.extend(b"\xc7\x05" + dword(ORDER) + dword(1 if inner else 2))
 
     if not inner:
-        body.extend(cmp_absolute(MODE, ALL_SEARCH) + b"\x74\x17")  # skip both context edits and ContinueExecution
+        body.extend(cmp_absolute(MODE, ALL_SEARCH) + b"\x74\x1e")  # skip context edits and ContinueExecution
         body.extend(b"\xc7\x82" + dword(176) + dword(RESUMED_EAX))
         body.extend(b"\xc7\x82" + dword(184) + dword(BASE + edited_continuation))
+        body.extend(b"\x83\x8a" + dword(192) + b"\x01")  # or dword ptr [edx+EFlags],1
         body.extend(b"\x31\xc0\xc3")  # ContinueExecution
     body.extend(b"\xb8\x01\x00\x00\x00\xc3")  # ContinueSearch
     patch_failures(body, failures)
@@ -154,8 +156,12 @@ def fixture(path, module):
 def verify(tool, root, module):
     target = root / (module + ".exe")
     fixture(target, module)
-    manifest = root / (module + ".json")
-    manifest.write_text(json.dumps({"seh_handlers": [INNER, OUTER]}), encoding="utf-8")
+    if module == "KernelBase.dll":
+        manifest = root / "KernelBase.toml"
+        manifest.write_text(f"seh_handlers = [{INNER}, {OUTER}]\n", encoding="utf-8")
+    else:
+        manifest = root / "kernel32.json"
+        manifest.write_text(json.dumps({"seh_handlers": [INNER, OUTER]}), encoding="utf-8")
     output = root / Path(module).stem
     subprocess.run([tool, target, "--manifest", manifest, "--build-dir", output],
                    cwd=root, check=True, timeout=240)

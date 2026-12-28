@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <optional>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -408,6 +410,180 @@ void input_transitions(Fixture& guest) {
           "Polling an unacquired mouse should fail");
 }
 
+void seeded_input_bursts(Fixture& guest) {
+    constexpr unsigned seed = 0x44494e30;
+    constexpr unsigned burst_count = 128;
+    constexpr std::uint32_t key_state = Fixture::data + 0x181;
+    constexpr std::uint32_t mouse_state = Fixture::data + 0x2b3;
+    constexpr std::uint32_t msg = Fixture::data + 0x321;
+    constexpr std::uint32_t guard = 0x6abe247c;
+    constexpr std::uint8_t poison = 0xa5;
+    constexpr auto not_acquired = static_cast<std::uint32_t>(DIERR_NOTACQUIRED);
+    const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    check(hwnd != 0, "Could not create a synthetic input window");
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "DirectInput8Create failed");
+    const auto input = guest.get(out);
+    const auto create = [&](const GUID& id, unsigned bytes) {
+        guest.copy(format, std::span(&id, 1));
+        check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not create a synthetic input device");
+        const auto device = guest.get(out);
+        configure_device(guest, device, bytes, hwnd);
+        return device;
+    };
+    const auto keyboard = create(GUID_SysKeyboard, 256);
+    const auto mouse = create(GUID_SysMouse, 20);
+
+    std::mt19937 random(seed);
+    const auto choose = [&](unsigned limit) { return static_cast<unsigned>(random() % limit); };
+    struct Message {
+        std::uint32_t type;
+        std::uint32_t wparam;
+        std::uint32_t lparam;
+    };
+    struct Key {
+        std::uint32_t vk;
+        std::uint32_t message_bits;
+        std::uint32_t index;
+    };
+    constexpr std::array keys{
+        Key{'A', 0x001e0000, DIK_A}, Key{'W', 0x00110000, DIK_W}, Key{'D', 0x00200000, DIK_D},
+        Key{VK_RCONTROL, 0x011d0000, DIK_RCONTROL}, Key{VK_RMENU, 0x01380000, DIK_RMENU},
+    };
+    constexpr std::array<std::uint32_t, 5> button_down{
+        WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONDOWN,
+    };
+    constexpr std::array<std::uint32_t, 5> button_up{
+        WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP, WM_XBUTTONUP, WM_XBUTTONUP,
+    };
+    std::array<std::uint8_t, 256> expected_keys{};
+    std::array<std::uint8_t, 8> expected_buttons{};
+    std::array<std::int32_t, 3> delta{};
+    std::optional<std::array<std::int32_t, 2>> previous;
+    const auto pack = [](std::int32_t x, std::int32_t y) {
+        return std::uint32_t{static_cast<std::uint16_t>(x)} | (std::uint32_t{static_cast<std::uint16_t>(y)} << 16);
+    };
+    std::array<std::uint8_t, 256> filler;
+    filler.fill(poison);
+    const auto poll = [&](std::uint32_t device, std::uint32_t address, std::uint32_t bytes, bool acquired) {
+        guest.put(address - 4, guard);
+        guest.put(address + bytes, guard);
+        guest.copy(address, std::span<const std::uint8_t>(filler).first(bytes));
+        check(guest.method(device, 9, {bytes, address}) == (acquired ? DI_OK : not_acquired),
+              "Unexpected immediate DirectInput result");
+        check(guest.get(address - 4) == guard && guest.get(address + bytes) == guard,
+              "DirectInput wrote outside the guest state buffer");
+        if (!acquired) {
+            for (unsigned index = 0; index < bytes; ++index) {
+                check(guest.byte(address + index) == poison, "An unacquired device modified the guest state buffer");
+            }
+        }
+    };
+
+    unsigned messages = 0;
+    unsigned focus_losses = 0;
+    unsigned reacquisitions = 0;
+    for (unsigned burst = 0; burst < burst_count; ++burst) {
+        try {
+            const bool cycle_acquire = burst % 11 == 6;
+            if (cycle_acquire) {
+                check(guest.method(keyboard, 8, {}) == DI_OK && guest.method(mouse, 8, {}) == DI_OK,
+                      "Could not unacquire the input devices");
+            }
+            std::vector<Message> queue;
+            const auto count = 3 + choose(19);
+            for (unsigned index = 0; index < count; ++index) {
+                if (burst % 9 == 4 && index == count / 2) {
+                    const auto message = static_cast<std::uint32_t>(focus_losses % 2 ? WM_ACTIVATEAPP : WM_KILLFOCUS);
+                    queue.push_back({message, 0, 0});
+                    ++focus_losses;
+                    expected_keys.fill(0);
+                    expected_buttons.fill(0);
+                    delta.fill(0);
+                    previous.reset();
+                    continue;
+                }
+                const auto action = choose(7);
+                if (action < 2) {
+                    const auto& key = keys[choose(static_cast<unsigned>(keys.size()))];
+                    const bool down = choose(2) != 0;
+                    const auto type = static_cast<std::uint32_t>(key.vk == VK_RMENU
+                        ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP) : (down ? WM_KEYDOWN : WM_KEYUP));
+                    const auto repeat = expected_keys[key.index] ? 0x40000000u : 0u;
+                    queue.push_back({type, key.vk, key.message_bits | repeat | (down ? 1u : 0x80000001u)});
+                    expected_keys[key.index] = down ? 0x80 : 0;
+                } else if (action < 4) {
+                    const std::array location{static_cast<std::int32_t>(choose(65536)) - 32768,
+                                              static_cast<std::int32_t>(choose(65536)) - 32768};
+                    queue.push_back({WM_MOUSEMOVE, 0, pack(location[0], location[1])});
+                    if (previous) {
+                        delta[0] += location[0] - (*previous)[0];
+                        delta[1] += location[1] - (*previous)[1];
+                    }
+                    previous = location;
+                } else if (action == 4) {
+                    constexpr std::array wheel{-240, -120, 120, 240};
+                    const auto movement = wheel[choose(static_cast<unsigned>(wheel.size()))];
+                    queue.push_back({WM_MOUSEWHEEL, pack(0, movement), 0});
+                    delta[2] += movement;
+                } else {
+                    const auto button = choose(static_cast<unsigned>(button_down.size()));
+                    const bool down = choose(2) != 0;
+                    queue.push_back({down ? button_down[button] : button_up[button],
+                                     button < 3 ? 0 : pack(0, static_cast<std::int32_t>(button) - 2), 0});
+                    expected_buttons[button] = down ? 0x80 : 0;
+                }
+            }
+            for (const auto& message : queue) {
+                check(guest.call("PostMessageA", {hwnd, message.type, message.wparam, message.lparam}) != 0,
+                      "Could not post a seeded input message");
+            }
+            guest.put(msg - 4, guard);
+            guest.put(msg + 28, guard);
+            for (const auto& message : queue) {
+                check(guest.call("PeekMessageA", {msg, hwnd, 0, 0, PM_REMOVE}) != 0 &&
+                      guest.get(msg) == hwnd && guest.get(msg + 4) == message.type &&
+                      guest.get(msg + 8) == message.wparam && guest.get(msg + 12) == message.lparam,
+                      "Guest input queue lost FIFO ordering or changed a message");
+                check(guest.get(msg - 4) == guard && guest.get(msg + 28) == guard,
+                      "PeekMessageA overwrote the guest MSG buffer guard");
+                static_cast<void>(guest.call("DispatchMessageA", {msg}));
+                ++messages;
+            }
+            check(guest.call("PeekMessageA", {msg, hwnd, 0, 0, PM_REMOVE}) == 0, "Input queue did not drain");
+            if (cycle_acquire) {
+                poll(keyboard, key_state, 256, false);
+                poll(mouse, mouse_state, 20, false);
+                check(guest.method(keyboard, 7, {}) == DI_OK && guest.method(mouse, 7, {}) == DI_OK,
+                      "Could not reacquire the input devices");
+                delta.fill(0);
+                ++reacquisitions;
+            }
+            poll(keyboard, key_state, 256, true);
+            for (unsigned index = 0; index < expected_keys.size(); ++index) {
+                check(guest.byte(key_state + index) == expected_keys[index], "Keyboard state differs from posted input");
+            }
+            for (unsigned sample = 0; sample < 2; ++sample) {
+                poll(mouse, mouse_state, 20, true);
+                for (unsigned axis = 0; axis < delta.size(); ++axis) {
+                    check(guest.get(mouse_state + 4 * axis) == std::bit_cast<std::uint32_t>(delta[axis]),
+                          "Mouse movement differs from posted input or did not reset after read");
+                }
+                for (unsigned button = 0; button < expected_buttons.size(); ++button) {
+                    check(guest.byte(mouse_state + 12 + button) == expected_buttons[button],
+                          "Mouse button state differs from posted input");
+                }
+                delta.fill(0);
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "DirectInput seed 0x%08x, burst %u: %s\n", seed, burst, error.what());
+            throw;
+        }
+    }
+    std::printf("PASS: DirectInput seed 0x%08x, %u bursts, %u FIFO messages, %u focus losses, %u reacquisitions\n",
+                seed, burst_count, messages, focus_losses, reacquisitions);
+}
+
 void silent_wasapi() {
     Fixture guest(false);
     const auto buffer = make_sound(guest, 192000);
@@ -439,6 +615,8 @@ int main(int argc, char* argv[]) {
         Fixture positions;
         wave_position_units(positions);
         input_transitions(guest);
+        Fixture input_bursts;
+        seeded_input_bursts(input_bursts);
         check(guest.call("timeGetDevCaps", {out, 8}) == TIMERR_NOERROR && guest.get(out) <= guest.get(out + 4),
               "WinMM timer capability marshaling failed");
         std::puts("PASS: multimedia guest ABI, PCM wraparound, waveform position units and DirectInput transitions");

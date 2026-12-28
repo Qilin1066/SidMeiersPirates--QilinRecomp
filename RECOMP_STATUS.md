@@ -35,6 +35,11 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - H43 added warnings-as-errors to eight owned native C++ test targets. All eight passed MSVC x64 `/W4 /WX`, including Vulkan replay and GPU shader tests with synchronization validation. Four portable test sources also passed strict Clang 21 syntax checks using the x86-64 Android target.
 - H43 also applied warnings-as-errors to the standalone parity project. Both Win32 and x64 built cleanly, with 100,064 arithmetic results, 100,064 lift register/EFLAGS snapshots, and all 1,565 edge snapshots matching.
 
+- A07 linked seven synthetic checks through Kernel32 and KernelBase using JSON and TOML manifests. They verified nested search, exact exception records and post-stdcall ESP, edited EAX, EIP and carry flag on resume, and distinct stops for unhandled and noncontinuable exceptions. The duplicate handler fixture rejected repeated normalized RVAs before emission.
+- B09 matched 1,574 native Win32 and lifted x64 edge cases. The added cases covered observable deferred exceptions, stack and result commit behavior, and WAIT with no pending status. The runtime unit test confirmed that FNSTSW can observe an unmasked stack fault before WAIT delivers it.
+- E30 matched an independent circular PCM model over 1,024 bursts with 482 wrapped writes, 15,401 frames and 57 seeks. Seeded DirectInput matched FIFO and device-state models over 128 bursts with 1,533 messages, 14 focus losses and 12 reacquisitions. Both suites passed strict MSVC x64 and AddressSanitizer and check output sentinel bytes. Each failure reports its seed and burst index.
+- The combined x64 Release build passed all 14 enabled CTest entries. The linked startup, coverage and trap limit, executable write detection and GPU replay suites also passed.
+
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
 
 ```powershell
@@ -42,6 +47,7 @@ $build = 'out/native-x64'
 $tool = "$build/native/Release/x86recomp.exe"
 ctest --test-dir $build -C Release --output-on-failure --no-tests=error
 python -B tests/x86recomp_bringup_test.py $tool
+python -B tests/x86recomp_seh_test.py $tool
 python -B tests/x86recomp_coverage_test.py $tool
 python -B tests/x86recomp_replay_test.py $tool --gpu
 ```
@@ -56,9 +62,9 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | A04 | Green | Native and lifted differential fixtures passed fixed and variadic cdecl, stdcall, fastcall, and thiscall argument placement, ECX/EDX, return values, and stack cleanup. The linked typed ABI fixtures also passed. |
 | A05 | Green | Named x86 ntdll probes, unaligned and nested stack access, alignment, ordered page probing, state restoration, and guard faults passed. Unnamed or statically linked compiler helper recognition remains outside the named-import path. |
 | A06 | Green | Repeated clean emission, JSON/TOML equivalence, bounded deterministic helpers, and collision checks passed. The large sharded fixture linked and ran with MSVC and with Clang-cl generated objects. |
-| A07 | Partial, next | Linked fixtures verify frame registration and stop startup when a balanced TLS callback leaks a frame. Guest exception selection, dispatch, unwinding, and try/except/finally ordering remain open. |
+| A07 | Partial, next | Linked fixtures verify frame registration, the TLS callback leak guard, and RaiseException search and context resume. Hardware and reentrant exception dispatch, unwinding, and try/except/finally ordering remain open. |
 | A08 | Green | Clean builds and edits to an override, the packaged SDK, and the original SDK headers triggered the expected scoped compilation, archive refresh, and relink. Final no-op left 72 tracked files unchanged. |
-| B09 | Partial | The 1,557 edge cases include x87 wrap, masked faults, rounding, and raw stack values. Full precision-control and exceptional arithmetic parity remain. |
+| B09 | Partial | The 1,574 edge cases include x87 wrap, rounding, raw stack state and deferred masked/unmasked fault behavior. Full precision-control and exceptional arithmetic parity remain. |
 | B10 | Queued | Implement guarded x87 run lowering and measure equivalent results. |
 | B11 | Partial | x87 compare/status instructions have edge fixtures. Verify full compare/status-to-branch chains and intervening uses. |
 | B12 | Partial | Edge tests pass defined flags for current integer and shift fixtures. Complete width, instruction, and divide fault coverage. |
@@ -79,7 +85,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | E27 | Partial | Playback retirement and write cursors pass, as do automatic reopen simulations and silent endpoint playback. Physical disconnect/reopen and hardware overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, and all three partial-playback position units. |
 | E29 | Partial | Immediate DirectInput keyboard/mouse and acquire state tests pass. Buffered events, gamepads, and exclusive fallback remain. |
-| E30 | Partial | Headless mixer and input integration tests pass. Add seeded burst stress and corruption evidence. |
+| E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | Shader compiler tests and Vulkan pixel fixture pass for the supported subset. Complete model coverage and stage linkage. |
 | F32 | Queued | Add state normalization, caching, and variation tests. |
 | F33 | Partial | Offscreen integer target and readback are verified. Guest depth/stencil, format conversions, and StretchRect remain. |
