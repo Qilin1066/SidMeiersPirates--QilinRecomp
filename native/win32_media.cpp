@@ -1,0 +1,1019 @@
+#include "win32_media.hpp"
+#include "guest_harness.hpp"
+#include "pcm_ring.hpp"
+#include "wasapi_output.hpp"
+#include "win32_timing.hpp"
+#include "x86_abi.hpp"
+
+#include <windows.h>
+#include <mmsystem.h>
+#include <dinput.h>
+#include <dsound.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace pirates {
+namespace {
+
+using x86_abi::read32;
+using x86_abi::write32;
+using Args = std::span<const std::uint32_t>;
+constexpr std::uint32_t first_token = 0xf2000000;
+constexpr std::uint32_t table_stride = 0x1000;
+constexpr std::uint32_t slot_stride = 16;
+constexpr std::uint32_t max_audio_bytes = 8 * 1024 * 1024;
+
+enum class Interface : std::uint32_t { exports, sound, buffer, input, device };
+enum Export : std::uint32_t {
+    sound_create, sound_create8, time_get, time_begin, time_end, time_caps, input_create,
+    wave_count, wave_open, wave_prepare, wave_write, wave_position, wave_reset, wave_unprepare, wave_close,
+    wave_pause, wave_restart
+};
+
+constexpr auto token(Interface type, std::uint32_t index) {
+    return first_token + static_cast<std::uint32_t>(type) * table_stride + index * slot_stride;
+}
+
+constexpr std::array import_table{
+    Pe32ImportThunk{"dsound.dll", std::string_view{"DirectSoundCreate"}, token(Interface::exports, sound_create)},
+    Pe32ImportThunk{"dsound.dll", std::string_view{"DirectSoundCreate8"}, token(Interface::exports, sound_create8)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"timeGetTime"}, Win32Timing::token(WinmmTimer::get_time)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"timeBeginPeriod"}, Win32Timing::token(WinmmTimer::begin_period)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"timeEndPeriod"}, Win32Timing::token(WinmmTimer::end_period)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"timeGetDevCaps"}, Win32Timing::token(WinmmTimer::capabilities)},
+    Pe32ImportThunk{"dinput8.dll", std::string_view{"DirectInput8Create"}, token(Interface::exports, input_create)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutGetNumDevs"}, token(Interface::exports, wave_count)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutOpen"}, token(Interface::exports, wave_open)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutPrepareHeader"}, token(Interface::exports, wave_prepare)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutWrite"}, token(Interface::exports, wave_write)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutGetPosition"}, token(Interface::exports, wave_position)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutReset"}, token(Interface::exports, wave_reset)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutUnprepareHeader"}, token(Interface::exports, wave_unprepare)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutClose"}, token(Interface::exports, wave_close)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutPause"}, token(Interface::exports, wave_pause)},
+    Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutRestart"}, token(Interface::exports, wave_restart)},
+};
+
+// Guest stdcall argument counts, including the COM 'this' pointer for each SDK vtable.
+constexpr std::array<std::uint8_t, Win32Media::import_count> export_args{
+    3, 3, 0, 1, 1, 2, 5, 0, 6, 3, 3, 3, 1, 3, 1, 1, 1,
+};
+static_assert(import_table.size() == export_args.size());
+constexpr std::array<std::uint8_t, 12> sound_args{3, 1, 1, 4, 2, 3, 3, 1, 2, 2, 2, 2};
+constexpr std::array<std::uint8_t, 24> buffer_args{
+    3, 1, 1, 2, 3, 4, 2, 2, 2, 2, 3, 8, 4, 2, 2, 2, 2, 2, 1, 5, 1, 4, 4, 5,
+};
+constexpr std::array<std::uint8_t, 11> input_args{3, 1, 1, 4, 5, 2, 3, 3, 4, 6, 5};
+constexpr std::array<std::uint8_t, 32> device_args{
+    3, 1, 1, 2, 4, 3, 3, 1, 1, 3, 5, 2, 2, 3, 4, 2, 3, 4, 5, 4, 3, 2, 2, 4, 2, 1, 5, 5, 5, 4, 4, 2,
+};
+
+std::span<const std::uint8_t> arities(Interface type) noexcept {
+    switch (type) {
+    case Interface::exports: return export_args;
+    case Interface::sound: return sound_args;
+    case Interface::buffer: return buffer_args;
+    case Interface::input: return input_args;
+    case Interface::device: return device_args;
+    }
+    return {};
+}
+
+struct ThunkSlot {
+    Interface type;
+    std::uint32_t index;
+    std::uint8_t arity;
+};
+
+std::optional<ThunkSlot> decode_token(std::uint32_t address) noexcept {
+    if (address < first_token || (address - first_token) % slot_stride) {
+        return std::nullopt;
+    }
+    const auto offset = address - first_token;
+    const auto type = static_cast<Interface>(offset / table_stride);
+    const auto index = (offset % table_stride) / slot_stride;
+    const auto slots = arities(type);
+    if (index >= slots.size()) {
+        return std::nullopt;
+    }
+    return ThunkSlot{type, index, slots[index]};
+}
+
+struct MediaError { HRESULT result; };
+[[noreturn]] void reject(HRESULT error) { throw MediaError{error}; }
+
+std::uint16_t read16(std::span<const std::byte> bytes, std::size_t offset) {
+    std::uint16_t result{};
+    std::memcpy(&result, bytes.data() + offset, sizeof(result));
+    return result;
+}
+
+void write16(std::span<std::byte> bytes, std::size_t offset, std::uint16_t value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+}
+
+std::uint32_t signed_bits(std::int32_t value) { return std::bit_cast<std::uint32_t>(value); }
+
+GUID read_guid(const X86Memory& memory, std::uint32_t pointer) {
+    const auto bytes = memory.read(pointer, 16);
+    GUID guid{};
+    guid.Data1 = read32(bytes);
+    guid.Data2 = read16(bytes, 4);
+    guid.Data3 = read16(bytes, 6);
+    std::memcpy(guid.Data4, bytes.data() + 8, sizeof(guid.Data4));
+    return guid;
+}
+
+PcmFormat read_pcm(const X86Memory& memory, std::uint32_t pointer) {
+    const auto bytes = memory.read(pointer, 16);
+    const PcmFormat format{read32(bytes, 4), read16(bytes, 2), read16(bytes, 14)};
+    if (read16(bytes, 0) != WAVE_FORMAT_PCM || (format.channels != 1 && format.channels != 2) ||
+        (format.bits != 8 && format.bits != 16) || format.rate < 8000 || format.rate > 192000 ||
+        read16(bytes, 12) != format.frame_bytes() || read32(bytes, 8) != format.rate * format.frame_bytes()) {
+        reject(DSERR_BADFORMAT);
+    }
+    return format;
+}
+
+void write_pcm(std::span<std::byte> bytes, PcmFormat format) {
+    write16(bytes, 0, WAVE_FORMAT_PCM);
+    write16(bytes, 2, format.channels);
+    write32(bytes, 4, format.rate);
+    write32(bytes, 8, format.rate * format.frame_bytes());
+    write16(bytes, 12, static_cast<std::uint16_t>(format.frame_bytes()));
+    write16(bytes, 14, format.bits);
+    write16(bytes, 16, 0);
+}
+
+class Arena {
+public:
+    explicit Arena(Win32MediaConfig config) {
+        if (!config.arena_address || config.arena_address % 4 || !config.arena_size ||
+            config.arena_size % 4 || std::uint64_t{config.arena_address} + config.arena_size > first_token) {
+            throw std::invalid_argument("Invalid guest multimedia arena");
+        }
+        free_.emplace(config.arena_address, config.arena_size);
+    }
+
+    struct Block {
+        std::uint32_t address{};
+        std::uint32_t size{};
+    };
+
+    Block take(std::uint32_t size) {
+        const auto aligned = (size + 3u) & ~3u;
+        const auto found = std::ranges::find_if(free_, [=](const auto& span) { return span.second >= aligned; });
+        if (found == free_.end()) {
+            reject(E_OUTOFMEMORY);
+        }
+        const Block result{found->first, aligned};
+        const auto remaining = found->second - aligned;
+        if (remaining) {
+            free_.emplace(result.address + aligned, remaining);
+        }
+        free_.erase(found);
+        return result;
+    }
+
+    void release(Block block) {
+        auto after = free_.lower_bound(block.address);
+        if (after != free_.begin()) {
+            const auto before = std::prev(after);
+            if (before->first + before->second == block.address) {
+                before->second += block.size;
+                if (after != free_.end() && before->first + before->second == after->first) {
+                    before->second += after->second;
+                    free_.erase(after);
+                }
+                return;
+            }
+        }
+        if (after != free_.end() && block.address + block.size == after->first) {
+            block.size += after->second;
+            free_.erase(after);
+        }
+        free_.emplace(block.address, block.size);
+    }
+
+private:
+    std::map<std::uint32_t, std::uint32_t> free_;
+};
+
+struct Buffer {
+    PcmRing pcm;
+    Arena::Block samples;
+    DWORD flags;
+    std::optional<RingWindow> lock;
+};
+
+enum class WaveState { prepared, queued, done };
+struct WaveHeader {
+    std::uint32_t data;
+    std::uint32_t capacity;
+    WaveState state;
+};
+struct WaveJob {
+    std::uint32_t header;
+    PcmRing pcm;
+};
+struct WaveDevice {
+    PcmFormat format;
+    std::unordered_map<std::uint32_t, WaveHeader> headers;
+    std::deque<WaveJob> jobs;
+    std::uint64_t completed_bytes{};
+    std::uint32_t queued_bytes{};
+    bool paused{};
+};
+
+struct Device {
+    bool mouse{};
+    bool acquired{};
+    std::uint32_t format_bytes{};
+    std::array<std::int64_t, 3> cursor{};
+};
+
+struct Object {
+    Arena::Block guest;
+    Interface type;
+    bool version8{};
+    std::uint32_t refs{1};
+    std::optional<Buffer> buffer;
+    Device device{};
+};
+
+struct InputState {
+    std::array<std::byte, 256> keys{};
+    std::array<std::byte, 8> buttons{};
+    std::array<std::int64_t, 3> mouse{};
+    std::optional<std::pair<std::int16_t, std::int16_t>> previous;
+    std::uint32_t window{};
+    std::uint32_t focus_epoch{};
+
+    void message(const X86WindowMessage& msg) {
+        const auto param = signed_bits(msg.lparam);
+        switch (msg.message) {
+        case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
+            auto scan = ((param >> 16) & 0xff) | ((param >> 17) & 0x80);
+            if (msg.wparam == VK_PAUSE) { scan = DIK_PAUSE; }
+            if (msg.wparam == VK_NUMLOCK) { scan = DIK_NUMLOCK; }
+            if (msg.wparam == VK_SNAPSHOT) { scan = DIK_SYSRQ; }
+            if (scan) {
+                keys[scan] = (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) ?
+                            std::byte{0x80} : std::byte{};
+            }
+            return;
+        }
+        case WM_MOUSEMOVE: {
+            const auto x = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(param));
+            const auto y = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(param >> 16));
+            if (previous && msg.window == window) {
+                mouse[0] += x - previous->first;
+                mouse[1] += y - previous->second;
+            }
+            previous = {x, y};
+            window = msg.window;
+            return;
+        }
+        case WM_MOUSEWHEEL:
+            mouse[2] += std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(msg.wparam >> 16));
+            return;
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: buttons[0] = std::byte{0x80}; return;
+        case WM_LBUTTONUP: buttons[0] = std::byte{}; return;
+        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: buttons[1] = std::byte{0x80}; return;
+        case WM_RBUTTONUP: buttons[1] = std::byte{}; return;
+        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: buttons[2] = std::byte{0x80}; return;
+        case WM_MBUTTONUP: buttons[2] = std::byte{}; return;
+        case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK:
+        case WM_XBUTTONUP: {
+            const auto xbutton = msg.wparam >> 16;
+            if (xbutton == XBUTTON1 || xbutton == XBUTTON2) {
+                buttons[2 + xbutton] = msg.message == WM_XBUTTONUP ? std::byte{} : std::byte{0x80};
+            }
+            return;
+        }
+        case WM_ACTIVATEAPP:
+            if (msg.wparam) { return; }
+            [[fallthrough]];
+        case WM_KILLFOCUS:
+            keys.fill(std::byte{});
+            buttons.fill(std::byte{});
+            previous.reset();
+            ++focus_epoch;
+            return;
+        }
+    }
+};
+
+} // namespace
+
+class Win32Media::Impl {
+public:
+    explicit Impl(Win32MediaConfig config)
+        : arena_(config), headless_(config.headless),
+          output_([this](auto samples, auto padding) { render(samples, padding, false); }) {}
+
+    std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
+    void message(const X86WindowMessage& message) {
+        const std::lock_guard lock(mutex_);
+        const auto old_epoch = state_.focus_epoch;
+        state_.message(message);
+        if (state_.focus_epoch != old_epoch) {
+            for (auto& [address, object] : objects_) {
+                if (object.device.mouse) {
+                    object.device.cursor = state_.mouse;
+                }
+            }
+        }
+    }
+
+    void render(std::span<std::int16_t> samples, std::uint32_t padding, bool headless);
+    void service(const X86Memory& memory) {
+        const std::lock_guard lock(mutex_);
+        for (auto& [handle, wave] : waves_) { refresh_headers(wave, memory); }
+    }
+
+private:
+    std::uint32_t exports(std::uint32_t slot, Args args, const X86Memory& memory);
+    std::uint32_t wave(std::uint32_t slot, Args args, const X86Memory& memory);
+    static void refresh_headers(WaveDevice& wave, const X86Memory& memory);
+    static void retire_wave(WaveDevice& wave, std::uint64_t played);
+    std::uint32_t sound(Object& obj, std::uint32_t slot, Args args, const X86Memory& memory);
+    std::uint32_t buffer(Buffer& buffer, std::uint32_t slot, Args args, const X86Memory& memory);
+    std::uint32_t input(std::uint32_t slot, Args args, const X86Memory& memory);
+    std::uint32_t device(Device& device, std::uint32_t slot, Args args, const X86Memory& memory);
+    std::uint32_t create(Object obj, std::span<std::byte> result, const X86Memory& memory);
+
+    Arena arena_;
+    bool headless_;
+    std::mutex mutex_;
+    std::unordered_map<std::uint32_t, Object> objects_;
+    Win32Timing timing_;
+    InputState state_;
+    std::unordered_map<std::uint32_t, WaveDevice> waves_;
+    std::uint32_t next_wave_handle_ = 0xe2000000;
+    std::uint64_t submitted_frames_{};
+    std::vector<float> mixed_;
+    WasapiOutput output_;
+};
+
+std::uint32_t Win32Media::Impl::create(Object obj, std::span<std::byte> result, const X86Memory& memory) {
+    const auto slots = arities(obj.type).size();
+    const auto block = arena_.take(static_cast<std::uint32_t>((slots + 1) * 4));
+    obj.guest = block;
+    try {
+        auto bytes = memory.write(block.address, block.size);
+        write32(bytes, 0, block.address + 4);
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            write32(bytes, 4 + slot * 4, token(obj.type, slot));
+        }
+        objects_.emplace(block.address, std::move(obj));
+        write32(result, 0, block.address);
+    } catch (...) {
+        arena_.release(block);
+        throw;
+    }
+    return S_OK;
+}
+
+std::uint32_t Win32Media::Impl::exports(std::uint32_t slot, Args args, const X86Memory& memory) {
+    if (slot >= wave_count) { return wave(slot, args, memory); }
+    switch (slot) {
+    case sound_create: case sound_create8: {
+        const auto result = memory.write(args[1], 4);
+        write32(result, 0, 0);
+        if (args[2]) { reject(CLASS_E_NOAGGREGATION); }
+        if (args[0]) {
+            const auto guid = read_guid(memory, args[0]);
+            if (guid != GUID_NULL && guid != DSDEVID_DefaultPlayback && guid != DSDEVID_DefaultVoicePlayback) {
+                reject(DSERR_NODRIVER);
+            }
+        }
+        return create(Object{.type = Interface::sound, .version8 = slot == sound_create8}, result, memory);
+    }
+    case input_create: {
+        const auto result = memory.write(args[3], 4);
+        write32(result, 0, 0);
+        if (args[4]) { reject(CLASS_E_NOAGGREGATION); }
+        if (args[1] != 0x0800) { reject(DIERR_OLDDIRECTINPUTVERSION); }
+        if (read_guid(memory, args[2]) != IID_IDirectInput8A) { reject(E_NOINTERFACE); }
+        return create(Object{.type = Interface::input}, result, memory);
+    }
+    case time_get:
+    case time_begin:
+    case time_end:
+    case time_caps:
+        return timing_.timer_call(static_cast<WinmmTimer>(slot - time_get), args, memory);
+    }
+    reject(E_NOTIMPL);
+}
+
+
+std::uint32_t Win32Media::Impl::wave(std::uint32_t slot, Args args, const X86Memory& memory) {
+    if (slot == wave_count) { return headless_ || waveOutGetNumDevs() ? 1u : 0u; }
+    if (slot == wave_open) {
+        if (args[1] != WAVE_MAPPER && args[1] != 0) { return MMSYSERR_BADDEVICEID; }
+        if (args[3] || (args[5] & ~(WAVE_FORMAT_QUERY | WAVE_FORMAT_DIRECT))) { return MMSYSERR_NOTSUPPORTED; }
+        PcmFormat format;
+        try {
+            format = read_pcm(memory, args[2]);
+        } catch (const MediaError&) {
+            return WAVERR_BADFORMAT;
+        }
+        if (args[5] & WAVE_FORMAT_QUERY) { return MMSYSERR_NOERROR; }
+        const auto result = memory.write(args[0], 4);
+        write32(result, 0, 0);
+        if (next_wave_handle_ == first_token) { return MMSYSERR_NOMEM; }
+        if (!headless_ && !output_.start()) { return MMSYSERR_NODRIVER; }
+        const auto handle = next_wave_handle_++;
+        waves_.emplace(handle, WaveDevice{.format = format});
+        write32(result, 0, handle);
+        return MMSYSERR_NOERROR;
+    }
+
+    const auto found = waves_.find(args[0]);
+    if (found == waves_.end()) { return MMSYSERR_INVALHANDLE; }
+    auto& wave = found->second;
+    refresh_headers(wave, memory);
+    if (slot == wave_pause || slot == wave_restart) {
+        wave.paused = slot == wave_pause;
+        return MMSYSERR_NOERROR;
+    }
+    if (slot == wave_close) {
+        if (!wave.jobs.empty()) { return WAVERR_STILLPLAYING; }
+        for (const auto& [address, header] : wave.headers) {
+            auto fields = memory.write(address, 32);
+            write32(fields, 16, read32(fields, 16) & ~WHDR_PREPARED);
+        }
+        waves_.erase(found);
+        return MMSYSERR_NOERROR;
+    }
+    if (slot == wave_reset) {
+        for (const auto& job : wave.jobs) {
+            wave.headers.at(job.header).state = WaveState::done;
+        }
+        wave.jobs.clear();
+        wave.completed_bytes = wave.queued_bytes = 0;
+        wave.paused = false;
+        refresh_headers(wave, memory);
+        return MMSYSERR_NOERROR;
+    }
+    if (slot == wave_position) {
+        if (args[2] < 12) { return MMSYSERR_INVALPARAM; }
+        const auto info = memory.write(args[1], 12);
+        const auto bytes = wave.completed_bytes +
+                          (wave.jobs.empty() ? 0 : wave.jobs.front().pcm.played_bytes());
+        const auto frames = bytes / wave.format.frame_bytes();
+        const auto type = read32(info);
+        constexpr auto bytes_type = static_cast<std::uint32_t>(TIME_BYTES);
+        if (type != TIME_MS && type != TIME_SAMPLES && type != TIME_BYTES) {
+            write32(info, 0, bytes_type);
+        }
+        const auto position = type == TIME_MS ? frames * 1000 / wave.format.rate :
+                              type == TIME_SAMPLES ? frames : bytes;
+        write32(info, 4, static_cast<std::uint32_t>(position));
+        write32(info, 8, 0);
+        return MMSYSERR_NOERROR;
+    }
+
+    if (args[2] < 32) { return MMSYSERR_INVALPARAM; }
+    const auto header = memory.write(args[1], 32);
+    const auto flags = read32(header, 16);
+    const auto entry = wave.headers.find(args[1]);
+    if (slot == wave_prepare) {
+        if (entry != wave.headers.end()) { return MMSYSERR_NOERROR; }
+        const auto data = read32(header);
+        const auto bytes = read32(header, 4);
+        if (flags || !bytes || bytes > max_audio_bytes || bytes % wave.format.frame_bytes()) {
+            return MMSYSERR_INVALPARAM;
+        }
+        static_cast<void>(memory.read(data, bytes));
+        wave.headers.emplace(args[1], WaveHeader{data, bytes, WaveState::prepared});
+        write32(header, 16, WHDR_PREPARED);
+        return MMSYSERR_NOERROR;
+    }
+    if (entry == wave.headers.end()) { return WAVERR_UNPREPARED; }
+    if (entry->second.state == WaveState::queued) { return WAVERR_STILLPLAYING; }
+    if (slot == wave_unprepare) {
+        write32(header, 16, flags & ~WHDR_PREPARED);
+        wave.headers.erase(entry);
+        return MMSYSERR_NOERROR;
+    }
+
+    const auto bytes = read32(header, 4);
+    if (flags & (WHDR_BEGINLOOP | WHDR_ENDLOOP)) { return MMSYSERR_NOTSUPPORTED; }
+    if (read32(header) != entry->second.data || !bytes || bytes > entry->second.capacity ||
+        bytes % wave.format.frame_bytes()) { return MMSYSERR_INVALPARAM; }
+    if (bytes > max_audio_bytes - wave.queued_bytes) { return MMSYSERR_NOMEM; }
+    PcmRing pcm(wave.format, bytes);
+    pcm.write(pcm.split(0, bytes), memory.read(entry->second.data, bytes), {});
+    pcm.play(false);
+    wave.jobs.push_back({args[1], std::move(pcm)});
+    wave.queued_bytes += bytes;
+    entry->second.state = WaveState::queued;
+    write32(header, 16, (flags | WHDR_PREPARED | WHDR_INQUEUE) & ~WHDR_DONE);
+    return MMSYSERR_NOERROR;
+}
+
+void Win32Media::Impl::refresh_headers(WaveDevice& wave, const X86Memory& memory) {
+    for (auto& [address, header] : wave.headers) {
+        if (header.state == WaveState::done) {
+            const auto bytes = memory.write(address, 32);
+            write32(bytes, 16, (read32(bytes, 16) | WHDR_DONE | WHDR_PREPARED) & ~WHDR_INQUEUE);
+            header.state = WaveState::prepared;
+        }
+    }
+}
+
+void Win32Media::Impl::retire_wave(WaveDevice& wave, std::uint64_t played) {
+    while (!wave.jobs.empty()) {
+        auto& job = wave.jobs.front();
+        job.pcm.retire(played);
+        if (job.pcm.playing()) { break; }
+        wave.completed_bytes += job.pcm.size();
+        wave.queued_bytes -= job.pcm.size();
+        wave.headers.at(job.header).state = WaveState::done;
+        wave.jobs.pop_front();
+    }
+}
+
+
+std::uint32_t Win32Media::Impl::sound(Object& obj, std::uint32_t slot, Args args, const X86Memory& memory) {
+    switch (slot) {
+    case 3: { // CreateSoundBuffer
+        auto result = memory.write(args[2], 4);
+        write32(result, 0, 0);
+        if (args[3]) { reject(CLASS_E_NOAGGREGATION); }
+        const auto description = memory.read(args[1], 20);
+        const auto structure_size = read32(description);
+        if (structure_size != 20 && structure_size != 36) { reject(DSERR_INVALIDPARAM); }
+        static_cast<void>(memory.read(args[1], structure_size));
+        const auto flags = read32(description, 4);
+        if (flags & (DSBCAPS_CTRL3D | DSBCAPS_CTRLFX | DSBCAPS_LOCHARDWARE)) { reject(DSERR_UNSUPPORTED); }
+        const bool primary = (flags & DSBCAPS_PRIMARYBUFFER) != 0;
+        const auto format = primary ? PcmFormat{} : read_pcm(memory, read32(description, 16));
+        const auto bytes = primary ? 9600u : read32(description, 8);
+        if (!bytes || bytes > max_audio_bytes || bytes % format.frame_bytes()) { reject(DSERR_INVALIDPARAM); }
+        PcmRing pcm(format, bytes);
+        const auto staging = arena_.take(bytes);
+        try {
+            auto storage = memory.write(staging.address, bytes);
+            std::ranges::fill(storage, format.bits == 8 ? std::byte{128} : std::byte{});
+            return create(Object{.type = Interface::buffer, .version8 = obj.version8 && !primary,
+                                 .buffer = Buffer{std::move(pcm), staging, flags, {}}}, result, memory);
+        } catch (...) {
+            arena_.release(staging);
+            throw;
+        }
+    }
+    case 4: { // GetCaps, x86 DSCAPS contains 24 DWORDs.
+        const auto caps = memory.write(args[1], 96);
+        if (read32(caps) != 96) { reject(DSERR_INVALIDPARAM); }
+        std::ranges::fill(caps.subspan(4), std::byte{});
+        write32(caps, 4, DSCAPS_PRIMARYMONO | DSCAPS_PRIMARYSTEREO | DSCAPS_PRIMARY8BIT | DSCAPS_PRIMARY16BIT |
+                         DSCAPS_SECONDARYMONO | DSCAPS_SECONDARYSTEREO | DSCAPS_SECONDARY8BIT | DSCAPS_SECONDARY16BIT |
+                         DSCAPS_CONTINUOUSRATE | DSCAPS_EMULDRIVER);
+        write32(caps, 8, 8000);
+        write32(caps, 12, 192000);
+        write32(caps, 16, 1);
+        return S_OK;
+    }
+    case 6: // SetCooperativeLevel
+        return args[2] >= DSSCL_NORMAL && args[2] <= DSSCL_WRITEPRIMARY ? S_OK : DSERR_INVALIDPARAM;
+    case 7: return S_OK; // Compact
+    case 8: // GetSpeakerConfig
+        write32(memory.write(args[1], 4), 0, DSSPEAKER_STEREO);
+        return S_OK;
+    default:
+        reject(E_NOTIMPL);
+    }
+}
+
+std::uint32_t Win32Media::Impl::buffer(Buffer& value, std::uint32_t slot, Args args, const X86Memory& memory) {
+    auto& pcm = value.pcm;
+    switch (slot) {
+    case 3: { // GetCaps
+        const auto bytes = memory.write(args[1], 20);
+        if (read32(bytes) != 20) { reject(DSERR_INVALIDPARAM); }
+        write32(bytes, 4, value.flags | DSBCAPS_LOCSOFTWARE);
+        write32(bytes, 8, pcm.size());
+        write32(bytes, 12, 0);
+        write32(bytes, 16, 0);
+        return S_OK;
+    }
+    case 4: { // GetCurrentPosition
+        const auto play = args[1] ? memory.write(args[1], 4) : std::span<std::byte>{};
+        const auto write = args[2] ? memory.write(args[2], 4) : std::span<std::byte>{};
+        if (!play.empty()) { write32(play, 0, pcm.play_cursor()); }
+        if (!write.empty()) { write32(write, 0, pcm.write_cursor()); }
+        return S_OK;
+    }
+    case 5: { // GetFormat
+        if (args[1] && args[2] < 18) { reject(DSERR_INVALIDPARAM); }
+        const auto bytes = args[1] ? memory.write(args[1], 18) : std::span<std::byte>{};
+        const auto count = args[3] ? memory.write(args[3], 4) : std::span<std::byte>{};
+        if (!bytes.empty()) { write_pcm(bytes, pcm.format); }
+        if (!count.empty()) { write32(count, 0, 18); }
+        return S_OK;
+    }
+    case 6: write32(memory.write(args[1], 4), 0, signed_bits(pcm.volume)); return S_OK;
+    case 7: write32(memory.write(args[1], 4), 0, signed_bits(pcm.pan)); return S_OK;
+    case 8: write32(memory.write(args[1], 4), 0, pcm.frequency); return S_OK;
+    case 9: {
+        const auto flags = (pcm.playing() ? DSBSTATUS_PLAYING : 0) |
+                           (pcm.playing() && pcm.looping() ? DSBSTATUS_LOOPING : 0);
+        write32(memory.write(args[1], 4), 0, flags);
+        return S_OK;
+    }
+    case 11: { // Lock
+        if (value.lock) { reject(DSERR_INVALIDCALL); }
+        const auto flags = args[7];
+        if (flags & ~(DSBLOCK_FROMWRITECURSOR | DSBLOCK_ENTIREBUFFER)) { reject(DSERR_INVALIDPARAM); }
+        const auto offset = flags & DSBLOCK_ENTIREBUFFER ? 0 :
+                            flags & DSBLOCK_FROMWRITECURSOR ? pcm.write_cursor() : args[1];
+        const auto count = flags & DSBLOCK_ENTIREBUFFER ? pcm.size() : args[2];
+        if (offset >= pcm.size() || count > pcm.size()) { reject(DSERR_INVALIDPARAM); }
+        const auto window = pcm.split(offset, count);
+        if ((args[5] == 0) != (args[6] == 0) || (window.second && !args[5])) { reject(DSERR_INVALIDPARAM); }
+        const auto pointer1 = memory.write(args[3], 4);
+        const auto size1 = memory.write(args[4], 4);
+        const auto pointer2 = args[5] ? memory.write(args[5], 4) : std::span<std::byte>{};
+        const auto size2 = args[6] ? memory.write(args[6], 4) : std::span<std::byte>{};
+        write32(pointer1, 0, value.samples.address + window.offset);
+        write32(size1, 0, window.first);
+        if (!pointer2.empty()) {
+            write32(pointer2, 0, window.second ? value.samples.address : 0);
+            write32(size2, 0, window.second);
+        }
+        value.lock = window;
+        return S_OK;
+    }
+    case 12: // Play
+        if (args[1] || (args[3] & ~DSBPLAY_LOOPING)) { reject(DSERR_INVALIDPARAM); }
+        if (!headless_ && !output_.start()) { reject(DSERR_NODRIVER); }
+        pcm.play((args[3] & DSBPLAY_LOOPING) != 0);
+        return S_OK;
+    case 13:
+        if (args[1] >= pcm.size() || args[1] % pcm.format.frame_bytes()) { reject(DSERR_INVALIDPARAM); }
+        pcm.seek(args[1]);
+        return S_OK;
+    case 14: { // SetFormat for the primary buffer
+        if (!(value.flags & DSBCAPS_PRIMARYBUFFER) || pcm.playing() || value.lock) { reject(DSERR_INVALIDCALL); }
+        const auto format = read_pcm(memory, args[1]);
+        pcm = PcmRing(format, pcm.size());
+        std::ranges::fill(memory.write(value.samples.address, pcm.size()),
+                          format.bits == 8 ? std::byte{128} : std::byte{});
+        return S_OK;
+    }
+    case 15: {
+        const auto volume = std::bit_cast<std::int32_t>(args[1]);
+        if (volume < DSBVOLUME_MIN || volume > DSBVOLUME_MAX) { reject(DSERR_INVALIDPARAM); }
+        pcm.volume = volume;
+        return S_OK;
+    }
+    case 16: {
+        const auto pan = std::bit_cast<std::int32_t>(args[1]);
+        if (pan < DSBPAN_LEFT || pan > DSBPAN_RIGHT) { reject(DSERR_INVALIDPARAM); }
+        pcm.pan = pan;
+        return S_OK;
+    }
+    case 17:
+        if (args[1] && (args[1] < DSBFREQUENCY_MIN || args[1] > DSBFREQUENCY_MAX)) { reject(DSERR_INVALIDPARAM); }
+        pcm.frequency = args[1] ? args[1] : pcm.format.rate;
+        return S_OK;
+    case 18: pcm.stop(); return S_OK;
+    case 19: { // Unlock
+        if (!value.lock) { reject(DSERR_INVALIDCALL); }
+        const auto window = *value.lock;
+        if (args[1] != value.samples.address + window.offset || args[2] > window.first ||
+            args[3] != (window.second ? value.samples.address : 0) || args[4] > window.second) {
+            reject(DSERR_INVALIDPARAM);
+        }
+        const auto first = args[2] ? memory.read(args[1], args[2]) : std::span<const std::byte>{};
+        const auto second = args[4] ? memory.read(args[3], args[4]) : std::span<const std::byte>{};
+        pcm.write({window.offset, args[2], args[4]}, first, second);
+        value.lock.reset();
+        return S_OK;
+    }
+    case 20: return S_OK; // Restore
+    default: reject(E_NOTIMPL);
+    }
+}
+
+std::uint32_t Win32Media::Impl::input(std::uint32_t slot, Args args, const X86Memory& memory) {
+    if (slot != 3 && slot != 5) { reject(E_NOTIMPL); }
+    const auto guid = read_guid(memory, args[1]);
+    const bool mouse = guid == GUID_SysMouse;
+    if (slot == 5) { return mouse || guid == GUID_SysKeyboard ? DI_OK : DIERR_NOTFOUND; }
+
+    const auto result = memory.write(args[2], 4);
+    write32(result, 0, 0);
+    if (args[3]) { reject(CLASS_E_NOAGGREGATION); }
+    if (!mouse && guid != GUID_SysKeyboard) { reject(DIERR_DEVICENOTREG); }
+    return create(Object{.type = Interface::device, .device = Device{.mouse = mouse}}, result, memory);
+}
+
+std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args args, const X86Memory& memory) {
+    switch (slot) {
+    case 3: { // GetCapabilities
+        auto bytes = memory.write(args[1], 44);
+        if (read32(bytes) != 44) { reject(DIERR_INVALIDPARAM); }
+        std::ranges::fill(bytes.subspan(4), std::byte{});
+        write32(bytes, 4, DIDC_ATTACHED | DIDC_EMULATED);
+        write32(bytes, 8, device.mouse ? DI8DEVTYPE_MOUSE : DI8DEVTYPE_KEYBOARD);
+        write32(bytes, 12, device.mouse ? 3 : 0);
+        write32(bytes, 16, device.mouse ? 5 : 256);
+        return DI_OK;
+    }
+    case 6: { // SetProperty(DIPROP_AXISMODE)
+        if (args[1] != 2) { reject(DIERR_UNSUPPORTED); }
+        if (device.acquired) { reject(DIERR_ACQUIRED); }
+        const auto property = memory.read(args[2], 20);
+        if (read32(property) != 20 || read32(property, 4) != 16 ||
+            read32(property, 8) || read32(property, 12) != DIPH_DEVICE || read32(property, 16) != DIPROPAXISMODE_REL) {
+            reject(DIERR_INVALIDPARAM);
+        }
+        return DI_OK;
+    }
+    case 7: // Acquire
+        if (!device.format_bytes) { reject(DIERR_INVALIDPARAM); }
+        if (device.acquired) { return S_FALSE; }
+        device.acquired = true;
+        device.cursor = state_.mouse;
+        return DI_OK;
+    case 8: // Unacquire
+        if (!device.acquired) { return S_FALSE; }
+        device.acquired = false;
+        return DI_OK;
+    case 9: { // GetDeviceState
+        if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
+        if (args[1] != device.format_bytes) { reject(DIERR_INVALIDPARAM); }
+        const auto bytes = memory.write(args[2], args[1]);
+        if (!device.mouse) {
+            std::ranges::copy(state_.keys, bytes.begin());
+            return DI_OK;
+        }
+        for (std::size_t axis = 0; axis < state_.mouse.size(); ++axis) {
+            constexpr auto low = std::numeric_limits<std::int32_t>::min();
+            constexpr auto high = std::numeric_limits<std::int32_t>::max();
+            const auto delta = std::clamp<std::int64_t>(state_.mouse[axis] - device.cursor[axis], low, high);
+            write32(bytes, 4 * axis, signed_bits(static_cast<std::int32_t>(delta)));
+        }
+        std::ranges::copy(std::span(state_.buttons).first(bytes.size() - 12), bytes.begin() + 12);
+        device.cursor = state_.mouse;
+        return DI_OK;
+    }
+    case 11: { // SetDataFormat, x86 DIDATAFORMAT and DIOBJECTDATAFORMAT
+        if (device.acquired) { reject(DIERR_ACQUIRED); }
+        const auto format = memory.read(args[1], 24);
+        const auto flags = read32(format, 8);
+        const auto size = read32(format, 12);
+        const auto count = read32(format, 16);
+        if (read32(format) != 24 || read32(format, 4) != 16 ||
+            (device.mouse ? (size != 16 && size != 20) || flags != DIDF_RELAXIS || count != size - 9 :
+                            size != 256 || count != 256 || (flags != DIDF_RELAXIS && flags != DIDF_ABSAXIS))) {
+            reject(DIERR_INVALIDPARAM);
+        }
+        const auto entries = memory.read(read32(format, 20), count * 16);
+        std::array<bool, 256> seen{};
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto offset = read32(entries, index * 16 + 4);
+            const auto type = read32(entries, index * 16 + 8);
+            if (offset >= size || seen[offset]) { reject(DIERR_INVALIDPARAM); }
+            if (device.mouse && offset < 12) {
+                if (offset % 4 || !(type & DIDFT_AXIS)) { reject(DIERR_INVALIDPARAM); }
+            } else if (!(type & DIDFT_BUTTON)) {
+                reject(DIERR_INVALIDPARAM);
+            }
+            seen[offset] = true;
+        }
+        device.format_bytes = size;
+        return DI_OK;
+    }
+    case 13: { // SetCooperativeLevel
+        constexpr auto access = DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE;
+        constexpr auto focus = DISCL_FOREGROUND | DISCL_BACKGROUND;
+        if (!std::has_single_bit(args[2] & access) || !std::has_single_bit(args[2] & focus)) {
+            reject(DIERR_INVALIDPARAM);
+        }
+        return DI_OK;
+    }
+    case 25: return device.acquired ? DI_NOEFFECT : DIERR_NOTACQUIRED;
+    default: reject(E_NOTIMPL);
+    }
+}
+
+std::uint32_t Win32Media::Impl::call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory) {
+    const std::lock_guard lock(mutex_);
+    if (type == Interface::exports) { return exports(slot, args, memory); }
+    const auto found = objects_.find(args[0]);
+    if (found == objects_.end() || found->second.type != type) { reject(E_POINTER); }
+    auto& obj = found->second;
+    switch (slot) {
+    case 0: { // QueryInterface
+        const auto result = memory.write(args[2], 4);
+        write32(result, 0, 0);
+        const auto iid = read_guid(memory, args[1]);
+        const auto supported = iid == IID_IUnknown ||
+            (type == Interface::sound && (iid == IID_IDirectSound || (obj.version8 && iid == IID_IDirectSound8))) ||
+            (type == Interface::buffer && (iid == IID_IDirectSoundBuffer || (obj.version8 && iid == IID_IDirectSoundBuffer8))) ||
+            (type == Interface::input && iid == IID_IDirectInput8A) ||
+            (type == Interface::device && iid == IID_IDirectInputDevice8A);
+        if (!supported) { reject(E_NOINTERFACE); }
+        ++obj.refs;
+        write32(result, 0, obj.guest.address);
+        return S_OK;
+    }
+    case 1: return ++obj.refs;
+    case 2: {
+        const auto refs = --obj.refs;
+        if (!refs) {
+            if (obj.buffer) { arena_.release(obj.buffer->samples); }
+            arena_.release(obj.guest);
+            objects_.erase(found);
+        }
+        return refs;
+    }
+    }
+    switch (type) {
+    case Interface::sound: return sound(obj, slot, args, memory);
+    case Interface::buffer: return buffer(*obj.buffer, slot, args, memory);
+    case Interface::input: return input(slot, args, memory);
+    case Interface::device: return device(obj.device, slot, args, memory);
+    default: reject(E_NOTIMPL);
+    }
+}
+
+void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t padding, bool headless) {
+    if (headless != headless_ || samples.size() % WasapiOutput::channels) {
+        throw std::invalid_argument("Invalid multimedia render sink or frame size");
+    }
+    const std::lock_guard lock(mutex_);
+    const auto played = submitted_frames_ - std::min<std::uint64_t>(submitted_frames_, padding);
+    mixed_.assign(samples.size(), 0.0f);
+    for (auto& [address, object] : objects_) {
+        if (object.buffer) {
+            auto& pcm = object.buffer->pcm;
+            pcm.retire(played);
+            pcm.mix(mixed_, submitted_frames_);
+        }
+    }
+    for (auto& [handle, wave] : waves_) {
+        retire_wave(wave, played);
+        if (wave.paused) {
+            continue;
+        }
+        std::size_t offset = 0;
+        for (auto& job : wave.jobs) {
+            offset += job.pcm.mix(std::span(mixed_).subspan(2 * offset), submitted_frames_ + offset);
+            if (offset == mixed_.size() / 2) { break; }
+        }
+    }
+    std::ranges::transform(mixed_, samples.begin(), [](float sample) {
+        return static_cast<std::int16_t>(std::clamp(std::lround(std::clamp(sample, -1.0f, 1.0f) * 32768.0f), -32768l, 32767l));
+    });
+    submitted_frames_ += samples.size() / WasapiOutput::channels;
+    if (headless) {
+        for (auto& [handle, wave] : waves_) { retire_wave(wave, submitted_frames_); }
+        for (auto& [address, object] : objects_) {
+            if (object.buffer) { object.buffer->pcm.retire(submitted_frames_); }
+        }
+    }
+}
+
+Win32Media::Win32Media(Win32MediaConfig config) : impl_(std::make_unique<Impl>(config)) {}
+Win32Media::~Win32Media() = default;
+
+std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_table; }
+
+std::optional<Win32ThunkDescription> Win32Media::describe(std::uint32_t address) noexcept {
+    const auto decoded = decode_token(address);
+    if (!decoded) {
+        return std::nullopt;
+    }
+    const auto slot = decoded->index;
+    switch (decoded->type) {
+    case Interface::exports:
+        return Win32ThunkDescription{import_table[slot].module, import_table[slot].symbol};
+    case Interface::sound: {
+        constexpr std::array<std::string_view, sound_args.size()> names{
+            "QueryInterface", "AddRef", "Release", "CreateSoundBuffer", "GetCaps", "DuplicateSoundBuffer",
+            "SetCooperativeLevel", "Compact", "GetSpeakerConfig", "SetSpeakerConfig", "Initialize",
+            "VerifyCertification",
+        };
+        return Win32ThunkDescription{"dsound.dll", names[slot], slot == 11 ? "IDirectSound8" : "IDirectSound"};
+    }
+    case Interface::buffer: {
+        constexpr std::array<std::string_view, buffer_args.size()> names{
+            "QueryInterface", "AddRef", "Release", "GetCaps", "GetCurrentPosition", "GetFormat",
+            "GetVolume", "GetPan", "GetFrequency", "GetStatus", "Initialize", "Lock", "Play",
+            "SetCurrentPosition", "SetFormat", "SetVolume", "SetPan", "SetFrequency", "Stop", "Unlock",
+            "Restore", "SetFX", "AcquireResources", "GetObjectInPath",
+        };
+        return Win32ThunkDescription{"dsound.dll", names[slot],
+                                     slot >= 21 ? "IDirectSoundBuffer8" : "IDirectSoundBuffer"};
+    }
+    case Interface::input: {
+        constexpr std::array<std::string_view, input_args.size()> names{
+            "QueryInterface", "AddRef", "Release", "CreateDevice", "EnumDevices", "GetDeviceStatus",
+            "RunControlPanel", "Initialize", "FindDevice", "EnumDevicesBySemantics", "ConfigureDevices",
+        };
+        return Win32ThunkDescription{"dinput8.dll", names[slot], "IDirectInput8A"};
+    }
+    case Interface::device: {
+        constexpr std::array<std::string_view, device_args.size()> names{
+            "QueryInterface", "AddRef", "Release", "GetCapabilities", "EnumObjects", "GetProperty",
+            "SetProperty", "Acquire", "Unacquire", "GetDeviceState", "GetDeviceData", "SetDataFormat",
+            "SetEventNotification", "SetCooperativeLevel", "GetObjectInfo", "GetDeviceInfo", "RunControlPanel",
+            "Initialize", "CreateEffect", "EnumEffects", "GetEffectInfo", "GetForceFeedbackState",
+            "SendForceFeedbackCommand", "EnumCreatedEffectObjects", "Escape", "Poll", "SendDeviceData",
+            "EnumEffectsInFile", "WriteEffectToFile", "BuildActionMap", "SetActionMap", "GetImageInfo",
+        };
+        return Win32ThunkDescription{"dinput8.dll", names[slot], "IDirectInputDevice8A"};
+    }
+    }
+    return std::nullopt;
+}
+
+std::string_view Win32Media::thunk_name(std::uint32_t address) noexcept {
+    if (const auto decoded = describe(address)) {
+        if (const auto* name = std::get_if<std::string_view>(&decoded->symbol)) {
+            return *name;
+        }
+    }
+    return {};
+}
+
+bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented, Win32Trace* trace) {
+    if (unimplemented) {
+        *unimplemented = false;
+    }
+    const auto decoded = decode_token(thread.eip);
+    if (!decoded) {
+        return false;
+    }
+    const auto [type, slot, arity] = *decoded;
+
+    x86_abi::stdcall(thread, memory, arity, [&](Args args) -> std::uint32_t {
+        const auto live = [&]() -> std::uint32_t {
+            try {
+                return impl_->call(type, slot, args, memory);
+            } catch (const MediaError& error) {
+                return static_cast<std::uint32_t>(error.result);
+            } catch (const X86MemoryFault& fault) {
+                trace_guest_memory_fault(thread, fault);
+                if (type == Interface::exports && slot >= wave_count) { return MMSYSERR_INVALPARAM; }
+                if (type == Interface::exports && slot >= time_get && slot <= time_caps) { return TIMERR_STRUCT; }
+                return static_cast<std::uint32_t>(E_POINTER);
+            } catch (const std::bad_alloc&) {
+                if (type == Interface::exports && slot >= wave_count) { return MMSYSERR_NOMEM; }
+                return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+            }
+        };
+        constexpr auto read_device_state = 9u;
+        constexpr auto read_device_data = 10u;
+        std::uint32_t result{};
+        if (trace && type == Interface::device && (slot == read_device_state || slot == read_device_data)) {
+            const auto name = slot == read_device_state ? "dinput8.dll!IDirectInputDevice8A::GetDeviceState"
+                                                        : "dinput8.dll!IDirectInputDevice8A::GetDeviceData";
+            result = x86_abi::observe(*trace, name, args, thread, memory, live,
+                [&](std::uint32_t eax) -> std::optional<x86_abi::TraceOutput> {
+                    if (slot != read_device_state || eax != DI_OK) {
+                        return std::nullopt;
+                    }
+                    if (args[1] != 16 && args[1] != 20 && args[1] != 256) {
+                        throw std::runtime_error("Unexpected DirectInput state output size in trace");
+                    }
+                    return x86_abi::TraceOutput{args[2], args[1]};
+                });
+        } else {
+            result = live();
+        }
+        if (result == static_cast<std::uint32_t>(E_NOTIMPL)) {
+            if (unimplemented) {
+                *unimplemented = true;
+            }
+            trace_unimplemented_thunk(thread);
+        }
+        return result;
+    });
+    return true;
+}
+
+void Win32Media::service(const X86Memory& memory) { impl_->service(memory); }
+
+void Win32Media::on_message(const X86WindowMessage& message) { impl_->message(message); }
+
+void Win32Media::render_headless(std::span<std::int16_t> samples) { impl_->render(samples, 0, true); }
+
+} // namespace pirates

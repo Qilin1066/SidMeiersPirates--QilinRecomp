@@ -1,0 +1,527 @@
+#include "legacy_shader.hpp"
+
+#include <algorithm>
+#include <array>
+#include <compare>
+#include <format>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+
+namespace pirates::shader {
+namespace {
+
+// Shader model 1–3 token values from the D3D9 wire format. The translator is portable.
+enum class Opcode : std::uint16_t {
+    nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
+    min = 10, max = 11, slt = 12, sge = 13, lrp = 18, frc = 19,
+    m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, abs = 35,
+    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, texldl = 95, comment = 0xfffe, end = 0xffff,
+};
+
+enum class File : unsigned {
+    temporary = 0, input = 1, constant = 2, texture = 3, raster = 4, color = 5,
+    output = 6, target = 8, depth = 9, sampler = 10,
+};
+
+struct Register {
+    File file;
+    unsigned index;
+    auto operator<=>(const Register&) const = default;
+};
+
+struct Attribute {
+    Register reg;
+    unsigned location;
+    unsigned components;
+    bool centroid = false;
+    // A position declaration is a Vulkan built-in rather than a location.
+    bool position = false;
+};
+
+constexpr std::string_view lanes = "xyzw";
+constexpr unsigned identity_swizzle = 0xe4;
+constexpr std::size_t max_shader_words = 262144;
+
+Register reg_of(std::uint32_t token) {
+    return {static_cast<File>(((token >> 28) & 7u) | ((token >> 8) & 0x18u)), token & 0x7ffu};
+}
+
+unsigned write_mask(std::uint32_t token) { return (token >> 16) & 15u; }
+
+std::string reg_name(Register reg) {
+    return std::format("d3d_r{}_{}", static_cast<unsigned>(reg.file), reg.index);
+}
+
+std::string mask_suffix(unsigned mask) {
+    std::string suffix = ".";
+    for (unsigned lane = 0; lane < lanes.size(); ++lane) {
+        if (mask & (1u << lane)) suffix.push_back(lanes[lane]);
+    }
+    return suffix;
+}
+
+std::string swizzle_suffix(unsigned swizzle) {
+    std::string suffix = ".";
+    for (unsigned lane = 0; lane < lanes.size(); ++lane) {
+        suffix.push_back(lanes[(swizzle >> (2u * lane)) & 3u]);
+    }
+    return suffix;
+}
+
+class Translator {
+public:
+    explicit Translator(std::span<const std::uint32_t> words) : words_(words) {}
+    ShaderSource run();
+
+private:
+    [[noreturn]] void fail(std::string_view detail) const {
+        throw std::invalid_argument(std::format("D3D9 DWORD {}: {}", offset_, detail));
+    }
+
+    [[nodiscard]] bool vertex() const { return stage_ == Stage::vertex; }
+    [[nodiscard]] bool legacy_pixel() const { return !vertex() && model_ == 1; }
+    [[nodiscard]] unsigned constant_limit() const { return vertex() ? 256u : model_ == 1 ? 8u : model_ == 2 ? 32u : 224u; }
+    [[nodiscard]] unsigned temporary_limit() const { return model_ == 1 ? (vertex() ? 12u : 2u) : 32u; }
+
+    void check_parameter(std::uint32_t token) const;
+    unsigned varying_location(unsigned usage, unsigned index) const;
+    void add_attribute(std::vector<Attribute>& attributes, Attribute attribute);
+    void declare(std::span<const std::uint32_t> operands);
+    void define(std::span<const std::uint32_t> operands);
+    std::size_t arity(Opcode opcode) const;
+    void legacy_texture(Opcode opcode, std::uint32_t token);
+    void select_output(Register reg, unsigned mask);
+    std::string source(std::uint32_t token);
+    std::string texture(Opcode opcode, std::span<const std::uint32_t> args);
+    std::string expression(Opcode opcode, std::span<const std::uint32_t> args);
+    void instruction(Opcode opcode, std::span<const std::uint32_t> operands);
+    std::string glsl() const;
+
+    std::span<const std::uint32_t> words_;
+    std::size_t offset_{};
+    Stage stage_ = Stage::vertex;
+    unsigned model_{};
+    unsigned runtime_constants_{};
+    bool executable_ = false;
+    unsigned position_written_{};
+    bool legacy_color_written_ = false;
+    std::map<unsigned, std::array<std::uint32_t, 4>> constants_;
+    std::set<Register> locals_;
+    std::set<unsigned> samplers_;
+    std::set<unsigned> used_samplers_;
+    std::set<unsigned> legacy_coordinates_;
+    std::vector<Attribute> inputs_;
+    std::vector<Attribute> outputs_;
+    std::string body_;
+};
+
+void Translator::check_parameter(std::uint32_t token) const {
+    if ((token & 0x80000000u) == 0 || (token & 0x0000e000u) != 0) {
+        fail("invalid register token or unsupported relative addressing");
+    }
+}
+
+unsigned Translator::varying_location(unsigned usage, unsigned index) const {
+    // Match the fixed-function translator's COLOR and TEXCOORD locations.
+    if (usage == 10 && index < 2) return index;
+    if (usage == 5 && index < 16) return 2 + index;
+    if (usage == 11 && index == 0) return 18;
+    fail("unsupported varying semantic (expected COLOR, TEXCOORD, or FOG)");
+}
+
+void Translator::add_attribute(std::vector<Attribute>& attributes, Attribute attribute) {
+    const auto existing = std::ranges::find_if(attributes, [&](const auto& entry) {
+        return entry.position == attribute.position && (entry.position || entry.location == attribute.location);
+    });
+    if (existing != attributes.end()) {
+        fail("duplicate shader interface location or built-in");
+    }
+    if (std::ranges::any_of(attributes, [&](const auto& entry) {
+        return entry.reg == attribute.reg && (entry.components & attribute.components) != 0;
+    })) {
+        fail("overlapping register components in shader declarations");
+    }
+    attributes.push_back(attribute);
+    locals_.insert(attribute.reg);
+}
+
+void Translator::declare(std::span<const std::uint32_t> operands) {
+    const auto [info, token] = std::array{operands[0], operands[1]};
+    check_parameter(token);
+    const auto reg = reg_of(token);
+    const auto mask = write_mask(token);
+    const auto modifier = (token >> 20) & 15u;
+    if ((info & 0x80000000u) == 0 || mask == 0 || (token & 0x0f000000u) != 0 ||
+        (modifier & ~6u) != 0) {
+        fail("malformed declaration token");
+    }
+    if (reg.file == File::sampler) {
+        if (info != 0x90000000u || mask != 15 || modifier != 0 ||
+            reg.index >= (vertex() ? 4u : 16u) || (vertex() && model_ != 3)) {
+            fail("unsupported sampler declaration (expected a 2D sampler)");
+        }
+        if (!samplers_.insert(reg.index).second) fail("duplicate sampler declaration");
+        return;
+    }
+
+    if ((info & ~0x800f000fu) != 0) fail("invalid semantic declaration bits");
+    const auto usage = info & 15u;
+    const auto semantic_index = (info >> 16) & 15u;
+    if (vertex() && reg.file == File::input && reg.index < 16 && modifier == 0) {
+        // The caller binds the D3D vertex declaration's v# to Vulkan input location #.
+        add_attribute(inputs_, {reg, reg.index, mask});
+    } else if (vertex() && model_ == 3 && reg.file == File::output && reg.index < 12 && modifier == 0) {
+        const bool position = usage == 0 && semantic_index == 0;
+        if (position && mask != 15) fail("POSITION0 output requires all four components");
+        const auto location = position ? 0u : varying_location(usage, semantic_index);
+        add_attribute(outputs_, {reg, location, mask, false, position});
+    } else if (!vertex() && model_ == 2 && reg.file == File::input && reg.index < 2) {
+        add_attribute(inputs_, {reg, reg.index, mask, (modifier & 4u) != 0});
+    } else if (!vertex() && model_ == 2 && reg.file == File::texture && reg.index < 8) {
+        add_attribute(inputs_, {reg, 2 + reg.index, mask, (modifier & 4u) != 0});
+    } else if (!vertex() && model_ == 3 && reg.file == File::input && reg.index < 10) {
+        add_attribute(inputs_, {reg, varying_location(usage, semantic_index), mask, (modifier & 4u) != 0});
+    } else {
+        fail("unsupported declaration register or modifier");
+    }
+}
+
+void Translator::define(std::span<const std::uint32_t> operands) {
+    const auto token = operands[0];
+    check_parameter(token);
+    const auto reg = reg_of(token);
+    if (reg.file != File::constant || reg.index >= constant_limit() || (token & 0x0fff0000u) != 0x000f0000u) {
+        fail("DEF requires an unmodified constant register");
+    }
+    if (!constants_.try_emplace(reg.index, std::array{operands[1], operands[2], operands[3], operands[4]}).second) {
+        fail("duplicate constant definition");
+    }
+}
+
+void Translator::select_output(Register reg, unsigned mask) {
+    if (reg.file == File::temporary && reg.index < temporary_limit()) {
+        locals_.insert(reg);
+        if (legacy_pixel() && reg.index == 0) legacy_color_written_ = true;
+        return;
+    }
+    if (vertex() && model_ == 3 && reg.file == File::output) {
+        unsigned declared = 0;
+        for (const auto& output : outputs_) {
+            if (output.reg == reg) {
+                declared |= output.components;
+                if (output.position) position_written_ |= mask;
+            }
+        }
+        if ((mask & ~declared) != 0) fail("write to undeclared vertex output components");
+        return;
+    }
+    if (const auto output = std::ranges::find(outputs_, reg, &Attribute::reg); output != outputs_.end()) {
+        if (vertex() && output->position) position_written_ |= mask;
+        return;
+    }
+    if (vertex() && model_ < 3 && reg == Register{File::raster, 0}) {
+        add_attribute(outputs_, {reg, 0, 15, false, true});
+        position_written_ = mask;
+    } else if (vertex() && model_ < 3 && reg.file == File::color && reg.index < 2) {
+        add_attribute(outputs_, {reg, reg.index, 15});
+    } else if (vertex() && model_ < 3 && reg.file == File::output && reg.index < 8) {
+        add_attribute(outputs_, {reg, 2 + reg.index, 15});
+    } else if (!vertex() && model_ > 1 && reg.file == File::target && reg.index < 4) {
+        add_attribute(outputs_, {reg, reg.index, 15});
+    } else if (!vertex() && model_ > 1 && reg == Register{File::depth, 0}) {
+        add_attribute(outputs_, {reg, 0, 15, false, true});
+    } else {
+        fail("unsupported writable register");
+    }
+}
+
+std::string Translator::source(std::uint32_t token) {
+    check_parameter(token);
+    const auto reg = reg_of(token);
+    std::string value = reg_name(reg);
+    if (reg.file == File::constant && reg.index < constant_limit()) {
+        const auto entry = constants_.find(reg.index);
+        if (entry == constants_.end()) {
+            runtime_constants_ = std::max(runtime_constants_, reg.index + 1);
+            value = std::format("d3d_constants.values[{}]", reg.index);
+        } else {
+            const auto& bits = entry->second;
+            value = std::format("uintBitsToFloat(uvec4(0x{:08x}u, 0x{:08x}u, 0x{:08x}u, 0x{:08x}u))",
+                                bits[0], bits[1], bits[2], bits[3]);
+        }
+    } else if (reg.file == File::temporary && reg.index < temporary_limit()) {
+        locals_.insert(reg);
+    } else if (legacy_pixel() && reg.file == File::texture && legacy_coordinates_.contains(reg.index)) {
+        // A SM1 texture instruction has already populated this register.
+    } else if (!std::ranges::any_of(inputs_, [&](const auto& input) { return input.reg == reg; })) {
+        if (model_ == 1 && reg.file == File::input && reg.index < (vertex() ? 16u : 2u)) {
+            // VS1.1 input registers may be supplied by the separate vertex declaration.
+            add_attribute(inputs_, {reg, reg.index, 15});
+        } else {
+            fail("read from an unsupported or undeclared register");
+        }
+    }
+    value += swizzle_suffix((token >> 16) & 0xffu);
+    switch ((token >> 24) & 15u) {
+    case 0: return value;
+    case 1: return "(-" + value + ')';
+    case 11: return "abs(" + value + ')';
+    case 12: return "(-abs(" + value + "))";
+    default: break;
+    }
+    if (legacy_pixel()) {
+        switch ((token >> 24) & 15u) {
+        case 2: return '(' + value + " - 0.5)";
+        case 3: return "(0.5 - " + value + ')';
+        case 4: return '(' + value + " * 2.0 - 1.0)";
+        case 5: return "(1.0 - " + value + " * 2.0)";
+        case 6: return "(1.0 - " + value + ')';
+        }
+    }
+    fail("unsupported source modifier");
+}
+
+void Translator::legacy_texture(Opcode opcode, std::uint32_t token) {
+    check_parameter(token);
+    const auto reg = reg_of(token);
+    if (!legacy_pixel() || reg.file != File::texture || reg.index >= 4 || (token & 0x0fff0000u) != 0x000f0000u) {
+        fail("legacy texture instruction requires an unmodified t0–t3 destination");
+    }
+    if (!legacy_coordinates_.insert(reg.index).second) fail("repeated texture instruction for one stage");
+    const auto texcoord = 2 + reg.index;
+    const auto value = opcode == Opcode::texcoord
+        ? std::format("vec4(clamp(d3d_input{}.xyz, 0.0, 1.0), 1.0)", texcoord)
+        : std::format("texture(d3d_s{}, d3d_input{}.xy)", reg.index, texcoord);
+    if (opcode == Opcode::texld) used_samplers_.insert(reg.index);
+    locals_.insert(reg);
+    body_ += std::format("    {} = {};\n", reg_name(reg), value);
+}
+
+std::string Translator::texture(Opcode opcode, std::span<const std::uint32_t> args) {
+    const bool explicit_lod = opcode == Opcode::texldl;
+    if ((vertex() && !explicit_lod) || (explicit_lod && model_ != 3)) {
+        fail("texture opcode is unavailable for this shader stage or model");
+    }
+    const auto sampler = reg_of(args[1]);
+    check_parameter(args[1]);
+    const auto sampler_swizzle = (args[1] >> 16) & 0xffu;
+    if (sampler.file != File::sampler || !samplers_.contains(sampler.index) ||
+        ((args[1] >> 24) & 15u) != 0 || (model_ == 2 && sampler_swizzle != identity_swizzle)) {
+        fail("TEXLD requires a declared 2D sampler with supported modifiers");
+    }
+    used_samplers_.insert(sampler.index);
+    const auto coordinates = source(args[0]);
+    const auto result = explicit_lod
+        ? std::format("textureLod(d3d_s{}, ({}).xy, ({}).w)", sampler.index, coordinates, coordinates)
+        : std::format("texture(d3d_s{}, ({}).xy)", sampler.index, coordinates);
+    return result + swizzle_suffix(sampler_swizzle);
+}
+
+std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t> args) {
+    const auto a = source(args[0]);
+    if (opcode >= Opcode::m4x4 && opcode <= Opcode::m3x2) {
+        const auto first = reg_of(args[1]);
+        if (!vertex() || first.file != File::constant || ((args[1] >> 16) & 0xfffu) != identity_swizzle) {
+            fail("matrix instructions require an unmodified vertex constant register");
+        }
+        const bool four = opcode == Opcode::m4x4 || opcode == Opcode::m4x3;
+        const auto rows = opcode == Opcode::m4x4 || opcode == Opcode::m3x4 ? 4u : opcode == Opcode::m3x2 ? 2u : 3u;
+        const auto selection = four ? "" : ".xyz";
+        std::string value = "vec4(";
+        for (unsigned i = 0; i < 4; ++i) {
+            if (i) value += ", ";
+            value += i < rows ? std::format("dot(({}){}, ({}){})", a, selection, source(args[1] + i), selection)
+                              : "0.0";
+        }
+        return value + ')';
+    }
+    if (args.size() == 1) {
+        switch (opcode) {
+        case Opcode::mov: return a;
+        case Opcode::abs: return "abs(" + a + ')';
+        case Opcode::frc: return "fract(" + a + ')';
+        case Opcode::rcp: return "vec4(1.0 / (" + a + ").x)";
+        case Opcode::rsq: return "vec4(inversesqrt(abs((" + a + ").x)))";
+        default: fail("unsupported unary arithmetic opcode");
+        }
+    }
+    const auto b = source(args[1]);
+    if (args.size() == 3) {
+        const auto c = source(args[2]);
+        switch (opcode) {
+        case Opcode::mad: return std::format("{} * {} + {}", a, b, c);
+        case Opcode::lrp: return std::format("mix({}, {}, {})", c, b, a);
+        case Opcode::cnd: return std::format("({}).a > 0.5 ? {} : {}", a, b, c);
+        case Opcode::cmp: return std::format("mix({}, {}, greaterThanEqual({}, vec4(0.0)))", c, b, a);
+        default: fail("unsupported ternary arithmetic opcode");
+        }
+    }
+    switch (opcode) {
+    case Opcode::add: return std::format("{} + {}", a, b);
+    case Opcode::sub: return std::format("{} - {}", a, b);
+    case Opcode::mul: return std::format("{} * {}", a, b);
+    case Opcode::dp3: return std::format("vec4(dot(({}).xyz, ({}).xyz))", a, b);
+    case Opcode::dp4: return std::format("vec4(dot({}, {}))", a, b);
+    case Opcode::min: return std::format("min({}, {})", a, b);
+    case Opcode::max: return std::format("max({}, {})", a, b);
+    case Opcode::slt: return std::format("mix(vec4(0.0), vec4(1.0), lessThan({}, {}))", a, b);
+    case Opcode::sge: return std::format("mix(vec4(0.0), vec4(1.0), greaterThanEqual({}, {}))", a, b);
+    default: fail("unsupported binary arithmetic opcode");
+    }
+}
+
+std::size_t Translator::arity(Opcode opcode) const {
+    switch (opcode) {
+    case Opcode::nop: return 0;
+    case Opcode::texcoord: return 1;
+    case Opcode::texld: return legacy_pixel() ? 1 : 3;
+    case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
+        return 2;
+    case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
+    case Opcode::max: case Opcode::slt: case Opcode::sge: case Opcode::texldl:
+    case Opcode::m4x4: case Opcode::m4x3: case Opcode::m3x4: case Opcode::m3x3: case Opcode::m3x2:
+        return 3;
+    case Opcode::mad: case Opcode::lrp: case Opcode::cmp: case Opcode::cnd: return 4;
+    case Opcode::def: return 5;
+    default: fail(std::format("unsupported opcode {}", static_cast<unsigned>(opcode)));
+    }
+}
+
+void Translator::instruction(Opcode opcode, std::span<const std::uint32_t> operands) {
+    if (opcode == Opcode::nop) return;
+    if (opcode == Opcode::dcl || opcode == Opcode::def) {
+        if (executable_) fail("declaration or DEF follows executable instructions");
+        if (legacy_pixel() && opcode == Opcode::dcl) fail("DCL is unavailable in pixel shader model 1");
+        if (opcode == Opcode::dcl) declare(operands);
+        else define(operands);
+        return;
+    }
+    executable_ = true;
+    const auto token = operands[0];
+    if (opcode == Opcode::texcoord || (opcode == Opcode::texld && legacy_pixel())) {
+        legacy_texture(opcode, token);
+        return;
+    }
+    check_parameter(token);
+    const auto mask = write_mask(token);
+    const auto modifier = (token >> 20) & 15u;
+    const auto shift = (token >> 24) & 15u;
+    if (mask == 0 || (modifier & ~3u) != 0 ||
+        (shift != 0 && (!legacy_pixel() || (shift != 1 && shift != 2 && shift != 15)))) {
+        fail("invalid destination write mask or unsupported modifier");
+    }
+    if (opcode == Opcode::cnd && (!legacy_pixel() || operands[1] != 0x80ff0000u)) {
+        fail("CND requires r0.a in pixel shader model 1.1–1.3");
+    }
+    if (opcode >= Opcode::m4x4 && opcode <= Opcode::m3x2) {
+        const auto maximum_mask = opcode == Opcode::m4x4 || opcode == Opcode::m3x4 ? 15u : opcode == Opcode::m3x2 ? 3u : 7u;
+        if ((mask & ~maximum_mask) != 0) fail("invalid matrix destination mask");
+    }
+    const auto reg = reg_of(token);
+    select_output(reg, mask);
+    auto value = opcode == Opcode::texld || opcode == Opcode::texldl
+        ? texture(opcode, operands.subspan(1)) : expression(opcode, operands.subspan(1));
+    if (shift) value = std::format("({}) * {}", value, shift == 1 ? "2.0" : shift == 2 ? "4.0" : "0.5");
+    if (modifier & 1u) value = "clamp(" + value + ", 0.0, 1.0)";
+    const auto suffix = mask_suffix(mask);
+    body_ += std::format("    {}{} = ({}){};\n", reg_name(reg), suffix, value, suffix);
+}
+
+std::string Translator::glsl() const {
+    std::string code = "#version 450\n";
+    if (runtime_constants_) {
+        code += std::format("layout(std140, set = 1, binding = {}) uniform D3DConstants {{ vec4 values[{}]; }} d3d_constants;\n",
+                            vertex() ? 0 : 1, runtime_constants_);
+    }
+    for (const auto sampler : used_samplers_) {
+        code += std::format("layout(set = 0, binding = {}) uniform sampler2D d3d_s{};\n",
+                            (vertex() ? 16u : 0u) + sampler, sampler);
+    }
+    for (const auto& input : inputs_) {
+        code += std::format("layout(location = {}) {}in vec4 d3d_input{};\n", input.location,
+                            input.centroid ? "centroid " : "", input.location);
+    }
+    for (const auto stage : legacy_coordinates_) {
+        code += std::format("layout(location = {}) in vec4 d3d_input{};\n", 2 + stage, 2 + stage);
+    }
+    for (const auto& output : outputs_) {
+        if (!output.position) {
+            code += std::format("layout(location = {}) out vec4 d3d_output{};\n", output.location, output.location);
+        }
+    }
+    code += "void main() {\n";
+    for (const auto reg : locals_) code += std::format("    vec4 {} = vec4(0.0);\n", reg_name(reg));
+    for (const auto& input : inputs_) {
+        const auto suffix = mask_suffix(input.components);
+        const auto load = std::format("d3d_input{}{}", input.location, suffix);
+        code += std::format("    {}{} = {};\n", reg_name(input.reg), suffix,
+                            !vertex() && model_ < 3 && input.reg.file == File::input
+                            ? "clamp(" + load + ", 0.0, 1.0)" : load);
+    }
+    code += body_;
+    for (const auto& output : outputs_) {
+        if (output.position) {
+            code += vertex() ? std::format("    gl_Position = {};\n", reg_name(output.reg))
+                             : std::format("    gl_FragDepth = {}.x;\n", reg_name(output.reg));
+        } else {
+            const auto suffix = mask_suffix(output.components);
+            if (output.components != 15) {
+                code += std::format("    d3d_output{} = vec4(0.0);\n", output.location);
+            }
+            code += std::format("    d3d_output{}{} = {}{};\n", output.location, suffix, reg_name(output.reg), suffix);
+        }
+    }
+    code += "}\n";
+    return code;
+}
+
+ShaderSource Translator::run() {
+    if (words_.empty() || words_.size() > max_shader_words) fail("invalid shader token count");
+    const auto version = words_.front();
+    const auto kind = version >> 16;
+    model_ = (version >> 8) & 0xffu;
+    stage_ = kind == 0xfffe ? Stage::vertex : Stage::fragment;
+    const auto minor = version & 0xffu;
+    const bool modern = (model_ == 2 || model_ == 3) && minor == 0;
+    const bool legacy = model_ == 1 && minor >= 1 && minor <= (vertex() ? 1u : 3u);
+    if ((kind != 0xfffe && kind != 0xffff) || (!modern && !legacy)) {
+        fail("expected VS 1.1, PS 1.1–1.3, or D3D9 vertex/pixel shader model 2.0 or 3.0");
+    }
+    for (std::size_t cursor = 1; cursor < words_.size();) {
+        offset_ = cursor;
+        const auto token = words_[cursor++];
+        const auto opcode = static_cast<Opcode>(token & 0xffffu);
+        if (opcode == Opcode::end) {
+            if (token != 0xffffu || cursor != words_.size()) fail("malformed END or trailing tokens");
+            if (legacy_pixel() && legacy_color_written_) {
+                add_attribute(outputs_, {Register{File::temporary, 0}, 0, 15});
+            }
+            if ((vertex() && position_written_ != 15) || (!vertex() && outputs_.empty())) {
+                fail("missing or incompletely written shader output");
+            }
+            return {stage_, glsl()};
+        }
+        if (opcode == Opcode::comment) {
+            const auto count = (token >> 16) & 0x7fffu;
+            if ((token & 0x80000000u) != 0 || count > words_.size() - cursor) fail("malformed COMMENT payload");
+            cursor += count;
+            continue;
+        }
+        if ((token & 0xf0ff0000u) != 0) fail("unsupported predication, coissue, or opcode modifier");
+        const auto count = arity(opcode);
+        if (((token >> 24) & 15u) != (model_ == 1 ? 0 : count)) fail("incorrect instruction length");
+        if (count > words_.size() - cursor) fail("truncated instruction");
+        instruction(opcode, words_.subspan(cursor, count));
+        cursor += count;
+    }
+    offset_ = words_.size();
+    fail("missing END token");
+}
+
+} // namespace
+
+ShaderSource translate_d3d(std::span<const std::uint32_t> words) { return Translator(words).run(); }
+
+} // namespace pirates::shader

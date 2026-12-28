@@ -1,0 +1,428 @@
+#include "win32_presenter.hpp"
+#include "vulkan_debug.hpp"
+#include "win32_swapchain.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <chrono>
+#include <deque>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <utility>
+
+namespace pirates::smoke {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+[[noreturn]] void win32_error(const char* operation) {
+    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), operation);
+}
+
+struct CloseEvent {
+    void operator()(void* handle) const noexcept { CloseHandle(handle); }
+};
+
+std::unique_ptr<void, CloseEvent> make_wake_event() {
+    std::unique_ptr<void, CloseEvent> result(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!result) {
+        win32_error("CreateEventW");
+    }
+    return result;
+}
+
+enum class WindowAction { resize, minimize, restore };
+
+struct WindowRequest {
+    WindowAction action;
+    std::uint32_t width{};
+    std::uint32_t height{};
+};
+
+class PresentationWindow {
+public:
+    PresentationWindow() {
+        const auto module = GetModuleHandleW(nullptr);
+        static const auto registered_class = register_class(module);
+        window_ = CreateWindowExW(WS_EX_NOACTIVATE, registered_class, L"Pirates Vulkan presentation",
+                                  WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 480, 320,
+                                  nullptr, nullptr, module, this);
+        if (!window_) {
+            win32_error("CreateWindowExW");
+        }
+        ShowWindow(window_, SW_SHOWNOACTIVATE);
+    }
+
+    ~PresentationWindow() {
+        if (window_) {
+            DestroyWindow(window_);
+        }
+    }
+
+    PresentationWindow(const PresentationWindow&) = delete;
+    PresentationWindow& operator=(const PresentationWindow&) = delete;
+    HWND handle() const noexcept { return window_; }
+    std::uint32_t width() const noexcept { return width_; }
+    std::uint32_t height() const noexcept { return height_; }
+    std::uint64_t revision() const noexcept { return revision_; }
+    bool drawable() const noexcept { return !minimized_ && width_ && height_; }
+    bool closed() const noexcept { return closed_; }
+
+    void pump() {
+        // Bound the input batch so a busy Win32 queue cannot monopolize the owner thread.
+        MSG message{};
+        for (unsigned count = 0; count != 64 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++count) {
+            if (message.message == WM_QUIT) {
+                closed_ = true;
+                return;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+
+    void apply(const WindowRequest& request) {
+        switch (request.action) {
+        case WindowAction::resize: {
+            RECT rect{0, 0, static_cast<LONG>(request.width), static_cast<LONG>(request.height)};
+            if (!AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_NOACTIVATE)) {
+                win32_error("AdjustWindowRectEx");
+            }
+            if (!SetWindowPos(window_, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
+                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+                win32_error("SetWindowPos");
+            }
+            break;
+        }
+        case WindowAction::minimize:
+            ShowWindow(window_, SW_SHOWMINNOACTIVE);
+            break;
+        case WindowAction::restore:
+            ShowWindow(window_, SW_SHOWNOACTIVATE);
+            break;
+        }
+    }
+
+private:
+    static const wchar_t* register_class(HINSTANCE module) {
+        WNDCLASSEXW details{};
+        details.cbSize = sizeof(details);
+        details.lpfnWndProc = dispatch;
+        details.hInstance = module;
+        details.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        details.lpszClassName = L"PiratesVulkanPresentationWindow";
+        const auto atom = RegisterClassExW(&details);
+        if (!atom) {
+            win32_error("RegisterClassExW");
+        }
+        return details.lpszClassName;
+    }
+
+    static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+        if (message == WM_NCCREATE) {
+            const auto& create = *reinterpret_cast<const CREATESTRUCTW*>(lparam);
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create.lpCreateParams));
+        }
+        const auto self = reinterpret_cast<PresentationWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (self) {
+            switch (message) {
+            case WM_SIZE: {
+                RECT rect{};
+                const bool minimized = wparam == SIZE_MINIMIZED;
+                if (!minimized) {
+                    GetClientRect(window, &rect);
+                }
+                const auto width = static_cast<std::uint32_t>(rect.right);
+                const auto height = static_cast<std::uint32_t>(rect.bottom);
+                if (self->width_ != width || self->height_ != height || self->minimized_ != minimized) {
+                    self->width_ = width;
+                    self->height_ = height;
+                    self->minimized_ = minimized;
+                    ++self->revision_;
+                }
+                return 0;
+            }
+            case WM_DPICHANGED: {
+                const auto& rect = *reinterpret_cast<const RECT*>(lparam);
+                SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                return 0;
+            }
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_CLOSE:
+                // Keep the HWND alive until the worker has retired its surface.
+                self->closed_ = true;
+                return 0;
+            case WM_DESTROY:
+                self->closed_ = true;
+                break;
+            case WM_NCDESTROY:
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                break;
+            }
+        }
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+
+    HWND window_{};
+    std::uint32_t width_{};
+    std::uint32_t height_{};
+    std::uint64_t revision_{};
+    bool minimized_{};
+    bool closed_{};
+};
+
+class FrameTimes {
+public:
+    void discontinuity() noexcept { previous_.reset(); }
+
+    void presented(Clock::time_point now) {
+        if (previous_) {
+            const auto interval = std::chrono::duration_cast<std::chrono::microseconds>(now - *previous_);
+            const auto bucket = static_cast<std::size_t>(std::min<std::int64_t>(interval.count() / 4000,
+                                                                             bins_.size() - 1));
+            if (samples_ == history_.size()) {
+                --bins_[history_[cursor_]];
+            } else {
+                ++samples_;
+            }
+            history_[cursor_] = static_cast<std::uint8_t>(bucket);
+            cursor_ = (cursor_ + 1) % history_.size();
+            ++bins_[bucket];
+            const auto us = static_cast<std::uint64_t>(interval.count());
+            min_us_ = min_us_ ? std::min(*min_us_, us) : us;
+        }
+        previous_ = now;
+    }
+
+    const std::array<std::uint32_t, 16>& bins() const noexcept { return bins_; }
+    std::uint32_t samples() const noexcept { return samples_; }
+    std::uint64_t min_us() const noexcept { return min_us_.value_or(0); }
+
+private:
+    std::array<std::uint32_t, 16> bins_{};
+    std::array<std::uint8_t, 120> history_{};
+    std::size_t cursor_{};
+    std::uint32_t samples_{};
+    std::optional<Clock::time_point> previous_;
+    std::optional<std::uint64_t> min_us_;
+};
+
+} // namespace
+
+class Win32Presenter::Impl {
+public:
+    explicit Impl(PresentationOptions options)
+        : options_(checked_options(options)), wake_(make_wake_event()),
+          owner_([this](std::stop_token stop) { worker(stop); }) {}
+
+    ~Impl() { request_stop(); }
+
+    void finish() {
+        request_stop();
+        if (owner_.joinable()) {
+            owner_.join();
+        }
+        check_failure();
+    }
+
+    bool present(PresentationFrame frame) {
+        {
+            const std::lock_guard lock(mutex_);
+            if (status_.closed) {
+                return false;
+            }
+            if (pending_) {
+                ++status_.coalesced;
+            }
+            pending_ = std::move(frame);
+        }
+        SetEvent(wake_.get());
+        return true;
+    }
+
+    void request(WindowRequest request) {
+        {
+            const std::lock_guard lock(mutex_);
+            if (status_.closed) {
+                return;
+            }
+            if (!requests_.empty() && requests_.back().action == request.action) {
+                requests_.back() = request;
+            } else {
+                requests_.push_back(request);
+            }
+        }
+        SetEvent(wake_.get());
+    }
+
+    PresenterStats stats() const {
+        const std::lock_guard lock(mutex_);
+        return status_;
+    }
+
+    void check_failure() const {
+        std::exception_ptr failure;
+        {
+            const std::lock_guard lock(mutex_);
+            failure = failure_;
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    }
+
+private:
+    void request_stop() noexcept {
+        owner_.request_stop();
+        SetEvent(wake_.get());
+    }
+
+    static PresentationOptions checked_options(PresentationOptions options) {
+        if (options.frames_in_flight < 2 || options.frames_in_flight > 3) {
+            throw std::invalid_argument("Presentation requires two or three frames in flight");
+        }
+        return options;
+    }
+
+    void worker(std::stop_token stop) noexcept {
+        try {
+            VulkanValidationLog validation;
+            run(stop, validation);
+            validation.require_clean();
+        } catch (...) {
+            const std::lock_guard lock(mutex_);
+            failure_ = std::current_exception();
+        }
+        const std::lock_guard lock(mutex_);
+        status_.closed = true;
+        status_.drawable = false;
+    }
+
+    void run(std::stop_token stop, VulkanValidationLog& validation) {
+        PresentationWindow window;
+        WindowSwapchain renderer(window.handle(), options_.frames_in_flight, validation);
+        {
+            const std::lock_guard lock(mutex_);
+            status_.device_name = renderer.device_name();
+        }
+        FrameTimes timing;
+        std::uint64_t last_revision = window.revision();
+        const auto period = options_.max_fps ? std::chrono::nanoseconds(
+            (1'000'000'000ull + options_.max_fps - 1) / options_.max_fps) : 0ns;
+        auto deadline = Clock::time_point::min();
+
+        while (!stop.stop_requested()) {
+            window.pump();
+            if (window.closed()) {
+                const std::lock_guard lock(mutex_);
+                status_.closed = true;
+                status_.drawable = false;
+                return;
+            }
+            std::deque<WindowRequest> requests;
+            {
+                const std::lock_guard lock(mutex_);
+                requests.swap(requests_);
+            }
+            for (const auto& request : requests) {
+                window.apply(request);
+            }
+            if (window.revision() != last_revision) {
+                last_revision = window.revision();
+                timing.discontinuity();
+            }
+
+            const auto now = Clock::now();
+            const bool drawable = window.drawable();
+            DWORD timeout = INFINITE;
+            std::optional<PresentationFrame> frame;
+            {
+                const std::lock_guard lock(mutex_);
+                status_.drawable = drawable;
+                status_.width = window.width();
+                status_.height = window.height();
+                if (drawable && pending_) {
+                    if (now >= deadline) {
+                        frame = std::exchange(pending_, std::nullopt);
+                    } else {
+                        timeout = static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
+                    }
+                }
+            }
+
+            if (frame) {
+                const auto result = renderer.render(window.width(), window.height(), last_revision, frame->clear,
+                                                    options_.histogram ? std::span(timing.bins()) :
+                                                                         std::span<const std::uint32_t>{},
+                                                    frame->guest);
+                const auto submitted = Clock::now();
+                {
+                    const std::lock_guard lock(mutex_);
+                    status_.recreations = result.recreations;
+                    status_.slot_mask = result.slot_mask;
+                    if (result.presented) {
+                        ++status_.presented;
+                        timing.presented(submitted);
+                        status_.histogram_samples = timing.samples();
+                        status_.min_frame_interval_us = timing.min_us();
+                    } else if (pending_) {
+                        ++status_.coalesced;
+                    } else {
+                        pending_ = std::move(frame);
+                    }
+                }
+                if (result.presented) {
+                    deadline = submitted + period;
+                    continue;
+                }
+                // Keep pumping messages while the next acquire or frame fence is unavailable.
+                timeout = 1;
+            }
+
+            const auto handle = wake_.get();
+            if (MsgWaitForMultipleObjectsEx(1, &handle, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+                win32_error("MsgWaitForMultipleObjectsEx");
+            }
+        }
+    }
+
+    const PresentationOptions options_;
+    std::unique_ptr<void, CloseEvent> wake_;
+    mutable std::mutex mutex_;
+    std::optional<PresentationFrame> pending_;
+    std::deque<WindowRequest> requests_;
+    PresenterStats status_;
+    std::exception_ptr failure_;
+    std::jthread owner_;
+};
+
+Win32Presenter::Win32Presenter(PresentationOptions options) : impl_(std::make_unique<Impl>(options)) {}
+Win32Presenter::~Win32Presenter() = default;
+
+bool Win32Presenter::present(PresentationFrame frame) { return impl_->present(std::move(frame)); }
+
+void Win32Presenter::resize(std::uint32_t width, std::uint32_t height) {
+    constexpr auto maximum = static_cast<std::uint32_t>(std::numeric_limits<LONG>::max() / 2);
+    if (!width || !height || width > maximum || height > maximum) {
+        throw std::invalid_argument("Invalid Win32 presentation size");
+    }
+    impl_->request({WindowAction::resize, width, height});
+}
+
+void Win32Presenter::minimize() { impl_->request({WindowAction::minimize}); }
+void Win32Presenter::restore() { impl_->request({WindowAction::restore}); }
+PresenterStats Win32Presenter::stats() const { return impl_->stats(); }
+void Win32Presenter::check_failure() const { impl_->check_failure(); }
+void Win32Presenter::finish() { impl_->finish(); }
+
+} // namespace pirates::smoke

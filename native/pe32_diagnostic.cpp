@@ -1,0 +1,360 @@
+#include "pe32_diagnostic_cpu.hpp"
+#include "win32_media.hpp"
+#include "x86_abi.hpp"
+
+#include <windows.h>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <sstream>
+#include <system_error>
+#include <tuple>
+
+namespace {
+
+using pirates::DiagnosticCpu;
+using pirates::GuestHarness;
+using pirates::GuestRunResult;
+using pirates::GuestTraceOptions;
+using pirates::Pe32Image;
+using pirates::Pe32ImportThunk;
+using pirates::Pe32MissingImports;
+using pirates::Pe32UnimplementedImport;
+using pirates::Win32Media;
+using pirates::Win32MediaConfig;
+using pirates::Win32Thunks;
+using pirates::X86Memory;
+using pirates::X86MemoryAccess;
+using pirates::X86MemoryFault;
+using pirates::X86ThreadState;
+using Json = nlohmann::json;
+namespace fs = std::filesystem;
+
+struct Options {
+    fs::path target;
+    fs::path data_directory;
+    fs::path abi_file;
+    fs::path report = L"pe32-stubs.hpp";
+    std::uint64_t instruction_limit = 1'000'000;
+    bool strict{};
+    bool help{};
+};
+
+Options parse_args(int argc, wchar_t** argv) {
+    Options options;
+    for (int index = 1; index < argc; ++index) {
+        const std::wstring_view argument(argv[index]);
+        const auto next = [&]() -> std::wstring_view {
+            if (++index >= argc) {
+                throw std::invalid_argument("Missing option value");
+            }
+            return argv[index];
+        };
+        if (argument == L"--strict-stubs") {
+            options.strict = true;
+        } else if (argument == L"--report") {
+            options.report = next();
+        } else if (argument == L"--stub-abi") {
+            options.abi_file = next();
+        } else if (argument == L"--data-dir") {
+            options.data_directory = next();
+        } else if (argument == L"--max-instructions") {
+            const auto value = next();
+            if (value.empty() || !std::ranges::all_of(value, [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+                throw std::invalid_argument("Invalid instruction budget");
+            }
+            options.instruction_limit = std::stoull(std::wstring(value));
+            if (!options.instruction_limit) {
+                throw std::invalid_argument("Instruction budget must be positive");
+            }
+        } else if (argument == L"--help" || argument == L"-h") {
+            options.help = true;
+        } else if (argument.starts_with(L"-") || !options.target.empty()) {
+            throw std::invalid_argument("Unknown argument or more than one target");
+        } else {
+            options.target = argument;
+        }
+    }
+    return options;
+}
+
+std::string hex32(std::uint32_t value) { return std::format("0x{:08x}", value); }
+
+void print_trace(const Json& event) {
+    std::cerr << event.dump(-1, ' ', true, Json::error_handler_t::replace) << '\n' << std::flush;
+}
+
+std::vector<std::byte> read_target(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    if (!stream) {
+        throw std::runtime_error("Could not open the target PE32 file");
+    }
+    const auto size = stream.tellg();
+    if (size <= 0 || static_cast<std::uint64_t>(size) > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("Invalid target PE32 file size");
+    }
+    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+    stream.seekg(0);
+    if (!stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        throw std::runtime_error("Could not read the target PE32 file");
+    }
+    return bytes;
+}
+
+std::string normalized_module(std::string name) {
+    std::ranges::transform(name, name.begin(), [](unsigned char c) {
+        return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    });
+    return name;
+}
+
+using Symbol = std::pair<std::string, std::string>;
+struct StubAbi {
+    std::uint32_t stack_bytes;
+    std::uint32_t eax;
+};
+using AbiTable = std::map<Symbol, StubAbi>;
+
+std::uint32_t json_number(const Json& value, std::uint32_t max_value) {
+    if (!value.is_number_unsigned() || value.get<std::uint64_t>() > max_value) {
+        throw std::runtime_error("Stub ABI value is outside its allowed range");
+    }
+    return value.get<std::uint32_t>();
+}
+
+AbiTable read_abi(const fs::path& path) {
+    AbiTable table;
+    if (path.empty()) {
+        return table;
+    }
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        throw std::runtime_error("Could not open the stub ABI JSON file");
+    }
+    const auto input = Json::parse(stream);
+    if (!input.is_object()) {
+        throw std::runtime_error("Stub ABI file must contain an object of modules");
+    }
+    for (const auto& [module, symbols] : input.items()) {
+        if (module.empty() || !symbols.is_object()) {
+            throw std::runtime_error("Invalid module in stub ABI file");
+        }
+        for (const auto& [symbol, descriptor] : symbols.items()) {
+            const auto bytes = json_number(descriptor.at("stack_bytes"), 0xfffcu);
+            const auto eax = descriptor.contains("eax") ?
+                             json_number(descriptor.at("eax"), std::numeric_limits<std::uint32_t>::max()) : 0;
+            if (symbol.empty() || bytes % 4 || !table.emplace(Symbol{normalized_module(module), symbol},
+                                                               StubAbi{bytes, eax}).second) {
+                throw std::runtime_error("Invalid or duplicate stub ABI declaration");
+            }
+        }
+    }
+    return table;
+}
+
+std::optional<StubAbi> decorated_abi(std::string_view symbol) {
+    if (!symbol.starts_with('_')) {
+        return std::nullopt;
+    }
+    const auto suffix = symbol.find('@');
+    if (suffix == std::string_view::npos || suffix <= 1) {
+        return std::nullopt;
+    }
+    const auto digits = symbol.substr(suffix + 1);
+    std::uint32_t count{};
+    const auto answer = std::from_chars(digits.data(), digits.data() + digits.size(), count);
+    if (answer.ec != std::errc{} || answer.ptr != digits.data() + digits.size() || count > 0xfffcu || count % 4) {
+        return std::nullopt;
+    }
+    return StubAbi{count, 0};
+}
+
+std::string cpp_string(std::string_view value) {
+    std::string result = "\"";
+    for (unsigned char c : value) {
+        if (c == '"' || c == '\\') {
+            result.push_back('\\');
+            result.push_back(static_cast<char>(c));
+        } else if (c >= 0x20 && c < 0x7f) {
+            result.push_back(static_cast<char>(c));
+        } else {
+            result += std::format("\\{:03o}", c);
+        }
+    }
+    result.push_back('"');
+    return result;
+}
+
+struct Observation {
+    std::uint64_t count{};
+    std::optional<StubAbi> abi;
+};
+
+class ImportTrace {
+public:
+    ImportTrace(const DiagnosticCpu& cpu, std::span<const Pe32UnimplementedImport> missing, const AbiTable& abi,
+                bool strict) : cpu_(cpu), missing_(missing), abi_(abi), strict_(strict) {}
+
+    bool missing_call(X86ThreadState& thread, const X86Memory& memory);
+    std::string cpp_report() const;
+
+private:
+    const DiagnosticCpu& cpu_;
+    std::span<const Pe32UnimplementedImport> missing_;
+    const AbiTable& abi_;
+    bool strict_;
+    std::map<Symbol, Observation> hits_;
+};
+
+bool ImportTrace::missing_call(X86ThreadState& thread, const X86Memory& memory) {
+    const auto entry = std::ranges::find(missing_, thread.eip, &Pe32UnimplementedImport::guest_address);
+    const auto name = entry == missing_.end() ? Symbol{"", hex32(thread.eip)} :
+                      Symbol{normalized_module(entry->module), entry->symbol};
+    auto [item, first] = hits_.try_emplace(name);
+    auto& hit = item->second;
+    if (first) {
+        const auto override = abi_.find(name);
+        hit.abi = override == abi_.end() ? decorated_abi(name.second) : std::optional(override->second);
+    }
+    ++hit.count;
+    if (first || strict_) {
+        Json event{{"event", "unimplemented_iat"}, {"severity", strict_ || !hit.abi ? "fatal" : "warning"},
+                   {"module", name.first}, {"symbol", name.second}, {"call_count", hit.count},
+                   {"eip", hex32(thread.eip)}, {"eax", hex32(thread.eax)}, {"esp", hex32(thread.esp)},
+                   {"reason", strict_ ? "strict_stubs" : hit.abi ? "stubbed" : "missing_abi"}};
+        if (strict_) {
+            event.update(cpu_.snapshot());
+        }
+        if (hit.abi) {
+            event["stack_bytes"] = hit.abi->stack_bytes;
+            event["stub_eax"] = hex32(hit.abi->eax);
+        }
+        print_trace(event);
+    }
+    if (strict_ || !hit.abi) {
+        return false;
+    }
+    const auto frame_size = 4 + hit.abi->stack_bytes;
+    if (std::uint64_t{thread.esp} + frame_size >= pirates::x86_abi::address_limit) {
+        throw X86MemoryFault("Stub call frame wraps the guest stack",
+                             {X86MemoryAccess::read, thread.esp, frame_size});
+    }
+    const auto frame = memory.read(thread.esp, frame_size);
+    thread.eip = pirates::x86_abi::read32(frame);
+    thread.esp += frame_size;
+    thread.eax = hit.abi->eax;
+    return true;
+}
+
+std::string ImportTrace::cpp_report() const {
+    using Row = std::map<Symbol, Observation>::value_type;
+    std::vector<const Row*> sorted;
+    sorted.reserve(hits_.size());
+    for (const auto& row : hits_) {
+        sorted.push_back(&row);
+    }
+    std::ranges::sort(sorted, [](const Row* lhs, const Row* rhs) {
+        if (lhs->second.count != rhs->second.count) {
+            return lhs->second.count > rhs->second.count;
+        }
+        return lhs->first < rhs->first;
+    });
+
+    std::ostringstream report;
+    report << "#pragma once\n\n#include <array>\n#include <cstdint>\n#include <optional>\n#include <string_view>\n\n"
+              "namespace pirates::diagnostic {\n\n"
+              "struct StubAbi { std::uint32_t stack_bytes; std::uint32_t eax; };\n"
+              "struct StubHit {\n"
+              "    std::string_view module;\n    std::string_view symbol;\n    std::uint64_t calls;\n"
+              "    std::optional<StubAbi> abi;\n};\n\n"
+              "inline constexpr std::array<StubHit, " << sorted.size() << "> stub_hits{{\n";
+    for (const auto* row : sorted) {
+        const auto& [name, hit] = *row;
+        report << "    StubHit{" << cpp_string(name.first) << ", " << cpp_string(name.second) << ", "
+               << hit.count << "ull, ";
+        if (hit.abi) {
+            report << "StubAbi{" << hit.abi->stack_bytes << "u, " << hex32(hit.abi->eax) << "u}";
+        } else {
+            report << "std::nullopt";
+        }
+        report << "},\n";
+    }
+    report << "}};\n\n} // namespace pirates::diagnostic\n";
+    return report.str();
+}
+
+void write_report(const fs::path& target, std::string_view report) {
+    auto temp = target;
+    temp += L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    try {
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.write(report.data(), static_cast<std::streamsize>(report.size()));
+        output.close();
+        if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Replace C++ stub report");
+        }
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(temp, ignored);
+        throw;
+    }
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        const auto options = parse_args(argc, argv);
+        if (options.help || options.target.empty()) {
+            std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
+                         "                            [--data-dir DIR] [--max-instructions N] TARGET\n";
+            return options.help ? 0 : 2;
+        }
+        if (options.report.empty() || (fs::exists(options.report) &&
+            (fs::equivalent(options.target, options.report) ||
+             (!options.abi_file.empty() && fs::equivalent(options.abi_file, options.report))))) {
+            throw std::invalid_argument("Report path must differ from the target and ABI file");
+        }
+        const auto abi = read_abi(options.abi_file);
+        const auto target = fs::absolute(options.target);
+        const auto bytes = read_target(target);
+        const auto runtime_imports = Win32Thunks::imports();
+        std::vector<Pe32ImportThunk> imports(runtime_imports.begin(), runtime_imports.end());
+        constexpr Pe32ImportThunk exit{"kernel32.dll", std::string_view("ExitProcess"), pirates::diagnostic_exit_thunk};
+        imports.push_back(exit);
+        const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
+        DiagnosticCpu cpu(image, imports, options.instruction_limit);
+        auto thread = cpu.initial_state();
+        const auto memory = cpu.memory();
+        const auto media = std::make_shared<Win32Media>(Win32MediaConfig{cpu.media_address(),
+                                                                       DiagnosticCpu::media_size, true});
+        const auto clock = std::make_shared<pirates::ManualWin32Clock>();
+        Win32Thunks thunks(options.data_directory.empty() ? target.parent_path() : options.data_directory,
+                           {}, media, {.clock = clock, .headless_diagnostics = true});
+        ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
+        GuestHarness harness(thunks, std::cerr, GuestTraceOptions{
+            .extra_symbols = std::span(&exit, 1),
+            .unimplemented_imports = image.unimplemented_imports(),
+            .handle_unimplemented_import = [&](X86ThreadState& current, const X86Memory& guest) {
+                return trace.missing_call(current, guest);
+            },
+        });
+        const auto result = harness.run(thread, memory, DiagnosticCpu::step, &cpu);
+        write_report(options.report, trace.cpp_report());
+        if (result == GuestRunResult::completed) {
+            print_trace(Json{{"event", "execution_complete"}, {"guest_exit_code", cpu.exit_code()}});
+        }
+        return static_cast<int>(result);
+    } catch (const std::exception& error) {
+        print_trace(Json{{"event", "diagnostic_error"}, {"severity", "fatal"}, {"detail", error.what()}});
+        return 2;
+    }
+}

@@ -1,10 +1,11 @@
 #pragma once
 
-#include <vulkan/vulkan_raii.hpp>
+#include "vulkan_debug.hpp"
 
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace pirates::smoke {
 
@@ -13,15 +14,32 @@ struct GraphicsAdapter {
     std::uint32_t queue_family;
 };
 
+// Keep the loader alive until all instances and their children are destroyed.
+class VulkanLoader {
+public:
+    VulkanLoader();
+
+    [[nodiscard]] bool supports_extensions(std::span<const char* const> extensions) const;
+    [[nodiscard]] vk::raii::Instance create_instance(std::span<const char* const> extensions = {},
+                                                    bool* debug_utils_enabled = nullptr,
+                                                    VulkanValidationLog* validation = nullptr) const;
+
+private:
+    [[nodiscard]] bool supports_extension(const char* name) const;
+
+    vk::raii::Context context_;
+    std::vector<vk::ExtensionProperties> extensions_;
+};
+
 std::optional<GraphicsAdapter> find_graphics_queue(const vk::raii::PhysicalDevice& device,
                                                    vk::SurfaceKHR surface = {});
-vk::raii::Instance create_instance(const vk::raii::Context& context,
-                                   std::span<const char* const> extensions = {});
 vk::raii::Device create_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
                                std::span<const char* const> extensions = {});
 
-#ifdef _WIN32
-void run_presentation(const vk::raii::Context& context);
-#endif
+// SPIR-V must have passed validation for the selected Vulkan environment.
+vk::raii::ShaderModule create_shader_module(const vk::raii::Device& device,
+                                           std::span<const std::uint32_t> validated_spirv,
+                                           const DebugUtils& debug = DebugUtils{},
+                                           std::string_view label = {});
 
 } // namespace pirates::smoke

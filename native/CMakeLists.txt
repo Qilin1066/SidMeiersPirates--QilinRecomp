@@ -1,29 +1,309 @@
+function(pirates_strict_warnings)
+    foreach(target IN LISTS ARGN)
+        set_target_properties(${target} PROPERTIES COMPILE_WARNING_AS_ERROR ON)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+    endforeach()
+endfunction()
+
 add_executable(PiratesVulkanSmoke vulkan_smoke.cpp)
 target_compile_features(PiratesVulkanSmoke PRIVATE cxx_std_23)
 set_target_properties(PiratesVulkanSmoke PROPERTIES CXX_EXTENSIONS OFF)
-target_compile_definitions(PiratesVulkanSmoke PRIVATE VULKAN_HPP_NO_CONSTRUCTORS)
-target_link_libraries(PiratesVulkanSmoke PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
-
-if(MSVC)
-    target_compile_options(PiratesVulkanSmoke PRIVATE /W4 /permissive- /utf-8)
-else()
-    target_compile_options(PiratesVulkanSmoke PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+add_library(PiratesVulkanHost STATIC vulkan_device.cpp vulkan_wsi.cpp vulkan_replay_capture.cpp)
+target_compile_features(PiratesVulkanHost PUBLIC cxx_std_23)
+set_target_properties(PiratesVulkanHost PROPERTIES CXX_EXTENSIONS OFF)
+target_include_directories(PiratesVulkanHost PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(PiratesVulkanHost PUBLIC VULKAN_HPP_NO_CONSTRUCTORS)
+target_link_libraries(PiratesVulkanHost PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(PiratesVulkanSmoke PRIVATE PiratesVulkanHost)
+if(MINGW)
+    target_link_options(PiratesVulkanSmoke PRIVATE -municode)
 endif()
 
+pirates_strict_warnings(PiratesVulkanSmoke PiratesVulkanHost)
+if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(PiratesVulkanSmoke PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+    target_compile_options(PiratesVulkanHost PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+endif()
+
+add_library(PiratesX86LiftRuntime STATIC x86_lift_runtime.cpp x86_call_abi.cpp x86_x87.cpp)
+target_compile_features(PiratesX86LiftRuntime PUBLIC cxx_std_23)
+target_include_directories(PiratesX86LiftRuntime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(PiratesX86LiftRuntime PROPERTIES CXX_EXTENSIONS OFF)
+pirates_strict_warnings(PiratesX86LiftRuntime)
+
+add_library(PiratesPcm OBJECT pcm_ring.cpp)
+target_compile_features(PiratesPcm PUBLIC cxx_std_23)
+target_include_directories(PiratesPcm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(PiratesPcm PROPERTIES CXX_EXTENSIONS OFF)
+pirates_strict_warnings(PiratesPcm)
+
 option(PIRATES_ENABLE_GPU_TEST "Run the Vulkan smoke test through CTest" OFF)
-if(BUILD_TESTING AND PIRATES_ENABLE_GPU_TEST)
-    add_test(NAME pirates-vulkan-smoke COMMAND PiratesVulkanSmoke)
-    set_tests_properties(pirates-vulkan-smoke PROPERTIES LABELS gpu TIMEOUT 30)
+option(PIRATES_ENABLE_VALIDATION_TEST "Run GPU tests with Khronos Vulkan and synchronization validation" OFF)
+set(recomp_launcher "${CMAKE_CURRENT_SOURCE_DIR}/../tools/recomp_launcher.py")
+install(PROGRAMS "${recomp_launcher}" DESTINATION . COMPONENT RecompLauncher)
+if(BUILD_TESTING)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME pirates-recomp-launcher COMMAND Python3::Interpreter -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/recomp_launcher_test.py" "${recomp_launcher}")
+    set_tests_properties(pirates-recomp-launcher PROPERTIES TIMEOUT 30)
+
+    set(vulkan_capture_cli_test "${CMAKE_CURRENT_SOURCE_DIR}/../tests/vulkan_capture_cli_test.py")
+    add_test(NAME pirates-vulkan-capture-cli COMMAND Python3::Interpreter -B
+        "${vulkan_capture_cli_test}" $<TARGET_FILE:PiratesVulkanSmoke>)
+    set_tests_properties(pirates-vulkan-capture-cli PROPERTIES TIMEOUT 30)
+
+    add_executable(PiratesVulkanWsiTests ../tests/vulkan_wsi_tests.cpp)
+    target_link_libraries(PiratesVulkanWsiTests PRIVATE PiratesVulkanHost)
+    set_target_properties(PiratesVulkanWsiTests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME pirates-vulkan-wsi COMMAND PiratesVulkanWsiTests)
+    set_tests_properties(pirates-vulkan-wsi PROPERTIES TIMEOUT 30)
+
+    add_executable(PiratesX86LiftRuntimeTests ../tests/x86_lift_runtime_tests.cpp)
+    target_link_libraries(PiratesX86LiftRuntimeTests PRIVATE PiratesX86LiftRuntime)
+    add_test(NAME pirates-x86-lift-runtime COMMAND PiratesX86LiftRuntimeTests)
+
+    add_executable(PiratesPcmTests ../tests/pcm_ring_tests.cpp)
+    target_link_libraries(PiratesPcmTests PRIVATE PiratesPcm)
+    set_target_properties(PiratesPcmTests PROPERTIES CXX_EXTENSIONS OFF)
+    pirates_strict_warnings(PiratesPcmTests)
+    add_test(NAME pirates-pcm-resampling COMMAND PiratesPcmTests)
+    set_tests_properties(pirates-pcm-resampling PROPERTIES TIMEOUT 30)
+
+    add_executable(PiratesWasapiStreamRecoveryTests ../tests/wasapi_stream_recovery_tests.cpp)
+    target_compile_features(PiratesWasapiStreamRecoveryTests PRIVATE cxx_std_23)
+    target_include_directories(PiratesWasapiStreamRecoveryTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(PiratesWasapiStreamRecoveryTests PROPERTIES CXX_EXTENSIONS OFF)
+    pirates_strict_warnings(PiratesWasapiStreamRecoveryTests)
+    add_test(NAME pirates-wasapi-recovery COMMAND PiratesWasapiStreamRecoveryTests)
+    set_tests_properties(pirates-wasapi-recovery PROPERTIES TIMEOUT 30)
+
+    add_executable(PiratesVulkanReplayCaptureTests ../tests/vulkan_replay_capture_tests.cpp)
+    target_link_libraries(PiratesVulkanReplayCaptureTests PRIVATE PiratesVulkanHost)
+    set_target_properties(PiratesVulkanReplayCaptureTests PROPERTIES CXX_EXTENSIONS OFF)
+    if(PIRATES_ENABLE_GPU_TEST)
+        add_test(NAME pirates-vulkan-smoke COMMAND PiratesVulkanSmoke)
+        add_test(NAME pirates-vulkan-replay-frame COMMAND PiratesVulkanReplayCaptureTests)
+        add_test(NAME pirates-vulkan-capture-pixels COMMAND Python3::Interpreter -B
+            "${vulkan_capture_cli_test}" $<TARGET_FILE:PiratesVulkanSmoke> --gpu)
+        set_tests_properties(pirates-vulkan-smoke pirates-vulkan-replay-frame pirates-vulkan-capture-pixels
+            PROPERTIES LABELS gpu TIMEOUT 30)
+    endif()
+endif()
+
+option(PIRATES_BUILD_LEGACY_SHADERS "Build the D3D9 shader translator and Vulkan shader bridge" ON)
+if(WIN32 OR PIRATES_BUILD_LEGACY_SHADERS)
+    find_package(nlohmann_json 3.11 CONFIG QUIET)
+    if(NOT TARGET nlohmann_json::nlohmann_json)
+        include(FetchContent)
+        set(JSON_BuildTests OFF CACHE INTERNAL "")
+        FetchContent_Declare(nlohmann_json
+            SYSTEM
+            URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+            URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(nlohmann_json)
+    endif()
 endif()
 
 if(WIN32)
-    target_sources(PiratesVulkanSmoke PRIVATE win32_present.cpp)
-    target_compile_definitions(PiratesVulkanSmoke PRIVATE VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_link_libraries(PiratesVulkanSmoke PRIVATE user32)
+    add_library(PiratesPe32 STATIC
+        pe32_image.cpp win32_thunks.cpp win32_media.cpp wasapi_output.cpp
+        guest_harness.cpp virtual_registry.cpp win32_timing.cpp win32_resources.cpp)
+    target_link_libraries(PiratesPe32 PRIVATE PiratesPcm ole32 uuid dxguid winmm nlohmann_json::nlohmann_json)
+    target_compile_features(PiratesPe32 PUBLIC cxx_std_23)
+    set_target_properties(PiratesPe32 PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_definitions(PiratesPe32 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)
+    target_include_directories(PiratesPe32 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    pirates_strict_warnings(PiratesPe32)
+
+    if(BUILD_TESTING)
+        add_executable(PiratesPe32Tests ../tests/pe32_image_tests.cpp)
+        target_compile_definitions(PiratesPe32Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesPe32Tests PRIVATE PiratesPe32)
+        add_test(NAME pirates-pe32-loader COMMAND PiratesPe32Tests)
+
+        add_executable(PiratesWin32ThunkTests ../tests/win32_thunk_tests.cpp)
+        target_compile_definitions(PiratesWin32ThunkTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesWin32ThunkTests PRIVATE PiratesPe32)
+        add_test(NAME pirates-win32-thunks COMMAND PiratesWin32ThunkTests)
+        set_tests_properties(pirates-win32-thunks PROPERTIES TIMEOUT 30)
+
+        add_executable(PiratesWin32MediaTests ../tests/win32_media_tests.cpp)
+        target_compile_definitions(PiratesWin32MediaTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)
+        target_link_libraries(PiratesWin32MediaTests PRIVATE PiratesPe32)
+        add_test(NAME pirates-win32-media COMMAND PiratesWin32MediaTests)
+        set_tests_properties(pirates-win32-media PROPERTIES TIMEOUT 30)
+
+        add_executable(PiratesGuestTraceTests ../tests/guest_trace_tests.cpp)
+        target_compile_definitions(PiratesGuestTraceTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesGuestTraceTests PRIVATE PiratesPe32)
+        add_test(NAME pirates-guest-trace COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXE=$<TARGET_FILE:PiratesGuestTraceTests>" -P
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tests/check_guest_trace.cmake")
+        set_tests_properties(pirates-guest-trace PROPERTIES TIMEOUT 30)
+    endif()
+
+    option(PIRATES_BUILD_PE32_DIAGNOSTIC "Build the headless x86 PE32 trace tool" OFF)
+    if(PIRATES_BUILD_PE32_DIAGNOSTIC)
+        include(FetchContent)
+        set(UNICORN_ARCH x86 CACHE STRING "Unicorn architecture for the PE32 diagnostic" FORCE)
+        set(UNICORN_BUILD_TESTS OFF)
+        set(UNICORN_INSTALL OFF)
+        set(UNICORN_LEGACY_STATIC_ARCHIVE OFF)
+        FetchContent_Declare(unicorn
+            URL https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4
+            URL_HASH SHA256=ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(unicorn)
+        add_executable(PiratesPe32Diagnostic pe32_diagnostic.cpp pe32_diagnostic_cpu.cpp)
+        set_target_properties(PiratesPe32Diagnostic PROPERTIES CXX_EXTENSIONS OFF)
+        target_compile_definitions(PiratesPe32Diagnostic PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesPe32Diagnostic PRIVATE PiratesPe32 unicorn nlohmann_json::nlohmann_json)
+        pirates_strict_warnings(PiratesPe32Diagnostic)
+        if(BUILD_TESTING)
+            add_test(NAME pirates-pe32-diagnostic
+                COMMAND Python3::Interpreter
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py" $<TARGET_FILE:PiratesPe32Diagnostic>)
+            set_tests_properties(pirates-pe32-diagnostic PROPERTIES TIMEOUT 45)
+        endif()
+    endif()
+
+    option(PIRATES_BUILD_PE32_ANALYZER "Build the static x86 PE32 analyzer, lifter and recompiler" OFF)
+    if(PIRATES_BUILD_PE32_ANALYZER)
+        function(fetch_x86_capstone)
+            include(FetchContent)
+            set(BUILD_SHARED_LIBS OFF)
+            set(BUILD_STATIC_LIBS ON)
+            set(CAPSTONE_ARCHITECTURE_DEFAULT OFF)
+            set(CAPSTONE_X86_SUPPORT ON)
+            set(CAPSTONE_BUILD_TESTS OFF)
+            set(CAPSTONE_BUILD_CSTOOL OFF)
+            set(CAPSTONE_INSTALL OFF)
+            FetchContent_Declare(capstone
+                SYSTEM
+                URL https://codeload.github.com/capstone-engine/capstone/tar.gz/refs/tags/5.0.6
+                URL_HASH SHA256=240ebc834c51aae41ca9215d3190cc372fd132b9c5c8aa2d5f19ca0c325e28f9
+                DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            )
+            FetchContent_MakeAvailable(capstone)
+        endfunction()
+        fetch_x86_capstone()
+
+        add_library(PiratesPe32Analysis STATIC pe32_analysis_image.cpp pe32_cfg.cpp)
+        target_compile_features(PiratesPe32Analysis PUBLIC cxx_std_23)
+        set_target_properties(PiratesPe32Analysis PROPERTIES CXX_EXTENSIONS OFF)
+        target_compile_definitions(PiratesPe32Analysis PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesPe32Analysis PUBLIC nlohmann_json::nlohmann_json PRIVATE capstone_static)
+
+        add_executable(PiratesPe32Analyze pe32_analyze.cpp)
+        add_library(PiratesX86Lifter STATIC x86_lifter.cpp)
+        target_link_libraries(PiratesX86Lifter PUBLIC PiratesPe32Analysis PRIVATE capstone_static)
+        add_executable(PiratesPe32Lift pe32_lift_main.cpp)
+        target_link_libraries(PiratesPe32Analyze PRIVATE PiratesPe32Analysis)
+        target_link_libraries(PiratesPe32Lift PRIVATE PiratesX86Lifter)
+        set_target_properties(PiratesPe32Analyze PiratesPe32Lift PiratesX86Lifter PROPERTIES CXX_EXTENSIONS OFF)
+        pirates_strict_warnings(PiratesPe32Analysis PiratesPe32Analyze PiratesPe32Lift PiratesX86Lifter)
+
+        target_link_libraries(PiratesX86Lifter PRIVATE PiratesX86LiftRuntime)
+        if(MSVC)
+
+            add_library(PiratesRecompiledHost STATIC x86_recomp_runtime.cpp x86_recomp_coverage.cpp
+                x86_code_watch.cpp x86_code_fallback.cpp x86_recomp_replay.cpp)
+            target_link_libraries(PiratesRecompiledHost PRIVATE
+                PiratesX86LiftRuntime PiratesPe32 PiratesVulkanHost nlohmann_json::nlohmann_json)
+            pirates_strict_warnings(PiratesRecompiledHost)
+
+            find_package(tomlplusplus 3.4 CONFIG QUIET)
+            if(NOT TARGET tomlplusplus::tomlplusplus)
+                include(FetchContent)
+                FetchContent_Declare(tomlplusplus
+                    SYSTEM
+                    URL https://codeload.github.com/marzer/tomlplusplus/tar.gz/refs/tags/v3.4.0
+                    URL_HASH SHA256=8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155
+                    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+                )
+                FetchContent_MakeAvailable(tomlplusplus)
+            endif()
+            add_executable(x86recomp x86recomp.cpp x86_recomp_manifest.cpp)
+            target_link_libraries(x86recomp PRIVATE PiratesX86Lifter tomlplusplus::tomlplusplus)
+            target_compile_definitions(x86recomp PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+            pirates_strict_warnings(x86recomp)
+            set_target_properties(x86recomp PiratesRecompiledHost PROPERTIES CXX_EXTENSIONS OFF)
+
+            set(recomp_sdk "$<TARGET_FILE_DIR:x86recomp>/x86recomp-sdk")
+            set(recomp_config "${CMAKE_CURRENT_BINARY_DIR}/x86recomp-config-$<CONFIG>.txt")
+            set(recomp_origin "${CMAKE_CURRENT_BINARY_DIR}/x86recomp-origin-$<CONFIG>.cmake")
+            file(GENERATE OUTPUT "${recomp_config}" CONTENT "$<CONFIG>\n")
+            file(GENERATE OUTPUT "${recomp_origin}" CONTENT
+                "set(X86RECOMP_ORIGIN_BUILD [==[${CMAKE_BINARY_DIR}]==])\nset(X86RECOMP_ORIGIN_SOURCE [==[${CMAKE_CURRENT_SOURCE_DIR}]==])\nset(X86RECOMP_ORIGIN_SDK [==[${recomp_sdk}]==])\n")
+            add_custom_target(PiratesX86RecompSdk
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${recomp_sdk}/include"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_CURRENT_SOURCE_DIR}/x86_recomp_runtime.hpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/x86_call_abi.hpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/x86_x87.hpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/x86_lift_runtime.hpp" "${recomp_sdk}/include"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:PiratesRecompiledHost>" "${recomp_sdk}/runtime.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:PiratesX86LiftRuntime>" "${recomp_sdk}/lift-runtime.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:PiratesPe32>" "${recomp_sdk}/pe32.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:PiratesVulkanHost>" "${recomp_sdk}/vulkan-host.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${recomp_config}" "${recomp_sdk}/config.txt"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${recomp_origin}" "${recomp_sdk}/origin.cmake"
+                DEPENDS PiratesRecompiledHost PiratesX86LiftRuntime PiratesPe32 PiratesVulkanHost
+                VERBATIM)
+            add_dependencies(x86recomp PiratesX86RecompSdk)
+        endif()
+        if(BUILD_TESTING)
+            add_test(NAME pirates-pe32-cfg
+                COMMAND Python3::Interpreter
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_cfg_test.py" $<TARGET_FILE:PiratesPe32Analyze>)
+            set_tests_properties(pirates-pe32-cfg PROPERTIES TIMEOUT 45)
+        endif()
+    endif()
+
+    target_sources(PiratesVulkanHost PRIVATE win32_present.cpp win32_presenter.cpp)
+    target_sources(PiratesVulkanSmoke PRIVATE presentation_diagnostic.cpp)
+    target_compile_definitions(PiratesVulkanHost PUBLIC VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(PiratesVulkanHost PRIVATE user32)
 
     option(PIRATES_ENABLE_PRESENT_TEST "Run the Win32 swapchain smoke test through CTest" OFF)
     if(BUILD_TESTING AND PIRATES_ENABLE_PRESENT_TEST)
         add_test(NAME pirates-vulkan-present COMMAND PiratesVulkanSmoke --present)
-        set_tests_properties(pirates-vulkan-present PROPERTIES LABELS "gpu;desktop" TIMEOUT 30)
+        add_test(NAME pirates-vulkan-resize COMMAND PiratesVulkanSmoke --present --frames 12
+            --frames-in-flight 2 --fps 120 --histogram --exercise-resize)
+        set_tests_properties(pirates-vulkan-present pirates-vulkan-resize
+            PROPERTIES LABELS "gpu;desktop" RUN_SERIAL TRUE TIMEOUT 30)
     endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(PiratesVulkanHost PUBLIC VK_USE_PLATFORM_WAYLAND_KHR)
+endif()
+
+include(LegacyShaders.cmake)
+
+if(BUILD_TESTING AND PIRATES_ENABLE_VALIDATION_TEST)
+    add_executable(PiratesVulkanValidationTests ../tests/vulkan_validation_test.cpp)
+    target_link_libraries(PiratesVulkanValidationTests PRIVATE PiratesVulkanHost)
+    set_target_properties(PiratesVulkanValidationTests PROPERTIES CXX_EXTENSIONS OFF)
+    pirates_strict_warnings(PiratesVulkanValidationTests)
+    add_test(NAME pirates-vulkan-validation COMMAND PiratesVulkanValidationTests)
+    set_tests_properties(pirates-vulkan-validation PROPERTIES LABELS gpu TIMEOUT 30)
+
+    get_property(native_tests DIRECTORY PROPERTY TESTS)
+    foreach(test_name IN LISTS native_tests)
+        get_property(test_labels TEST "${test_name}" PROPERTY LABELS)
+        if("gpu" IN_LIST test_labels)
+            set_property(TEST "${test_name}" APPEND PROPERTY ENVIRONMENT
+                "PIRATES_VULKAN_VALIDATION=1" "VK_VALIDATION_VALIDATE_SYNC=1")
+        endif()
+    endforeach()
 endif()

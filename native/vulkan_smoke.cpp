@@ -1,43 +1,26 @@
 #include "vulkan_smoke.hpp"
+#include "vulkan_replay_capture.hpp"
+
+#ifdef _WIN32
+#include "win32_presenter.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 static_assert(sizeof(void*) == 8, "The native target requires a 64-bit host.");
 
 namespace pirates::smoke {
-
-std::optional<GraphicsAdapter> find_graphics_queue(const vk::raii::PhysicalDevice& device,
-                                                   vk::SurfaceKHR surface) {
-    const auto properties = device.getProperties();
-    if (properties.apiVersion < VK_API_VERSION_1_3 ||
-        properties.deviceType == vk::PhysicalDeviceType::eCpu) {
-        return std::nullopt;
-    }
-
-    const auto features =
-        device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>();
-    if (!features.get<vk::PhysicalDeviceVulkan13Features>().synchronization2) {
-        return std::nullopt;
-    }
-
-    const auto queues = device.getQueueFamilyProperties();
-    for (std::uint32_t index = 0; index < queues.size(); ++index) {
-        if (queues[index].queueCount && (queues[index].queueFlags & vk::QueueFlagBits::eGraphics)) {
-            if (!surface || device.getSurfaceSupportKHR(index, surface)) {
-                return GraphicsAdapter{properties, index};
-            }
-        }
-    }
-    return std::nullopt;
-}
 
 static std::uint32_t readback_memory_type(const vk::raii::PhysicalDevice& device, std::uint32_t allowed) {
     constexpr auto required = vk::MemoryPropertyFlagBits::eHostVisible |
@@ -51,25 +34,7 @@ static std::uint32_t readback_memory_type(const vk::raii::PhysicalDevice& device
     throw std::runtime_error("No host-coherent memory type compatible with the smoke-test buffer");
 }
 
-vk::raii::Device create_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
-                               std::span<const char* const> extensions) {
-    constexpr float priority = 1.0f;
-    const vk::DeviceQueueCreateInfo queue_info{
-        .queueFamilyIndex = family,
-        .queueCount = 1,
-        .pQueuePriorities = &priority,
-    };
-    const vk::PhysicalDeviceVulkan13Features features{.synchronization2 = VK_TRUE};
-    return physical.createDevice(vk::DeviceCreateInfo{
-        .pNext = &features,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &queue_info,
-        .enabledExtensionCount = static_cast<std::uint32_t>(extensions.size()),
-        .ppEnabledExtensionNames = extensions.data(),
-    });
-}
-
-static void verify_queue(const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
+static void verify_queue(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug) {
     const auto device = create_device(physical, family);
     const auto queue = device.getQueue(family, 0);
 
@@ -81,6 +46,7 @@ static void verify_queue(const vk::raii::PhysicalDevice& physical, std::uint32_t
         .size = size,
         .usage = vk::BufferUsageFlagBits::eTransferDst,
     }};
+    debug.name(device, *buffer, "Queue smoke test readback buffer");
     const auto requirements = buffer.getMemoryRequirements();
     memory = device.allocateMemory(vk::MemoryAllocateInfo{
         .allocationSize = requirements.size,
@@ -94,8 +60,12 @@ static void verify_queue(const vk::raii::PhysicalDevice& physical, std::uint32_t
         .commandBufferCount = 1,
     });
     const auto& command = commands.front();
+    debug.name(device, *command, "Queue smoke test transfer command buffer");
     command.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    command.fillBuffer(*buffer, 0, size, pattern);
+    {
+        const DebugUtils::ScopedLabel pass(debug, command, "Queue smoke test fill");
+        command.fillBuffer(*buffer, 0, size, pattern);
+    }
     const vk::MemoryBarrier2 barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -122,53 +92,162 @@ static void verify_queue(const vk::raii::PhysicalDevice& physical, std::uint32_t
     }
 }
 
-vk::raii::Instance create_instance(const vk::raii::Context& context,
-                                   std::span<const char* const> extensions) {
-    if (context.enumerateInstanceVersion() < VK_API_VERSION_1_3) {
-        throw std::runtime_error("Vulkan 1.3 or newer loader required");
+static std::string verify_adapter(VulkanValidationLog& validation) {
+    const VulkanLoader loader;
+    bool debug_enabled = false;
+    const auto instance = loader.create_instance({}, &debug_enabled, &validation);
+    const auto messenger = validation.watch(instance);
+    const DebugUtils debug(debug_enabled);
+    for (const auto& device : instance.enumeratePhysicalDevices()) {
+        if (const auto adapter = find_graphics_queue(device)) {
+            verify_queue(device, adapter->queue_family, debug);
+            return adapter->properties.deviceName.data();
+        }
     }
-
-    const vk::ApplicationInfo application{
-        .pApplicationName = "Pirates Vulkan Smoke Test",
-        .apiVersion = VK_API_VERSION_1_3,
-    };
-    return context.createInstance(vk::InstanceCreateInfo{
-        .pApplicationInfo = &application,
-        .enabledExtensionCount = static_cast<std::uint32_t>(extensions.size()),
-        .ppEnabledExtensionNames = extensions.data(),
-    });
+    throw std::runtime_error("No Vulkan 1.3 hardware graphics queue with synchronization2 found");
 }
 
 } // namespace pirates::smoke
 
+#ifdef _WIN32
+namespace pirates::smoke {
+
+void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize);
+
+} // namespace pirates::smoke
+#endif
+
+namespace {
+
+#ifdef _WIN32
+using CliChar = wchar_t;
+#else
+using CliChar = char;
+#endif
+using CliArgument = std::basic_string_view<CliChar>;
+
+bool matches(CliArgument argument, std::string_view option) {
+    return std::ranges::equal(argument, option);
+}
+
+std::uint32_t parse_unsigned(CliArgument text, int base = 10) {
+    // The numeric grammar uses ASCII even when Windows passes a wide command line.
+    std::string digits(text.size(), '\0');
+    std::ranges::transform(text, digits.begin(), [](CliChar character) {
+        return static_cast<unsigned>(character) <= 127 ? static_cast<char>(character) : '\0';
+    });
+    std::uint32_t number{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), number, base);
+    if (error != std::errc{} || end != digits.data() + digits.size()) {
+        throw std::invalid_argument("Expected an unsigned 32-bit integer");
+    }
+    return number;
+}
+
+void capture_replay_cli(CliArgument state, const std::filesystem::path& output) {
+    const auto prefix = state.substr(0, 2);
+    const bool hex = matches(prefix, "0x") || matches(prefix, "0X");
+    const auto value = hex ? parse_unsigned(state.substr(2), 16) : parse_unsigned(state);
+    if (output.empty()) {
+        throw std::invalid_argument("Replay capture requires an output path");
+    }
+    const auto frame = pirates::smoke::capture_replay_frame(value);
+    pirates::smoke::write_replay_ppm(output, frame);
+    const auto hash = pirates::smoke::hash_replay_frame(frame);
+    std::printf("PASS: Vulkan replay capture %ux%u RGBA hash %016llx\n", frame.width, frame.height,
+                static_cast<unsigned long long>(hash));
+}
+
+#ifdef _WIN32
+void run_presentation_cli(int argc, wchar_t* argv[]) {
+    pirates::smoke::PresentationOptions options;
+    std::uint32_t frames = 1;
+    bool exercise_resize = false;
+    for (int index = 2; index < argc; ++index) {
+        const std::wstring_view flag(argv[index]);
+        if (flag == L"--histogram") {
+            options.histogram = true;
+        } else if (flag == L"--exercise-resize") {
+            exercise_resize = true;
+        } else if (flag == L"--frames" || flag == L"--fps" || flag == L"--frames-in-flight") {
+            if (++index == argc) {
+                throw std::invalid_argument("Missing value for a presentation option");
+            }
+            const auto number = parse_unsigned(argv[index]);
+            if (flag == L"--frames") {
+                frames = number;
+            } else if (flag == L"--fps") {
+                if (number > 1000) {
+                    throw std::invalid_argument("--fps must be between 0 and 1000");
+                }
+                options.max_fps = number;
+            } else {
+                if (number != 2 && number != 3) {
+                    throw std::invalid_argument("--frames-in-flight must be 2 or 3");
+                }
+                options.frames_in_flight = number;
+            }
+        } else {
+            throw std::invalid_argument("Unknown presentation option");
+        }
+    }
+    pirates::smoke::run_presentation(options, frames, exercise_resize);
+}
+#endif
+
+} // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* argv[]) {
+#else
 int main(int argc, char* argv[]) {
+#endif
+    constexpr auto usage =
+        "Usage: PiratesVulkanSmoke\n"
+        "       PiratesVulkanSmoke --capture-replay UINT32 OUTPUT.ppm\n"
+#ifdef _WIN32
+        "       PiratesVulkanSmoke --present [--frames N] [--fps N]\n"
+        "                          [--frames-in-flight 2|3] [--histogram] [--exercise-resize]\n"
+#endif
+        "Replay state can be decimal or hexadecimal with a 0x prefix.\n"
+        "Set PIRATES_VULKAN_VALIDATION=1 to enable Vulkan validation.\n";
     try {
-        const bool present = argc == 2 && std::string_view(argv[1]) == "--present";
+        const CliArgument option = argc >= 2 ? CliArgument(argv[1]) : CliArgument{};
+        if (matches(option, "--help") && argc == 2) {
+            std::fputs(usage, stdout);
+            return 0;
+        }
+        if (matches(option, "--capture-replay")) {
+            if (argc != 4) {
+                throw std::invalid_argument("Replay capture requires a state and an output path");
+            }
+            capture_replay_cli(argv[2], argv[3]);
+            return 0;
+        }
+        const bool present = matches(option, "--present");
         if (argc != 1 && !present) {
-            std::fprintf(stderr, "Usage: PiratesVulkanSmoke [--present]\n");
+            std::fputs(usage, stderr);
             return 2;
         }
 
-        const vk::raii::Context context;
         if (present) {
 #ifdef _WIN32
-            pirates::smoke::run_presentation(context);
+            run_presentation_cli(argc, argv);
             return 0;
 #else
             throw std::runtime_error("The swapchain smoke test requires Windows");
 #endif
         }
 
-        const auto instance = pirates::smoke::create_instance(context);
-        for (const auto& device : instance.enumeratePhysicalDevices()) {
-            if (const auto adapter = pirates::smoke::find_graphics_queue(device)) {
-                pirates::smoke::verify_queue(device, adapter->queue_family);
-                std::printf("PASS: 64-bit Vulkan 1.3 queue submission and readback on %s\n",
-                            adapter->properties.deviceName.data());
-                return 0;
-            }
-        }
-        throw std::runtime_error("No Vulkan 1.3 hardware graphics queue with synchronization2 found");
+        pirates::smoke::VulkanValidationLog validation;
+        const auto adapter = pirates::smoke::verify_adapter(validation);
+        validation.require_clean();
+        std::printf("PASS: 64-bit Vulkan 1.3 queue submission and readback on %s\n", adapter.c_str());
+        return 0;
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        std::fputs(usage, stderr);
+        return 2;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Vulkan smoke test failed: %s\n", error.what());
         return 1;

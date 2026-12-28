@@ -1,0 +1,450 @@
+#include "pcm_ring.hpp"
+#include "win32_media.hpp"
+
+#include <windows.h>
+#include <mmsystem.h>
+#include <dinput.h>
+#include <dsound.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace pirates;
+using namespace std::chrono_literals;
+
+void check(bool condition, const char* message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+class Fixture {
+public:
+    static constexpr std::uint32_t memory_base = 0x100000;
+    static constexpr std::uint32_t arena_base = 0x200000;
+    static constexpr std::uint32_t arena_size = 0x30000;
+    static constexpr std::uint32_t data = memory_base + 0x200;
+    static constexpr std::uint32_t stack = memory_base + 0x20;
+
+    explicit Fixture(bool headless = true)
+        : media(std::make_shared<Win32Media>(Win32MediaConfig{arena_base, arena_size, headless})),
+          runtime(std::filesystem::temp_directory_path(), {}, media) {}
+
+    std::shared_ptr<Win32Media> media;
+    Win32Thunks runtime;
+
+    void service() { media->service(memory_); }
+
+    void put(std::uint32_t address, std::uint32_t value) {
+        std::memcpy(memory_.write(address, 4).data(), &value, 4);
+    }
+
+    auto get(std::uint32_t address) const {
+        std::uint32_t value{};
+        std::memcpy(&value, memory_.read(address, 4).data(), 4);
+        return value;
+    }
+
+    auto byte(std::uint32_t address) const { return std::to_integer<unsigned>(memory_.read(address, 1).front()); }
+
+    template<class T>
+    void copy(std::uint32_t address, std::span<const T> values) {
+        const auto bytes = std::as_bytes(values);
+        std::ranges::copy(bytes, memory_.write(address, bytes.size()).begin());
+    }
+
+    auto call(std::string_view name, std::initializer_list<std::uint32_t> args) {
+        const auto imports = Win32Thunks::imports();
+        const auto entry = std::ranges::find_if(imports, [&](const auto& candidate) {
+            return candidate.symbol == Pe32ImportSymbol{name};
+        });
+        check(entry != imports.end(), "Missing import in the runtime IAT table");
+        return invoke(entry->guest_address, args);
+    }
+
+    auto method(std::uint32_t object, std::uint32_t slot, std::initializer_list<std::uint32_t> args) {
+        std::vector<std::uint32_t> values{object};
+        values.insert(values.end(), args.begin(), args.end());
+        return invoke(get(get(object) + slot * 4), values);
+    }
+
+private:
+    std::uint32_t invoke(std::uint32_t entry, std::span<const std::uint32_t> args) {
+        constexpr std::uint32_t return_to = 0x401000;
+        put(stack, return_to);
+        auto next = stack + 4;
+        for (const auto value : args) {
+            put(next, value);
+            next += 4;
+        }
+        X86ThreadState state{0, stack, entry, 0x4321};
+        check(runtime.invoke(state, memory_), "Runtime rejected a shim address");
+        check(state.eip == return_to && state.esp == next, "Incorrect multimedia stdcall return or stack cleanup");
+        return state.eax;
+    }
+
+    std::array<std::byte, 0x3000> heap_{};
+    std::vector<std::byte> arena_ = std::vector<std::byte>(arena_size);
+    const std::array<X86MemoryRegion, 2> regions_{{{memory_base, heap_}, {arena_base, arena_}}};
+    const X86Memory memory_{regions_};
+};
+
+constexpr auto out = Fixture::data;
+constexpr auto desc = Fixture::data + 0x40;
+constexpr auto format = Fixture::data + 0x80;
+constexpr auto lock_out = Fixture::data + 0x100;
+
+std::uint32_t make_sound(Fixture& guest, std::uint32_t bytes) {
+    check(guest.call("DirectSoundCreate8", {0, out, 0}) == DS_OK, "DirectSoundCreate8 failed");
+    const auto sound = guest.get(out);
+    check(guest.method(sound, 6, {0, DSSCL_NORMAL}) == DS_OK, "SetCooperativeLevel failed");
+    constexpr auto caps = Fixture::data + 0x260;
+    guest.put(caps, 96);
+    check(guest.method(sound, 4, {caps}) == DS_OK && guest.get(caps + 8) == 8000 &&
+          guest.get(caps + 12) == 192000, "DirectSound capability marshaling failed");
+
+    guest.put(format, 0x00020001); // PCM, stereo
+    guest.put(format + 4, 48000);
+    guest.put(format + 8, 192000);
+    guest.put(format + 12, 0x00100004); // 16 bits, four bytes per frame
+    guest.put(format + 16, 0);
+    guest.put(desc, 36);
+    guest.put(desc + 4, DSBCAPS_GETCURRENTPOSITION2);
+    guest.put(desc + 8, bytes);
+    guest.put(desc + 16, format);
+    check(guest.method(sound, 3, {desc, out, 0}) == DS_OK, "CreateSoundBuffer failed");
+    check(guest.method(sound, 2, {}) == 0, "Release of DirectSound did not reach zero");
+    return guest.get(out);
+}
+
+void sound_wrap(Fixture& guest) {
+    const auto buffer = make_sound(guest, 12);
+    const auto first_ptr = lock_out;
+    const auto first_size = lock_out + 4;
+    const auto second_ptr = lock_out + 8;
+    const auto second_size = lock_out + 12;
+    check(guest.method(buffer, 11, {8, 8, first_ptr, first_size, second_ptr, second_size, 0}) == DS_OK,
+          "Wrapped lock failed");
+    const auto first = guest.get(first_ptr);
+    const auto second = guest.get(second_ptr);
+    check(first == second + 8 && guest.get(first_size) == 4 && guest.get(second_size) == 4,
+          "Lock did not return two 32-bit guest spans");
+    check(guest.method(buffer, 11, {0, 4, first_ptr, first_size, 0, 0, 0}) ==
+          static_cast<std::uint32_t>(DSERR_INVALIDCALL), "A second lock succeeded");
+    constexpr std::array<std::int16_t, 2> a{3000, -3000};
+    constexpr std::array<std::int16_t, 2> b{1000, -1000};
+    guest.copy(first, std::span<const std::int16_t>(a));
+    guest.copy(second, std::span<const std::int16_t>(b));
+    check(guest.method(buffer, 19, {first, 4, second + 1, 4}) == static_cast<std::uint32_t>(DSERR_INVALIDPARAM),
+          "Unlock accepted a pointer other than the one returned by Lock");
+    check(guest.method(buffer, 19, {first, 4, second, 4}) == DS_OK, "Unlock failed");
+    check(guest.method(buffer, 13, {8}) == DS_OK &&
+          guest.method(buffer, 12, {0, 0, DSBPLAY_LOOPING}) == DS_OK, "Looping playback did not start");
+    std::array<std::int16_t, 4> first_pull{};
+    guest.media->render_headless(first_pull);
+    check(first_pull == std::array<std::int16_t, 4>{3000, -3000, 1000, -1000}, "PCM wraparound samples mismatch");
+    check(guest.method(buffer, 4, {out, out + 4}) == DS_OK && guest.get(out) == 4 && guest.get(out + 4) == 4,
+          "Playback position did not wrap in bytes");
+    std::array<std::int16_t, 4> second_pull{};
+    guest.media->render_headless(second_pull);
+    check(second_pull == std::array<std::int16_t, 4>{0, 0, 3000, -3000}, "Looping PCM order mismatch");
+    check(guest.method(buffer, 18, {}) == DS_OK, "Stop failed");
+    guest.media->render_headless(second_pull);
+    check(std::ranges::all_of(second_pull, [](auto sample) { return sample == 0; }), "Stopped buffer rendered samples");
+    check(guest.method(buffer, 2, {}) == 0, "Release of sound buffer did not reach zero");
+
+    PcmRing ring(PcmFormat{}, 16);
+    ring.play(false);
+    std::array<float, 4> mixed{};
+    ring.mix(mixed, 0);
+    check(ring.play_cursor() == 0 && ring.write_cursor() == 8, "Submitted PCM incorrectly advanced the play cursor");
+    ring.retire(1);
+    check(ring.play_cursor() == 4 && ring.write_cursor() == 8, "Retired frame was not reflected in playback position");
+}
+
+
+void wave_playback(Fixture& guest) {
+    constexpr auto header1 = Fixture::data + 0x120;
+    constexpr auto header2 = Fixture::data + 0x140;
+    constexpr auto audio1 = Fixture::data + 0x1a0;
+    constexpr auto audio2 = Fixture::data + 0x1b0;
+    guest.put(format, 0x00020001);
+    guest.put(format + 4, 48000);
+    guest.put(format + 8, 192000);
+    guest.put(format + 12, 0x00100004);
+    guest.put(format + 16, 0);
+    check(guest.call("waveOutGetNumDevs", {}) == 1 &&
+          guest.call("waveOutOpen", {0, WAVE_MAPPER, format, 0, 0, WAVE_FORMAT_QUERY}) == MMSYSERR_NOERROR &&
+          guest.call("waveOutOpen", {out, WAVE_MAPPER, format, 0, 0, CALLBACK_NULL}) == MMSYSERR_NOERROR,
+          "WinMM waveOutOpen failed");
+    const auto wave = guest.get(out);
+    check(guest.call("waveOutPause", {0}) == MMSYSERR_INVALHANDLE &&
+          guest.call("waveOutRestart", {0}) == MMSYSERR_INVALHANDLE, "Pause or restart accepted an invalid handle");
+    check(guest.call("waveOutPause", {wave}) == MMSYSERR_NOERROR &&
+          guest.call("waveOutPause", {wave}) == MMSYSERR_NOERROR, "Pausing an empty waveform queue failed");
+
+    constexpr std::array<std::int16_t, 4> first{111, -111, 222, -222};
+    constexpr std::array<std::int16_t, 4> second{333, -333, 444, -444};
+    guest.copy(audio1, std::span<const std::int16_t>(first));
+    guest.copy(audio2, std::span<const std::int16_t>(second));
+    guest.put(header1, audio1);
+    guest.put(header2, audio2);
+    guest.put(header1 + 4, 8);
+    guest.put(header2 + 4, 8);
+    check(guest.call("waveOutWrite", {wave, header1, 32}) == WAVERR_UNPREPARED,
+          "WinMM accepted an unprepared x86 WAVEHDR");
+    for (auto header : {header1, header2}) {
+        guest.put(header + 16, 0);
+        check(guest.call("waveOutPrepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.get(header + 16) == WHDR_PREPARED &&
+              guest.call("waveOutWrite", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.get(header + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "WinMM prepare or queue failed");
+    }
+    check(guest.call("waveOutClose", {wave}) == WAVERR_STILLPLAYING, "WinMM closed a queued waveform");
+
+    std::array<std::int16_t, 6> mixed{};
+    guest.media->render_headless(mixed);
+    check(mixed == std::array<std::int16_t, 6>{}, "A waveform queued while paused rendered audio");
+    guest.put(out, TIME_SAMPLES);
+    check(guest.call("waveOutGetPosition", {wave, out, 12}) == MMSYSERR_NOERROR && guest.get(out + 4) == 0 &&
+          guest.get(header1 + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "Paused waveform position or queue advanced");
+    check(guest.call("waveOutRestart", {wave}) == MMSYSERR_NOERROR &&
+          guest.call("waveOutRestart", {wave}) == MMSYSERR_NOERROR, "Restarting a waveform queue failed");
+    guest.media->render_headless(mixed);
+    check(mixed == std::array<std::int16_t, 6>{111, -111, 222, -222, 333, -333},
+          "Waveform queue did not render contiguous PCM");
+    guest.put(out, TIME_SAMPLES);
+    check(guest.call("waveOutGetPosition", {wave, out, 12}) == MMSYSERR_NOERROR && guest.get(out) == TIME_SAMPLES &&
+          guest.get(out + 4) == 3 && guest.get(header1 + 16) == (WHDR_PREPARED | WHDR_DONE) &&
+          guest.get(header2 + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "WinMM position or x86 header completion failed");
+
+    std::array<std::int16_t, 2> final{};
+    check(guest.call("waveOutPause", {wave}) == MMSYSERR_NOERROR, "Pausing during a waveform failed");
+    guest.media->render_headless(final);
+    guest.put(out, TIME_SAMPLES);
+    check(final == std::array<std::int16_t, 2>{} &&
+          guest.call("waveOutGetPosition", {wave, out, 12}) == MMSYSERR_NOERROR && guest.get(out + 4) == 3 &&
+          guest.get(header2 + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "Pausing did not preserve the remaining waveform");
+    check(guest.call("waveOutRestart", {wave}) == MMSYSERR_NOERROR, "Restarting a partial waveform failed");
+    guest.media->render_headless(final);
+    guest.service();
+    check(final == std::array<std::int16_t, 2>{444, -444} &&
+          guest.get(header2 + 16) == (WHDR_PREPARED | WHDR_DONE), "Waveform completion service did not publish DONE");
+    check(guest.call("waveOutPause", {wave}) == MMSYSERR_NOERROR &&
+          guest.call("waveOutWrite", {wave, header1, 32}) == MMSYSERR_NOERROR, "Queuing for reset failed");
+    check(guest.call("waveOutReset", {wave}) == MMSYSERR_NOERROR, "WinMM reset failed");
+    guest.put(out, TIME_BYTES);
+    check(guest.call("waveOutGetPosition", {wave, out, 12}) == MMSYSERR_NOERROR && guest.get(out + 4) == 0,
+          "WinMM reset did not reset playback position");
+    check(guest.get(header1 + 16) == (WHDR_PREPARED | WHDR_DONE) &&
+          guest.call("waveOutWrite", {wave, header1, 32}) == MMSYSERR_NOERROR, "Reset did not release the paused header");
+    std::array<std::int16_t, 4> after_reset{};
+    guest.media->render_headless(after_reset);
+    check(after_reset == first, "A new waveform did not start automatically after reset");
+    for (auto header : {header1, header2}) {
+        check(guest.call("waveOutUnprepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.get(header + 16) == WHDR_DONE, "WinMM unprepare did not clear PREPARED");
+    }
+    check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Completed waveform could not close");
+}
+
+void wave_position_units(Fixture& guest) {
+    // Use stereo PCM at 32 kHz so both byte alignment and conversion from the 48 kHz render clock matter.
+    guest.put(format, 0x00020001);
+    guest.put(format + 4, 32000);
+    guest.put(format + 8, 128000);
+    guest.put(format + 12, 0x00100004);
+    guest.put(format + 16, 0);
+    check(guest.call("waveOutOpen", {out, WAVE_MAPPER, format, 0, 0, CALLBACK_NULL}) == MMSYSERR_NOERROR,
+          "Resampled waveform device failed to open");
+    const auto wave = guest.get(out);
+
+    constexpr auto position = Fixture::data + 0x150;
+    constexpr std::uint32_t mmtime_size = 12;
+    constexpr std::uint32_t sentinel = 0xbadc0ffe;
+    const auto verify_position = [&](std::uint32_t samples, std::uint32_t bytes, std::uint32_t milliseconds) {
+        constexpr std::array<std::uint32_t, 3> units{TIME_SAMPLES, TIME_BYTES, TIME_MS};
+        const std::array values{samples, bytes, milliseconds};
+        guest.put(position + mmtime_size, sentinel);
+        for (std::size_t index = 0; index < units.size(); ++index) {
+            guest.put(position, units[index]);
+            guest.put(position + 4, sentinel);
+            const auto result = guest.call("waveOutGetPosition", {wave, position, mmtime_size});
+            if (result != MMSYSERR_NOERROR || guest.get(position) != units[index] ||
+                guest.get(position + 4) != values[index]) {
+                std::fprintf(stderr, "Expected position %u for unit %#x, got %u, unit %#x, result %#x\n",
+                             values[index], units[index], guest.get(position + 4), guest.get(position), result);
+                throw std::runtime_error("Waveform reported an incorrect guest playback position");
+            }
+            check(guest.get(position + mmtime_size) == sentinel, "WinMM wrote past the guest MMTIME structure");
+        }
+    };
+
+    verify_position(0, 0, 0);
+    constexpr std::array headers{Fixture::data + 0x100, Fixture::data + 0x120};
+    constexpr std::array buffers{Fixture::data + 0x500, Fixture::data + 0x600};
+    constexpr std::array frames{48u, 64u};
+    for (std::size_t index = 0; index < headers.size(); ++index) {
+        const auto header = headers[index];
+        guest.put(header, buffers[index]);
+        guest.put(header + 4, frames[index] * 4);
+        check(guest.call("waveOutPrepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.call("waveOutWrite", {wave, header, 32}) == MMSYSERR_NOERROR,
+              "Could not queue resampled waveform buffers");
+    }
+
+    std::array<std::int16_t, 144> audio{};
+    const auto render = [&](std::size_t count) { guest.media->render_headless(std::span(audio).first(2 * count)); };
+    render(47);
+    verify_position(31, 124, 0);
+    check(guest.call("waveOutPause", {wave}) == MMSYSERR_NOERROR, "Could not pause the resampled waveform");
+    render(60);
+    verify_position(31, 124, 0);
+    check(guest.call("waveOutRestart", {wave}) == MMSYSERR_NOERROR, "Could not resume the resampled waveform");
+    render(1);
+    verify_position(32, 128, 1);
+    render(24);
+    verify_position(48, 192, 1);
+    render(25);
+    verify_position(64, 256, 2);
+    render(71);
+    verify_position(112, 448, 3);
+    check(guest.call("waveOutReset", {wave}) == MMSYSERR_NOERROR, "Could not reset the resampled waveform");
+    verify_position(0, 0, 0);
+    check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Could not close the resampled waveform");
+}
+
+void configure_device(Fixture& guest, std::uint32_t device, std::uint32_t bytes, std::uint32_t hwnd) {
+    const auto entries = Fixture::data + 0x400;
+    const bool keyboard = bytes == 256;
+    const auto count = keyboard ? 256u : bytes - 9;
+    guest.put(desc, 24);
+    guest.put(desc + 4, 16);
+    guest.put(desc + 8, DIDF_RELAXIS);
+    guest.put(desc + 12, bytes);
+    guest.put(desc + 16, count);
+    guest.put(desc + 20, entries);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto offset = keyboard ? index : index < 3 ? index * 4 : index + 9;
+        const auto kind = keyboard || index >= 3 ? DIDFT_BUTTON : DIDFT_AXIS;
+        guest.put(entries + 16 * index + 4, offset);
+        guest.put(entries + 16 * index + 8, kind);
+    }
+    check(guest.method(device, 13, {hwnd, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND}) == DI_OK,
+          "SetCooperativeLevel failed for a DirectInput device");
+    check(guest.method(device, 11, {desc}) == DI_OK && guest.method(device, 7, {}) == DI_OK,
+          "SetDataFormat or Acquire failed");
+}
+
+void post(Fixture& guest, std::uint32_t hwnd, std::uint32_t message, std::uint32_t wparam, std::uint32_t lparam) {
+    const auto msg = Fixture::data + 0x320;
+    check(guest.call("PostMessageA", {hwnd, message, wparam, lparam}) &&
+          guest.call("PeekMessageA", {msg, hwnd, 0, 0, PM_REMOVE}), "Synthetic input post or peek failed");
+    static_cast<void>(guest.call("DispatchMessageA", {msg}));
+}
+
+void input_transitions(Fixture& guest) {
+    const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    check(hwnd != 0, "Synthetic input window did not create");
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "DirectInput8Create failed");
+    const auto input = guest.get(out);
+
+    guest.copy(format, std::span(&GUID_SysKeyboard, 1));
+    check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Keyboard device did not create");
+    const auto key = guest.get(out);
+    const auto state = Fixture::data + 0x180;
+    check(guest.method(key, 9, {256, state}) == static_cast<std::uint32_t>(DIERR_NOTACQUIRED),
+          "Keyboard was polled before acquisition");
+    configure_device(guest, key, 256, hwnd);
+    const auto key_down = [&](auto id) { return guest.byte(state + id) == 0x80; };
+
+    post(guest, hwnd, WM_KEYDOWN, 'A', 0x001e0001);
+    post(guest, hwnd, WM_KEYDOWN, 'A', 0x401e0002);
+    post(guest, hwnd, WM_SYSKEYDOWN, VK_RMENU, 0x01380001);
+    check(guest.method(key, 9, {256, state}) == DI_OK && key_down(DIK_A) && key_down(DIK_RMENU) &&
+          !key_down(DIK_LMENU), "Scan code, autorepeat or extended-key mapping failed");
+    post(guest, hwnd, WM_KEYUP, 'A', 0xc01e0001);
+    check(guest.method(key, 9, {256, state}) == DI_OK && !key_down(DIK_A) && key_down(DIK_RMENU),
+          "Key-up cleared the wrong keys");
+    post(guest, hwnd, WM_KILLFOCUS, 0, 0);
+    check(guest.method(key, 9, {256, state}) == DI_OK && !key_down(DIK_RMENU),
+          "Focus loss left a key pressed");
+
+    guest.copy(format, std::span(&GUID_SysMouse, 1));
+    check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Mouse device did not create");
+    const auto mouse = guest.get(out);
+    configure_device(guest, mouse, 20, hwnd);
+    const auto xy = [](std::int16_t x, std::int16_t y) {
+        return std::uint32_t{static_cast<std::uint16_t>(x)} | (std::uint32_t{static_cast<std::uint16_t>(y)} << 16);
+    };
+    post(guest, hwnd, WM_MOUSEMOVE, 0, xy(9, 8));
+    post(guest, hwnd, WM_MOUSEMOVE, 0, xy(-1, 13));
+    post(guest, hwnd, WM_MOUSEWHEEL, 0xff880000u, 0);
+    post(guest, hwnd, WM_LBUTTONDOWN, 0, 0);
+    post(guest, hwnd, WM_XBUTTONDOWN, 0x00020000u, 0);
+    guest.put(state + 20, 0xfedcba98);
+    check(guest.method(mouse, 9, {20, state}) == DI_OK && guest.get(state) == 0xfffffff6u &&
+          guest.get(state + 4) == 5 && guest.get(state + 8) == 0xffffff88u &&
+          guest.byte(state + 12) == 0x80 && guest.byte(state + 16) == 0x80 && guest.get(state + 20) == 0xfedcba98,
+          "DIMOUSESTATE2 was not serialized as signed deltas and button bytes");
+    check(guest.method(mouse, 9, {20, state}) == DI_OK && guest.get(state) == 0 &&
+          guest.get(state + 4) == 0 && guest.get(state + 8) == 0 && guest.byte(state + 12) == 0x80,
+          "Mouse deltas were not consumed independently of button state");
+    post(guest, hwnd, WM_LBUTTONUP, 0, 0);
+    post(guest, hwnd, WM_ACTIVATEAPP, 0, 0);
+    check(guest.method(mouse, 9, {20, state}) == DI_OK && guest.byte(state + 12) == 0 && guest.byte(state + 16) == 0,
+          "Button release or focus clearing failed");
+    check(guest.method(mouse, 8, {}) == DI_OK &&
+          guest.method(mouse, 9, {20, state}) == static_cast<std::uint32_t>(DIERR_NOTACQUIRED),
+          "Polling an unacquired mouse should fail");
+}
+
+void silent_wasapi() {
+    Fixture guest(false);
+    const auto buffer = make_sound(guest, 192000);
+    check(guest.method(buffer, 12, {0, 0, DSBPLAY_LOOPING}) == DS_OK, "WASAPI default render endpoint could not start");
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        std::this_thread::sleep_for(20ms);
+        check(guest.method(buffer, 4, {out, out + 4}) == DS_OK, "WASAPI cursor query failed");
+        if (guest.get(out) && guest.get(out + 4)) {
+            check(guest.method(buffer, 18, {}) == DS_OK, "WASAPI playback could not stop");
+            return;
+        }
+    }
+    throw std::runtime_error("WASAPI did not retire rendered frames");
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        if (argc == 2 && std::string_view(argv[1]) == "--wasapi") {
+            silent_wasapi();
+            std::puts("PASS: silent WASAPI playback and cursor advancement");
+            return 0;
+        }
+        Fixture guest;
+        sound_wrap(guest);
+        Fixture waveform;
+        wave_playback(waveform);
+        Fixture positions;
+        wave_position_units(positions);
+        input_transitions(guest);
+        check(guest.call("timeGetDevCaps", {out, 8}) == TIMERR_NOERROR && guest.get(out) <= guest.get(out + 4),
+              "WinMM timer capability marshaling failed");
+        std::puts("PASS: multimedia guest ABI, PCM wraparound, waveform position units and DirectInput transitions");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Multimedia test failed: %s\n", error.what());
+        return 1;
+    }
+}

@@ -1,0 +1,114 @@
+#pragma once
+
+#include "pe32_image.hpp"
+#include "win32_clock.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+
+namespace pirates {
+
+struct X86MemoryRegion {
+    std::uint32_t address;
+    std::span<std::byte> bytes;
+    bool writable = true;
+};
+
+enum class X86MemoryAccess { read, write, execute, string };
+
+struct X86FaultAccess {
+    X86MemoryAccess operation;
+    std::uint32_t address;
+    std::size_t size;
+};
+
+class X86MemoryFault : public std::out_of_range {
+public:
+    using std::out_of_range::out_of_range;
+    X86MemoryFault(const char* message, X86FaultAccess access) : std::out_of_range(message), access_(access) {}
+    [[nodiscard]] const std::optional<X86FaultAccess>& access() const noexcept { return access_; }
+
+private:
+    std::optional<X86FaultAccess> access_;
+};
+
+class X86Memory {
+public:
+    // Region descriptors and backing bytes must outlive this view.
+    explicit X86Memory(std::span<const X86MemoryRegion> regions);
+    [[nodiscard]] std::span<const std::byte> read(std::uint32_t address, std::size_t size) const;
+    [[nodiscard]] std::span<std::byte> write(std::uint32_t address, std::size_t size) const;
+    [[nodiscard]] std::string_view string(std::uint32_t address) const;
+
+private:
+    const X86MemoryRegion& region_at(X86FaultAccess access) const;
+    std::span<const X86MemoryRegion> regions_;
+};
+
+struct X86ThreadState {
+    std::uint32_t eax{};
+    std::uint32_t esp{};
+    std::uint32_t eip{};
+    std::uint32_t last_error{};
+};
+
+struct X86WindowMessage {
+    std::uint32_t window;
+    std::uint32_t message;
+    std::uint32_t wparam;
+    std::int32_t lparam;
+    std::uint32_t time;
+    std::int32_t x;
+    std::int32_t y;
+};
+
+class Win32Media;
+class Win32Resources;
+class Win32Trace;
+
+struct Win32ThunkDescription {
+    std::string_view module;
+    Pe32ImportSymbol symbol;
+    std::string_view interface_name{};
+};
+
+struct Win32ThunkOptions {
+    // A relative path is resolved from the configured data directory.
+    std::filesystem::path registry_file;
+    std::shared_ptr<Win32Clock> clock;
+    bool headless_diagnostics = false;
+    std::shared_ptr<Win32Resources> resources;
+    // Optional per-run trace. The caller keeps it alive for this thunk table.
+    Win32Trace* trace{};
+};
+
+class Win32Thunks {
+public:
+    using MessageHandler = std::function<std::int32_t(const X86WindowMessage&)>;
+
+    explicit Win32Thunks(const std::filesystem::path& data_directory, MessageHandler handler = {},
+                         std::shared_ptr<Win32Media> media = {}, Win32ThunkOptions options = {});
+    ~Win32Thunks();
+    Win32Thunks(const Win32Thunks&) = delete;
+    Win32Thunks& operator=(const Win32Thunks&) = delete;
+
+    [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
+    [[nodiscard]] std::optional<Win32ThunkDescription> describe(std::uint32_t guest_address) const noexcept;
+
+    // ESP points at an x86 return address followed by 32-bit arguments.
+    // Unknown EIP returns false. An invalid stack frame throws X86MemoryFault before dispatch.
+    // When requested, reports a media method that returned E_NOTIMPL.
+    bool invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented = nullptr);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace pirates

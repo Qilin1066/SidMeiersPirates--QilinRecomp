@@ -1,4 +1,4 @@
-name: Windows launcher
+name: Launcher and native builds
 
 on:
   pull_request:
@@ -42,11 +42,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the x64 Vulkan smoke target
+      - name: Build Windows x64 targets
         run: |
-          cmake -S . -B out/native-x64 -G 'Visual Studio 17 2022' -A x64
+          cmake --preset windows-x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build out/native-x64 --config Release --parallel
+          cmake --build --preset windows-x64 --parallel 2
+
+      - name: Test the Windows x64 runtime and launcher
+        run: ctest --preset windows-x64
 
       - name: Compare the x86 and x64 parity fixtures
         run: |
@@ -58,3 +61,77 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           python tests/parity/compare.py out/parity-Win32/Release/pilot-reference.exe out/parity-x64/Release/pilot-translated.exe
+
+      - name: Verify control-flow discovery on the x86 pilot
+        run: python tests/pe32_cfg_test.py out/native-x64/native/Release/PiratesPe32Analyze.exe out/parity-Win32/Release/pilot-reference.exe
+
+      - name: Compare generated x86 lift and native register state
+        run: python -B tests/x86_lift_parity.py --analyzer out/native-x64/native/Release/PiratesPe32Analyze.exe --lifter out/native-x64/native/Release/PiratesPe32Lift.exe --reference out/parity-Win32/Release/pilot-lifter-reference.exe --build-dir out/parity-x64
+
+      - name: Generate and link a standalone x64 executable from the x86 pilot
+        run: python -B tests/x86recomp_test.py out/native-x64/native/Release/x86recomp.exe out/parity-Win32/Release/pilot-lifter-reference.exe
+
+      - name: Compare lifted edge cases with the native x86 CPU
+        run: python -B tests/x86_edge_diff.py --lifter out/native-x64/native/Release/PiratesPe32Lift.exe --build-dir out/x86-edge-diff
+
+      - name: Verify patch manifests and incremental recompilation
+        run: python -B tests/x86recomp_manifest_test.py out/native-x64/native/Release/x86recomp.exe
+
+      - name: Verify linked runtime coverage and trap limits
+        run: python -B tests/x86recomp_coverage_test.py out/native-x64/native/Release/x86recomp.exe
+
+      - name: Verify linked startup TLS, resources, and call chains
+        run: python -B tests/x86recomp_bringup_test.py out/native-x64/native/Release/x86recomp.exe
+
+      - name: Verify executable-page writes and fallback dispatch
+        run: python -B tests/x86recomp_codewatch_test.py out/native-x64/native/Release/x86recomp.exe
+
+      - name: Replay deterministic guest events and compare offscreen Vulkan pixels
+        run: |
+          $chrome = Get-ChildItem -LiteralPath "$env:ProgramFiles\Google\Chrome\Application" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { (Test-Path (Join-Path $_.FullName 'vk_swiftshader_icd.json')) -and
+                           (Test-Path (Join-Path $_.FullName 'vk_swiftshader.dll')) -and
+                           (Test-Path (Join-Path $_.FullName 'vulkan-1.dll')) } |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if ($chrome) {
+            $vkPath = $chrome.FullName
+          } else {
+            $archive = Join-Path $env:RUNNER_TEMP 'pirates-chrome-win64.zip'
+            $extract = Join-Path $env:RUNNER_TEMP 'pirates-swiftshader'
+            Invoke-WebRequest -Uri 'https://storage.googleapis.com/chrome-for-testing-public/131.0.6778.69/win64/chrome-win64.zip' -OutFile $archive
+            $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+            if ($hash -ne '51DD67B2D6679DEEEA20489FFE3A122EB6E723DD8EF63A4EF7FF21B3B7C13D0B') {
+              throw 'Unexpected SHA-256 for the Chrome for Testing archive'
+            }
+            Expand-Archive -LiteralPath $archive -DestinationPath $extract
+            $vkPath = Join-Path $extract 'chrome-win64'
+          }
+          $env:PATH = "$vkPath;$env:PATH"
+          $env:VK_DRIVER_FILES = Join-Path $vkPath 'vk_swiftshader_icd.json'
+          $env:VK_ICD_FILENAMES = $env:VK_DRIVER_FILES
+          & 'out/native-x64/native/Release/PiratesVulkanReplayCaptureTests.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tests/vulkan_capture_cli_test.py out/native-x64/native/Release/PiratesVulkanSmoke.exe --gpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tests/x86recomp_replay_test.py out/native-x64/native/Release/x86recomp.exe --gpu
+
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Ninja and the software Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libvulkan1 mesa-vulkan-drivers
+
+      - name: Build Linux x64 targets
+        run: |
+          cmake --preset linux-x64 -DPIRATES_ENABLE_GPU_TEST=ON
+          cmake --build --preset linux-x64 --parallel 2
+
+      - name: Test the Linux x64 build and offscreen Vulkan capture
+        run: ctest --preset linux-x64 -E '^pirates-(vulkan-smoke|legacy-shader-gpu)$'

@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "invocation": {
+    "image_base": 1107296256,
+    "entry": 1107300352,
+    "args": []
+  },
+  "events": [
+    {
+      "kind": "timer",
+      "api": "kernel32.dll!QueryPerformanceCounter",
+      "args": [
+        1107308560
+      ],
+      "eax": 1,
+      "last_error": 0,
+      "writes": [
+        {
+          "address": 1107308560,
+          "bytes": "4534231201000000"
+        }
+      ]
+    },
+    {
+      "kind": "timer",
+      "api": "winmm.dll!timeGetTime",
+      "args": [],
+      "eax": 7312,
+      "last_error": 0,
+      "writes": []
+    },
+    {
+      "kind": "input",
+      "api": "user32.dll!PostMessageA",
+      "args": [
+        0,
+        1026,
+        57005,
+        13908
+      ],
+      "eax": 1,
+      "last_error": 0,
+      "writes": []
+    },
+    {
+      "kind": "input",
+      "api": "user32.dll!PeekMessageA",
+      "args": [
+        1107308576,
+        0,
+        0,
+        0,
+        1
+      ],
+      "eax": 1,
+      "last_error": 0,
+      "writes": [
+        {
+          "address": 1107308576,
+          "bytes": "0000000002040000adde000054360000911c00000000000000000000"
+        }
+      ]
+    },
+    {
+      "kind": "rng",
+      "api": "msvcrt.dll!srand",
+      "args": [
+        311
+      ],
+      "eax": 0,
+      "last_error": 0,
+      "writes": []
+    },
+    {
+      "kind": "rng",
+      "api": "msvcrt.dll!rand",
+      "args": [],
+      "eax": 1054,
+      "last_error": 0,
+      "writes": []
+    },
+    {
+      "kind": "rng",
+      "api": "msvcrt.dll!rand",
+      "args": [],
+      "eax": 8137,
+      "last_error": 0,
+      "writes": []
+    }
+  ],
+  "outcome": {
+    "exit_code": 0,
+    "eip": 4093640704,
+    "gpr": [
+      304333672,
+      0,
+      0,
+      0,
+      1108361216,
+      0,
+      0,
+      0
+    ],
+    "eflags": 2
+  },
+  "frame": {
+    "width": 64,
+    "height": 64,
+    "hash": "d053f132e2e3f325"
+  }
+}

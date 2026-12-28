@@ -11,6 +11,12 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - The launcher rejected 29 malformed PE/ELF images in regression tests. A real Windows x64 fixture launched through a manifest with its verified data directory, working directory, required file, and runtime argument.
 - Synthetic parity matched 100,064 x86/x64 outputs, 100,064 lifted register/EFLAGS snapshots, and 1,557 x86 edge cases. Those are separate pre-existing parity checks.
 - The linked bring-up suites passed for standalone code generation and ABI/SEH frames, JSON/TOML overrides and selective rebuilds, ranked coverage and trap limits, TLS/resources/WinMain call chains, modified-code fallback, and input/RNG/timer replay with Vulkan frame comparison.
+- E27 recovery passed six isolated synthetic worker scenarios under MSVC x64 with warnings treated as errors, plus silent playback through the real default WASAPI endpoint. Physical disconnect remains outstanding. Samples submitted to the old endpoint before invalidation may be dropped during recovery.
+- E28 now checks byte, sample, and millisecond positions at eight points in partial playback, pause/resume, header completion, and reset. The x86 stdcall multimedia fixture passed in an isolated Windows x64 build.
+- H46 preflight passed on a linked synthetic x64 guest and the GTX 1080 Ti. Preflight produced no guest coverage file, an invalid 32-bit argument blocked launch, and a valid preflight plus run produced the expected EAX and coverage file. The native probe suite also exercised malformed or missing probes, subprocess errors, and timeouts.
+- A01 passed the exact CFG fixture and a compiled Win32 pilot. The fixture covers named and ordinal exports, direct callees, detached framed routines with reachable epilogues, a frame-restoring tail jump, and rejection of embedded signatures, unreachable epilogues and detached prologue-like data.
+- The linked coverage harness verified full guest registers, resolved thunk metadata, the bounded 32-call history, and an explicit dispatch-step cutoff. Native exception handler integration remains outstanding for G38.
+- The integrated x64 build passed 20 of 20 CTest entries. The Khronos 1.4.357 layer was loaded from a temporary local directory. With synchronization validation enabled, six real GPU/desktop CTest targets and the separate linked Vulkan replay completed without warnings or errors. A seventh GPU-labeled test independently verified detection of one injected warning and one injected error, and ignored an informational message. Silent WASAPI playback also passed on the default hardware endpoint.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
 
@@ -27,8 +33,8 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 
 | ID | State | Evidence or outstanding work |
 | --- | --- | --- |
-| A01 | Partial | `pirates-pe32-cfg` covers entry, exports, direct exploration, and frame prologues. Epilogue evidence and false positives need verification. |
-| A02 | Partial | The CFG fixture covers jump-table recovery. Complete the relative-offset and malformed/ambiguous table matrix. |
+| A01 | Green | `pe32_cfg_test.py` passed synthetic exact-entry and successor fixtures and the compiled Win32 pilot. |
+| A02 | Partial, next | The CFG fixture covers guarded indexed pointer tables. Next, recover guarded register-indirect relative-offset tables and verify rejection of malformed or bypassed candidates. |
 | A03 | Queued | Add reachability, dead-byte diagnostics, and tail-transfer parity fixtures. |
 | A04 | Partial | The linked pilot and x86 runtime tests cover calling-convention machinery. Full variadic, nesting, and native argument/ESP parity remain. |
 | A05 | Queued | Add probe and dynamic stack-allocation handling with a page-boundary fixture. |
@@ -53,8 +59,8 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
 | D25 | Partial | Win32 message and presentation tests pass. Verify full DPI, cursor, focus, and guest dispatch transitions. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
-| E27 | Partial | Playback retirement and write cursor checks pass. Endpoint recovery and physical disconnect/reopen evidence remain. |
-| E28 | Partial | `pirates-win32-media` passes job lifecycle and pause/restart. Complete all three position units under partial playback. |
+| E27 | Partial | Playback retirement and write cursors pass, as do automatic reopen simulations and silent endpoint playback. Physical disconnect/reopen and hardware overrun proof remain. |
+| E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, and all three partial-playback position units. |
 | E29 | Partial | Immediate DirectInput keyboard/mouse and acquire state tests pass. Buffered events, gamepads, and exclusive fallback remain. |
 | E30 | Partial | Headless mixer and input integration tests pass. Add seeded burst stress and corruption evidence. |
 | F31 | Partial | Shader compiler tests and Vulkan pixel fixture pass for the supported subset. Complete model coverage and stage linkage. |
@@ -63,8 +69,8 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | F34 | Queued | Add dynamic staging and verify wrap and in-flight reuse. |
 | F35 | Partial | Desktop smoke and resize/minimize/restore pass. Deterministic OUT_OF_DATE/SUBOPTIMAL injection and validation-layer proof remain. |
 | F36 | Partial | The resize smoke verifies frame pacing and histogram statistics. Prove visible overlay and complete debug labeling in a capture. |
-| F37 | Partial | Driver-level GPU tests pass. A validation-layer-required run with zero diagnostics remains. |
-| G38 | Partial | Guest trace and linked coverage include fault location and call-chain context. Full registers, bounded recent history, and unified native exception/hang proof remain. |
+| F37 | Green | Required Khronos and synchronization validation passed smoke, readback, replay, translated-shader rendering and desktop presentation. The injected-message test verified warning/error escalation. |
+| G38 | Partial | Linked coverage verifies EIP, ESP, all GPRs, EFLAGS, resolved thunks and a bounded 32-call history for guest faults and the new `--step-limit`. Integrating and testing native exception capture remains. |
 | G39 | Partial | Synthetic coverage fixture passes trap limit, missing imports, lookup misses, and a D3D import blocker. Dedicated render-state blockers and mixed ranking proof remain. |
 | G40 | Green | `x86recomp_manifest_test.py` passed JSON/TOML, function replacements, byte patches, jump overrides, labels, and selective rebuild checks. |
 | G41 | Green | `x86recomp_replay_test.py --gpu` passed input/RNG/timer replay and mutated trace/frame rejection. |
@@ -72,11 +78,12 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | H43 | Partial | Windows x64 Release passed for current strict targets. Extend warning enforcement to all owned tests and verify a second compiler. |
 | H44 | Queued | Configure sanitizer builds and capture separate toolchain results. |
 | H45 | Partial | Native x64 Windows preset and GPU/desktop tests pass. Linux host WSI/audio implementation and execution proof remain. |
-| H46 | Partial | Manifest checks and real Windows x64 launch pass. Verify the Vulkan and runtime-config preflight through the launch entry point. |
+| H46 | Green | Manifest checks, real Windows x64 launch, and both opt-in preflight checks passed. Linux-format and signal behavior were exercised with fixtures on Windows. |
 
 ## External blockers
 
 | Affects | Condition | Work that can continue |
 | --- | --- | --- |
 | H45 and Linux portions of H43/H44 | This Windows verification host has no installed WSL distro or local container runtime. A Linux runner is required for Linux execution proof. | Linux source and CI coverage can be developed here. Record the first actual Linux run separately. |
+| E27 physical disconnect | The available endpoint can play silent samples. A controlled disconnect/reconnect was unavailable during this run. | Keep exercising cancellation and reopen against the simulated endpoint and verify on a dedicated endpoint when available. |
 | Native game boot and gameplay parity | Current linked and graphics proofs use synthetic inputs. | Continue generic compatibility, tooling, and runtime regressions with synthetic fixtures. |

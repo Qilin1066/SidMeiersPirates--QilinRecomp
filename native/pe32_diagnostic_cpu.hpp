@@ -1,0 +1,30 @@
+#pragma once
+
+#include "guest_harness.hpp"
+
+#include <nlohmann/json_fwd.hpp>
+
+namespace pirates {
+
+inline constexpr std::uint32_t diagnostic_exit_thunk = 0xf1100000;
+inline constexpr std::uint32_t diagnostic_return = 0xf1100010;
+
+class DiagnosticCpu {
+public:
+    DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit);
+    ~DiagnosticCpu();
+
+    [[nodiscard]] X86Memory memory() const;
+    [[nodiscard]] X86ThreadState initial_state() const noexcept;
+    [[nodiscard]] std::uint32_t media_address() const noexcept;
+    [[nodiscard]] std::uint32_t exit_code() const noexcept;
+    [[nodiscard]] nlohmann::json snapshot() const;
+    static GuestStep step(void* instance, X86ThreadState& thread, const X86Memory& memory);
+    static constexpr std::uint32_t media_size = 8 * 1024 * 1024;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace pirates

@@ -1,0 +1,130 @@
+"""Check the offline D3D9 translator with authored bytecode and texture states."""
+
+import argparse
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+
+def register(kind, index=0, *, source=False, mask=0xF):
+    field = 0xE4 if source else mask
+    return 0x80000000 | ((kind & 7) << 28) | ((kind & 0x18) << 8) | (field << 16) | index
+
+
+def instruction(opcode, *args):
+    return (opcode | (len(args) << 24), *args)
+
+
+def binary(path, words):
+    path.write_bytes(struct.pack(f"<{len(words)}I", *words))
+
+
+def spirv(path):
+    words = [word for word, in struct.iter_unpack("<I", path.read_bytes())]
+    assert words[0] == 0x07230203 and words[1] <= 0x00010600
+    result = []
+    offset = 5
+    while offset < len(words):
+        count, opcode = words[offset] >> 16, words[offset] & 0xFFFF
+        assert count > 0 and offset + count <= len(words)
+        result.append((opcode, words[offset + 1:offset + count]))
+        offset += count
+    return result
+
+
+def run(tool, *args, succeeds=True):
+    result = subprocess.run([tool, *args], capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) == succeeds, (result.stdout, result.stderr)
+    if not succeeds:
+        assert result.stderr.strip(), args
+    return result
+
+
+def check_stage(instructions, model):
+    assert [operands[0] for opcode, operands in instructions if opcode == 15] == [model]
+
+
+def check(tool, root):
+    vertex = root / "vertex.bin"
+    vertex_words = (
+        0xFFFE0200,
+        *instruction(31, 0x80000000, register(1)),  # DCL POSITION, v0
+        *instruction(31, 0x8000000A, register(1, 1)),  # DCL COLOR, v1
+        *instruction(2, register(4), register(1, source=True), register(2, 3, source=True)),  # ADD oPos, v0, c3
+        *instruction(1, register(5), register(1, 1, source=True)),  # MOV oD0, v1
+        0xFFFF,
+    )
+    binary(vertex, vertex_words)
+    vertex_spv = root / "vertex.spv"
+    run(tool, "d3d", vertex, vertex_spv)
+    check_stage(spirv(vertex_spv), 0)
+    run(tool, "validate", vertex_spv)
+
+    pixel = root / "pixel.bin"
+    binary(pixel, (
+        0xFFFF0300,
+        *instruction(31, 0x80000005, register(1)),  # DCL TEXCOORD0, v0
+        *instruction(31, 0x90000000, register(10, 1)),  # DCL 2D, s1
+        *instruction(66, register(0), register(1, source=True), register(10, 1, source=True)),
+        *instruction(1, register(8), register(0, source=True)),  # MOV oC0, r0
+        0xFFFF,
+    ))
+    pixel_spv = root / "pixel.spv"
+    run(tool, "d3d", pixel, pixel_spv)
+    instructions = spirv(pixel_spv)
+    check_stage(instructions, 4)
+    assert any(opcode == 87 for opcode, _ in instructions), "Missing texture sample"
+    assert any(opcode == 71 and args[1:] == [33, 1] for opcode, args in instructions), "Missing sampler s1"
+
+    binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
+    run(tool, "d3d", vertex, vertex_spv)
+    check_stage(spirv(vertex_spv), 0)
+    for version in (0xFFFF0101, 0xFFFF0102, 0xFFFF0103):
+        binary(pixel, (version, 66, register(3), 1, register(0), register(3, source=True), 0xFFFF))
+        run(tool, "d3d", pixel, pixel_spv)
+        instructions = spirv(pixel_spv)
+        check_stage(instructions, 4)
+        assert any(opcode == 87 for opcode, _ in instructions), "Missing legacy TEX sample"
+
+    fixed = root / "fixed.json"
+    state = {"stages": [
+        {"color_op": "modulate", "color_args": ["texture", "diffuse"],
+         "alpha_op": "select1", "alpha_args": ["diffuse"], "texcoord": 0},
+        {"color_op": "add", "color_args": ["current", {"source": "texture", "complement": True}],
+         "alpha_op": "select1", "alpha_args": ["current"], "texcoord": 1},
+    ]}
+    fixed.write_text(json.dumps(state), encoding="utf-8")
+    fixed_spv = root / "fixed.spv"
+    run(tool, "fixed", fixed, fixed_spv)
+    fixed_instructions = spirv(fixed_spv)
+    check_stage(fixed_instructions, 4)
+    assert sum(opcode == 87 for opcode, _ in fixed_instructions) == 2
+    run(tool, "validate", fixed_spv)
+
+    invalid = root / "invalid.bin"
+    output = root / "invalid.spv"
+    for words in (vertex_words[:-1], (0xFFFF0104, 0xFFFF), (0xFFFE0200, 0x02000001, 0xFFFF)):
+        binary(invalid, words)
+        run(tool, "d3d", invalid, output, succeeds=False)
+        assert not output.exists()
+    binary(invalid, (0x07230203, 0x00010600, 0, 1, 0))
+    run(tool, "validate", invalid, succeeds=False)
+    state["stages"][0]["color_op"] = "unsupported"
+    fixed.write_text(json.dumps(state), encoding="utf-8")
+    run(tool, "fixed", fixed, output, succeeds=False)
+    assert not output.exists()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tool", type=Path)
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="pirates-shader-") as folder:
+        check(options.tool.resolve(), Path(folder))
+    print("PASS: validated vertex, pixel and fixed-function SPIR-V and invalid-input diagnostics")
+
+
+if __name__ == "__main__":
+    main()

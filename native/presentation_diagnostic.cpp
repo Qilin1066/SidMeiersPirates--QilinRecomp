@@ -1,0 +1,150 @@
+#include "win32_presenter.hpp"
+
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <thread>
+
+namespace pirates::smoke {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+PresentationFrame diagnostic_frame(Clock::time_point start) {
+    const auto elapsed = std::chrono::duration<float>(Clock::now() - start).count();
+    const auto pulse = 0.5f + 0.5f * std::sin(elapsed * 2.0f);
+    return PresentationFrame{.clear = {0.03f, 0.13f + 0.17f * pulse, 0.35f, 1.0f}};
+}
+
+template<class Predicate>
+PresenterStats wait_for_state(Win32Presenter& presenter, Clock::time_point deadline,
+                              Predicate reached, const char* failure) {
+    for (;;) {
+        presenter.check_failure();
+        const auto stats = presenter.stats();
+        if (reached(stats)) {
+            return stats;
+        }
+        if (stats.closed || Clock::now() >= deadline) {
+            throw std::runtime_error(failure);
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+}
+
+void exercise_window_transitions(Win32Presenter& presenter, Clock::time_point start) {
+    const auto deadline = Clock::now() + 15s;
+    auto first = [&](const PresenterStats& stats) {
+        if (stats.presented < 2) {
+            presenter.present(diagnostic_frame(start));
+            return false;
+        }
+        return true;
+    };
+    const auto initial = wait_for_state(presenter, deadline, first, "Initial presentation did not complete");
+
+    presenter.resize(640, 420);
+    const auto recreated = wait_for_state(presenter, deadline, [&](const PresenterStats& stats) {
+        if (stats.recreations > initial.recreations && stats.drawable &&
+            (stats.width != initial.width || stats.height != initial.height)) {
+            return true;
+        }
+        presenter.present(diagnostic_frame(start));
+        return false;
+    }, "Resize did not recreate the swapchain at a new extent");
+    const auto resized = wait_for_state(presenter, deadline, [&](const PresenterStats& stats) {
+        if (stats.presented > recreated.presented) {
+            return true;
+        }
+        presenter.present(diagnostic_frame(start));
+        return false;
+    }, "The resized swapchain did not present a frame");
+
+    presenter.minimize();
+    const auto paused = wait_for_state(presenter, deadline, [](const PresenterStats& stats) {
+        return !stats.drawable;
+    }, "Minimize did not suspend presentation");
+
+    const auto submit_start = Clock::now();
+    for (unsigned frame = 0; frame < 32; ++frame) {
+        if (!presenter.present(diagnostic_frame(start))) {
+            throw std::runtime_error("An open presenter rejected a frame while minimized");
+        }
+    }
+    if (Clock::now() - submit_start > 1s) {
+        throw std::runtime_error("Minimized frame submissions blocked the producer");
+    }
+    std::this_thread::sleep_for(35ms);
+    const auto suspended = presenter.stats();
+    if (suspended.presented != paused.presented || suspended.coalesced <= paused.coalesced) {
+        throw std::runtime_error("Minimize did not suspend presents and coalesce queued frames");
+    }
+
+    presenter.restore();
+    const auto restored = wait_for_state(presenter, deadline, [&](const PresenterStats& stats) {
+        if (stats.drawable && stats.recreations > resized.recreations && stats.presented >= paused.presented + 2) {
+            return true;
+        }
+        presenter.present(diagnostic_frame(start));
+        return false;
+    }, "Restore did not recreate the swapchain and resume presentation");
+    if (std::popcount(restored.slot_mask) < 2) {
+        throw std::runtime_error("Presentation did not cycle through multiple frame slots");
+    }
+}
+
+} // namespace
+
+void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize) {
+    const auto start = Clock::now();
+    Win32Presenter presenter(options);
+    if (exercise_resize) {
+        exercise_window_transitions(presenter, start);
+    }
+
+    auto last_present = Clock::now();
+    auto last_count = presenter.stats().presented;
+    bool single_frame_submitted = false;
+    for (;;) {
+        presenter.check_failure();
+        const auto stats = presenter.stats();
+        if (stats.closed || (frames && stats.presented >= frames)) {
+            break;
+        }
+        const auto now = Clock::now();
+        if (stats.presented != last_count || !stats.drawable) {
+            last_present = now;
+            last_count = stats.presented;
+        }
+        if (now - last_present > 15s) {
+            throw std::runtime_error("The presentation window timed out");
+        }
+        if (frames != 1 || !single_frame_submitted) {
+            single_frame_submitted = presenter.present(diagnostic_frame(start));
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+
+    presenter.finish();
+    const auto stats = presenter.stats();
+    if (frames && stats.presented < frames) {
+        throw std::runtime_error("The presentation window closed before the requested frames completed");
+    }
+    if (options.max_fps && stats.min_frame_interval_us &&
+        stats.min_frame_interval_us + 100 < 1'000'000 / options.max_fps) {
+        throw std::runtime_error("The presenter exceeded the configured frame-rate cap");
+    }
+    if (options.histogram && frames > 1 && !stats.histogram_samples) {
+        throw std::runtime_error("The requested frame-time histogram did not record any samples");
+    }
+    std::printf("PASS: 64-bit Vulkan 1.3 Win32 presentation on %s (%llu frames, %llu coalesced, "
+                "%llu swapchain creations, %d frame slots, %u histogram samples)\n",
+                stats.device_name.c_str(), static_cast<unsigned long long>(stats.presented), static_cast<unsigned long long>(stats.coalesced),
+                static_cast<unsigned long long>(stats.recreations), std::popcount(stats.slot_mask),
+                stats.histogram_samples);
+}
+
+} // namespace pirates::smoke

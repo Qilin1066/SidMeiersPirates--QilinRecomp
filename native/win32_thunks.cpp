@@ -1,0 +1,914 @@
+#include "win32_thunks.hpp"
+#include "guest_harness.hpp"
+#include "win32_media.hpp"
+#include "win32_resources.hpp"
+#include "virtual_registry.hpp"
+#include "win32_timing.hpp"
+#include "x86_abi.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace pirates {
+namespace {
+
+constexpr std::uint64_t guest_limit = std::uint64_t{1} << 32;
+constexpr std::size_t max_ansi_string = 32768;
+constexpr std::size_t guest_msg_size = 28;
+constexpr std::size_t guest_cs_size = 24;
+constexpr std::uint32_t thunk_base = 0xf1000000;
+constexpr std::uint32_t thunk_stride = 16;
+
+struct ApiError {
+    DWORD code;
+};
+
+[[noreturn]] void api_error(DWORD code) { throw ApiError{code}; }
+
+enum class Api : std::uint32_t {
+    CreateFile, ReadFile, SetFilePointer, CloseHandle, GetLastError,
+    CreateEvent, SetEvent, ResetEvent, WaitForSingleObject,
+    InitializeCriticalSection, EnterCriticalSection, LeaveCriticalSection, DeleteCriticalSection,
+    CreateWindow, PostMessage, PeekMessage, DispatchMessage,
+    RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
+    FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand
+};
+
+struct Definition {
+    const char* module;
+    const char* name;
+    std::size_t arity;
+    std::uint32_t failure;
+    bool caller_cleanup{};
+};
+
+constexpr std::array definitions{
+    Definition{"kernel32.dll", "CreateFileA", 7, 0xffffffffu},
+    Definition{"kernel32.dll", "ReadFile", 5, 0},
+    Definition{"kernel32.dll", "SetFilePointer", 4, INVALID_SET_FILE_POINTER},
+    Definition{"kernel32.dll", "CloseHandle", 1, 0},
+    Definition{"kernel32.dll", "GetLastError", 0, 0},
+    Definition{"kernel32.dll", "CreateEventA", 4, 0},
+    Definition{"kernel32.dll", "SetEvent", 1, 0},
+    Definition{"kernel32.dll", "ResetEvent", 1, 0},
+    Definition{"kernel32.dll", "WaitForSingleObject", 2, WAIT_FAILED},
+    Definition{"kernel32.dll", "InitializeCriticalSection", 1, 0},
+    Definition{"kernel32.dll", "EnterCriticalSection", 1, 0},
+    Definition{"kernel32.dll", "LeaveCriticalSection", 1, 0},
+    Definition{"kernel32.dll", "DeleteCriticalSection", 1, 0},
+    Definition{"user32.dll", "CreateWindowExA", 12, 0},
+    Definition{"user32.dll", "PostMessageA", 4, 0},
+    Definition{"user32.dll", "PeekMessageA", 5, 0},
+    Definition{"user32.dll", "DispatchMessageA", 1, 0},
+    Definition{"advapi32.dll", "RegOpenKeyExA", 5, ERROR_NOACCESS},
+    Definition{"advapi32.dll", "RegQueryValueExA", 6, ERROR_NOACCESS},
+    Definition{"advapi32.dll", "RegSetValueExA", 6, ERROR_NOACCESS},
+    Definition{"advapi32.dll", "RegCloseKey", 1, ERROR_NOACCESS},
+    Definition{"kernel32.dll", "QueryPerformanceCounter", 1, 0},
+    Definition{"kernel32.dll", "QueryPerformanceFrequency", 1, 0},
+    Definition{"kernel32.dll", "Sleep", 1, 0},
+    Definition{"kernel32.dll", "FindResourceA", 3, 0},
+    Definition{"kernel32.dll", "LoadResource", 2, 0},
+    Definition{"kernel32.dll", "LockResource", 1, 0},
+    Definition{"kernel32.dll", "SizeofResource", 2, 0},
+    Definition{"msvcrt.dll", "rand", 0, 0, true},
+    Definition{"msvcrt.dll", "srand", 1, 0, true},
+};
+static_assert(definitions.size() == static_cast<std::size_t>(Api::Srand) + 1);
+
+constexpr auto import_table = [] {
+    std::array<Pe32ImportThunk, definitions.size()> entries{};
+    for (std::uint32_t index = 0; index < entries.size(); ++index) {
+        entries[index] = {definitions[index].module, std::string_view(definitions[index].name),
+                          thunk_base + index * thunk_stride};
+    }
+    return entries;
+}();
+
+std::optional<std::uint32_t> api_index(std::uint32_t address) noexcept {
+    if (address < thunk_base) {
+        return std::nullopt;
+    }
+    const auto offset = address - thunk_base;
+    const auto index = offset / thunk_stride;
+    if (offset % thunk_stride || index >= definitions.size()) {
+        return std::nullopt;
+    }
+    return index;
+}
+
+std::string_view trace_api(Api api) {
+    switch (api) {
+    case Api::PostMessage: return "user32.dll!PostMessageA";
+    case Api::PeekMessage: return "user32.dll!PeekMessageA";
+    case Api::QueryPerformanceCounter: return "kernel32.dll!QueryPerformanceCounter";
+    case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
+    case Api::Sleep: return "kernel32.dll!Sleep";
+    case Api::Rand: return "msvcrt.dll!rand";
+    case Api::Srand: return "msvcrt.dll!srand";
+    default: return {};
+    }
+}
+
+std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::uint32_t> args,
+                                                 std::uint32_t eax) {
+    if (eax == TRUE) {
+        if (api == Api::PeekMessage) {
+            return x86_abi::TraceOutput{args[0], guest_msg_size};
+        }
+        if (api == Api::QueryPerformanceCounter || api == Api::QueryPerformanceFrequency) {
+            return x86_abi::TraceOutput{args[0], sizeof(std::uint64_t)};
+        }
+    }
+    return std::nullopt;
+}
+
+using x86_abi::read32;
+using x86_abi::write32;
+
+SECURITY_ATTRIBUTES read_security(const X86Memory& memory, std::uint32_t address) {
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+    if (address) {
+        const auto fields = memory.read(address, 12);
+        if (read32(fields) != 12) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        if (read32(fields, 4) || read32(fields, 8)) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+    }
+    return attributes;
+}
+
+std::wstring widen(std::string_view name) {
+    if (name.empty()) {
+        return {};
+    }
+    const auto chars = static_cast<int>(name.size());
+    const auto size = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), chars, nullptr, 0);
+    if (size == 0) {
+        api_error(GetLastError());
+    }
+    std::wstring result(static_cast<std::size_t>(size), L'\0');
+    if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), chars, result.data(), size)) {
+        api_error(GetLastError());
+    }
+    return result;
+}
+
+Win32ResourceIdentifier resource_identifier(const X86Memory& memory, std::uint32_t value, std::wstring& storage) {
+    if (value <= UINT16_MAX) {
+        return static_cast<std::uint16_t>(value);
+    }
+    const auto name = memory.string(value);
+    if (name.starts_with('#')) {
+        std::uint16_t identifier = 0;
+        const auto [end, error] = std::from_chars(name.data() + 1, name.data() + name.size(), identifier);
+        if (error != std::errc{} || end != name.data() + name.size()) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        return identifier;
+    }
+    storage = widen(name);
+    return std::wstring_view(storage);
+}
+
+struct CloseNative {
+    void operator()(void* handle) const noexcept { CloseHandle(handle); }
+};
+using NativeHandle = std::unique_ptr<void, CloseNative>;
+
+NativeHandle checked_handle(HANDLE handle) {
+    if (handle == INVALID_HANDLE_VALUE || handle == nullptr) {
+        api_error(GetLastError());
+    }
+    return NativeHandle(handle);
+}
+
+struct CloseSearch {
+    void operator()(void* handle) const noexcept { FindClose(handle); }
+};
+
+bool equal_ordinal(std::wstring_view left, std::wstring_view right) {
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+                                right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool invalid_component(std::wstring_view component) {
+    if (component.empty() || component == L".." || component.back() == L'.' || component.back() == L' ' ||
+        component.find_first_of(L"<>:\"|?*") != std::wstring_view::npos ||
+        std::ranges::any_of(component, [](wchar_t character) { return character < L' '; })) {
+        return true;
+    }
+    const auto stem = component.substr(0, component.find(L'.'));
+    constexpr std::array devices{L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"};
+    if (std::ranges::any_of(devices, [&](const auto* name) { return equal_ordinal(stem, name); })) {
+        return true;
+    }
+    return stem.size() == 4 &&
+           (equal_ordinal(stem.substr(0, 3), L"COM") || equal_ordinal(stem.substr(0, 3), L"LPT")) &&
+           std::wstring_view(L"123456789\u00b9\u00b2\u00b3").find(stem.back()) != std::wstring_view::npos;
+}
+
+NativeHandle pin_directory(const std::filesystem::path& path) {
+    auto handle = checked_handle(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                                             nullptr, OPEN_EXISTING,
+                                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if (!GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &info, sizeof(info))) {
+        api_error(GetLastError());
+    }
+    if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        api_error(ERROR_ACCESS_DENIED);
+    }
+    return handle;
+}
+
+std::optional<std::wstring> lookup_component(const std::filesystem::path& directory, std::wstring_view component) {
+    const auto search = directory / L"*";
+    WIN32_FIND_DATAW entry{};
+    const auto first = FindFirstFileW(search.c_str(), &entry);
+    if (first == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return std::nullopt;
+        }
+        api_error(GetLastError());
+    }
+    const std::unique_ptr<void, CloseSearch> handle(first);
+    std::optional<std::wstring> matched;
+    do {
+        if (equal_ordinal(entry.cFileName, component)) {
+            if (matched) {
+                api_error(ERROR_DUP_NAME);
+            }
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                api_error(ERROR_ACCESS_DENIED);
+            }
+            matched = entry.cFileName;
+        }
+    } while (FindNextFileW(handle.get(), &entry));
+    if (GetLastError() != ERROR_NO_MORE_FILES) {
+        api_error(GetLastError());
+    }
+    return matched;
+}
+
+struct VirtualPath {
+    std::filesystem::path path;
+    std::vector<NativeHandle> parents;
+};
+
+VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name) {
+    std::ranges::replace(name, L'/', L'\\');
+    if (name.empty() || name.starts_with(L"\\\\") || name.back() == L'\\') {
+        api_error(ERROR_INVALID_NAME);
+    }
+    // A rooted DOS path selects the same virtual root regardless of the guest drive letter.
+    if (name.size() >= 3 && name[1] == L':' && name[2] == L'\\' &&
+        ((name[0] >= L'A' && name[0] <= L'Z') || (name[0] >= L'a' && name[0] <= L'z'))) {
+        name.erase(0, 3);
+    } else if (name.front() == L'\\') {
+        name.erase(0, 1);
+    }
+
+    VirtualPath result{root, {}};
+    result.parents.push_back(pin_directory(root));
+    for (std::size_t offset = 0;;) {
+        const auto separator = name.find(L'\\', offset);
+        const auto last = separator == std::wstring::npos;
+        const auto component = std::wstring_view(name).substr(offset, last ? separator : separator - offset);
+        if (component != L"." || last) {
+            if (invalid_component(component)) {
+                api_error(ERROR_INVALID_NAME);
+            }
+            const auto matched = lookup_component(result.path, component);
+            if (!matched && !last) {
+                api_error(ERROR_PATH_NOT_FOUND);
+            }
+            result.path /= matched ? *matched : std::wstring(component);
+            if (!last) {
+                result.parents.push_back(pin_directory(result.path));
+            }
+        }
+        if (last) {
+            return result;
+        }
+        offset = separator + 1;
+    }
+}
+
+enum class HandleType { file, event };
+
+struct Object {
+    HandleType type;
+    NativeHandle handle;
+};
+
+struct CriticalSection {
+    std::condition_variable available;
+    std::thread::id owner;
+    std::uint32_t depth{};
+    std::size_t waiters{};
+};
+
+void serialize_message(std::span<std::byte> bytes, const X86WindowMessage& message) {
+    write32(bytes, 0, message.window);
+    write32(bytes, 4, message.message);
+    write32(bytes, 8, message.wparam);
+    write32(bytes, 12, std::bit_cast<std::uint32_t>(message.lparam));
+    write32(bytes, 16, message.time);
+    write32(bytes, 20, std::bit_cast<std::uint32_t>(message.x));
+    write32(bytes, 24, std::bit_cast<std::uint32_t>(message.y));
+}
+
+X86WindowMessage deserialize_message(std::span<const std::byte> bytes) {
+    return {read32(bytes, 0), read32(bytes, 4), read32(bytes, 8),
+            std::bit_cast<std::int32_t>(read32(bytes, 12)), read32(bytes, 16),
+            std::bit_cast<std::int32_t>(read32(bytes, 20)), std::bit_cast<std::int32_t>(read32(bytes, 24))};
+}
+
+} // namespace
+
+X86Memory::X86Memory(std::span<const X86MemoryRegion> regions) : regions_(regions) {
+    std::uint64_t end = 1;
+    for (const auto& region : regions_) {
+        if (region.address < end || region.bytes.empty() || region.bytes.size() > guest_limit - region.address) {
+            throw std::invalid_argument("Guest regions must be nonempty, sorted and nonoverlapping");
+        }
+        end = std::uint64_t{region.address} + region.bytes.size();
+    }
+}
+
+const X86MemoryRegion& X86Memory::region_at(X86FaultAccess access) const {
+    const auto address = access.address;
+    const auto after = std::ranges::upper_bound(regions_, address, {}, &X86MemoryRegion::address);
+    if (after != regions_.begin()) {
+        const auto& region = *(after - 1);
+        if (address - region.address < region.bytes.size()) {
+            return region;
+        }
+    }
+    throw X86MemoryFault("Unmapped guest pointer", access);
+}
+
+std::span<const std::byte> X86Memory::read(std::uint32_t address, std::size_t size) const {
+    const X86FaultAccess access{X86MemoryAccess::read, address, size};
+    const auto& region = region_at(access);
+    const auto offset = address - region.address;
+    if (size > region.bytes.size() - offset) {
+        throw X86MemoryFault("Guest read crosses a memory region boundary", access);
+    }
+    return region.bytes.subspan(offset, size);
+}
+
+std::span<std::byte> X86Memory::write(std::uint32_t address, std::size_t size) const {
+    const X86FaultAccess access{X86MemoryAccess::write, address, size};
+    const auto& region = region_at(access);
+    const auto offset = address - region.address;
+    if (!region.writable || size > region.bytes.size() - offset) {
+        throw X86MemoryFault("Guest write targets protected or unmapped memory", access);
+    }
+    return region.bytes.subspan(offset, size);
+}
+
+std::string_view X86Memory::string(std::uint32_t address) const {
+    const X86FaultAccess access{X86MemoryAccess::string, address, 1};
+    const auto& region = region_at(access);
+    const auto bytes = region.bytes.subspan(address - region.address);
+    const auto* first = reinterpret_cast<const char*>(bytes.data());
+    const auto limit = std::min(bytes.size(), max_ansi_string);
+    const auto* last = static_cast<const char*>(std::memchr(first, 0, limit));
+    if (!last) {
+        throw X86MemoryFault("Unterminated or oversized guest ANSI string", {access.operation, address, limit});
+    }
+    return {first, static_cast<std::size_t>(last - first)};
+}
+
+class Win32Thunks::Impl {
+public:
+    Impl(const std::filesystem::path& data_directory, MessageHandler handler, std::shared_ptr<Win32Media> media,
+          Win32ThunkOptions options)
+        : root_(std::filesystem::canonical(data_directory)), handler_(std::move(handler)), media_(std::move(media)),
+          registry_(options.registry_file.empty() ? std::filesystem::path{} : root_ / options.registry_file),
+          timing_(std::move(options.clock)), headless_diagnostics_(options.headless_diagnostics),
+          resources_(std::move(options.resources)), trace_(options.trace) {
+        const auto root = root_.native();
+        if (!std::filesystem::is_directory(root_) || root.size() < 3 || root[1] != L':' || root[2] != L'\\') {
+            throw std::invalid_argument("Win32 thunks require a local drive data directory");
+        }
+        root_ = std::filesystem::path(L"\\\\?\\" + root);
+    }
+
+    std::uint32_t call(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
+                       const X86Memory& memory);
+
+    Win32Trace* trace() const noexcept { return trace_; }
+
+    std::optional<Win32ThunkDescription> describe_media(std::uint32_t address) const noexcept {
+        const auto description = Win32Media::describe(address);
+        if (media_ || (address >= Win32Timing::token(WinmmTimer::get_time) &&
+                       address <= Win32Timing::token(WinmmTimer::capabilities))) {
+            return description;
+        }
+        return std::nullopt;
+    }
+
+    bool invoke_media(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
+        return timing_.invoke_winmm(thread, memory, trace_) ||
+            (media_ && media_->invoke(thread, memory, unimplemented, trace_));
+    }
+
+private:
+    struct QueuedMessage {
+        std::thread::id owner;
+        X86WindowMessage message;
+    };
+
+    std::uint32_t new_token();
+    std::shared_ptr<Object> object(std::uint32_t token, std::optional<HandleType> type = {});
+    std::uint32_t insert(std::shared_ptr<Object> object);
+    std::uint32_t create_file(std::span<const std::uint32_t> args, X86ThreadState& thread, const X86Memory& memory);
+    std::uint32_t create_event(std::span<const std::uint32_t> args, X86ThreadState& thread, const X86Memory& memory);
+    std::uint32_t file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
+                          const X86Memory& memory);
+    std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
+    std::uint32_t window_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
+    std::uint32_t resource_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
+
+    std::filesystem::path root_;
+    MessageHandler handler_;
+    std::shared_ptr<Win32Media> media_;
+    VirtualRegistry registry_;
+    Win32Timing timing_;
+    bool headless_diagnostics_;
+    std::shared_ptr<Win32Resources> resources_;
+    Win32Trace* trace_;
+    std::uint32_t random_state_ = 1;
+    std::mutex mutex_;
+    std::mutex paths_;
+    std::uint32_t next_token_ = 1;
+    std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
+    std::unordered_map<std::wstring, std::weak_ptr<Object>> named_events_;
+    std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
+    std::unordered_map<std::uint32_t, std::thread::id> windows_;
+    std::deque<QueuedMessage> messages_;
+};
+
+std::uint32_t Win32Thunks::Impl::new_token() {
+    if (next_token_ == thunk_base) {
+        api_error(ERROR_TOO_MANY_OPEN_FILES);
+    }
+    return next_token_++;
+}
+
+std::shared_ptr<Object> Win32Thunks::Impl::object(std::uint32_t token, std::optional<HandleType> type) {
+    const std::lock_guard lock(mutex_);
+    const auto found = handles_.find(token);
+    if (found == handles_.end() || (type && found->second->type != *type)) {
+        api_error(ERROR_INVALID_HANDLE);
+    }
+    return found->second;
+}
+
+std::uint32_t Win32Thunks::Impl::insert(std::shared_ptr<Object> object) {
+    const auto token = new_token();
+    handles_.emplace(token, std::move(object));
+    return token;
+}
+
+std::uint32_t Win32Thunks::Impl::create_file(std::span<const std::uint32_t> args, X86ThreadState& thread,
+                                           const X86Memory& memory) {
+    const auto name = widen(memory.string(args[0]));
+    auto attributes = read_security(memory, args[3]);
+    const auto disposition = args[4];
+    constexpr DWORD read_access = GENERIC_READ | FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES |
+                                  READ_CONTROL | SYNCHRONIZE;
+    if (headless_diagnostics_ && (disposition != OPEN_EXISTING || (args[1] & ~read_access))) {
+        api_error(ERROR_ACCESS_DENIED);
+    }
+    const auto flags = args[5];
+    constexpr auto unsupported = FILE_FLAG_OVERLAPPED | FILE_FLAG_POSIX_SEMANTICS |
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE;
+    if (flags & unsupported) {
+        api_error(ERROR_NOT_SUPPORTED);
+    }
+    const auto template_file = args[6] ? object(args[6], HandleType::file) : nullptr;
+
+    // Serialize the lookup and open across guest callers to keep case-insensitive creation consistent.
+    const std::lock_guard paths_lock(paths_);
+    const auto target = virtual_path(root_, name);
+    const auto host_disposition = disposition == CREATE_ALWAYS ? OPEN_ALWAYS : disposition;
+    if (disposition == CREATE_ALWAYS && !(args[1] & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA))) {
+        api_error(ERROR_ACCESS_DENIED);
+    }
+    SetLastError(ERROR_SUCCESS);
+    const auto raw = CreateFileW(target.path.c_str(), args[1] | FILE_READ_ATTRIBUTES, args[2],
+                                 args[3] ? &attributes : nullptr, host_disposition,
+                                 flags | FILE_FLAG_OPEN_REPARSE_POINT, template_file ? template_file->handle.get() : nullptr);
+    const auto open_error = GetLastError();
+    auto handle = checked_handle(raw);
+
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if (!GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &info, sizeof(info))) {
+        api_error(GetLastError());
+    }
+    if (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        api_error(ERROR_ACCESS_DENIED);
+    }
+    if (disposition == CREATE_ALWAYS && open_error == ERROR_ALREADY_EXISTS && !SetEndOfFile(handle.get())) {
+        api_error(GetLastError());
+    }
+
+    const std::lock_guard lock(mutex_);
+    const auto token = insert(std::make_shared<Object>(Object{HandleType::file, std::move(handle)}));
+    if (disposition == CREATE_ALWAYS || disposition == OPEN_ALWAYS) {
+        thread.last_error = open_error;
+    }
+    return token;
+}
+
+std::uint32_t Win32Thunks::Impl::file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
+                                       const X86Memory& memory) {
+    if (api == Api::ReadFile) {
+        if (args[4]) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+        const auto count_output = memory.write(args[3], 4);
+        write32(count_output, 0, 0);
+        const auto buffer = args[2] ? memory.write(args[1], args[2]) : std::span<std::byte>{};
+        const auto file = object(args[0], HandleType::file);
+        DWORD count{};
+        std::byte empty{};
+        if (!ReadFile(file->handle.get(), args[2] ? buffer.data() : &empty, args[2], &count, nullptr)) {
+            api_error(GetLastError());
+        }
+        write32(count_output, 0, count);
+        return TRUE;
+    }
+
+    const auto file = object(args[0], HandleType::file);
+    const auto high_output = args[2] ? memory.write(args[2], 4) : std::span<std::byte>{};
+    LONG high = args[2] ? std::bit_cast<std::int32_t>(read32(high_output)) : 0;
+    const LONG low = std::bit_cast<std::int32_t>(args[1]);
+    SetLastError(ERROR_SUCCESS);
+    const auto offset = SetFilePointer(file->handle.get(), low, args[2] ? &high : nullptr, args[3]);
+    const auto error = GetLastError();
+    if (offset == INVALID_SET_FILE_POINTER) {
+        if (error != ERROR_SUCCESS) {
+            api_error(error);
+        }
+        // The sentinel also represents a valid low DWORD. Guest GetLastError disambiguates it.
+        thread.last_error = ERROR_SUCCESS;
+    }
+    if (args[2]) {
+        write32(high_output, 0, static_cast<std::uint32_t>(high));
+    }
+    return offset;
+}
+
+std::uint32_t Win32Thunks::Impl::create_event(std::span<const std::uint32_t> args, X86ThreadState& thread,
+                                            const X86Memory& memory) {
+    auto attributes = read_security(memory, args[0]);
+    const auto name = args[3] ? widen(memory.string(args[3])) : std::wstring{};
+    const std::lock_guard lock(mutex_);
+    if (!name.empty()) {
+        const auto found = named_events_.find(name);
+        if (found != named_events_.end()) {
+            if (auto event = found->second.lock()) {
+                const auto token = insert(std::move(event));
+                thread.last_error = ERROR_ALREADY_EXISTS;
+                return token;
+            }
+            named_events_.erase(found);
+        }
+    }
+    auto native = checked_handle(CreateEventW(args[0] ? &attributes : nullptr, args[1] != 0, args[2] != 0, nullptr));
+    auto event = std::make_shared<Object>(Object{HandleType::event, std::move(native)});
+    if (!name.empty()) {
+        named_events_.emplace(name, event);
+    }
+    const auto token = insert(std::move(event));
+    thread.last_error = ERROR_SUCCESS;
+    return token;
+}
+
+std::uint32_t Win32Thunks::Impl::critical_section(Api api, std::uint32_t address, const X86Memory& memory) {
+    const auto fields = memory.write(address, guest_cs_size);
+    if (address % sizeof(std::uint32_t) != 0) {
+        api_error(ERROR_INVALID_PARAMETER);
+    }
+
+    std::unique_lock lock(mutex_);
+    const auto found = critical_sections_.find(address);
+    if (api == Api::InitializeCriticalSection) {
+        if (found != critical_sections_.end()) {
+            api_error(ERROR_ALREADY_INITIALIZED);
+        }
+        critical_sections_.emplace(address, std::make_shared<CriticalSection>());
+        std::ranges::fill(fields, std::byte{});
+        write32(fields, 4, 0xffffffffu); // x86 LockCount in an initialized, unowned structure.
+        return 0;
+    }
+    if (found == critical_sections_.end()) {
+        api_error(ERROR_INVALID_PARAMETER);
+    }
+
+    const auto section = found->second;
+    const auto caller = std::this_thread::get_id();
+    if (api == Api::EnterCriticalSection) {
+        ++section->waiters;
+        section->available.wait(lock, [&] { return section->depth == 0 || section->owner == caller; });
+        --section->waiters;
+        section->owner = caller;
+        ++section->depth;
+    } else if (api == Api::LeaveCriticalSection) {
+        if (!section->depth || section->owner != caller) {
+            api_error(ERROR_NOT_OWNER);
+        }
+        if (--section->depth == 0) {
+            section->owner = {};
+            section->available.notify_one();
+        }
+    } else {
+        if (section->depth || section->waiters) {
+            api_error(ERROR_BUSY);
+        }
+        critical_sections_.erase(found);
+        std::ranges::fill(fields, std::byte{});
+    }
+    return 0;
+}
+
+std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint32_t> args,
+                                            const X86Memory& memory) {
+    const auto caller = std::this_thread::get_id();
+    if (api == Api::CreateWindow) {
+        if (!args[1] || (args[1] > 0xffff && memory.string(args[1]).empty())) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        if (args[2]) {
+            static_cast<void>(memory.string(args[2]));
+        }
+        const std::lock_guard lock(mutex_);
+        if (args[8] && !windows_.contains(args[8])) {
+            api_error(ERROR_INVALID_WINDOW_HANDLE);
+        }
+        const auto token = new_token();
+        windows_.emplace(token, caller);
+        return token;
+    }
+    if (api == Api::PostMessage) {
+        const std::lock_guard lock(mutex_);
+        const auto window = windows_.find(args[0]);
+        if (args[0] && window == windows_.end()) {
+            api_error(ERROR_INVALID_WINDOW_HANDLE);
+        }
+        if (messages_.size() >= 10000) {
+            api_error(ERROR_NOT_ENOUGH_QUOTA);
+        }
+        messages_.push_back({window == windows_.end() ? caller : window->second,
+                             {args[0], args[1], args[2], std::bit_cast<std::int32_t>(args[3]),
+                              static_cast<std::uint32_t>(timing_.counter() / 1'000'000), 0, 0}});
+        return TRUE;
+    }
+    if (api == Api::DispatchMessage) {
+        const auto message = deserialize_message(memory.read(args[0], guest_msg_size));
+        if (!message.window || message.message == WM_QUIT) {
+            return 0;
+        }
+        {
+            const std::lock_guard lock(mutex_);
+            const auto window = windows_.find(message.window);
+            if (window == windows_.end() || window->second != caller) {
+                api_error(ERROR_INVALID_WINDOW_HANDLE);
+            }
+        }
+        if (media_) { media_->on_message(message); }
+        return handler_ ? static_cast<std::uint32_t>(handler_(message)) : 0;
+    }
+
+    if (media_) { media_->service(memory); }
+    const auto output = memory.write(args[0], guest_msg_size);
+    const std::lock_guard lock(mutex_);
+    constexpr std::uint32_t thread_messages_only = 0xffffffffu;
+    if (args[1] && args[1] != thread_messages_only) {
+        const auto window = windows_.find(args[1]);
+        if (window == windows_.end() || window->second != caller) {
+            api_error(ERROR_INVALID_WINDOW_HANDLE);
+        }
+    }
+
+    const auto found = std::ranges::find_if(messages_, [&](const QueuedMessage& entry) {
+        const auto& msg = entry.message;
+        const auto window = args[1] == thread_messages_only ? 0 : args[1];
+        const bool match_window = args[1] == 0 || window == msg.window;
+        const bool match_range = (!args[2] && !args[3]) || (msg.message >= args[2] && msg.message <= args[3]);
+        return entry.owner == caller && match_window && (match_range || msg.message == WM_QUIT);
+    });
+    if (found == messages_.end()) {
+        return FALSE;
+    }
+    serialize_message(output, found->message);
+    if (args[4] & PM_REMOVE) {
+        messages_.erase(found);
+    }
+    return TRUE;
+}
+
+std::uint32_t Win32Thunks::Impl::resource_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory) {
+    if (!resources_) {
+        api_error(api == Api::FindResource ? ERROR_RESOURCE_DATA_NOT_FOUND : ERROR_INVALID_HANDLE);
+    }
+    try {
+        switch (api) {
+        case Api::FindResource: {
+            std::wstring name_storage;
+            std::wstring type_storage;
+            const auto name = resource_identifier(memory, args[1], name_storage);
+            const auto type = resource_identifier(memory, args[2], type_storage);
+            return resources_->find(args[0], name, type);
+        }
+        case Api::LoadResource: {
+            const auto data = resources_->get(args[0], args[1]);
+            static_cast<void>(memory.read(data.address, data.size));
+            resources_->mark_loaded(data.address);
+            return data.address;
+        }
+        case Api::LockResource:
+            return resources_->lock(args[0]);
+        case Api::SizeofResource:
+            return resources_->get(args[0], args[1]).size;
+        default:
+            throw std::logic_error("Invalid resource thunk");
+        }
+    } catch (const Win32ResourceError& fault) {
+        api_error(fault.code);
+    }
+}
+
+std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
+                                    const X86Memory& memory) {
+    switch (api) {
+    case Api::CreateFile:
+        return create_file(args, thread, memory);
+    case Api::ReadFile:
+    case Api::SetFilePointer:
+        return file_io(api, args, thread, memory);
+    case Api::CloseHandle: {
+        const std::lock_guard lock(mutex_);
+        if (handles_.erase(args[0]) == 0) {
+            api_error(ERROR_INVALID_HANDLE);
+        }
+        return TRUE;
+    }
+    case Api::GetLastError:
+        return thread.last_error;
+    case Api::CreateEvent:
+        return create_event(args, thread, memory);
+    case Api::SetEvent:
+    case Api::ResetEvent: {
+        const auto event = object(args[0], HandleType::event);
+        if (!(api == Api::SetEvent ? SetEvent(event->handle.get()) : ResetEvent(event->handle.get()))) {
+            api_error(GetLastError());
+        }
+        return TRUE;
+    }
+    case Api::WaitForSingleObject: {
+        const auto target = object(args[0]);
+        const auto status = WaitForSingleObject(target->handle.get(), headless_diagnostics_ ? 0 : args[1]);
+        if (status == WAIT_FAILED) {
+            api_error(GetLastError());
+        }
+        return status;
+    }
+    case Api::InitializeCriticalSection:
+    case Api::EnterCriticalSection:
+    case Api::LeaveCriticalSection:
+    case Api::DeleteCriticalSection:
+        return critical_section(api, args[0], memory);
+    case Api::CreateWindow:
+    case Api::PostMessage:
+    case Api::PeekMessage:
+    case Api::DispatchMessage:
+        return window_call(api, args, memory);
+    case Api::RegOpenKey:
+    case Api::RegQueryValue:
+    case Api::RegSetValue:
+    case Api::RegCloseKey:
+        try {
+            return registry_.call(static_cast<RegistryCall>(static_cast<std::uint32_t>(api) -
+                                                            static_cast<std::uint32_t>(Api::RegOpenKey)), args, memory);
+        } catch (const X86MemoryFault& fault) {
+            trace_guest_memory_fault(thread, fault);
+            return ERROR_NOACCESS;
+        }
+    case Api::QueryPerformanceCounter:
+    case Api::QueryPerformanceFrequency: {
+        const auto output = memory.write(args[0], 8);
+        const auto value = api == Api::QueryPerformanceCounter ? timing_.counter() : Win32Timing::frequency;
+        write32(output, 0, static_cast<std::uint32_t>(value));
+        write32(output, 4, static_cast<std::uint32_t>(value >> 32));
+        return TRUE;
+    }
+    case Api::Sleep:
+        timing_.sleep(args[0]);
+        return 0;
+    case Api::FindResource:
+    case Api::LoadResource:
+    case Api::LockResource:
+    case Api::SizeofResource:
+        return resource_call(api, args, memory);
+    case Api::Rand: {
+        const std::lock_guard lock(mutex_);
+        // The guest's C runtime PRNG is local to the instance and never uses host RNG state.
+        random_state_ = random_state_ * 214013u + 2531011u;
+        return (random_state_ >> 16) & 0x7fffu;
+    }
+    case Api::Srand: {
+        const std::lock_guard lock(mutex_);
+        random_state_ = args[0];
+        return 0;
+    }
+    }
+    throw std::logic_error("Unknown Win32 thunk");
+}
+
+Win32Thunks::Win32Thunks(const std::filesystem::path& data_directory, MessageHandler handler,
+                         std::shared_ptr<Win32Media> media, Win32ThunkOptions options)
+    : impl_(std::make_unique<Impl>(data_directory, std::move(handler), std::move(media), std::move(options))) {}
+
+Win32Thunks::~Win32Thunks() = default;
+
+std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {
+    static const auto entries = [] {
+        std::array<Pe32ImportThunk, import_table.size() + Win32Media::import_count> result{};
+        const auto next = std::ranges::copy(import_table, result.begin()).out;
+        std::ranges::copy(Win32Media::imports(), next);
+        return result;
+    }();
+    return entries;
+}
+
+std::optional<Win32ThunkDescription> Win32Thunks::describe(std::uint32_t guest_address) const noexcept {
+    if (const auto index = api_index(guest_address)) {
+        const auto& entry = import_table[*index];
+        return Win32ThunkDescription{entry.module, entry.symbol};
+    }
+    return impl_->describe_media(guest_address);
+}
+
+bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
+    if (unimplemented) {
+        *unimplemented = false;
+    }
+    const auto index = api_index(thread.eip);
+    if (!index) {
+        return impl_->invoke_media(thread, memory, unimplemented);
+    }
+
+    const auto& definition = definitions[*index];
+    auto dispatch = [&](std::span<const std::uint32_t> args) {
+        const auto api = static_cast<Api>(*index);
+        const auto live = [&] {
+            try {
+                return impl_->call(api, args, thread, memory);
+            } catch (const X86MemoryFault& fault) {
+                trace_guest_memory_fault(thread, fault);
+                thread.last_error = ERROR_NOACCESS;
+                return definition.failure;
+            } catch (const ApiError& error) {
+                thread.last_error = error.code;
+                return definition.failure;
+            }
+        };
+        if (auto* trace = impl_->trace()) {
+            if (const auto name = trace_api(api); !name.empty()) {
+                return x86_abi::observe(*trace, name, args, thread, memory, live,
+                                       [&](std::uint32_t eax) { return trace_output(api, args, eax); });
+            }
+        }
+        return live();
+    };
+    if (definition.caller_cleanup) {
+        x86_abi::cdecl_call(thread, memory, definition.arity, dispatch);
+    } else {
+        x86_abi::stdcall(thread, memory, definition.arity, dispatch);
+    }
+    return true;
+}
+
+} // namespace pirates

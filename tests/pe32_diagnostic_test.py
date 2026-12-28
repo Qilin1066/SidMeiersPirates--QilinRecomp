@@ -1,0 +1,155 @@
+"""Exercise diagnostic IAT tracing with an original synthetic x86 PE32 image."""
+
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+IMAGE_BASE = 0x42000000
+TEXT_RVA = 0x1000
+IDATA_RVA = 0x2000
+RELOC_RVA = 0x3000
+TEXT_RAW = 0x200
+IDATA_RAW = 0x400
+RELOC_RAW = 0x600
+FIXTURE_IAT = IDATA_RVA + 0x80
+KERNEL_IAT = IDATA_RVA + 0xA0
+REGISTER_MARKER = 0x12345678
+STUB_RETURN = 0x2468ACE0
+
+
+def fixture(path):
+    image = bytearray(0x800)
+    nt = 0x80
+    optional = nt + 24
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, nt)
+    struct.pack_into("<4sHHIIIHH", image, nt, b"PE\0\0", 0x14C, 3, 0, 0, 0, 224, 0x0102)
+    struct.pack_into("<H", image, optional, 0x10B)
+    struct.pack_into("<IIIIII", image, optional + 16, TEXT_RVA, TEXT_RVA, IDATA_RVA,
+                     IMAGE_BASE, 0x1000, 0x200)
+    struct.pack_into("<II", image, optional + 56, 0x4000, TEXT_RAW)
+    struct.pack_into("<H", image, optional + 68, 3)
+    struct.pack_into("<I", image, optional + 92, 16)
+    struct.pack_into("<II", image, optional + 104, IDATA_RVA, 60)
+
+    sections = (
+        (b".text", TEXT_RVA, TEXT_RAW, 0x60000020),
+        (b".idata", IDATA_RVA, IDATA_RAW, 0x40000040),
+        (b".reloc", RELOC_RVA, RELOC_RAW, 0x40000040),
+    )
+    for i, (name, rva, raw, flags) in enumerate(sections):
+        struct.pack_into("<8sIIIIIIHHI", image, optional + 224 + 40 * i,
+                         name, 0x200, rva, 0x200, raw, 0, 0, 0, 0, flags)
+
+    def idata_string(offset, value):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        return IDATA_RVA + offset
+
+    fixture_name = idata_string(0xB0, b"fixture.dll\0")
+    kernel_name = idata_string(0xC0, b"kernel32.dll\0")
+    other_name = idata_string(0xD0, b"\0\0Other\0")
+    repeated_name = idata_string(0xE0, b"\0\0Repeated\0")
+    known_name = idata_string(0xF0, b"\0\0GetLastError\0")
+    struct.pack_into("<5I", image, IDATA_RAW, IDATA_RVA + 0x40, 0, 0, fixture_name, FIXTURE_IAT)
+    struct.pack_into("<5I", image, IDATA_RAW + 20, IDATA_RVA + 0x60, 0, 0, kernel_name, KERNEL_IAT)
+    # Two IAT slots name the same function. The report should aggregate both.
+    for offset in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + offset, other_name, repeated_name, repeated_name, 0)
+    for offset in (0x60, 0xA0):
+        struct.pack_into("<2I", image, IDATA_RAW + offset, known_name, 0)
+
+    code = bytearray(b"\x89\xe5\xb8" + struct.pack("<I", REGISTER_MARKER))  # mov ebp,esp / mov eax,marker
+    relocations = []
+
+    def call(slot):
+        relocations.append(0x3000 | (len(code) + 2))
+        code.extend(b"\xff\x15" + struct.pack("<I", IMAGE_BASE + slot))
+
+    call(FIXTURE_IAT)
+    first_return_rva = TEXT_RVA + len(code)
+    for slot in (FIXTURE_IAT + 4, FIXTURE_IAT + 8, FIXTURE_IAT + 4):
+        code.extend(b"\x6a\x07")  # push 7
+        call(slot)
+        code.extend(b"\x3d" + struct.pack("<I", STUB_RETURN))  # cmp eax, configured return value
+        code.extend(b"\x74\x02\x0f\x0b")  # je next / ud2
+    call(KERNEL_IAT)
+    code.extend(b"\x39\xec\x74\x02\x0f\x0b\x31\xc0\xc3")  # cmp esp,ebp / je / ud2 / xor eax,eax / ret
+    image[TEXT_RAW:TEXT_RAW + len(code)] = code
+
+    if len(relocations) % 2:
+        relocations.append(0)
+    block_size = 8 + 2 * len(relocations)
+    struct.pack_into("<II", image, optional + 136, RELOC_RVA, block_size)
+    struct.pack_into("<II", image, RELOC_RAW, TEXT_RVA, block_size)
+    struct.pack_into(f"<{len(relocations)}H", image, RELOC_RAW + 8, *relocations)
+    path.write_bytes(image)
+    return first_return_rva
+
+
+def invoke(exe, target, report, *options):
+    return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
+                          cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
+
+
+def import_records(result):
+    return [record for line in result.stderr.splitlines() if line.startswith("{")
+            if (record := json.loads(line)).get("event") == "unimplemented_iat"]
+
+
+def report_rows(path):
+    return [(module.lower(), symbol, int(count)) for module, symbol, count in re.findall(
+        r'StubHit\s*\{\s*"([^"]+)",\s*"([^"]+)",\s*(\d+)', path.read_text(encoding="utf-8"))]
+
+
+def main():
+    exe = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-") as folder:
+        root = Path(folder)
+        target = root / "fixture.exe"
+        first_return_rva = fixture(target)
+        abi = root / "abi.json"
+        abi.write_text(json.dumps({"fixture.dll": {
+            "Repeated": {"stack_bytes": 4, "eax": STUB_RETURN},
+            "Other": {"stack_bytes": 0},
+        }}), encoding="utf-8")
+        report = root / "stubs.hpp"
+        result = invoke(exe, target, report, "--stub-abi", abi)
+        assert result.returncode == 0, result.stderr
+        hits = import_records(result)
+        assert [(hit["module"].lower(), hit["symbol"], hit["call_count"]) for hit in hits] == [
+            ("fixture.dll", "Other", 1), ("fixture.dll", "Repeated", 1)
+        ], result.stderr
+        assert report_rows(report) == [("fixture.dll", "Repeated", 3), ("fixture.dll", "Other", 1)], report.read_text()
+
+        strict_report = root / "strict.hpp"
+        result = invoke(exe, target, strict_report, "--strict-stubs", "--stub-abi", abi)
+        assert result.returncode == 1, result.stderr
+        hits = import_records(result)
+        assert len(hits) == 1, result.stderr
+        hit = hits[0]
+        assert hit["symbol"] == "Other" and hit["call_count"] == 1 and hit["reason"] == "strict_stubs", hit
+        registers = hit["registers"]
+        assert {"eax", "ebx", "ecx", "edx", "esi", "edi", "esp", "ebp", "eip", "eflags"} <= registers.keys(), hit
+        assert int(registers["eax"], 16) == REGISTER_MARKER, hit
+        stack = hit["stack"]
+        assert stack["mapped"] and stack["size"] >= 8 and int(stack["address"], 16) == int(registers["esp"], 16), hit
+        return_address = struct.unpack_from("<I", bytes.fromhex(stack["bytes"]))[0]
+        # The loader may relocate the image, but the return address keeps its page offset.
+        assert (return_address & 0xFFF) == (first_return_rva & 0xFFF), hit
+        assert report_rows(strict_report) == [("fixture.dll", "Other", 1)], strict_report.read_text()
+
+        missing_report = root / "missing.hpp"
+        result = invoke(exe, target, missing_report)
+        assert result.returncode == 1, result.stderr
+        hits = import_records(result)
+        assert [(hit["symbol"], hit["call_count"]) for hit in hits] == [("Other", 1)], result.stderr
+        assert report_rows(missing_report) == [("fixture.dll", "Other", 1)], missing_report.read_text()
+
+
+if __name__ == "__main__":
+    main()

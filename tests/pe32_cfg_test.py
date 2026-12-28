@@ -1,0 +1,196 @@
+"""Verify the PE32 CFG analyzer against the x86 reference pilot and an exact CFG fixture."""
+
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from pe32_diagnostic_test import IDATA_RVA, IMAGE_BASE, RELOC_RAW, RELOC_RVA, TEXT_RAW, TEXT_RVA
+from pe32_diagnostic_test import fixture as import_fixture
+
+
+ENTRY = TEXT_RVA
+DIRECT_FUNCTION = TEXT_RVA + 0x50
+EXPORTED_FUNCTION = TEXT_RVA + 0x60
+PROLOGUE_FUNCTION = TEXT_RVA + 0x70
+ORDINAL_FUNCTION = TEXT_RVA + 0x80
+DETACHED_SIGNATURE = TEXT_RVA + 0x90
+DETACHED_EPILOGUE = TEXT_RVA + 0xA0
+BRANCHED_PROLOGUE = TEXT_RVA + 0xB0
+FRAMED_TAIL = TEXT_RVA + 0xC0
+LOOP_SIGNATURE = TEXT_RVA + 0xD0
+TAIL_TARGET = TEXT_RVA + 0xE0
+CASES = [TEXT_RVA + 0x30, TEXT_RVA + 0x38]
+DEFAULT = TEXT_RVA + 0x40
+IAT_SITE = TEXT_RVA + 8
+IAT_RVA = IDATA_RVA + 0x80
+TABLE_RVA = RELOC_RVA
+JUMP_SITE = TEXT_RVA + 0x13
+
+
+def make_cfg_fixture(path):
+    import_fixture(path)
+    image = bytearray(path.read_bytes())
+    nt = struct.unpack_from("<I", image, 0x3C)[0]
+    optional = nt + 24
+    image[TEXT_RAW:TEXT_RAW + 0x200] = b"\xcc" * 0x200
+    image[RELOC_RAW:RELOC_RAW + 0x200] = bytes(0x200)
+
+    def text(rva, data):
+        raw = TEXT_RAW + rva - TEXT_RVA
+        image[raw:raw + len(data)] = data
+
+    def jump(source, target, opcode):
+        width = 1 if opcode == b"\xeb" else 4
+        displacement = target - source - len(opcode) - width
+        return opcode + displacement.to_bytes(width, "little", signed=True)
+
+    text(ENTRY, b"\x55\x8b\xec" + jump(ENTRY + 3, DIRECT_FUNCTION, b"\xe8"))
+    text(IAT_SITE, b"\xff\x15" + struct.pack("<I", IMAGE_BASE + IAT_RVA))
+    conditional = JUMP_SITE - 2
+    text(IAT_SITE + 6, b"\x83\xf8\x01\x77" + bytes([DEFAULT - conditional - 2]))
+    text(JUMP_SITE, b"\xff\x24\x85" + struct.pack("<I", IMAGE_BASE + TABLE_RVA))
+    text(CASES[0], jump(CASES[0], DEFAULT, b"\xeb"))
+    text(CASES[1], jump(CASES[1], DEFAULT, b"\xe9"))
+    text(DEFAULT, b"\x5d\xc3")
+    text(DIRECT_FUNCTION, b"\xb8\x55\x89\xe5\xc9\xc3")  # MOV EAX, imm32, followed by RET.
+    text(EXPORTED_FUNCTION, jump(EXPORTED_FUNCTION, TAIL_TARGET, b"\xe9"))
+    # The MOV immediate looks like another complete prologue with a reachable epilogue.
+    text(PROLOGUE_FUNCTION, b"\x55\x89\xe5\xb8\x55\x8b\xec\xc9\x5d\xc3")
+    text(ORDINAL_FUNCTION, b"\x31\xc0\xc3")
+    text(DETACHED_SIGNATURE, b"\x55\x8b\xec\x90\xc3")  # No frame restoration.
+    text(DETACHED_EPILOGUE, b"\x55\x89\xe5\xcc\xc9\xc3")  # LEAVE/RET after a trap is unreachable.
+    text(BRANCHED_PROLOGUE, b"\x55\x8b\xec\x31\xc0\x74\x01\xcc\xc9\xc2\x04\x00")
+    text(FRAMED_TAIL, b"\x55\x89\xe5\xc9" + jump(FRAMED_TAIL + 4, DIRECT_FUNCTION, b"\xe9"))
+    text(LOOP_SIGNATURE, b"\x55\x89\xe5\xeb\xfe")  # A speculative path without a reachable exit.
+    text(TAIL_TARGET, b"\x55\x89\xe5\xc9\xc3")
+    struct.pack_into("<2I", image, RELOC_RAW, *(IMAGE_BASE + rva for rva in CASES))
+
+    # Put exports and the dispatch table in a read-only data section.
+    section_headers = optional + 224
+    struct.pack_into("<8s", image, section_headers + 80, b".rdata")
+    struct.pack_into("<II", image, optional + 136, 0, 0)
+    exports_rva = RELOC_RVA + 0x40
+    struct.pack_into("<II", image, optional + 96, exports_rva, 0x90)
+    struct.pack_into("<IIHHIIIIIII", image, RELOC_RAW + 0x40,
+                     0, 0, 0, 0, RELOC_RVA + 0xA0, 1, 3, 1,
+                     RELOC_RVA + 0x70, RELOC_RVA + 0x7C, RELOC_RVA + 0x80)
+    struct.pack_into("<3I", image, RELOC_RAW + 0x70,
+                     EXPORTED_FUNCTION, ORDINAL_FUNCTION, RELOC_RVA + 0xB0)
+    struct.pack_into("<I", image, RELOC_RAW + 0x7C, RELOC_RVA + 0x90)
+    struct.pack_into("<H", image, RELOC_RAW + 0x80, 0)
+    for offset, string in [(0x90, b"Exported\x00"), (0xA0, b"cfg.exe\x00"), (0xB0, b"fixture.Other\x00")]:
+        image[RELOC_RAW + offset:RELOC_RAW + offset + len(string)] = string
+    path.write_bytes(image)
+
+
+def analyze(tool, input_file):
+    result = subprocess.run([str(tool), str(input_file)], capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, (input_file, result.returncode, result.stderr)
+    return json.loads(result.stdout)
+
+
+def check_reference_pilot(tool, path):
+    image = path.read_bytes()
+    nt = struct.unpack_from("<I", image, 0x3C)[0]
+    assert image[nt:nt + 4] == b"PE\x00\x00", path
+    machine, count = struct.unpack_from("<HH", image, nt + 4)
+    optional_size = struct.unpack_from("<H", image, nt + 20)[0]
+    optional = nt + 24
+    assert machine == 0x14C and struct.unpack_from("<H", image, optional)[0] == 0x10B, path
+    entry = struct.unpack_from("<I", image, optional + 16)[0]
+    image_base = struct.unpack_from("<I", image, optional + 28)[0]
+    text_ranges = []
+    for i in range(count):
+        section = optional + optional_size + 40 * i
+        name, virtual_size, rva, raw_size = struct.unpack_from("<8sIII", image, section)
+        if name.rstrip(b"\x00") == b".text":
+            text_ranges.append((rva, rva + min(virtual_size or raw_size, raw_size)))
+    assert text_ranges, path
+
+    cfg = analyze(tool, path)
+    assert cfg["entry_rva"] == entry and cfg["image_base"] == image_base, cfg.keys()
+    assert any(function["rva"] == entry and "entry" in function["origins"] for function in cfg["functions"])
+    blocks = [block for function in cfg["functions"] for block in function["blocks"]]
+    assert blocks and any(block["rva"] == entry for block in blocks), path
+    for block in blocks:
+        assert any(start <= block["rva"] < block["end_rva"] <= end for start, end in text_ranges), block
+
+
+def check_exact_cfg(tool, path):
+    make_cfg_fixture(path)
+    cfg = analyze(tool, path)
+    assert cfg["image_base"] == IMAGE_BASE and cfg["entry_rva"] == ENTRY, cfg
+    functions = {function["rva"]: function for function in cfg["functions"]}
+    assert {rva: function["origins"] for rva, function in functions.items()} == {
+        ENTRY: ["entry", "prologue"],
+        DIRECT_FUNCTION: ["direct_call"],
+        EXPORTED_FUNCTION: ["export"],
+        PROLOGUE_FUNCTION: ["prologue"],
+        ORDINAL_FUNCTION: ["export"],
+        BRANCHED_PROLOGUE: ["prologue"],
+        FRAMED_TAIL: ["prologue"],
+        TAIL_TARGET: ["prologue"],
+    }, {hex(rva): function["origins"] for rva, function in functions.items()}
+
+    def expect_blocks(function, expected):
+        blocks = {block["rva"]: (block["end_rva"], block["instruction_rvas"], block["successors"])
+                  for block in functions[function]["blocks"]}
+        assert blocks == expected, (hex(function), blocks, expected)
+
+    expect_blocks(ENTRY, {
+        ENTRY: (JUMP_SITE, [ENTRY, ENTRY + 1, ENTRY + 3, IAT_SITE, IAT_SITE + 6, JUMP_SITE - 2], [JUMP_SITE, DEFAULT]),
+        JUMP_SITE: (JUMP_SITE + 7, [JUMP_SITE], CASES),
+        CASES[0]: (CASES[0] + 2, [CASES[0]], [DEFAULT]),
+        CASES[1]: (CASES[1] + 5, [CASES[1]], [DEFAULT]),
+        DEFAULT: (DEFAULT + 2, [DEFAULT, DEFAULT + 1], []),
+    })
+    expect_blocks(DIRECT_FUNCTION, {DIRECT_FUNCTION: (DIRECT_FUNCTION + 6, [DIRECT_FUNCTION, DIRECT_FUNCTION + 5], [])})
+    expect_blocks(EXPORTED_FUNCTION, {EXPORTED_FUNCTION: (EXPORTED_FUNCTION + 5, [EXPORTED_FUNCTION], [TAIL_TARGET])})
+    expect_blocks(ORDINAL_FUNCTION, {ORDINAL_FUNCTION: (ORDINAL_FUNCTION + 3, [ORDINAL_FUNCTION, ORDINAL_FUNCTION + 2], [])})
+    expect_blocks(PROLOGUE_FUNCTION, {
+        PROLOGUE_FUNCTION: (PROLOGUE_FUNCTION + 10, [PROLOGUE_FUNCTION + n for n in (0, 1, 3, 8, 9)], []),
+    })
+    expect_blocks(BRANCHED_PROLOGUE, {
+        BRANCHED_PROLOGUE: (BRANCHED_PROLOGUE + 7, [BRANCHED_PROLOGUE + n for n in (0, 1, 3, 5)],
+                           [BRANCHED_PROLOGUE + 7, BRANCHED_PROLOGUE + 8]),
+        BRANCHED_PROLOGUE + 7: (BRANCHED_PROLOGUE + 8, [BRANCHED_PROLOGUE + 7], []),
+        BRANCHED_PROLOGUE + 8: (BRANCHED_PROLOGUE + 12, [BRANCHED_PROLOGUE + 8, BRANCHED_PROLOGUE + 9], []),
+    })
+    expect_blocks(FRAMED_TAIL, {FRAMED_TAIL: (FRAMED_TAIL + 9, [FRAMED_TAIL + n for n in (0, 1, 3, 4)], [DIRECT_FUNCTION])})
+    expect_blocks(TAIL_TARGET, {TAIL_TARGET: (TAIL_TARGET + 5, [TAIL_TARGET + n for n in (0, 1, 3, 4)], [])})
+    assert cfg["direct_calls"] == [{"site_rva": ENTRY + 3, "target_rva": DIRECT_FUNCTION}], cfg["direct_calls"]
+    assert functions[EXPORTED_FUNCTION]["exports"] == ["Exported"], functions[EXPORTED_FUNCTION]
+    assert len(cfg["jump_tables"]) == 1, cfg["jump_tables"]
+    table = cfg["jump_tables"][0]
+    assert (table["site_rva"], table["table_rva"], table["targets"]) == (JUMP_SITE, TABLE_RVA, CASES), table
+    assert len(cfg["external_iat_calls"]) == 1, cfg["external_iat_calls"]
+    call = cfg["external_iat_calls"][0]
+    assert (call["site_rva"], call["iat_rva"], call["module"].lower(), call["symbol"], call["kind"]) == (
+        IAT_SITE, IAT_RVA, "fixture.dll", "Other", "call"
+    ), call
+
+
+def check_bad_table_target(tool, path):
+    make_cfg_fixture(path)
+    image = bytearray(path.read_bytes())
+    struct.pack_into("<I", image, RELOC_RAW + 4, IMAGE_BASE + ENTRY + 2)
+    path.write_bytes(image)
+    cfg = analyze(tool, path)
+    assert cfg["jump_tables"] == [], cfg["jump_tables"]
+    assert {"site_rva": JUMP_SITE, "kind": "jump"} in cfg["unresolved_indirect"], cfg["unresolved_indirect"]
+
+
+def main():
+    tool = Path(sys.argv[1]).resolve()
+    if len(sys.argv) > 2:
+        check_reference_pilot(tool, Path(sys.argv[2]).resolve())
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-cfg-") as folder:
+        check_exact_cfg(tool, Path(folder) / "cfg.exe")
+        check_bad_table_target(tool, Path(folder) / "bad-table.exe")
+
+
+if __name__ == "__main__":
+    main()

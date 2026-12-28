@@ -1,0 +1,371 @@
+#include "pe32_diagnostic_cpu.hpp"
+#include "x86_abi.hpp"
+
+#include <windows.h>
+
+#include <nlohmann/json.hpp>
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4505) // Unicorn defines an unused Windows usleep shim.
+#endif
+#include <unicorn/unicorn.h>
+#include <unicorn/x86.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <format>
+#include <set>
+#include <system_error>
+
+namespace pirates {
+namespace {
+
+using x86_abi::read32;
+using x86_abi::write32;
+using Json = nlohmann::json;
+constexpr std::uint32_t page_size = 4096;
+constexpr std::uint32_t stack_size = 256 * 1024;
+constexpr std::uint32_t first_thunk_page = 0xf1000000;
+constexpr std::uint32_t media_thunk_base = 0xf2000000;
+
+struct FreePages {
+    void operator()(std::byte* address) const noexcept { VirtualFree(address, 0, MEM_RELEASE); }
+};
+
+struct CloseCpu {
+    void operator()(uc_engine* engine) const noexcept { uc_close(engine); }
+};
+
+void checked(uc_err error, std::string_view operation) {
+    if (error != UC_ERR_OK) {
+        throw std::runtime_error(std::format("{}: {}", operation, uc_strerror(error)));
+    }
+}
+
+std::uint32_t permissions(DWORD protection) {
+    switch (protection & 0xff) {
+    case PAGE_READONLY: return UC_PROT_READ;
+    case PAGE_READWRITE: return UC_PROT_READ | UC_PROT_WRITE;
+    case PAGE_EXECUTE_READ: return UC_PROT_READ | UC_PROT_EXEC;
+    default: return 0;
+    }
+}
+
+std::string hex32(std::uint32_t value) { return std::format("0x{:08x}", value); }
+
+std::string hex_bytes(std::span<const std::byte> bytes) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(bytes.size() * 2);
+    for (const auto byte : bytes) {
+        const auto value = std::to_integer<unsigned>(byte);
+        result.push_back(hex[value >> 4]);
+        result.push_back(hex[value & 15]);
+    }
+    return result;
+}
+
+std::uint64_t segment(std::uint32_t base, std::uint8_t access) {
+    return (std::uint64_t{base & 0xff000000} << 32) | 0x00cf00000000ffffull |
+           (std::uint64_t{access} << 40) | (std::uint64_t{base & 0x00ffffff} << 16);
+}
+
+} // namespace
+
+class DiagnosticCpu::Impl {
+public:
+    Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit);
+
+    X86Memory memory() const { return X86Memory(regions_); }
+    X86ThreadState initial_state() const noexcept { return initial_; }
+    std::uint32_t media_address() const noexcept { return media_address_; }
+    std::uint32_t exit_code() const noexcept { return exit_code_; }
+    Json snapshot() const;
+    GuestStep step(X86ThreadState& thread, const X86Memory& memory);
+
+private:
+    static void instruction(uc_engine* engine, std::uint64_t address, std::uint32_t size, void* opaque) noexcept;
+    static bool bad_access(uc_engine*, uc_mem_type type, std::uint64_t address, int size,
+                           std::int64_t, void* opaque) noexcept;
+    std::span<std::byte> map(std::uint32_t address, std::size_t size, std::uint32_t flags);
+    void map_image(const Pe32Image& image);
+    void map_environment(const Pe32Image& image);
+    void map_traps(std::span<const Pe32ImportThunk> imports, std::span<const Pe32UnimplementedImport> unresolved);
+    std::uint32_t reg(int id) const;
+    void reg(int id, std::uint32_t value);
+
+    std::vector<std::unique_ptr<std::byte, FreePages>> allocations_;
+    std::unique_ptr<uc_engine, CloseCpu> engine_;
+    std::vector<X86MemoryRegion> regions_;
+    std::set<std::uint32_t> traps_;
+    X86ThreadState initial_{};
+    std::uint64_t remaining_;
+    std::uint32_t stack_base_{};
+    std::uint32_t media_address_{};
+    std::uint32_t teb_address_{};
+    std::uint32_t exit_code_{};
+    bool hit_trap_{};
+    bool exhausted_{};
+    std::optional<X86FaultAccess> memory_fault_;
+};
+
+DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
+                          std::uint64_t instruction_limit) : remaining_(instruction_limit) {
+    uc_engine* raw{};
+    checked(uc_open(UC_ARCH_X86, UC_MODE_32, &raw), "Open x86 emulator");
+    engine_.reset(raw);
+    map_image(image);
+    map_environment(image);
+    map_traps(imports, image.unimplemented_imports());
+    std::ranges::sort(regions_, {}, &X86MemoryRegion::address);
+
+    uc_hook code_hook{}, memory_hook{};
+    checked(uc_hook_add(raw, &code_hook, UC_HOOK_CODE, reinterpret_cast<void*>(instruction), this, 1, 0),
+            "Install instruction trace boundary");
+    checked(uc_hook_add(raw, &memory_hook, UC_HOOK_MEM_INVALID, reinterpret_cast<void*>(bad_access), this, 1, 0),
+            "Install guest memory diagnostics");
+}
+
+std::span<std::byte> DiagnosticCpu::Impl::map(std::uint32_t address, std::size_t size, std::uint32_t flags) {
+    auto allocation = std::unique_ptr<std::byte, FreePages>(
+        static_cast<std::byte*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    if (!allocation) {
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Allocate guest backing pages");
+    }
+    const std::span bytes(allocation.get(), size);
+    allocations_.push_back(std::move(allocation));
+    checked(uc_mem_map_ptr(engine_.get(), address, size, flags, bytes.data()), "Map guest pages");
+    regions_.push_back({address, bytes, (flags & UC_PROT_WRITE) != 0});
+    return bytes;
+}
+
+void DiagnosticCpu::Impl::map_image(const Pe32Image& image) {
+    std::size_t offset = 0;
+    while (offset < image.size()) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(image.data() + offset, &info, sizeof(info))) {
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Query mapped PE32 pages");
+        }
+        const auto end = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+        const auto size = std::min<std::size_t>(end - reinterpret_cast<std::uintptr_t>(image.data() + offset),
+                                               image.size() - offset);
+        if (const auto flags = permissions(info.Protect); info.State == MEM_COMMIT && flags) {
+            const auto bytes = map(image.base() + static_cast<std::uint32_t>(offset), size, flags);
+            std::memcpy(bytes.data(), image.data() + offset, size);
+        }
+        offset += size;
+    }
+}
+
+void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
+    constexpr std::uint32_t environment_size = 0x200000 + media_size;
+    constexpr std::array candidates{0x70000000u, 0x60000000u, 0x50000000u, 0x30000000u};
+    const auto candidate = std::ranges::find_if(candidates, [&](auto base) {
+        return base + environment_size <= image.base() || base >= std::uint64_t{image.base()} + image.size();
+    });
+    if (candidate == candidates.end()) {
+        throw std::runtime_error("No address range is available for the diagnostic stack and arena");
+    }
+    stack_base_ = *candidate;
+    media_address_ = stack_base_ + 0x200000;
+    teb_address_ = stack_base_ + 0x100000;
+    const auto peb = teb_address_ + page_size;
+    const auto gdt = peb + page_size;
+    constexpr auto rw = UC_PROT_READ | UC_PROT_WRITE;
+    const auto stack = map(stack_base_, stack_size, rw);
+    const auto teb = map(teb_address_, page_size, rw);
+    const auto peb_pages = map(peb, page_size, rw);
+    const auto gdt_pages = map(gdt, page_size, UC_PROT_READ);
+    map(media_address_, media_size, rw);
+
+    const auto frame = stack_size - (image.is_dll() ? 16 : 4);
+    write32(stack, frame, diagnostic_return);
+    if (image.is_dll()) {
+        write32(stack, frame + 4, image.base());
+        write32(stack, frame + 8, DLL_PROCESS_ATTACH);
+    }
+    write32(teb, 0, 0xffffffff);
+    write32(teb, 4, stack_base_ + stack_size);
+    write32(teb, 8, stack_base_);
+    write32(teb, 0x18, teb_address_);
+    write32(teb, 0x30, peb);
+    write32(peb_pages, 8, image.base());
+
+    const std::array<std::uint64_t, 4> descriptors{0, segment(0, 0x9b), segment(0, 0x93), segment(teb_address_, 0x93)};
+    std::memcpy(gdt_pages.data(), descriptors.data(), sizeof(descriptors));
+    uc_x86_mmr gdtr{};
+    gdtr.base = gdt;
+    gdtr.limit = sizeof(descriptors) - 1;
+    checked(uc_reg_write(engine_.get(), UC_X86_REG_GDTR, &gdtr), "Set x86 descriptor table");
+    reg(UC_X86_REG_CS, 8);
+    reg(UC_X86_REG_DS, 16);
+    reg(UC_X86_REG_ES, 16);
+    reg(UC_X86_REG_SS, 16);
+    reg(UC_X86_REG_FS, 24);
+    reg(UC_X86_REG_EFLAGS, 0x202);
+
+    initial_.esp = stack_base_ + static_cast<std::uint32_t>(frame);
+    initial_.eip = image.base() + image.entry_rva();
+    if (!image.entry_rva()) {
+        initial_.eip = diagnostic_return;
+    }
+}
+
+void DiagnosticCpu::Impl::map_traps(std::span<const Pe32ImportThunk> imports,
+                                    std::span<const Pe32UnimplementedImport> unresolved) {
+    traps_.insert(diagnostic_return & ~(page_size - 1));
+    for (const auto& entry : imports) {
+        traps_.insert(entry.guest_address & ~(page_size - 1));
+    }
+    for (const auto& entry : unresolved) {
+        traps_.insert(entry.guest_address & ~(page_size - 1));
+    }
+    for (std::uint32_t table = 1; table <= 4; ++table) {
+        traps_.insert(media_thunk_base + table * page_size);
+    }
+    for (const auto page : traps_) {
+        const auto bytes = map(page, page_size, UC_PROT_READ | UC_PROT_EXEC);
+        std::ranges::fill(bytes, std::byte{0xcc});
+    }
+}
+
+void DiagnosticCpu::Impl::instruction(uc_engine* engine, std::uint64_t address, std::uint32_t, void* opaque) noexcept {
+    auto& self = *static_cast<Impl*>(opaque);
+    if (address >= first_thunk_page && self.traps_.contains(static_cast<std::uint32_t>(address) & ~(page_size - 1))) {
+        self.hit_trap_ = true;
+        uc_emu_stop(engine);
+    } else if (!self.remaining_) {
+        self.exhausted_ = true;
+        uc_emu_stop(engine);
+    } else {
+        --self.remaining_;
+    }
+}
+
+bool DiagnosticCpu::Impl::bad_access(uc_engine*, uc_mem_type type, std::uint64_t address, int size,
+                                      std::int64_t, void* opaque) noexcept {
+    auto& self = *static_cast<Impl*>(opaque);
+    const auto access = type == UC_MEM_FETCH_UNMAPPED || type == UC_MEM_FETCH_PROT ? X86MemoryAccess::execute :
+                        type == UC_MEM_WRITE_UNMAPPED || type == UC_MEM_WRITE_PROT ? X86MemoryAccess::write :
+                        X86MemoryAccess::read;
+    self.memory_fault_ = X86FaultAccess{access, static_cast<std::uint32_t>(address), static_cast<std::size_t>(size)};
+    return false;
+}
+
+std::uint32_t DiagnosticCpu::Impl::reg(int id) const {
+    std::uint32_t result{};
+    checked(uc_reg_read(engine_.get(), id, &result), "Read x86 register");
+    return result;
+}
+
+void DiagnosticCpu::Impl::reg(int id, std::uint32_t value) {
+    checked(uc_reg_write(engine_.get(), id, &value), "Write x86 register");
+}
+
+GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& memory) {
+    if (thread.eip == diagnostic_return) {
+        exit_code_ = thread.eax;
+        return {GuestStepKind::halt};
+    }
+    reg(UC_X86_REG_EAX, thread.eax);
+    reg(UC_X86_REG_ESP, thread.esp);
+    write32(memory.write(teb_address_ + 0x34, 4), 0, thread.last_error);
+    hit_trap_ = exhausted_ = false;
+    memory_fault_.reset();
+    const auto status = uc_emu_start(engine_.get(), thread.eip, 0, 5'000'000, 0);
+    thread.eip = reg(UC_X86_REG_EIP);
+    thread.eax = reg(UC_X86_REG_EAX);
+    thread.esp = reg(UC_X86_REG_ESP);
+    thread.last_error = read32(memory.read(teb_address_ + 0x34, 4));
+
+    if (memory_fault_) {
+        throw X86MemoryFault("The x86 emulator rejected a guest memory access", *memory_fault_);
+    }
+    if (status == UC_ERR_INSN_INVALID || status == UC_ERR_EXCEPTION) {
+        return {GuestStepKind::unsupported_instruction, uc_strerror(status)};
+    }
+    checked(status, "Execute guest x86 instructions");
+    if (exhausted_) {
+        throw std::runtime_error("Guest instruction budget exhausted");
+    }
+    if (!hit_trap_) {
+        std::size_t timed_out{};
+        checked(uc_query(engine_.get(), UC_QUERY_TIMEOUT, &timed_out), "Query guest execution timeout");
+        throw std::runtime_error(timed_out ? "Guest execution timed out" :
+                                 "Guest execution stopped before an import or entry-point return");
+    }
+    if (thread.eip == diagnostic_exit_thunk) {
+        exit_code_ = read32(memory.read(thread.esp, 8), 4);
+        return {GuestStepKind::halt};
+    }
+    if (thread.eip == diagnostic_return) {
+        exit_code_ = thread.eax;
+        return {GuestStepKind::halt};
+    }
+    return {GuestStepKind::import_call};
+}
+
+Json DiagnosticCpu::Impl::snapshot() const {
+    struct Register { const char* name; int id; };
+    constexpr std::array registers{
+        Register{"eax", UC_X86_REG_EAX}, Register{"ebx", UC_X86_REG_EBX}, Register{"ecx", UC_X86_REG_ECX},
+        Register{"edx", UC_X86_REG_EDX}, Register{"esi", UC_X86_REG_ESI}, Register{"edi", UC_X86_REG_EDI},
+        Register{"ebp", UC_X86_REG_EBP}, Register{"esp", UC_X86_REG_ESP}, Register{"eip", UC_X86_REG_EIP},
+        Register{"eflags", UC_X86_REG_EFLAGS}, Register{"cs", UC_X86_REG_CS}, Register{"ds", UC_X86_REG_DS},
+        Register{"es", UC_X86_REG_ES}, Register{"fs", UC_X86_REG_FS}, Register{"gs", UC_X86_REG_GS},
+        Register{"ss", UC_X86_REG_SS}, Register{"mxcsr", UC_X86_REG_MXCSR},
+    };
+    Json result = Json::object();
+    auto& values = result["registers"] = Json::object();
+    for (const auto& [name, id] : registers) {
+        values[name] = hex32(reg(id));
+    }
+    for (int index = 0; index < 8; ++index) {
+        std::array<std::uint64_t, 2> xmm{};
+        checked(uc_reg_read(engine_.get(), UC_X86_REG_XMM0 + index, xmm.data()), "Read x86 SIMD register");
+        values[std::format("xmm{}", index)] = hex_bytes(std::as_bytes(std::span(xmm)));
+        std::array<std::byte, 10> st{};
+        checked(uc_reg_read(engine_.get(), UC_X86_REG_ST0 + index, st.data()), "Read x87 register");
+        values[std::format("st{}", index)] = hex_bytes(st);
+    }
+    for (const auto& [name, id] : std::array{Register{"fpcw", UC_X86_REG_FPCW}, Register{"fpsw", UC_X86_REG_FPSW},
+                                            Register{"fptag", UC_X86_REG_FPTAG}}) {
+        std::uint16_t value{};
+        checked(uc_reg_read(engine_.get(), id, &value), "Read x87 state register");
+        values[name] = hex32(value);
+    }
+    const auto esp = reg(UC_X86_REG_ESP);
+    const auto region = std::ranges::find_if(regions_, [&](const X86MemoryRegion& entry) {
+        return esp >= entry.address && esp - entry.address < entry.bytes.size();
+    });
+    auto& stack = result["stack"] = Json{{"address", hex32(esp)}, {"mapped", region != regions_.end()}};
+    if (region != regions_.end()) {
+        const auto available = region->bytes.subspan(esp - region->address);
+        const auto limit = region->address == stack_base_ ? available.size() : std::min<std::size_t>(available.size(), 4096);
+        stack["size"] = limit;
+        stack["truncated"] = limit != available.size();
+        stack["bytes"] = hex_bytes(available.first(limit));
+    }
+    return result;
+}
+
+DiagnosticCpu::DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
+                             std::uint64_t instruction_limit)
+    : impl_(std::make_unique<Impl>(image, imports, instruction_limit)) {}
+
+DiagnosticCpu::~DiagnosticCpu() = default;
+X86Memory DiagnosticCpu::memory() const { return impl_->memory(); }
+X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->initial_state(); }
+std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
+std::uint32_t DiagnosticCpu::exit_code() const noexcept { return impl_->exit_code(); }
+Json DiagnosticCpu::snapshot() const { return impl_->snapshot(); }
+
+GuestStep DiagnosticCpu::step(void* instance, X86ThreadState& thread, const X86Memory& memory) {
+    return static_cast<DiagnosticCpu*>(instance)->impl_->step(thread, memory);
+}
+
+} // namespace pirates

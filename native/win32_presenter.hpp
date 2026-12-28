@@ -1,0 +1,60 @@
+#pragma once
+
+#include "graphics_debug.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace pirates::smoke {
+
+struct PresentationOptions {
+    std::uint32_t frames_in_flight = 3;
+    std::uint32_t max_fps = 0;
+    bool histogram = false;
+};
+
+struct PresentationFrame {
+    std::array<float, 4> clear{0.0f, 0.22f, 0.38f, 1.0f};
+    GuestDrawLabel guest{};
+};
+
+struct PresenterStats {
+    std::uint64_t presented{};
+    std::uint64_t coalesced{};
+    std::uint64_t recreations{};
+    std::uint32_t slot_mask{};
+    std::uint32_t histogram_samples{};
+    std::uint64_t min_frame_interval_us{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    bool drawable{};
+    bool closed{};
+    std::string device_name;
+};
+
+class Win32Presenter {
+public:
+    explicit Win32Presenter(PresentationOptions options);
+    ~Win32Presenter();
+
+    Win32Presenter(const Win32Presenter&) = delete;
+    Win32Presenter& operator=(const Win32Presenter&) = delete;
+
+    // Publishes the latest frame and returns without waiting for a GPU operation.
+    bool present(PresentationFrame frame);
+    void resize(std::uint32_t width, std::uint32_t height);
+    void minimize();
+    void restore();
+    PresenterStats stats() const;
+    void check_failure() const;
+    // Shut down presentation and report failures observed during teardown.
+    void finish();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace pirates::smoke

@@ -1,0 +1,565 @@
+#include "win32_thunks.hpp"
+#include "win32_replay.hpp"
+
+#include <windows.h>
+#include <mmsystem.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <initializer_list>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+using pirates::Win32Thunks;
+using pirates::X86Memory;
+using pirates::X86MemoryFault;
+using pirates::X86MemoryRegion;
+using pirates::X86ThreadState;
+using pirates::X86WindowMessage;
+using namespace std::chrono_literals;
+
+void check(bool condition, const char* what) {
+    if (!condition) {
+        throw std::runtime_error(what);
+    }
+}
+
+class DataDirectory {
+public:
+    DataDirectory() {
+        const auto temp = std::filesystem::temp_directory_path();
+        for (unsigned suffix = 0; suffix < 100; ++suffix) {
+            path = temp / (L"pirates-thunks-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                           std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(suffix));
+            if (std::filesystem::create_directory(path)) {
+                if (!std::filesystem::create_directory(path / L"MiXeD")) {
+                    throw std::runtime_error("Could not create the synthetic data subdirectory");
+                }
+                return;
+            }
+        }
+        throw std::runtime_error("Could not create a synthetic data directory");
+    }
+
+    ~DataDirectory() {
+        std::error_code error;
+        std::filesystem::remove(path / L"MiXeD" / L"Demo.BIN", error);
+        std::filesystem::remove(path / L"MiXeD" / L"new.bin", error);
+        std::filesystem::remove(path / L"MiXeD", error);
+        std::filesystem::remove(path / L"registry.json", error);
+        std::filesystem::remove(path, error);
+    }
+
+    std::filesystem::path path;
+};
+
+struct Guest {
+    static constexpr std::uint32_t base = 0x100000;
+    static constexpr std::uint32_t stack = base + 0x20;
+    static constexpr std::uint32_t last_byte = base + 0xfff;
+    static constexpr std::uint32_t read_only = base + 0x1000;
+    static constexpr std::uint32_t data = base + 0x100;
+
+    std::array<std::byte, 0x1000> area{};
+    std::array<std::byte, 32> ro{};
+    const std::array<X86MemoryRegion, 2> regions{{{base, area}, {read_only, ro, false}}};
+    const X86Memory memory{regions};
+    X86ThreadState cpu{};
+
+    void put(std::uint32_t address, std::uint32_t value) const {
+        std::memcpy(memory.write(address, 4).data(), &value, 4);
+    }
+
+    std::uint32_t get(std::uint32_t address) const {
+        std::uint32_t value{};
+        std::memcpy(&value, memory.read(address, 4).data(), 4);
+        return value;
+    }
+
+    void string(std::uint32_t address, std::string_view text) const {
+        auto bytes = memory.write(address, text.size() + 1);
+        std::memcpy(bytes.data(), text.data(), text.size());
+        bytes.back() = std::byte{};
+    }
+
+    std::uint32_t call(Win32Thunks& runtime, std::string_view name, std::initializer_list<std::uint32_t> args,
+                       bool callee_cleanup = true) {
+        const auto imports = Win32Thunks::imports();
+        const auto entry = std::ranges::find_if(imports, [&](const auto& thunk) {
+            return std::get<std::string_view>(thunk.symbol) == name;
+        });
+        check(entry != imports.end(), "Thunk missing from the PE32 import table");
+        const auto return_address = 0x401168u;
+        put(stack, return_address);
+        auto cursor = stack + 4;
+        for (auto argument : args) {
+            put(cursor, argument);
+            cursor += 4;
+        }
+        cpu.esp = stack;
+        cpu.eip = entry->guest_address;
+        check(runtime.invoke(cpu, memory), "Registered thunk was not dispatched");
+        check(cpu.eip == return_address && cpu.esp == (callee_cleanup ? cursor : stack + 4),
+              "Incorrect x86 thunk return or stack cleanup");
+        return cpu.eax;
+    }
+};
+
+void check_dispatch_frame(Win32Thunks& runtime, Guest& guest) {
+    guest.cpu = {7, Guest::stack, 0xf1000001, 9};
+    check(!runtime.invoke(guest.cpu, guest.memory), "Misaligned thunk address unexpectedly dispatched");
+    check(guest.cpu.eax == 7 && guest.cpu.eip == 0xf1000001 && guest.cpu.esp == Guest::stack &&
+          guest.cpu.last_error == 9, "Unknown thunk modified guest thread state");
+
+    guest.cpu.eip = Win32Thunks::imports().front().guest_address;
+    guest.cpu.esp = Guest::last_byte - 3;
+    try {
+        runtime.invoke(guest.cpu, guest.memory);
+    } catch (const X86MemoryFault&) {
+        check(guest.cpu.eax == 7 && guest.cpu.esp == Guest::last_byte - 3 && guest.cpu.last_error == 9,
+              "Invalid stack frame modified guest thread state");
+        return;
+    }
+    throw std::runtime_error("Truncated guest stack frame unexpectedly dispatched");
+}
+
+void file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
+    constexpr auto path = Guest::data;
+    constexpr auto buffer = Guest::data + 0x80;
+    constexpr auto bytes_read = Guest::data + 0xa0;
+    constexpr auto seek_high = Guest::data + 0xb0;
+    constexpr auto security = Guest::data + 0xc0;
+    {
+        std::ofstream fixture(root / L"MiXeD" / L"Demo.BIN", std::ios::binary);
+        fixture << "abcdefgh";
+        check(fixture.good(), "Could not write fixture file");
+    }
+    Guest guest;
+    guest.string(path, "D:\\mixed/DEMO.bin");
+    guest.put(security, 12);
+    guest.put(security + 4, 0);
+    guest.put(security + 8, 0);
+    const auto file = guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, security,
+                                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+    if (file == INVALID_SET_FILE_POINTER) {
+        throw std::runtime_error("Case-insensitive virtual file open failed with " +
+                                 std::to_string(guest.cpu.last_error));
+    }
+    check(guest.call(runtime, "ReadFile", {file, buffer, 3, bytes_read, 0}) == TRUE, "ReadFile failed");
+    check(guest.get(bytes_read) == 3 && std::memcmp(guest.memory.read(buffer, 3).data(), "abc", 3) == 0,
+          "ReadFile payload or 32-bit byte count mismatch");
+
+    check(guest.call(runtime, "SetFilePointer", {file, 0xfffffffeu, 0, FILE_END}) == 6,
+          "Signed SetFilePointer relative seek mismatch");
+    check(guest.call(runtime, "ReadFile", {file, buffer, 8, bytes_read, 0}) == TRUE &&
+          guest.get(bytes_read) == 2 && std::memcmp(guest.memory.read(buffer, 2).data(), "gh", 2) == 0,
+          "ReadFile end-of-file count mismatch");
+    check(guest.call(runtime, "ReadFile", {file, buffer, 8, bytes_read, 0}) == TRUE && guest.get(bytes_read) == 0,
+          "ReadFile should return success and zero bytes at EOF");
+
+    guest.cpu.last_error = ERROR_ACCESS_DENIED;
+    guest.put(seek_high, 1);
+    check(guest.call(runtime, "SetFilePointer", {file, 0xffffffffu, seek_high, FILE_BEGIN}) == 0xffffffffu &&
+          guest.get(seek_high) == 1 && guest.cpu.last_error == ERROR_SUCCESS,
+          "Valid 64-bit seek with low DWORD equal to INVALID_SET_FILE_POINTER was mistaken for failure");
+    guest.put(seek_high, 0);
+    check(guest.call(runtime, "SetFilePointer", {file, 1, seek_high, FILE_CURRENT}) == 0 &&
+          guest.get(seek_high) == 2, "SetFilePointer did not write back the new high DWORD");
+
+    check(guest.call(runtime, "ReadFile", {file, Guest::read_only, 3, bytes_read, 0}) == FALSE &&
+          guest.get(bytes_read) == 0 && guest.call(runtime, "GetLastError", {}) == ERROR_NOACCESS,
+          "ReadFile accepted a read-only guest buffer");
+    check(guest.call(runtime, "CloseHandle", {file}) == TRUE &&
+          guest.call(runtime, "CloseHandle", {file}) == FALSE && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "CloseHandle did not invalidate the guest token");
+
+    guest.string(path, "mIxEd\\new.bin");
+    const auto created = guest.call(runtime, "CreateFileA", {path, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                                                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0});
+    check(created != 0xffffffffu && guest.cpu.last_error == ERROR_SUCCESS &&
+          guest.call(runtime, "CloseHandle", {created}) == TRUE &&
+          std::filesystem::exists(root / L"MiXeD" / L"new.bin"), "Virtual file creation failed");
+    guest.string(path, "MIXED\\NEW.BIN");
+    const auto reopened = guest.call(runtime, "CreateFileA", {path, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                                                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0});
+    check(reopened != 0xffffffffu && guest.cpu.last_error == ERROR_ALREADY_EXISTS &&
+          guest.call(runtime, "CloseHandle", {reopened}) == TRUE, "CREATE_ALWAYS did not reopen an existing file");
+
+    for (const auto bad : {"..\\escape.bin", "mixed\\..\\escape.bin", "\\\\host\\share\\file", "NUL", "X:file",
+                           "mixed\\Demo.BIN:hidden", "mixed\\Demo.BIN."}) {
+        guest.string(path, bad);
+        check(guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, 0,
+                                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0}) == 0xffffffffu &&
+              guest.cpu.last_error == ERROR_INVALID_NAME, "Guest path escaped the virtual naming rules");
+    }
+    guest.put(security + 4, 0x12345000);
+    guest.string(path, "mixed\\Demo.BIN");
+    check(guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, security,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0}) == 0xffffffffu &&
+          guest.cpu.last_error == ERROR_NOT_SUPPORTED, "Guest security descriptor pointer was accepted");
+}
+
+void event_calls(Win32Thunks& runtime) {
+    Guest guest;
+    guest.string(Guest::data, "synthetic-event");
+    const auto event = guest.call(runtime, "CreateEventA", {0, 0, 1, Guest::data});
+    check(event && guest.cpu.last_error == ERROR_SUCCESS, "Initial event creation failed");
+    const auto reopened = guest.call(runtime, "CreateEventA", {0, 1, 0, Guest::data});
+    check(reopened && reopened != event && guest.cpu.last_error == ERROR_ALREADY_EXISTS, "Event name lookup failed");
+    check(guest.call(runtime, "WaitForSingleObject", {reopened, 0}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "WaitForSingleObject", {event, 0}) == WAIT_TIMEOUT,
+          "Auto-reset event did not share its signaled state across handles");
+    check(guest.call(runtime, "SetEvent", {event}) == TRUE &&
+          guest.call(runtime, "WaitForSingleObject", {reopened, 10}) == WAIT_OBJECT_0, "SetEvent was not visible");
+    check(guest.call(runtime, "CloseHandle", {event}) == TRUE &&
+          guest.call(runtime, "CloseHandle", {reopened}) == TRUE, "Event closure failed");
+    check(guest.call(runtime, "WaitForSingleObject", {event, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "Wait accepted a closed event handle");
+
+    const auto manual = guest.call(runtime, "CreateEventA", {0, 1, 1, 0});
+    check(manual && guest.call(runtime, "WaitForSingleObject", {manual, 0}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "WaitForSingleObject", {manual, 0}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "ResetEvent", {manual}) == TRUE &&
+          guest.call(runtime, "WaitForSingleObject", {manual, 0}) == WAIT_TIMEOUT,
+          "Manual-reset event state mismatch");
+    check(guest.call(runtime, "CloseHandle", {manual}) == TRUE, "Manual event closure failed");
+}
+
+void critical_calls(Win32Thunks& runtime) {
+    constexpr auto address = Guest::data;
+    Guest guest;
+    guest.put(address + 24, 0x9abc0123);
+    guest.call(runtime, "InitializeCriticalSection", {address});
+    check(guest.get(address) == 0 && guest.get(address + 4) == 0xffffffffu && guest.get(address + 20) == 0 &&
+          guest.get(address + 24) == 0x9abc0123, "Critical-section storage was not an x86 24-byte layout");
+    guest.call(runtime, "EnterCriticalSection", {address});
+    guest.call(runtime, "EnterCriticalSection", {address});
+
+    std::promise<void> started;
+    auto ready = started.get_future();
+    auto worker = std::async(std::launch::async, [&] {
+        Guest other;
+        started.set_value();
+        other.call(runtime, "EnterCriticalSection", {address});
+        other.call(runtime, "LeaveCriticalSection", {address});
+        return other.cpu.last_error;
+    });
+    ready.get();
+    const auto first_wait = worker.wait_for(20ms);
+    guest.call(runtime, "LeaveCriticalSection", {address});
+    const auto second_wait = worker.wait_for(20ms);
+    guest.call(runtime, "LeaveCriticalSection", {address});
+    const auto worker_error = worker.get();
+    check(first_wait == std::future_status::timeout && second_wait == std::future_status::timeout &&
+          worker_error == ERROR_SUCCESS, "Critical section released a waiter before its final recursive leave");
+    guest.call(runtime, "DeleteCriticalSection", {address});
+    check(guest.get(address + 4) == 0 && guest.get(address + 24) == 0x9abc0123,
+          "Critical-section cleanup wrote outside the guest structure");
+    guest.call(runtime, "EnterCriticalSection", {address});
+    check(guest.cpu.last_error == ERROR_INVALID_PARAMETER, "Deleted critical section accepted an enter");
+}
+
+void window_calls(Win32Thunks& runtime, const std::optional<X86WindowMessage>& dispatched) {
+    Guest guest;
+    guest.string(Guest::data, "SyntheticClass");
+    guest.string(Guest::data + 32, "Synthetic title");
+    // Use a deliberately unaligned MSG pointer and a sentinel immediately after the 28-byte x86 layout.
+    constexpr auto msg = Guest::data + 0x81;
+    guest.put(msg + 28, 0xfeedbeef);
+    const auto window = guest.call(runtime, "CreateWindowExA",
+                                   {0, Guest::data, Guest::data + 32, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    check(window != 0, "Synthetic window creation failed");
+    constexpr auto custom_message = WM_APP + 3u;
+    check(guest.call(runtime, "PostMessageA", {window, custom_message, 0x81230001, 0xfffffffeu}) == TRUE,
+          "Message post failed");
+    check(guest.call(runtime, "PeekMessageA", {msg, window, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE}) == FALSE,
+          "PeekMessage ignored the filter range");
+    check(guest.call(runtime, "PeekMessageA", {msg, window, 0, 0, PM_NOREMOVE}) == TRUE &&
+          guest.get(msg) == window && guest.get(msg + 4) == custom_message &&
+          guest.get(msg + 8) == 0x81230001 && guest.get(msg + 12) == 0xfffffffeu && guest.get(msg + 28) == 0xfeedbeef,
+          "PeekMessage did not marshal the 28-byte x86 MSG");
+    check(guest.call(runtime, "PeekMessageA", {Guest::read_only, window, 0, 0, PM_REMOVE}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS, "PeekMessage accepted a read-only output");
+    check(guest.call(runtime, "PeekMessageA", {msg, window, 0, 0, PM_REMOVE}) == TRUE,
+          "PM_NOREMOVE or failed PeekMessage consumed the message");
+    guest.put(msg + 20, 0xfffffffau);
+    guest.put(msg + 24, 0x0000ffffu);
+    check(guest.call(runtime, "DispatchMessageA", {msg}) == 0xffffffd6u && dispatched &&
+          dispatched->window == window && dispatched->message == custom_message && dispatched->wparam == 0x81230001 &&
+          dispatched->lparam == -2 && dispatched->x == -6 && dispatched->y == 65535 &&
+          dispatched->time == guest.get(msg + 16), "DispatchMessage did not deserialize guest fields or return LRESULT");
+    check(guest.call(runtime, "PeekMessageA", {msg, window, 0, 0, PM_REMOVE}) == FALSE,
+          "PM_REMOVE failed to consume the message");
+    check(guest.call(runtime, "PostMessageA", {0, WM_QUIT, 12, 0}) == TRUE &&
+          guest.call(runtime, "PeekMessageA", {msg, 0xffffffffu, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE}) == TRUE &&
+          guest.get(msg) == 0 && guest.get(msg + 4) == WM_QUIT &&
+          guest.call(runtime, "DispatchMessageA", {msg}) == 0, "Thread WM_QUIT handling mismatch");
+}
+
+
+void registry_calls(const std::filesystem::path& root) {
+    constexpr auto hkcu = 0x80000001u;
+    constexpr auto hklm = 0x80000002u;
+    constexpr auto path = Guest::data;
+    constexpr auto value_name = Guest::data + 0x100;
+    constexpr auto handle_out = Guest::data + 0x200;
+    constexpr auto type = Guest::data + 0x204;
+    constexpr auto count = Guest::data + 0x208;
+    constexpr auto bytes = Guest::data + 0x20c;
+
+    {
+        std::ofstream file(root / L"registry.json", std::ios::binary);
+        file << R"json({
+            "version": 1,
+            "keys": {
+                "HKEY_CURRENT_USER\\Software\\Pilot": {
+                    "Label": {"type": 1, "data": [79, 75, 0]},
+                    "": {"type": 3, "data": [0, 255]}
+                }
+            }
+        })json";
+        check(file.good(), "Could not create virtual registry seed");
+    }
+
+    Guest guest;
+    {
+        Win32Thunks runtime(root, {}, {}, {.registry_file = L"registry.json"});
+        guest.cpu.last_error = 0x9876;
+        guest.string(path, "sOfTwArE");
+        check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, KEY_READ, handle_out}) == ERROR_SUCCESS,
+              "Implicit virtual registry parent could not open");
+        const auto parent = guest.get(handle_out);
+        guest.string(path, "pIlOt");
+        check(guest.call(runtime, "RegOpenKeyExA", {parent, path, 0, KEY_READ, handle_out}) == ERROR_SUCCESS,
+              "Case-insensitive subkey open failed");
+        const auto read_key = guest.get(handle_out);
+
+        guest.string(value_name, "lAbEl");
+        check(guest.call(runtime, "RegQueryValueExA", {read_key, value_name, 0, type, 0, count}) == ERROR_SUCCESS &&
+              guest.get(type) == REG_SZ && guest.get(count) == 3, "Registry size-only query failed");
+        guest.put(bytes, 0x9abcdef0);
+        guest.put(count, 2);
+        check(guest.call(runtime, "RegQueryValueExA", {read_key, value_name, 0, type, bytes, count}) == ERROR_MORE_DATA &&
+              guest.get(count) == 3 && guest.get(bytes) == 0x9abcdef0,
+              "Registry short buffer did not return the size without writing the value");
+        check(guest.call(runtime, "RegQueryValueExA", {read_key, value_name, 0, type, bytes, count}) == ERROR_SUCCESS &&
+              std::memcmp(guest.memory.read(bytes, 3).data(), "OK", 3) == 0,
+              "Registry string payload or terminator was lost");
+        guest.put(count, 4);
+        check(guest.call(runtime, "RegQueryValueExA", {read_key, 0, 0, type, bytes, count}) == ERROR_SUCCESS &&
+              guest.get(type) == REG_BINARY && guest.get(count) == 2 && (guest.get(bytes) & 0xffffu) == 0xff00u,
+              "Unnamed binary registry value was not returned");
+        check(guest.call(runtime, "RegSetValueExA", {read_key, value_name, 0, REG_DWORD, bytes, 4}) == ERROR_ACCESS_DENIED,
+              "Registry allowed a write through a read-only handle");
+        check(guest.call(runtime, "RegQueryValueExA", {read_key, 0, 0, Guest::read_only, 0, 0}) == ERROR_NOACCESS &&
+              guest.cpu.last_error == 0x9876, "Registry status leaked into guest GetLastError");
+        check(guest.call(runtime, "RegCloseKey", {read_key}) == ERROR_SUCCESS &&
+              guest.call(runtime, "RegCloseKey", {read_key}) == ERROR_INVALID_HANDLE,
+              "Closing a registry key did not invalidate its guest handle");
+        check(guest.call(runtime, "RegCloseKey", {parent}) == ERROR_SUCCESS, "Virtual parent handle close failed");
+
+        guest.string(path, "Software\\Pilot");
+        check(guest.call(runtime, "RegOpenKeyExA", {hklm, path, 0, KEY_READ, handle_out}) == ERROR_FILE_NOT_FOUND,
+              "Guest registry mixed virtual hives");
+        check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, handle_out}) ==
+              ERROR_SUCCESS, "Virtual registry write handle could not open");
+        const auto write_key = guest.get(handle_out);
+        guest.string(value_name, "Ticks");
+        guest.put(bytes, 0xdeadbeef);
+        check(guest.call(runtime, "RegSetValueExA", {write_key, value_name, 0, REG_DWORD, bytes, 4}) == ERROR_SUCCESS,
+              "Registry value was not persisted");
+        check(guest.call(runtime, "RegCloseKey", {write_key}) == ERROR_SUCCESS &&
+              guest.call(runtime, "RegCloseKey", {hkcu}) == ERROR_SUCCESS, "Virtual registry close failed");
+    }
+
+    {
+        Win32Thunks runtime(root, {}, {}, {.registry_file = L"registry.json"});
+        guest.string(path, "software\\pilot");
+        guest.string(value_name, "TICKS");
+        check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, KEY_READ, handle_out}) == ERROR_SUCCESS,
+              "Persisted registry key did not reopen");
+        guest.put(count, 4);
+        guest.put(bytes, 0);
+        check(guest.call(runtime, "RegQueryValueExA", {guest.get(handle_out), value_name, 0, type, bytes, count}) ==
+              ERROR_SUCCESS && guest.get(type) == REG_DWORD && guest.get(count) == 4 && guest.get(bytes) == 0xdeadbeef,
+              "Persisted registry value did not round-trip");
+    }
+
+    guest.string(value_name, "VolatileOnly");
+    {
+        Win32Thunks runtime(root);
+        guest.put(bytes, 99);
+        check(guest.call(runtime, "RegSetValueExA", {hkcu, value_name, 0, REG_DWORD, bytes, 4}) == ERROR_SUCCESS &&
+              guest.call(runtime, "RegQueryValueExA", {hkcu, value_name, 0, type, 0, count}) == ERROR_SUCCESS,
+              "In-memory registry write failed");
+    }
+    {
+        Win32Thunks runtime(root);
+        check(guest.call(runtime, "RegQueryValueExA", {hkcu, value_name, 0, type, 0, count}) == ERROR_FILE_NOT_FOUND,
+              "In-memory registry writes escaped their runtime instance");
+    }
+    {
+        Win32Thunks runtime(root, {}, {}, {.registry_file = L"missing-parent/registry.json"});
+        check(guest.call(runtime, "RegSetValueExA", {hkcu, value_name, 0, REG_DWORD, bytes, 4}) == ERROR_PATH_NOT_FOUND &&
+              guest.call(runtime, "RegQueryValueExA", {hkcu, value_name, 0, type, 0, count}) == ERROR_FILE_NOT_FOUND,
+              "Failed persistence left a partial registry update");
+    }
+}
+
+void timing_calls(const std::filesystem::path& root) {
+    constexpr auto counter_out = Guest::data + 1;
+    constexpr auto initial = std::chrono::milliseconds{0xfffffffeu} + 245ns;
+    auto clock = std::make_shared<pirates::ManualWin32Clock>(initial);
+    Win32Thunks runtime(root, {}, {}, {.clock = clock});
+    Guest guest;
+    const auto output = [&] {
+        // An unaligned guest LARGE_INTEGER must be written as two little-endian DWORDs.
+        return (std::uint64_t{guest.get(counter_out + 4)} << 32) | guest.get(counter_out);
+    };
+    check(guest.call(runtime, "QueryPerformanceFrequency", {counter_out}) == TRUE && output() == 1'000'000'000,
+          "Guest performance frequency mismatch");
+    check(guest.call(runtime, "QueryPerformanceCounter", {counter_out}) == TRUE && output() == initial.count(),
+          "Initial mock performance counter mismatch");
+    check(guest.call(runtime, "timeGetTime", {}) == 0xfffffffeu, "WinMM time was not derived from the mock counter");
+    check(guest.call(runtime, "Sleep", {5}) == 0 && guest.call(runtime, "timeGetTime", {}) == 3,
+          "Mock Sleep did not advance the shared clock or DWORD rollover failed");
+    clock->advance(37ns);
+    guest.call(runtime, "Sleep", {0});
+    check(guest.call(runtime, "QueryPerformanceCounter", {counter_out}) == TRUE &&
+          output() == (initial + 5ms + 37ns).count(), "High-resolution timing lost fractional milliseconds");
+    check(guest.call(runtime, "QueryPerformanceCounter", {Guest::read_only}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS, "Performance counter wrote to read-only guest memory");
+    check(guest.call(runtime, "timeBeginPeriod", {1}) == TIMERR_NOERROR &&
+          guest.call(runtime, "timeBeginPeriod", {1}) == TIMERR_NOERROR &&
+          guest.call(runtime, "timeEndPeriod", {1}) == TIMERR_NOERROR &&
+          guest.call(runtime, "timeEndPeriod", {1}) == TIMERR_NOERROR &&
+          guest.call(runtime, "timeEndPeriod", {1}) == TIMERR_NOCANDO &&
+          guest.call(runtime, "timeBeginPeriod", {0}) == TIMERR_NOCANDO,
+          "Guest timer period validation or reference counting failed");
+    check(guest.call(runtime, "timeGetDevCaps", {counter_out, 8}) == TIMERR_NOERROR &&
+          guest.get(counter_out) == 1 && guest.get(counter_out + 4) == 1000,
+          "Virtual WinMM timer capabilities mismatch");
+
+    Win32Thunks real(root);
+    check(guest.call(real, "QueryPerformanceCounter", {counter_out}) == TRUE, "Steady clock query failed");
+    const auto before = output();
+    guest.call(real, "Sleep", {1});
+    check(guest.call(real, "QueryPerformanceCounter", {counter_out}) == TRUE && output() >= before + 1'000'000,
+          "Production Sleep did not advance the monotonic clock");
+}
+
+class InMemoryTrace final : public pirates::Win32Trace {
+public:
+    bool playback() const noexcept override { return replay; }
+
+    pirates::TraceResult observe(std::string_view api, std::span<const std::uint32_t> args,
+                                 const std::function<pirates::TraceResult()>& live) override {
+        if (!replay) {
+            auto result = live();
+            entries.push_back({std::string(api), {args.begin(), args.end()}, result});
+            return result;
+        }
+        const auto& entry = entries.at(cursor++);
+        check(entry.api == api && std::ranges::equal(entry.args, args), "Replay event did not match the recording");
+        auto result = entry.result;
+        if (corrupt_address) {
+            ++result.writes.at(0).address;
+        }
+        return result;
+    }
+
+    struct Entry {
+        std::string api;
+        std::vector<std::uint32_t> args;
+        pirates::TraceResult result;
+    };
+    std::vector<Entry> entries;
+    std::size_t cursor{};
+    bool replay{};
+    bool corrupt_address{};
+};
+
+void replay_calls(const std::filesystem::path& root) {
+    constexpr auto output = Guest::data + 1;
+    constexpr auto message = Guest::data + 0x20;
+    InMemoryTrace trace;
+    const auto record_clock = std::make_shared<pirates::ManualWin32Clock>(7ms);
+    Win32Thunks record(root, {}, {}, {.clock = record_clock, .trace = &trace});
+    const auto play = [&](Win32Thunks& runtime, Guest& guest) {
+        check(guest.call(runtime, "QueryPerformanceCounter", {output}) == TRUE &&
+              guest.get(output) == 7'000'000 && guest.get(output + 4) == 0,
+              "Replay lost the exact unaligned performance-counter bytes");
+        check(guest.call(runtime, "Sleep", {5}) == 0 && guest.call(runtime, "timeGetTime", {}) == 12,
+              "Replay lost the timer result after Sleep");
+        guest.call(runtime, "srand", {1}, false);
+        check(guest.call(runtime, "rand", {}, false) == 41, "MSVCRT rand did not replay the seeded result");
+        check(guest.call(runtime, "PostMessageA", {0, WM_KEYDOWN, 'A', 17}) == TRUE &&
+              guest.call(runtime, "PeekMessageA", {message, 0, 0, 0, PM_REMOVE}) == TRUE &&
+              guest.get(message + 4) == WM_KEYDOWN && guest.get(message + 8) == 'A' &&
+              guest.get(message + 12) == 17 && guest.get(message + 16) == 12,
+              "Replay lost the input message or its original timestamp");
+    };
+    Guest recording_guest;
+    recording_guest.cpu.last_error = ERROR_BUSY;
+    play(record, recording_guest);
+    check(trace.entries.size() == 7 && trace.entries.front().api == "kernel32.dll!QueryPerformanceCounter" &&
+          trace.entries.back().api == "user32.dll!PeekMessageA", "Trace omitted or misidentified a thunk call");
+
+    trace.replay = true;
+    const auto playback_clock = std::make_shared<pirates::ManualWin32Clock>(22ms);
+    Win32Thunks playback(root, {}, {}, {.clock = playback_clock, .trace = &trace});
+    Guest playback_guest;
+    play(playback, playback_guest);
+    check(playback_clock->elapsed() == 22ms && trace.cursor == trace.entries.size() &&
+          playback_guest.cpu.last_error == ERROR_BUSY, "Replay called the live clock or lost LastError");
+
+    trace.cursor = 0;
+    trace.corrupt_address = true;
+    playback_guest.put(output, 0xdeadbeef);
+    try {
+        playback_guest.call(playback, "QueryPerformanceCounter", {output});
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).starts_with("Unexpected replay output range") &&
+              playback_guest.get(output) == 0xdeadbeef && playback_guest.cpu.esp == Guest::stack,
+              "Malformed replay output partially modified the guest");
+        return;
+    }
+    throw std::runtime_error("Replay accepted a redirected guest output");
+}
+
+
+} // namespace
+
+int main() {
+    try {
+        const DataDirectory data;
+        std::optional<X86WindowMessage> dispatched;
+        Win32Thunks runtime(data.path, [&](const X86WindowMessage& message) {
+            dispatched = message;
+            return -42;
+        });
+        Guest guest;
+        check_dispatch_frame(runtime, guest);
+        file_calls(runtime, data.path);
+        event_calls(runtime);
+        critical_calls(runtime);
+        window_calls(runtime, dispatched);
+        registry_calls(data.path);
+        timing_calls(data.path);
+        replay_calls(data.path);
+        std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Win32 thunk test failed: %s\n", error.what());
+        return 1;
+    }
+}

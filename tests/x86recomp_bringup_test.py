@@ -1,0 +1,179 @@
+"""Exercise TLS callbacks, guest resources, and startup call chains in an authored PE32."""
+
+import argparse
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+
+BASE = 0x42000000
+ENTRY, CRT, CALLBACK1, CALLBACK2, WINMAIN = 0x1000, 0x1020, 0x1050, 0x1070, 0x1100
+RESOURCE, TLS = 0x3000, 0x4000
+MARKER = 0x00B1600D
+
+
+def dword(value):
+    return struct.pack("<I", value)
+
+
+def direct_call(site, target):
+    return b"\xe8" + struct.pack("<i", target - site - 5)
+
+
+def fixture(path):
+    image = bytearray(0xC00)
+    nt, optional = 0x80, 0x98
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, nt)
+    struct.pack_into("<4sHHIIIHH", image, nt, b"PE\0\0", 0x14C, 4, 0, 0, 0, 224, 0x0102)
+    struct.pack_into("<H", image, optional, 0x10B)
+    struct.pack_into("<IIIIII", image, optional + 16, ENTRY, ENTRY, 0x2000, BASE, 0x1000, 0x200)
+    struct.pack_into("<II", image, optional + 56, 0x5000, 0x400)
+    struct.pack_into("<H", image, optional + 68, 3)
+    struct.pack_into("<I", image, optional + 92, 16)
+    for directory, rva, size in ((1, 0x2000, 60), (2, RESOURCE, 0x180), (9, TLS, 24)):
+        struct.pack_into("<II", image, optional + 96 + 8 * directory, rva, size)
+    sections = ((b".text", ENTRY, 0x60000020), (b".idata", 0x2000, 0xC0000040),
+                (b".rsrc", RESOURCE, 0x40000040), (b".tls", TLS, 0xC0000040))
+    for index, (name, rva, flags) in enumerate(sections):
+        struct.pack_into("<8sIIIIIIHHI", image, optional + 224 + 40 * index,
+                         name, 0x200, rva, 0x200, 0x400 + 0x200 * index, 0, 0, 0, 0, flags)
+
+    def section(raw, offset, data):
+        image[raw + offset:raw + offset + len(data)] = data
+
+    def text(rva, data):
+        section(0x400, rva - ENTRY, data)
+
+    acquire_tls = b"\x64\xa1\x2c\x00\x00\x00\x8b\x00"  # mov eax,fs:[2c] / mov eax,[eax]
+    text(ENTRY, direct_call(ENTRY, CRT) + b"\xc3")
+    text(CRT, direct_call(CRT, WINMAIN) + b"\xc3")
+    text(CALLBACK1, acquire_tls + b"\x83\x00\x01\xc2\x0c\x00")
+    text(CALLBACK2, acquire_tls + b"\x83\x40\x04\x03\xc2\x0c\x00")
+    struct.pack_into("<6I", image, 0xA00, BASE + TLS + 0x40, BASE + TLS + 0x44,
+                     BASE + TLS + 0x50, BASE + TLS + 0x60, 8, 0x00500000)
+    struct.pack_into("<I", image, 0xA40, 7)
+    struct.pack_into("<I", image, 0xA50, 0xFFFFFFFF)
+    struct.pack_into("<3I", image, 0xA60, BASE + CALLBACK1, BASE + CALLBACK2, 0)
+
+    imports = [("kernel32.dll", ("FindResourceA", "LoadResource", "LockResource", "SizeofResource")),
+               ("fixture.dll", ("NoImplementation",))]
+    iat = {}
+    string_offset = 0xA0
+    for index, (module, names) in enumerate(imports):
+        lookup, slots = 0x40 + 0x10 * index * 2, 0x70 + 0x10 * index * 2
+        struct.pack_into("<5I", image, 0x600 + index * 20, 0x2000 + lookup, 0, 0,
+                         0x2000 + string_offset, 0x2000 + slots)
+        encoded = module.encode("ascii") + b"\0"
+        section(0x600, string_offset, encoded)
+        string_offset += len(encoded)
+        for slot, name in enumerate(names):
+            struct.pack_into("<I", image, 0x600 + lookup + 4 * slot, 0x2000 + string_offset)
+            iat[name] = BASE + 0x2000 + slots + 4 * slot
+            encoded = b"\0\0" + name.encode("ascii") + b"\0"
+            section(0x600, string_offset, encoded)
+            string_offset += len(encoded)
+
+    def resource_directory(offset, named, entries):
+        struct.pack_into("<IIHHHH", image, 0x800 + offset, 0, 0, 0, 0, named, len(entries) - named)
+        for i, (name, child) in enumerate(entries):
+            struct.pack_into("<II", image, 0x810 + offset + 8 * i, name, child)
+
+    resource_directory(0, 0, [(10, 0x80000020)])
+    resource_directory(0x20, 1, [(0x800000E0, 0x80000050), (7, 0x80000070)])
+    resource_directory(0x50, 0, [(1033, 0xA0)])
+    resource_directory(0x70, 0, [(0, 0xB0)])
+    struct.pack_into("<4I", image, 0x8A0, RESOURCE + 0x104, 4, 0, 0)
+    struct.pack_into("<4I", image, 0x8B0, RESOURCE + 0x100, 4, 0, 0)
+    section(0x800, 0xE0, struct.pack("<H", 6) + "AThing".encode("utf-16le"))
+    section(0x800, 0x100, struct.pack("<2I", 0x12345678, 0x10203040))
+    section(0x800, 0x130, b"athing\0")
+
+    body = bytearray(acquire_tls)
+    failures = []
+
+    def expect(instruction):
+        body.extend(instruction + b"\x0f\x85")
+        failures.append(len(body))
+        body.extend(bytes(4))
+
+    def call_import(name):
+        body.extend(b"\xff\x15" + dword(iat[name]))
+
+    expect(b"\x83\x38\x08")
+    expect(b"\x83\x78\x04\x03")
+    expect(b"\x83\x3d" + dword(BASE + TLS + 0x50) + b"\x00")
+    for name, value in ((7, 0x12345678), (BASE + RESOURCE + 0x130, 0x10203040)):
+        body.extend(b"\x6a\x0a\x68" + dword(name) + b"\x6a\x00")
+        call_import("FindResourceA")
+        body.extend(b"\x89\xc3\x50\x6a\x00")
+        call_import("SizeofResource")
+        expect(b"\x83\xf8\x04")
+        body.extend(b"\x53\x6a\x00")
+        call_import("LoadResource")
+        body.extend(b"\x50")
+        call_import("LockResource")
+        expect(b"\x81\x38" + dword(value))
+    body.extend(b"\x83\x7c\x24\x0c\x00\x74\x06")  # Skip the unresolved import when host arg is zero.
+    call_import("NoImplementation")
+    body.extend(b"\xb8" + dword(MARKER) + b"\xc3")
+    failed = len(body)
+    body.extend(b"\xb8\xad\xde\x00\x00\xc3")
+    assert WINMAIN - ENTRY + len(body) <= 0x200
+    for offset in failures:
+        struct.pack_into("<i", body, offset, failed - offset - 4)
+    text(WINMAIN, body)
+    path.write_bytes(image)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tool", type=Path)
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="pirates-bringup-") as folder:
+        root = Path(folder)
+        target, manifest = root / "startup.exe", root / "symbols.json"
+        fixture(target)
+        manifest.write_text(json.dumps({"symbols": {hex(WINMAIN): "WinMain"}}), encoding="utf-8")
+        output = root / "linked"
+        subprocess.run([options.tool.resolve(), target, "--manifest", manifest, "--build-dir", output],
+                       check=True, timeout=240)
+        program, report = output / "recompiled.exe", root / "startup.json"
+
+        def run(argument, *flags):
+            result = subprocess.run([program, "--bring-up", report, "--arg", str(argument), *flags],
+                                    capture_output=True, text=True, timeout=30)
+            return result, json.loads(report.read_text(encoding="utf-8"))
+
+        result, returned = run(0)
+        assert result.returncode == 0 and f"EAX=0x{MARKER:08X}" in result.stdout, result
+        assert returned["stop_reason"] == "returned", returned
+        assert [row["address"] for row in returned["startup_call_chains"]] == [
+            BASE + CALLBACK1, BASE + CALLBACK2, BASE + ENTRY], returned
+        assert [row["phase"] for row in returned["startup_call_chains"]] == [
+            "tls_callback", "tls_callback", "entry"], returned
+        result, trapped = run(0, "--trap-limit", "0", "--winmain-rva", hex(WINMAIN))
+        assert result.returncode and trapped["stop_reason"] == "trap_limit", trapped
+        assert trapped["next_thunk"]["symbol"] == "FindResourceA", trapped
+        result, missing = run(1)
+        assert result.returncode and missing["stop_reason"] == "unimplemented_import", missing
+        assert missing["thunk_calls"][-1]["symbol"] == "NoImplementation", missing
+        for run_report in (returned, trapped, missing):
+            assert run_report["winmain_address"] == BASE + WINMAIN, run_report
+            frames = run_report["winmain_call_chain"]
+            assert [row["address"] for row in frames] == [BASE + ENTRY, BASE + CRT, BASE + WINMAIN], frames
+            assert [row["call_site"] for row in frames[1:]] == [BASE + ENTRY, BASE + CRT], frames
+            assert [row["return_address"] for row in frames[1:]] == [BASE + ENTRY + 5, BASE + CRT + 5], frames
+            assert [row["esp"] for row in frames] == [frames[0]["esp"] - 4 * index for index in range(3)], frames
+            assert run_report["call_chain_unmatched_returns"] == 0, run_report
+        for run_report in (trapped, missing):
+            frames = run_report["first_blocker_call_chain"]
+            assert [row["address"] for row in frames[:3]] == [BASE + ENTRY, BASE + CRT, BASE + WINMAIN], frames
+            assert len(frames) == 4, frames
+    print("PASS: static TLS, process attach callbacks, PE resources, and exact WinMain call chains")
+
+
+if __name__ == "__main__":
+    main()

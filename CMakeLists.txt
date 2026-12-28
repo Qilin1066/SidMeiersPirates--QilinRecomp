@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.25)
 project(PiratesCompatibility VERSION 0.1.0 LANGUAGES CXX)
 
+option(PIRATES_REQUIRE_LINUX_X64 "Require the Linux preset to target x86-64" OFF)
+if(PIRATES_REQUIRE_LINUX_X64 AND
+    (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
+     NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
+    message(FATAL_ERROR "The linux-x64 preset requires a Linux x86-64 toolchain.")
+endif()
+
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     set(PIRATES_NATIVE_BUILD OFF)
 elseif(CMAKE_SIZEOF_VOID_P EQUAL 8 AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
@@ -14,6 +21,7 @@ if(NOT TARGET Vulkan::Headers)
     include(FetchContent)
     set(VULKAN_HEADERS_ENABLE_MODULE OFF)
     FetchContent_Declare(vulkan_headers
+        SYSTEM
         GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
         GIT_TAG 1d9bcc9af77d93ba355b15994b9f82a130e9df3a
     )
