@@ -14,7 +14,8 @@ int main() {
         constexpr std::array<std::uint8_t, 4> left{0x78, 0x56, 0x34, 255};
         constexpr std::array<std::uint8_t, 4> right{0x12, 0x34, 0xa9, 255};
 
-        const auto frame = capture_replay_frame(fixture);
+        ReplayPipelineCacheStats cold{};
+        const auto frame = capture_replay_frame(fixture, &cold);
         if (frame.width != 64 || frame.height != 64 || frame.rgba.size() != 64 * 64 * 4) {
             throw std::runtime_error("Unexpected Vulkan replay screenshot dimensions");
         }
@@ -27,10 +28,21 @@ int main() {
         if (hash_replay_frame(frame) != reference_hash) {
             throw std::runtime_error("Vulkan replay screenshot hash differs from the reference");
         }
-        const auto mismatch = capture_replay_frame(fixture ^ 0x01000000u);
+        ReplayPipelineCacheStats warm{};
+        const auto repeat = capture_replay_frame(fixture, &warm);
+        if (repeat.rgba != frame.rgba || cold.seed_bytes != 0 || warm.seed_bytes != cold.stored_bytes ||
+            (warm.seed_bytes && warm.stored_bytes != 0)) {
+            throw std::runtime_error("Vulkan pipeline cache reuse changed the frame or lost the seed");
+        }
+        ReplayPipelineCacheStats variant{};
+        const auto mismatch = capture_replay_frame(fixture ^ 0x01000000u, &variant);
         if (hash_replay_frame(mismatch) == reference_hash || mismatch.rgba == frame.rgba) {
             throw std::runtime_error("A changed guest frame state did not change the Vulkan screenshot");
         }
+        if (cold.stored_bytes && variant.seed_bytes != cold.stored_bytes) {
+            throw std::runtime_error("A push-constant change discarded the compatible Vulkan pipeline cache");
+        }
+        std::printf("PASS: replay pipeline cache seeded later captures with %zu bytes\n", warm.seed_bytes);
         std::printf("PASS: headless Vulkan screenshot reference and mismatch detection (%016llx)\n", reference_hash);
         return 0;
     } catch (const std::exception& error) {

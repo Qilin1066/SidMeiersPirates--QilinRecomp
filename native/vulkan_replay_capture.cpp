@@ -3,12 +3,16 @@
 #include "vulkan_histogram.hpp"
 #include "vulkan_smoke.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace pirates::smoke {
 namespace {
@@ -37,6 +41,41 @@ struct Capture {
     std::optional<std::uint32_t> replay_state;
     std::span<const std::uint32_t> histogram;
     std::optional<Blit> blit;
+    ReplayPipelineCacheStats* cache_stats{};
+};
+
+struct PipelineCacheKey {
+    std::uint32_t vendor;
+    std::uint32_t device;
+    std::array<std::uint8_t, VK_UUID_SIZE> uuid{};
+
+    bool operator==(const PipelineCacheKey&) const = default;
+};
+
+class ReplayPipelineCache {
+public:
+    std::shared_ptr<const std::vector<std::uint8_t>> seed(const PipelineCacheKey& key) {
+        const std::lock_guard lock(mutex_);
+        return key_ == key ? bytes_ : nullptr;
+    }
+
+    std::size_t remember(const PipelineCacheKey& key, std::vector<std::uint8_t> data) {
+        constexpr std::size_t maximum_bytes = 4 * 1024 * 1024;
+        if (data.empty() || data.size() > maximum_bytes) {
+            return 0;
+        }
+        const auto size = data.size();
+        auto shared = std::make_shared<const std::vector<std::uint8_t>>(std::move(data));
+        const std::lock_guard lock(mutex_);
+        key_ = key;
+        bytes_ = std::move(shared);
+        return size;
+    }
+
+private:
+    std::mutex mutex_;
+    PipelineCacheKey key_{};
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes_;
 };
 
 using ReplayColor = std::array<std::uint32_t, 4>;
@@ -164,7 +203,8 @@ vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format form
 }
 
 vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUtils& debug,
-                                   vk::RenderPass pass, vk::PipelineLayout layout, vk::Extent2D extent) {
+                                   const vk::raii::PipelineCache& cache, vk::RenderPass pass,
+                                   vk::PipelineLayout layout, vk::Extent2D extent) {
     const auto vertex = create_shader_module(device, vertex_spirv, debug, "Replay full-screen triangle VS");
     const auto fragment = create_shader_module(device, fragment_spirv, debug, "Replay integer color PS");
     const std::array stages{
@@ -186,7 +226,7 @@ vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUt
                           vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
     };
     const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1, .pAttachments = &attachment};
-    return device.createGraphicsPipeline(nullptr, vk::GraphicsPipelineCreateInfo{
+    return device.createGraphicsPipeline(cache, vk::GraphicsPipelineCreateInfo{
         .stageCount = static_cast<std::uint32_t>(stages.size()), .pStages = stages.data(),
         .pVertexInputState = &inputs, .pInputAssemblyState = &assembly, .pViewportState = &bounds,
         .pRasterizationState = &raster, .pMultisampleState = &samples, .pColorBlendState = &blend,
@@ -288,7 +328,22 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
         layout = device.createPipelineLayout(vk::PipelineLayoutCreateInfo{
             .pushConstantRangeCount = 1, .pPushConstantRanges = &push_color,
         });
-        pipeline = create_pipeline(device, debug, *pass, *layout, extent);
+        static ReplayPipelineCache reusable;
+        const auto properties = physical.getProperties();
+        PipelineCacheKey key{properties.vendorID, properties.deviceID};
+        std::ranges::copy(properties.pipelineCacheUUID, key.uuid.begin());
+        const auto bytes = reusable.seed(key);
+        const auto cache = device.createPipelineCache(vk::PipelineCacheCreateInfo{
+            .initialDataSize = bytes ? bytes->size() : 0,
+            .pInitialData = bytes ? bytes->data() : nullptr,
+        });
+        debug.name(device, *cache, "Replay graphics pipeline cache");
+        pipeline = create_pipeline(device, debug, cache, *pass, *layout, extent);
+        // Replay uses one pipeline. Changed guest colors are push constants and do not change it.
+        const auto stored = bytes ? 0 : reusable.remember(key, cache.getData());
+        if (capture.cache_stats) {
+            *capture.cache_stats = {bytes ? bytes->size() : 0, stored};
+        }
         debug.name(device, *pipeline, "Replay screenshot graphics pipeline", guest);
     }
 
@@ -418,10 +473,10 @@ ReplayFrame capture_histogram_blit(std::span<const std::uint32_t> bins, const Bl
 
 } // namespace
 
-ReplayFrame capture_replay_frame(std::uint32_t frame_state) {
+ReplayFrame capture_replay_frame(std::uint32_t frame_state, ReplayPipelineCacheStats* cache_stats) {
     VulkanValidationLog validation;
     constexpr vk::ClearValue clear{.color = vk::ClearColorValue{.uint32 = std::array{0u, 0u, 0u, 0u}}};
-    auto frame = capture({{64, 64}, vk::Format::eR8G8B8A8Uint, clear, frame_state, {}, std::nullopt}, validation);
+    auto frame = capture({{64, 64}, vk::Format::eR8G8B8A8Uint, clear, frame_state, {}, std::nullopt, cache_stats}, validation);
     validation.require_clean();
     return frame;
 }

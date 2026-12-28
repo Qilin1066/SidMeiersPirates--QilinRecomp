@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -13,8 +14,13 @@ struct ReplayFrame {
     std::vector<std::uint8_t> rgba;
 };
 
+struct ReplayPipelineCacheStats {
+    std::size_t seed_bytes{};
+    std::size_t stored_bytes{};
+};
+
 // Renders a deterministic diagnostic frame from guest state. No window or guest D3D adapter is needed.
-[[nodiscard]] ReplayFrame capture_replay_frame(std::uint32_t frame_state);
+[[nodiscard]] ReplayFrame capture_replay_frame(std::uint32_t frame_state, ReplayPipelineCacheStats* cache_stats = nullptr);
 
 // Renders the same histogram commands as the presenter into a fixed UNORM image for readback.
 [[nodiscard]] ReplayFrame capture_frame_histogram(std::span<const std::uint32_t> bins);
