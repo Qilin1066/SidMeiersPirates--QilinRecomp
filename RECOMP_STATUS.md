@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- H43 removed the last two Vulkan aggregate warning suppressions. Strict Windows Clang 23.1.5 built the host and passed 6/6 GPU CTests. MSVC 19.44 Release with /W4 /WX passed 7/7 GPU tests including the updated translated-shader fixture. Both runs used core and synchronization validation. Nine portable sources and the shader GPU fixture also passed Android x64 Clang syntax checks. The code diff records 3 files changed, 3 insertions(+), 10 deletions(-).
+
 - D25 drops the stale client-space mouse baseline when a window moves. Minimizing the active window drops foreground acquisition until activation returns. The new media regression failed before the fix on false motion, then passed. The real HWND regression also observed WM_MOVE. The two targeted Windows tests passed, with pirates-win32-media at 0.04 seconds and pirates-vulkan-recovery at 12.11 seconds under synchronization validation. The code diff records 3 files changed, 49 insertions(+), 3 deletions(-).
 
 - D25 added opt-in keyboard, mouse, focus and resize delivery from the presenter HWND and owner-thread queuing for host events in Win32 thunks. The real HWND regression verified signed client and screen coordinates plus key, focus and resize payloads. A cross-thread guest test verified order, signed fields, exact timestamp, and dispatch to the owning guest thread. Windows CTest passed pirates-win32-thunks (0.14 seconds), pirates-win32-media (0.04 seconds), and pirates-vulkan-recovery (11.59 seconds) under Vulkan synchronization validation. Diff stat for forward native presentation input into the win32 message path: 6 files changed, 169 insertions(+), 6 deletions(-).
@@ -169,7 +171,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | G40 | Green | `x86recomp_manifest_test.py` passed JSON/TOML, function replacements, byte patches, jump overrides, labels, and selective rebuild checks. |
 | G41 | Green | `x86recomp_replay_test.py --gpu` passed input/RNG/timer replay and mutated trace/frame rejection. |
 | G42 | Green | `pirates-vulkan-replay-frame` passed exact RGBA, pinned hash, and changed-state checks. The GPU replay fixture and the CTest capture CLI check passed. |
-| H43 | Partial | The native and standalone parity projects passed MSVC warnings-as-errors, and the portable test sources passed strict Clang syntax checks. A complete Linux build and removal of Vulkan aggregate warning exceptions remain. |
+| H43 | Partial | The strict Windows MSVC runtime build and Windows Clang media and Vulkan builds passed with warnings treated as errors. Project CMake now has no Vulkan aggregate-warning suppressions. A native Linux build and full Clang lifter/test compilation remain. |
 | H44 | Partial | MSVC x64 ASan passed the portable mixer, simulated WASAPI worker, x86 lift runtime, PE32 loader, Vulkan readback and replay. Clang-cl UBSan in trap mode passed the mixer and recovery suites. Complete the diagnostic UBSan matrix and broader live media coverage. |
 | H45 | Partial | Native x64 Windows preset and GPU/desktop tests pass. Linux host WSI/audio implementation and execution proof remain. |
 | H46 | Green | Manifest checks, real Windows x64 launch, and both opt-in preflight checks passed. Linux-format and signal behavior were exercised with fixtures on Windows. |
