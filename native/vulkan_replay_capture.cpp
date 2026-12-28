@@ -1,21 +1,30 @@
 #include "vulkan_replay_capture.hpp"
 
+#include "vulkan_histogram.hpp"
 #include "vulkan_smoke.hpp"
 
 #include <array>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace pirates::smoke {
 namespace {
 
-constexpr vk::Extent2D extent{64, 64};
-constexpr vk::Format format = vk::Format::eR8G8B8A8Uint;
-constexpr vk::DeviceSize pixel_bytes = extent.width * extent.height * 4;
 constexpr vk::ImageSubresourceRange color_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1,
 };
+
+struct Capture {
+    vk::Extent2D extent;
+    vk::Format format;
+    std::optional<std::uint32_t> replay_state;
+    std::span<const std::uint32_t> histogram;
+};
+
+using ReplayColor = std::array<std::uint32_t, 4>;
 
 // Original minimal SPIR-V 1.0, independently checked with PiratesShaderTranslate validate.
 // Vertex: gl_Position = vec4[3](vec4(-1,-1,0,1), vec4(3,-1,0,1), vec4(-1,3,0,1))[gl_VertexIndex];
@@ -108,8 +117,8 @@ vk::raii::DeviceMemory allocate_memory(const vk::raii::Device& device, const vk:
     });
 }
 
-vk::raii::RenderPass create_pass(const vk::raii::Device& device) {
-    constexpr vk::AttachmentDescription target{
+vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format format) {
+    const vk::AttachmentDescription target{
         .format = format,
         .samples = vk::SampleCountFlagBits::e1,
         .loadOp = vk::AttachmentLoadOp::eClear,
@@ -140,7 +149,7 @@ vk::raii::RenderPass create_pass(const vk::raii::Device& device) {
 }
 
 vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUtils& debug,
-                                   vk::RenderPass pass, vk::PipelineLayout layout) {
+                                   vk::RenderPass pass, vk::PipelineLayout layout, vk::Extent2D extent) {
     const auto vertex = create_shader_module(device, vertex_spirv, debug, "Replay full-screen triangle VS");
     const auto fragment = create_shader_module(device, fragment_spirv, debug, "Replay integer color PS");
     const std::array stages{
@@ -149,7 +158,7 @@ vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUt
     };
     const vk::PipelineVertexInputStateCreateInfo inputs{};
     const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
-    constexpr vk::Viewport viewport{
+    const vk::Viewport viewport{
         .width = static_cast<float>(extent.width), .height = static_cast<float>(extent.height), .maxDepth = 1,
     };
     const vk::PipelineViewportStateCreateInfo bounds{.viewportCount = 1, .pViewports = &viewport, .scissorCount = 1};
@@ -170,11 +179,33 @@ vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUt
     });
 }
 
+void draw_replay_bands(const vk::raii::CommandBuffer& command, const DebugUtils& debug,
+                       const vk::raii::Pipeline& pipeline, const vk::raii::PipelineLayout& layout,
+                       vk::Extent2D extent, std::uint32_t state) {
+    command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+    const auto red = state & 0xff;
+    const auto green = (state >> 8) & 0xff;
+    const auto blue = (state >> 16) & 0xff;
+    const std::array colors{ReplayColor{red, green, blue, 255}, ReplayColor{state >> 24, blue, green ^ 0xff, 255}};
+    for (std::size_t band = 0; band < colors.size(); ++band) {
+        const DebugUtils::ScopedLabel draw_label(debug, command, "Replay state color band",
+                                                 GuestDrawLabel{.draw_id = band, .state_key = state});
+        command.setScissor(0, vk::Rect2D{.offset = {static_cast<std::int32_t>(band * (extent.width / 2)), 0},
+                                         .extent = {extent.width / 2, extent.height}});
+        command.pushConstants<std::uint32_t>(*layout, vk::ShaderStageFlagBits::eFragment, 0, colors[band]);
+        command.draw(3, 1, 0, 0);
+    }
+}
+
 ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
-                   std::uint32_t state) {
+                   const Capture& capture) {
+    const auto extent = capture.extent;
+    const auto format = capture.format;
+    const auto pixel_bytes = vk::DeviceSize{extent.width} * extent.height * 4;
     const auto device = create_device(physical, family);
     const auto queue = device.getQueue(family, 0);
-    const GuestDrawLabel guest{.state_key = state};
+    const GuestDrawLabel guest{.state_key = capture.replay_state};
+    const std::string label = capture.replay_state ? "Replay screenshot" : "Histogram screenshot";
     vk::raii::DeviceMemory image_memory{nullptr};
     const auto image = device.createImage(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D, .format = format,
@@ -184,22 +215,27 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
     });
     image_memory = allocate_memory(device, physical, image.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
     image.bindMemory(*image_memory, 0);
-    debug.name(device, *image, "Replay screenshot color target", guest);
+    debug.name(device, *image, label + " color target", guest);
     const auto view = device.createImageView(vk::ImageViewCreateInfo{
         .image = *image, .viewType = vk::ImageViewType::e2D, .format = format, .subresourceRange = color_range,
     });
-    const auto pass = create_pass(device);
+    const auto pass = create_pass(device, format);
     const auto framebuffer = device.createFramebuffer(vk::FramebufferCreateInfo{
         .renderPass = *pass, .attachmentCount = 1, .pAttachments = &*view,
         .width = extent.width, .height = extent.height, .layers = 1,
     });
-    using Color = std::array<std::uint32_t, 4>;
-    constexpr vk::PushConstantRange push_color{.stageFlags = vk::ShaderStageFlagBits::eFragment, .size = sizeof(Color)};
-    const auto layout = device.createPipelineLayout(vk::PipelineLayoutCreateInfo{
-        .pushConstantRangeCount = 1, .pPushConstantRanges = &push_color,
-    });
-    const auto pipeline = create_pipeline(device, debug, *pass, *layout);
-    debug.name(device, *pipeline, "Replay screenshot graphics pipeline", guest);
+    vk::raii::PipelineLayout layout{nullptr};
+    vk::raii::Pipeline pipeline{nullptr};
+    if (capture.replay_state) {
+        constexpr vk::PushConstantRange push_color{
+            .stageFlags = vk::ShaderStageFlagBits::eFragment, .size = sizeof(ReplayColor),
+        };
+        layout = device.createPipelineLayout(vk::PipelineLayoutCreateInfo{
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &push_color,
+        });
+        pipeline = create_pipeline(device, debug, *pass, *layout, extent);
+        debug.name(device, *pipeline, "Replay screenshot graphics pipeline", guest);
+    }
 
     vk::raii::DeviceMemory readback_memory{nullptr};
     const auto readback = device.createBuffer(vk::BufferCreateInfo{
@@ -208,39 +244,34 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
     readback_memory = allocate_memory(device, physical, readback.getMemoryRequirements(),
                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
     readback.bindMemory(*readback_memory, 0);
-    debug.name(device, *readback, "Replay screenshot readback buffer", guest);
+    debug.name(device, *readback, label + " readback buffer", guest);
     const auto pool = device.createCommandPool(vk::CommandPoolCreateInfo{.queueFamilyIndex = family});
     const auto commands = device.allocateCommandBuffers(vk::CommandBufferAllocateInfo{
         .commandPool = *pool, .commandBufferCount = 1,
     });
     const auto& command = commands.front();
-    debug.name(device, *command, "Replay screenshot command buffer", guest);
+    debug.name(device, *command, label + " command buffer", guest);
     command.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     {
-        const DebugUtils::ScopedLabel pass_label(debug, command, "Replay screenshot render pass", guest);
-        constexpr vk::ClearValue clear{.color = vk::ClearColorValue{.uint32 = std::array{0u, 0u, 0u, 0u}}};
+        const DebugUtils::ScopedLabel pass_label(debug, command, label + " render pass", guest);
+        const vk::ClearValue clear = capture.replay_state
+            ? vk::ClearValue{.color = vk::ClearColorValue{.uint32 = std::array{0u, 0u, 0u, 0u}}}
+            : vk::ClearValue{.color = vk::ClearColorValue{.float32 = std::array{0.25f, 0.5f, 0.75f, 1.0f}}};
         command.beginRenderPass(vk::RenderPassBeginInfo{
             .renderPass = *pass, .framebuffer = *framebuffer, .renderArea = {.extent = extent},
             .clearValueCount = 1, .pClearValues = &clear,
         }, vk::SubpassContents::eInline);
-        command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
-        const auto red = state & 0xff;
-        const auto green = (state >> 8) & 0xff;
-        const auto blue = (state >> 16) & 0xff;
-        const std::array colors{Color{red, green, blue, 255}, Color{state >> 24, blue, green ^ 0xff, 255}};
-        for (std::size_t band = 0; band < colors.size(); ++band) {
-            const DebugUtils::ScopedLabel draw_label(debug, command, "Replay state color band",
-                                                     GuestDrawLabel{.draw_id = band, .state_key = state});
-            command.setScissor(0, vk::Rect2D{.offset = {static_cast<std::int32_t>(band * (extent.width / 2)), 0},
-                                             .extent = {extent.width / 2, extent.height}});
-            command.pushConstants<std::uint32_t>(*layout, vk::ShaderStageFlagBits::eFragment, 0, colors[band]);
-            command.draw(3, 1, 0, 0);
+        if (capture.replay_state) {
+            draw_replay_bands(command, debug, pipeline, layout, extent, *capture.replay_state);
+        } else {
+            const DebugUtils::ScopedLabel overlay(debug, command, "Frame-time histogram");
+            draw_frame_histogram(command, extent, capture.histogram);
         }
         command.endRenderPass();
     }
     {
-        const DebugUtils::ScopedLabel readback_label(debug, command, "Replay screenshot readback", guest);
-        constexpr vk::BufferImageCopy copy{
+        const DebugUtils::ScopedLabel readback_label(debug, command, label + " readback", guest);
+        const vk::BufferImageCopy copy{
             .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
             .imageExtent = {extent.width, extent.height, 1},
         };
@@ -257,7 +288,7 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
     queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
     if (device.waitForFences(*fence, VK_TRUE, 5'000'000'000) != vk::Result::eSuccess) {
         device.waitIdle();
-        throw std::runtime_error("Timed out reading the replay screenshot");
+        throw std::runtime_error("Timed out during " + label + " readback");
     }
 
     ReplayFrame frame{extent.width, extent.height, std::vector<std::uint8_t>(pixel_bytes)};
@@ -266,7 +297,7 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
     return frame;
 }
 
-ReplayFrame capture(std::uint32_t frame_state, VulkanValidationLog& validation) {
+ReplayFrame capture(const Capture& settings, VulkanValidationLog& validation) {
     const VulkanLoader loader;
     bool debug_enabled = false;
     const auto instance = loader.create_instance({}, &debug_enabled, &validation);
@@ -279,24 +310,31 @@ ReplayFrame capture(std::uint32_t frame_state, VulkanValidationLog& validation) 
         const auto features = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>();
         constexpr auto required = vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eTransferSrc;
         if (!features.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 ||
-            (physical.getFormatProperties(format).optimalTilingFeatures & required) != required) {
+            (physical.getFormatProperties(settings.format).optimalTilingFeatures & required) != required) {
             continue;
         }
         const auto families = physical.getQueueFamilyProperties();
         for (std::uint32_t family = 0; family < families.size(); ++family) {
             if (families[family].queueCount && (families[family].queueFlags & vk::QueueFlagBits::eGraphics)) {
-                return render(physical, family, debug, frame_state);
+                return render(physical, family, debug, settings);
             }
         }
     }
-    throw std::runtime_error("No Vulkan 1.3 graphics queue supports replay screenshots");
+    throw std::runtime_error("No Vulkan 1.3 graphics queue supports offscreen readback");
 }
 
 } // namespace
 
 ReplayFrame capture_replay_frame(std::uint32_t frame_state) {
     VulkanValidationLog validation;
-    auto frame = capture(frame_state, validation);
+    auto frame = capture({{64, 64}, vk::Format::eR8G8B8A8Uint, frame_state, {}}, validation);
+    validation.require_clean();
+    return frame;
+}
+
+ReplayFrame capture_frame_histogram(std::span<const std::uint32_t> bins) {
+    VulkanValidationLog validation;
+    auto frame = capture({{280, 128}, vk::Format::eR8G8B8A8Unorm, std::nullopt, bins}, validation);
     validation.require_clean();
     return frame;
 }

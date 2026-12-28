@@ -43,6 +43,7 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - D22 passed the guest registry API matrix. Enumeration returned immediate keys in case-insensitive ordinal order and kept the same names and indices after a JSON reload. Tests covered permission masks, short and read-only buffers, invalid parameters, output guards, end of enumeration, and hive and runtime isolation.
 - D23's guest timing suite passed three consecutive Windows x64 runs. It checks both clock modes, real monotonic delay and timed waits, virtual wrap and fractional time, shared WinMM/performance-counter epochs, and timer-period limits. Virtual infinite Sleep without a scheduler is rejected without advancing the clock.
 - F35 passed all four registered Win32 desktop CTests on the GTX 1080 Ti with synchronization validation enabled. Eight injected acquire/present status cases each rebuilt once and completed a fresh rotation through two or three slots. Real desktop resize, minimize, and restore tests presented 12 frames with each slot count. Present injection substitutes the reported status after the real Vulkan present call.
+- F36 passed a full 71,680-pixel comparison of the shared Vulkan histogram recorder in colored and empty offscreen frames. The 11 enabled Vulkan CTests in the GPU verification build passed with synchronization validation, including desktop presentation and the unchanged replay hash. Live frame capture and inspection of RenderDoc labels remain open.
 - The combined x64 Release build passed all 14 enabled CTest entries. The linked startup, coverage and trap limit, executable write detection and GPU replay suites also passed.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
@@ -96,7 +97,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | F33 | Partial | Offscreen integer target and readback are verified. Guest depth/stencil, format conversions, and StretchRect remain. |
 | F34 | Queued | Add dynamic staging and verify wrap and in-flight reuse. |
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
-| F36 | Partial | The resize smoke verifies frame pacing and histogram statistics. Prove visible overlay and complete debug labeling in a capture. |
+| F36 | Partial | The resize smoke verifies frame pacing. Offscreen comparisons verify that the shared overlay commands produce the expected pixels. Live capture and debug-label inspection remain open. |
 | F37 | Green | Required Khronos and synchronization validation passed smoke, readback, replay, translated-shader rendering and desktop presentation. The injected-message test verified warning/error escalation. |
 | G38 | Partial | Linked coverage verifies EIP, ESP, all GPRs, EFLAGS, resolved thunks and a bounded 32-call history for guest faults and the new `--step-limit`. Integrating and testing native exception capture remains. |
 | G39 | Partial | Synthetic coverage fixture passes trap limit, missing imports, lookup misses, and a D3D import blocker. Dedicated render-state blockers and mixed ranking proof remain. |

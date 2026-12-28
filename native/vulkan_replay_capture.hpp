@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <vector>
 
 namespace pirates::smoke {
@@ -14,6 +15,9 @@ struct ReplayFrame {
 
 // Renders a deterministic diagnostic frame from guest state. No window or guest D3D adapter is needed.
 [[nodiscard]] ReplayFrame capture_replay_frame(std::uint32_t frame_state);
+
+// Renders the same histogram commands as the presenter into a fixed UNORM image for readback.
+[[nodiscard]] ReplayFrame capture_frame_histogram(std::span<const std::uint32_t> bins);
 
 // FNV-1a over the row-major RGBA bytes read back from the Vulkan image.
 [[nodiscard]] std::uint64_t hash_replay_frame(const ReplayFrame& frame) noexcept;
