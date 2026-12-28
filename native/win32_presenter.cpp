@@ -48,6 +48,22 @@ struct WindowRequest {
     std::uint32_t height{};
 };
 
+class WindowDpiAwareness {
+public:
+    WindowDpiAwareness() noexcept
+        : previous_(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {}
+    ~WindowDpiAwareness() {
+        if (previous_) {
+            SetThreadDpiAwarenessContext(previous_);
+        }
+    }
+    WindowDpiAwareness(const WindowDpiAwareness&) = delete;
+    WindowDpiAwareness& operator=(const WindowDpiAwareness&) = delete;
+
+private:
+    DPI_AWARENESS_CONTEXT previous_;
+};
+
 class PresentationWindow {
 public:
     PresentationWindow() {
@@ -94,8 +110,9 @@ public:
         switch (request.action) {
         case WindowAction::resize: {
             RECT rect{0, 0, static_cast<LONG>(request.width), static_cast<LONG>(request.height)};
-            if (!AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_NOACTIVATE)) {
-                win32_error("AdjustWindowRectEx");
+            if (!AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_NOACTIVATE,
+                                          GetDpiForWindow(window_))) {
+                win32_error("AdjustWindowRectExForDpi");
             }
             if (!SetWindowPos(window_, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
                               SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
@@ -174,6 +191,7 @@ private:
         return DefWindowProcW(window, message, wparam, lparam);
     }
 
+    WindowDpiAwareness dpi_awareness_;
     HWND window_{};
     std::uint32_t width_{};
     std::uint32_t height_{};
@@ -217,6 +235,52 @@ private:
     std::optional<Clock::time_point> previous_;
     std::optional<std::uint64_t> min_us_;
 };
+
+void verify_dpi_resize(PresentationWindow& window, VulkanValidationLog& validation) {
+    WindowSwapchain renderer(window.handle(), 2, validation);
+    constexpr PresentationFrame frame{};
+    const auto present = [&] {
+        const auto deadline = Clock::now() + 5s;
+        while (Clock::now() < deadline) {
+            window.pump();
+            if (!window.drawable() || window.closed()) {
+                break;
+            }
+            const auto result = renderer.render(window.width(), window.height(), window.revision(),
+                                                frame.clear, {}, frame.guest);
+            if (result.presented) {
+                return result.recreations;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        throw std::runtime_error("Timed out waiting for DPI resize presentation");
+    };
+    window.apply({WindowAction::resize, 600, 400});
+    if (window.width() != 600 || window.height() != 400) {
+        throw std::runtime_error("DPI-aware resize did not produce the requested client extent");
+    }
+    const auto before = present();
+    const auto previous_revision = window.revision();
+    RECT suggested{};
+    if (!GetWindowRect(window.handle(), &suggested)) {
+        win32_error("GetWindowRect");
+    }
+    suggested.right += 48;
+    suggested.bottom += 32;
+    // Deliver the message to the real presenter window without changing Windows display settings.
+    SendMessageW(window.handle(), WM_DPICHANGED, MAKEWPARAM(144, 144), reinterpret_cast<LPARAM>(&suggested));
+    RECT actual{};
+    if (!GetWindowRect(window.handle(), &actual)) {
+        win32_error("GetWindowRect");
+    }
+    if (!EqualRect(&suggested, &actual) || window.revision() == previous_revision || !window.drawable()) {
+        throw std::runtime_error("WM_DPICHANGED did not apply the suggested rectangle");
+    }
+    if (present() != before + 1 || present() != before + 1) {
+        throw std::runtime_error("DPI resize did not rebuild the swapchain exactly once");
+    }
+    std::puts("PASS: DPI-aware client sizing and Win32 WM_DPICHANGED swapchain recovery");
+}
 
 } // namespace
 
@@ -302,6 +366,7 @@ void run_swapchain_recovery_diagnostic() {
                 }
             }
         }
+        verify_dpi_resize(window, validation);
     }
     validation.require_clean();
     std::puts("PASS: all injected Vulkan swapchain results recovered with two and three frame slots");

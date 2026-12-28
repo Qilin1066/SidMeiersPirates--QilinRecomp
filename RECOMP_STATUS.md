@@ -4,6 +4,9 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- D25/F35 made the presenter thread per-monitor DPI aware and sizes requested clients using their window DPI. All 3 desktop resize/recovery CTests passed with Vulkan synchronization validation. The recovery fixture delivered WM_DPICHANGED to a real Win32 window, verified the suggested outer rectangle, and saw exactly one swapchain rebuild followed by a steady frame. Diff stat: native/win32_presenter.cpp (69 changed lines), 1 file changed, 67 insertions, 2 deletions.
+- E27 live recheck passed silent playback and cursor advancement on the real default WASAPI endpoint after it became available again. Physical disconnect/reconnect remains unverified. No source diff for this recheck.
+
 - F33 verified color, depth, and stencil readback for all 64 pixels of both D24/S8 and D32/S8 targets. Separate staged indexed draws proved depth rejection, stencil rejection, a successful nearer draw, and untouched clears. The three affected GPU CTests passed with synchronization validation. Diff stat: tests/legacy_shader_gpu.cpp (258 changed lines), 1 file changed, 185 insertions, 73 deletions. Guest StretchRect and guest depth/stencil wiring remain open.
 
 - F32 added a multi-frame offscreen replay path. Three different draw transitions shared one live Vulkan graphics pipeline, with viewport and scissor set dynamically, and matched independent pixel captures. All 3 affected GPU CTests passed with synchronization validation and the pinned replay hash. Diff stat: native/vulkan_replay_capture.cpp (81 changed lines), native/vulkan_replay_capture.hpp (4 added lines), tests/vulkan_replay_capture_tests.cpp (11 added lines), 3 files changed, 73 insertions, 23 deletions.
@@ -122,7 +125,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
-| D25 | Partial | Win32 message and presentation tests pass. Synthetic Alt-Tab and window routing verify foreground invalidation and reacquisition. Real desktop Alt-Tab, full DPI and cursor transitions remain. |
+| D25 | Partial | Win32 message and presentation tests pass. Synthetic Alt-Tab and window routing verify foreground invalidation and reacquisition. The real HWND applies DPI resize and recreates its swapchain once. Physical Alt-Tab and cursor clipping/release remain. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Playback retirement, stale estimates, underrun gaps and write cursors pass, as do bounded startup retries and automatic reopen simulations. Earlier silent endpoint playback passed. Physical disconnect/reopen and hardware overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |
@@ -150,7 +153,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | Affects | Condition | Work that can continue |
 | --- | --- | --- |
 | H45 and Linux portions of H43/H44 | This Windows verification host has no installed WSL distro or local container runtime. A Linux runner is required for Linux execution proof. | Linux source and CI coverage can be developed here. Record the first actual Linux run separately. |
-| E27 physical disconnect | Earlier silent playback passed. The latest default endpoint probe returned 0x80070490 before stream initialization, and a controlled disconnect/reconnect remains unavailable. | Keep exercising cancellation and reopen against the simulated endpoint and verify on a dedicated endpoint when available. |
+| E27 physical disconnect | Earlier silent playback passed. One default endpoint probe returned 0x80070490 before stream initialization. Later silent playback passed again. A controlled disconnect/reconnect remains unavailable. | Keep exercising cancellation and reopen against the simulated endpoint and verify on a dedicated endpoint when available. |
 | H44 diagnostic UBSan | The local clang-cl toolchain ran audio tests in UBSan trap mode with vptr checks excluded. The diagnostic runtime failed to link because the installed libraries lack the `__coe_win::ContinueOnError` and `__coe_win::RawWrite` providers. | Retain trap-mode and MSVC ASan coverage. A matching diagnostic UBSan runtime is needed for the full sweep. |
 | F36 RenderDoc inspection | A RenderDoc executable or installation was unavailable on this verification host. | The shared overlay passes offscreen pixel comparison. Inspect live capture labels on a RenderDoc-equipped host. |
 | Native game boot and gameplay parity | Current linked and graphics proofs use synthetic inputs. | Continue generic compatibility, tooling, and runtime regressions with synthetic fixtures. |
