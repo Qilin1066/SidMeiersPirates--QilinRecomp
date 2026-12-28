@@ -312,6 +312,16 @@ LiftMap read_map(const fs::path& path, const Pe32AnalysisImage& image) {
                 }
                 map.roots.push_back(rva);
             }
+        } else if (key == "seh_handlers" && value.is_array()) {
+            std::set<std::uint32_t> handlers;
+            for (const auto& item : value) {
+                const auto handler = read_rva(item);
+                require_code(image, handler);
+                if (!handlers.insert(handler).second) {
+                    throw std::invalid_argument("Duplicate SEH handler RVA");
+                }
+                map.seh_handlers.push_back(handler);
+            }
         } else if (key == "patches" && value.is_array()) {
             for (const auto& record : value) {
                 map.patches.push_back(read_patch(image, record));

@@ -605,12 +605,14 @@ int wmain(int argc, wchar_t** argv) {
         const auto entry = entry_rva(image, map, options.entry.empty() ? map.entry : utf8(fs::path(options.entry)));
         pirates::recomp::require_code(image, entry);
         map.roots.push_back(entry);
-        const auto callbacks = image.static_tls ? std::span<const std::uint32_t>(image.static_tls->callbacks)
-                                                : std::span<const std::uint32_t>{};
-        map.roots.insert(map.roots.end(), callbacks.begin(), callbacks.end());
+        auto extra_entries = map.seh_handlers;
+        if (image.static_tls) {
+            extra_entries.insert(extra_entries.end(), image.static_tls->callbacks.begin(), image.static_tls->callbacks.end());
+        }
+        map.roots.insert(map.roots.end(), extra_entries.begin(), extra_entries.end());
         const auto cfg = pirates::analyze_pe32(image, map.roots, map.jump_tables);
         const auto shards = pirates::lift_pe32_shards(image, cfg, entry, options.shard_size, map.overrides,
-                                                     map.functions, callbacks);
+                                                     map.functions, extra_entries);
         const auto data = data_shards(image);
         const auto imports = import_shards(image);
 

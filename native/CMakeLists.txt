@@ -221,7 +221,7 @@ if(WIN32)
         if(MSVC)
 
             add_library(PiratesRecompiledHost STATIC x86_recomp_runtime.cpp x86_recomp_coverage.cpp
-                x86_code_watch.cpp x86_code_fallback.cpp x86_recomp_replay.cpp)
+                x86_code_watch.cpp x86_code_fallback.cpp x86_recomp_replay.cpp x86_recomp_seh.cpp)
             target_link_libraries(PiratesRecompiledHost PRIVATE
                 PiratesX86LiftRuntime PiratesPe32 PiratesVulkanHost nlohmann_json::nlohmann_json)
             pirates_strict_warnings(PiratesRecompiledHost)

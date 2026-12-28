@@ -210,18 +210,6 @@ void touch_stack_pages(const GuestContext& ctx, std::uint32_t target, std::uint3
     }
 }
 
-SehFrame read_seh_frame(const GuestContext& ctx, std::uint32_t address) {
-    check_stack(ctx, address, 8);
-    const auto next = read_stack(ctx, address);
-    if (next != end_of_seh_chain) {
-        if (next < std::uint64_t{address} + 8) {
-            throw std::invalid_argument("Guest SEH registration does not link to an older frame");
-        }
-        check_stack(ctx, next, 8);
-    }
-    return {address, next, read_stack(ctx, address + 4)};
-}
-
 void shift(GuestContext& ctx, Alu op, Operand dst, std::uint32_t value, unsigned bits, unsigned count) {
     if (!count) {
         return;
@@ -520,6 +508,18 @@ void return_stack_probe(GuestContext& ctx, std::uint32_t alignment) {
         ctx.observe_transfer(ctx.transfer_observer, {ControlTransferKind::return_, instruction, continuation,
                                                      continuation, entry});
     }
+}
+
+SehFrame read_seh_frame(const GuestContext& ctx, std::uint32_t address) {
+    check_stack(ctx, address, 8);
+    const auto next = read_stack(ctx, address);
+    if (next != end_of_seh_chain) {
+        if (next < std::uint64_t{address} + 8) {
+            throw std::invalid_argument("Guest SEH registration does not link to an older frame");
+        }
+        check_stack(ctx, next, 8);
+    }
+    return {address, next, read_stack(ctx, address + 4)};
 }
 
 void set_seh_head(GuestContext& ctx, std::uint32_t address) {

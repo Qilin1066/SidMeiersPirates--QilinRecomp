@@ -139,6 +139,7 @@ std::uint32_t allocate_stack(GuestContext& ctx, std::uint32_t bytes, std::uint32
 void return_stack_probe(GuestContext& ctx, std::uint32_t alignment = 1);
 
 void set_seh_head(GuestContext& ctx, std::uint32_t address);
+[[nodiscard]] SehFrame read_seh_frame(const GuestContext& ctx, std::uint32_t address);
 [[nodiscard]] std::optional<SehFrame> current_seh_frame(const GuestContext& ctx);
 
 void push(GuestContext& ctx, Operand src);

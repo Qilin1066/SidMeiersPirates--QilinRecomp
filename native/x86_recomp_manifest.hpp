@@ -20,6 +20,7 @@ struct LiftMap {
     std::vector<LiftOverride> overrides;
     std::vector<LiftFunctionAbi> functions;
     std::vector<std::uint32_t> roots;
+    std::vector<std::uint32_t> seh_handlers;
     std::vector<BytePatch> patches;
     std::vector<Pe32JumpTableOverride> jump_tables;
 };

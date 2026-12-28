@@ -3,6 +3,7 @@
 #include "x86_code_fallback.hpp"
 #include "x86_code_watch.hpp"
 #include "x86_recomp_replay.hpp"
+#include "x86_recomp_seh.hpp"
 
 #include "vulkan_replay_capture.hpp"
 #include "win32_media.hpp"
@@ -167,6 +168,11 @@ std::uint32_t stack_probe_alignment(const Import& import) {
     return import.name == "_alloca_probe_16" ? 16u : 0u;
 }
 
+bool raises_software_exception(const Import& import) {
+    return !import.ordinal && import.name == "RaiseException" &&
+           (same_module(import.module, "kernel32.dll") || same_module(import.module, "kernelbase.dll"));
+}
+
 std::uint32_t resolve_import(const Import& import) {
     if (same_module(import.module, "kernel32.dll") && !import.ordinal && import.name == "ExitProcess") {
         return exit_thunk;
@@ -328,6 +334,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
     struct SpecialImport {
         const Import* import;
         std::uint32_t probe_alignment;
+        bool raise_exception;
     };
     std::map<std::uint32_t, SpecialImport> specials;
     auto next_special = missing_thunk_base;
@@ -342,7 +349,8 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                 throw std::invalid_argument("Too many unresolved imports in lifted image");
             }
             address = next_special++;
-            specials.emplace(address, SpecialImport{&import, stack_probe_alignment(import)});
+            specials.emplace(address, SpecialImport{&import, stack_probe_alignment(import),
+                                                      raises_software_exception(import)});
         }
         store_dword(image.subspan(import.iat_rva, sizeof(address)), address);
     }
@@ -416,6 +424,19 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
     std::size_t next_callback = 0;
     bool entry_started = false;
     std::optional<x86::CallSignature> active_signature;
+    std::optional<SoftwareException> exception;
+    const auto dispatch_exception = [&] {
+        if (!exception->dispatch_next(guest)) {
+            if (coverage) {
+                coverage->stop("seh_unhandled");
+            }
+            throw std::runtime_error("Unhandled guest exception " + hex(exception->code()));
+        }
+        if (!watch.executable(guest.eip)) {
+            throw std::runtime_error("Guest SEH handler is outside executable memory");
+        }
+        fallback_active = false;
+    };
     const auto start_next = [&] {
         guest.gpr[esp] = arena_address;
         guest.last_control_pc = 0;
@@ -454,6 +475,29 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
     try {
         start_next();
         for (std::uint32_t step = 0; step < options.step_limit.value_or(default_step_limit); ++step) {
+            if (guest.eip == SoftwareException::handler_return && exception) {
+                const auto disposition = exception->handler_returned(guest, memory);
+                if (disposition == SoftwareException::Disposition::noncontinuable) {
+                    if (coverage) {
+                        coverage->stop("seh_noncontinuable");
+                    }
+                    throw std::runtime_error("Guest handler attempted to resume a noncontinuable exception " +
+                                             hex(exception->code()));
+                }
+                if (disposition == SoftwareException::Disposition::search) {
+                    dispatch_exception();
+                } else {
+                    if (!watch.executable(guest.eip)) {
+                        throw std::runtime_error("Guest SEH continuation is outside executable memory");
+                    }
+                    if (coverage) {
+                        coverage->thunk_return(exception->raise_esp(), exception->continuation());
+                    }
+                    exception.reset();
+                    fallback_active = false;
+                }
+                continue;
+            }
             if (guest.eip == return_address) {
                 if (active_signature) {
                     x86::finish_abi_entry(guest, arena_address, *active_signature);
@@ -490,13 +534,25 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                 const auto symbol = import.ordinal ? "#" + std::to_string(*import.ordinal) : std::string(import.name);
                 if (coverage) {
                     record_thunk({guest.eip, import.module, symbol, {}, import.iat_rva,
-                                  trap->second.probe_alignment != 0, is_d3d(import.module)});
+                                  trap->second.probe_alignment != 0 || trap->second.raise_exception,
+                                  is_d3d(import.module)});
                 }
                 if (const auto alignment = trap->second.probe_alignment) {
                     x86::return_stack_probe(guest, alignment);
                     if (coverage) {
                         coverage->finish_thunk(false);
                     }
+                    continue;
+                }
+                if (trap->second.raise_exception) {
+                    if (exception) {
+                        throw std::runtime_error("Nested guest RaiseException is unsupported");
+                    }
+                    exception.emplace(guest, memory);
+                    if (coverage) {
+                        coverage->finish_thunk(false);
+                    }
+                    dispatch_exception();
                     continue;
                 }
                 if (coverage) {
