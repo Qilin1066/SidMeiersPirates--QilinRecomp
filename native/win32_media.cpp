@@ -292,9 +292,91 @@ constexpr std::array<std::uint16_t, 10> gamepad_buttons{
 };
 constexpr std::uint32_t joystick_bytes = 80;
 constexpr std::uint32_t joystick_extended_bytes = 272;
+constexpr std::uint32_t max_gamepad_format_bytes = 1024;
+constexpr std::uint32_t optional_input_object = 0x80000000u; // DIDFT_OPTIONAL in predefined DirectInput formats.
 constexpr std::array gamepad_offsets{0u, 4u, 8u, 12u, 16u, 32u, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u};
+constexpr std::array gamepad_axis_and_pov_guids{&GUID_XAxis, &GUID_YAxis, &GUID_ZAxis, &GUID_RxAxis, &GUID_RyAxis, &GUID_POV};
+constexpr std::size_t gamepad_pov = 5;
 constexpr std::size_t first_gamepad_button = 6;
 using GamepadControls = std::array<std::uint32_t, gamepad_offsets.size()>;
+
+struct GamepadFormat {
+    std::array<std::optional<std::uint32_t>, gamepad_offsets.size()> offsets;
+    std::vector<std::uint32_t> neutral_hats;
+    bool legacy_layout{};
+};
+
+GamepadFormat parse_gamepad_format(std::uint32_t size, std::span<const std::byte> entries, const X86Memory& memory) {
+    GamepadFormat result;
+    result.legacy_layout = size == joystick_bytes || size == joystick_extended_bytes;
+    for (std::size_t position = 0; result.legacy_layout && position < entries.size(); position += 16) {
+        const auto object = entries.subspan(position, 16);
+        const auto offset = read32(object, 4);
+        const auto type = read32(object, 8);
+        const auto canonical_kind = offset < 32 || offset >= 176 ? DIDFT_AXIS : offset < 48 ? DIDFT_POV : DIDFT_BUTTON;
+        result.legacy_layout = !read32(object, 0) && type <= 0xff && (type & canonical_kind) && !read32(object, 12);
+    }
+
+    std::array<bool, max_gamepad_format_bytes> occupied{};
+    const auto claim = [&](std::uint32_t offset, std::uint32_t width) {
+        for (auto byte = offset; byte < offset + width; ++byte) {
+            if (occupied[byte]) { reject(DIERR_INVALIDPARAM); }
+            occupied[byte] = true;
+        }
+    };
+    for (std::size_t position = 0; position < entries.size(); position += 16) {
+        const auto object = entries.subspan(position, 16);
+        const auto guid_pointer = read32(object, 0);
+        const auto offset = read32(object, 4);
+        const auto type = read32(object, 8);
+        const auto kind = DIDFT_GETTYPE(type);
+        const auto aspect = read32(object, 12) & DIDOI_ASPECTMASK;
+        const bool axis = kind == DIDFT_AXIS || kind == DIDFT_ABSAXIS || kind == DIDFT_RELAXIS;
+        const bool pov = kind == DIDFT_POV;
+        const bool button = kind == DIDFT_BUTTON || kind == DIDFT_PSHBUTTON || kind == DIDFT_TGLBUTTON;
+        const auto width = button ? 1u : 4u;
+        if ((!axis && !pov && !button) || offset >= size || width > size - offset || offset % width) {
+            reject(DIERR_INVALIDPARAM);
+        }
+        if (result.legacy_layout) {
+            claim(offset, width);
+            const auto match = std::ranges::find(gamepad_offsets, offset);
+            if (match != gamepad_offsets.end()) {
+                result.offsets[static_cast<std::size_t>(match - gamepad_offsets.begin())] = offset;
+            }
+            continue;
+        }
+
+        const auto guid = guid_pointer ? std::optional{read_guid(memory, guid_pointer)} : std::nullopt;
+        const bool any_instance = (type & DIDFT_INSTANCEMASK) == DIDFT_ANYINSTANCE;
+        const auto instance = static_cast<std::size_t>(DIDFT_GETINSTANCE(type));
+        const bool supported_aspect = !aspect || aspect == DIDOI_ASPECTPOSITION;
+        bool matched = false;
+        for (std::size_t index = 0; supported_aspect && index < result.offsets.size(); ++index) {
+            const bool is_button = index >= first_gamepad_button;
+            const auto& control_guid = is_button ? GUID_Button : *gamepad_axis_and_pov_guids[index];
+            const auto control_instance = is_button ? index - first_gamepad_button : index == gamepad_pov ? 0u : index;
+            const bool same_kind = is_button ? button && kind != DIDFT_TGLBUTTON :
+                                   index == gamepad_pov ? pov : axis && kind != DIDFT_RELAXIS;
+            if (same_kind && !result.offsets[index] && (any_instance || instance == control_instance) &&
+                (!guid || *guid == control_guid)) {
+                claim(offset, width);
+                result.offsets[index] = offset;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            if (!(type & optional_input_object)) { reject(DIERR_INVALIDPARAM); }
+            // The SDK extended format aliases unavailable slider aspects at the same offsets.
+            if (pov) {
+                claim(offset, width);
+                result.neutral_hats.push_back(offset);
+            }
+        }
+    }
+    return result;
+}
 
 GamepadControls gamepad_controls(const Win32GamepadState& pad) {
     constexpr std::uint32_t neutral_pov = 0xffffffffu;
@@ -322,16 +404,24 @@ GamepadControls gamepad_controls(const Win32GamepadState& pad) {
     return controls;
 }
 
-void write_gamepad(std::span<std::byte> output, const GamepadControls& controls) {
+void write_gamepad(std::span<std::byte> output, const GamepadControls& controls, const GamepadFormat& format) {
     std::ranges::fill(output, std::byte{});
-    for (std::size_t index = 0; index < first_gamepad_button; ++index) {
-        write32(output, gamepad_offsets[index], controls[index]);
+    for (std::size_t index = 0; index < controls.size(); ++index) {
+        const auto offset = format.legacy_layout ? std::optional{gamepad_offsets[index]} : format.offsets[index];
+        if (!offset) { continue; }
+        if (index < first_gamepad_button) {
+            write32(output, *offset, controls[index]);
+        } else {
+            output[*offset] = static_cast<std::byte>(controls[index]);
+        }
     }
-    for (const auto offset : {36u, 40u, 44u}) {
+    if (format.legacy_layout) {
+        for (const auto offset : {36u, 40u, 44u}) {
+            write32(output, offset, 0xffffffffu);
+        }
+    }
+    for (const auto offset : format.neutral_hats) {
         write32(output, offset, 0xffffffffu);
-    }
-    for (std::size_t index = first_gamepad_button; index < controls.size(); ++index) {
-        output[gamepad_offsets[index]] = static_cast<std::byte>(controls[index]);
     }
 }
 
@@ -391,7 +481,7 @@ struct Device {
     std::deque<BufferedInputEvent> events;
     bool overflow{};
     bool gamepad_lost{};
-    std::array<bool, gamepad_offsets.size()> gamepad_objects{};
+    GamepadFormat gamepad_format{};
     std::optional<GamepadControls> previous_gamepad;
 
     void discard_events() noexcept {
@@ -413,6 +503,11 @@ struct Device {
             overflow = true;
         }
     }
+};
+
+struct TraceInputFormat {
+    std::uint32_t state_bytes{};
+    std::uint32_t gamepad_slots{};
 };
 
 struct Object {
@@ -536,14 +631,14 @@ public:
     }
 
     void render(std::span<std::int16_t> samples, std::uint32_t padding, bool headless);
-    std::uint32_t gamepad_buffer_size(std::uint32_t address) {
+    TraceInputFormat trace_input_format(std::uint32_t address) {
         const std::lock_guard lock(mutex_);
         const auto found = objects_.find(address);
-        if (found == objects_.end() || found->second.type != Interface::device ||
-            found->second.device.kind != InputDevice::gamepad) {
-            return 0;
+        if (found == objects_.end() || found->second.type != Interface::device) {
+            return {};
         }
-        return found->second.device.buffer_size;
+        const auto& device = found->second.device;
+        return {device.format_bytes, device.kind == InputDevice::gamepad ? device.buffer_size : 0u};
     }
     void reserve_gamepad_sequence() {
         const std::lock_guard lock(mutex_);
@@ -1037,8 +1132,9 @@ GamepadControls Win32Media::Impl::sample_gamepad(Device& device, std::optional<s
         if (device.previous_gamepad) {
             const auto timestamp = static_cast<std::uint32_t>(timing_.counter() / 1'000'000);
             for (std::size_t index = 0; index < controls.size(); ++index) {
-                if (device.gamepad_objects[index] && controls[index] != (*device.previous_gamepad)[index]) {
-                    device.enqueue({gamepad_offsets[index], controls[index], timestamp, *sequence});
+                const auto offset = device.gamepad_format.offsets[index];
+                if (offset && controls[index] != (*device.previous_gamepad)[index]) {
+                    device.enqueue({*offset, controls[index], timestamp, *sequence});
                 }
             }
         }
@@ -1114,7 +1210,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (args[1] != device.format_bytes) { reject(DIERR_INVALIDPARAM); }
         const auto bytes = memory.write(args[2], args[1]);
         if (gamepad) {
-            write_gamepad(bytes, sample_gamepad(device));
+            write_gamepad(bytes, sample_gamepad(device), device.gamepad_format);
             return DI_OK;
         }
         if (!mouse) {
@@ -1169,7 +1265,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         const auto count = read32(format, 16);
         if (read32(format) != 24 || read32(format, 4) != 16) { reject(DIERR_INVALIDPARAM); }
         if (gamepad) {
-            if ((size != joystick_bytes && size != joystick_extended_bytes) || flags != DIDF_ABSAXIS ||
+            if (!size || size > max_gamepad_format_bytes || size % 4 || flags != DIDF_ABSAXIS ||
                 !count || count > size) { reject(DIERR_INVALIDPARAM); }
         } else if (mouse) {
             if ((size != 16 && size != 20) || flags != DIDF_RELAXIS || count != size - 9) { reject(DIERR_INVALIDPARAM); }
@@ -1177,25 +1273,22 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
             reject(DIERR_INVALIDPARAM);
         }
         const auto entries = memory.read(read32(format, 20), count * 16);
-        std::array<bool, joystick_extended_bytes> seen{};
+        if (gamepad) {
+            device.gamepad_format = parse_gamepad_format(size, entries, memory);
+            device.format_bytes = size;
+            return DI_OK;
+        }
+        std::array<bool, 256> seen{};
         for (std::size_t index = 0; index < count; ++index) {
             const auto offset = read32(entries, index * 16 + 4);
             const auto type = read32(entries, index * 16 + 8);
             if (offset >= size || seen[offset]) { reject(DIERR_INVALIDPARAM); }
-            if (gamepad && (offset < 48 || offset >= 176)) {
-                const auto expected = offset >= 32 && offset < 48 ? DIDFT_POV : DIDFT_AXIS;
-                if (offset % 4 || !(type & expected)) { reject(DIERR_INVALIDPARAM); }
-            } else if (mouse && offset < 12) {
+            if (mouse && offset < 12) {
                 if (offset % 4 || !(type & DIDFT_AXIS)) { reject(DIERR_INVALIDPARAM); }
             } else if (!(type & DIDFT_BUTTON)) {
                 reject(DIERR_INVALIDPARAM);
             }
             seen[offset] = true;
-        }
-        if (gamepad) {
-            for (std::size_t index = 0; index < gamepad_offsets.size(); ++index) {
-                device.gamepad_objects[index] = seen[gamepad_offsets[index]];
-            }
         }
         device.format_bytes = size;
         return DI_OK;
@@ -1393,8 +1486,9 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
         constexpr auto read_device_state = 9u;
         constexpr auto read_device_data = 10u;
         constexpr auto poll_device = 25u;
-        const auto gamepad_slots = trace && type == Interface::device && (slot == read_device_data || slot == poll_device)
-            ? impl_->gamepad_buffer_size(args[0]) : 0u;
+        const auto input = trace && type == Interface::device &&
+            (slot == read_device_state || slot == read_device_data || slot == poll_device)
+            ? impl_->trace_input_format(args[0]) : TraceInputFormat{};
         std::uint32_t result{};
         if (trace && type == Interface::device && slot == read_device_state) {
             constexpr auto name = "dinput8.dll!IDirectInputDevice8A::GetDeviceState";
@@ -1403,13 +1497,12 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
                     if (eax != DI_OK) {
                         return std::nullopt;
                     }
-                    if (args[1] != 16 && args[1] != 20 && args[1] != 256 &&
-                        args[1] != joystick_bytes && args[1] != joystick_extended_bytes) {
+                    if (!input.state_bytes || args[1] != input.state_bytes) {
                         throw std::runtime_error("Unexpected DirectInput state output size in trace");
                     }
                     return x86_abi::TraceOutput{args[2], args[1]};
                 });
-        } else if (trace && gamepad_slots && slot == poll_device) {
+        } else if (trace && input.gamepad_slots && slot == poll_device) {
             result = x86_abi::observe(*trace, "dinput8.dll!IDirectInputDevice8A::Poll", args, thread, memory, live,
                                       [](std::uint32_t) -> std::optional<x86_abi::TraceOutput> { return {}; });
             // A sampled poll reserves one sequence even when the state did not change or the pad disconnected.
@@ -1436,9 +1529,9 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
                     if (!recorded.writes.empty()) {
                         throw std::runtime_error("Legacy buffered input replay unexpectedly contains writes");
                     }
-                } else if (gamepad_slots) {
+                } else if (input.gamepad_slots) {
                     // Physical inputs are already captured in the recorded output buffers.
-                    restore_gamepad_events(recorded, args, gamepad_slots, memory);
+                    restore_gamepad_events(recorded, args, input.gamepad_slots, memory);
                 } else {
                     // Consume the queue reconstructed by dispatching the recorded messages.
                     const auto actual = capture();

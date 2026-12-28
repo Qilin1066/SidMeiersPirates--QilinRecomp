@@ -997,6 +997,123 @@ void replay_gamepad() {
     std::puts("PASS: DirectInput gamepad axes, buttons, POV, disconnect, 80/272-byte layouts and replay");
 }
 
+void custom_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source, std::uint32_t packet_bytes) {
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "Could not create custom DirectInput");
+    const auto input = guest.get(out);
+    guest.copy(format, std::span(&win32_gamepad_instance, 1));
+    check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not open the gamepad for custom mapping");
+    const auto gamepad = guest.get(out);
+    constexpr auto entries = Fixture::data + 0x400;
+    constexpr auto output = Fixture::data + 0x181;
+    constexpr auto events = Fixture::data + 0x270;
+    constexpr auto count_field = Fixture::data + 0x2e1;
+    constexpr auto property = Fixture::data + 0x140;
+    constexpr auto guid_area = Fixture::data + 0x600;
+    constexpr auto optional = 0x80000000u;
+    constexpr auto invalid = static_cast<std::uint32_t>(DIERR_INVALIDPARAM);
+    constexpr std::uint32_t sentinel = 0x7a9ce231;
+    struct Mapping {
+        const GUID* guid;
+        std::uint32_t offset;
+        std::uint32_t type;
+        std::uint32_t aspect{};
+    };
+    const std::array mappings{
+        Mapping{&GUID_Button, 7, DIDFT_BUTTON | DIDFT_MAKEINSTANCE(1)},
+        Mapping{&GUID_POV, 8, DIDFT_POV | DIDFT_ANYINSTANCE},
+        Mapping{&GUID_XAxis, 12, DIDFT_AXIS | DIDFT_ANYINSTANCE},
+        Mapping{&GUID_RyAxis, 16, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(4)},
+        Mapping{nullptr, 2, DIDFT_BUTTON | DIDFT_ANYINSTANCE},
+        Mapping{&GUID_RzAxis, 20, DIDFT_AXIS | DIDFT_ANYINSTANCE | optional},
+        Mapping{&GUID_POV, 24, DIDFT_POV | DIDFT_MAKEINSTANCE(1) | optional},
+        // Extended joystick descriptors can share a position with an unavailable motion aspect.
+        Mapping{&GUID_XAxis, 12, DIDFT_AXIS | DIDFT_ANYINSTANCE | optional, DIDOI_ASPECTVELOCITY},
+    };
+    for (unsigned index = 0; index < mappings.size(); ++index) {
+        const auto wire = entries + 16 * index;
+        const auto& mapping = mappings[index];
+        const auto guest_guid = mapping.guid ? guid_area + 16 * index : 0;
+        if (mapping.guid) { guest.copy(guest_guid, std::span(mapping.guid, 1)); }
+        guest.put(wire, guest_guid);
+        guest.put(wire + 4, mapping.offset);
+        guest.put(wire + 8, mapping.type);
+        guest.put(wire + 12, mapping.aspect);
+    }
+    guest.put(desc, 24);
+    guest.put(desc + 4, 16);
+    guest.put(desc + 8, DIDF_ABSAXIS);
+    guest.put(desc + 12, packet_bytes);
+    guest.put(desc + 16, static_cast<std::uint32_t>(mappings.size()));
+    guest.put(desc + 20, entries);
+    check(guest.method(gamepad, 11, {desc}) == DI_OK, "Custom GUID and instance format was rejected");
+
+    const auto reject_change = [&](std::uint32_t address, std::uint32_t value, std::uint32_t result) {
+        const auto saved = guest.get(address);
+        guest.put(address, value);
+        check(guest.method(gamepad, 11, {desc}) == result, "Malformed custom gamepad format was accepted");
+        guest.put(address, saved);
+    };
+    reject_change(entries + 4, 9, invalid); // Byte button overlaps a DWORD POV field.
+    reject_change(entries + 2 * 16 + 4, 13, invalid);
+    reject_change(entries + 2 * 16 + 4, packet_bytes, invalid);
+    reject_change(entries + 2 * 16, 0xfffffff0u, static_cast<std::uint32_t>(E_POINTER));
+    reject_change(entries + 4 * 16 + 8, DIDFT_BUTTON | DIDFT_MAKEINSTANCE(1), invalid);
+    reject_change(entries + 5 * 16 + 8, DIDFT_AXIS | DIDFT_ANYINSTANCE, invalid);
+    reject_change(desc + 12, packet_bytes + 1, invalid);
+    reject_change(desc + 12, 1028, invalid);
+
+    guest.put(property, 20);
+    guest.put(property + 4, 16);
+    guest.put(property + 12, DIPH_DEVICE);
+    guest.put(property + 16, 12);
+    check(guest.method(gamepad, 6, {1, property}) == DI_OK && guest.method(gamepad, 7, {}) == DI_OK &&
+          guest.method(gamepad, 11, {desc}) == static_cast<std::uint32_t>(DIERR_ACQUIRED),
+          "Custom gamepad did not preserve the acquired format");
+    source = Win32GamepadState{};
+    check(guest.method(gamepad, 25, {}) == DI_OK, "Initial custom gamepad Poll failed");
+    source = Win32GamepadState{.left_x = 1200, .right_y = -32768, .buttons = XINPUT_GAMEPAD_B |
+                               XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_DOWN};
+    guest.put(output - 4, sentinel);
+    guest.put(output + packet_bytes, sentinel);
+    check(guest.method(gamepad, 9, {packet_bytes + 4, output}) == invalid &&
+          guest.get(output + packet_bytes) == sentinel, "Mismatched custom state size touched the guard");
+    check(guest.method(gamepad, 9, {packet_bytes, output}) == DI_OK &&
+          guest.byte(output + 2) == 0 && guest.byte(output + 7) == 0x80 &&
+          guest.get(output + 8) == 22500 && guest.get(output + 12) == 33968 && guest.get(output + 16) == 65535 &&
+          guest.get(output + 20) == 0 && guest.get(output + 24) == INFINITE &&
+          guest.get(output - 4) == sentinel && guest.get(output + packet_bytes) == sentinel,
+          "Custom state lost its original offsets, neutral placeholders, or guest buffer guards");
+    check(guest.method(gamepad, 25, {}) == DI_OK, "Custom gamepad change Poll failed");
+    guest.put(count_field, 8);
+    guest.put(events + 80, sentinel);
+    check(guest.method(gamepad, 10, {20, events, count_field, 0}) == DI_OK && guest.get(count_field) == 4 &&
+          guest.get(events + 80) == sentinel, "Custom buffered events changed the output size");
+    constexpr std::array offsets{12u, 16u, 8u, 7u};
+    constexpr std::array values{33968u, 65535u, 22500u, 0x80u};
+    for (unsigned index = 0; index < offsets.size(); ++index) {
+        const auto event = events + 20 * index;
+        check(guest.get(event) == offsets[index] && guest.get(event + 4) == values[index],
+              "Custom buffered event did not use its configured guest offset");
+    }
+}
+
+void replay_custom_gamepad() {
+    for (const auto size : {28u, 80u}) {
+        InputTrace trace;
+        std::optional<Win32GamepadState> source;
+        Fixture recording(true, {.trace = &trace}, [&] { return source; });
+        custom_gamepad(recording, source, size);
+        trace.replay = true;
+        Fixture playback(true, {.trace = &trace}, []() -> std::optional<Win32GamepadState> {
+            throw std::runtime_error("Custom gamepad replay polled the live provider");
+        });
+        custom_gamepad(playback, source, size);
+        check(trace.cursor == trace.entries.size(), "Custom gamepad replay did not consume its trace");
+    }
+    std::puts("PASS: validated custom gamepad format, remapped state and buffered events, replay");
+}
+
 void buffered_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) {
     const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
     guest.copy(format, std::span(&IID_IDirectInput8A, 1));
@@ -1233,6 +1350,7 @@ int main(int argc, char* argv[]) {
         replay_buffered_input();
         replay_legacy_buffered_input();
         replay_gamepad();
+        replay_custom_gamepad();
         replay_buffered_gamepad();
         check(guest.call("timeGetDevCaps", {out, 8}) == TIMERR_NOERROR && guest.get(out) <= guest.get(out + 4),
               "WinMM timer capability marshaling failed");
