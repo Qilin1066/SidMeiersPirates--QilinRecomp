@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- H43 declares the Windows 10 target on VulkanHost so MinGW headers expose the DPI APIs already used by the presenter. The strict LLVM-MinGW build failed on four undeclared DPI references without the target and then built under Clang 23.1.5 with diagnostic UBSan. All 11 GPU CTests passed in 15.75 seconds, including four desktop tests. The code diff records 1 file changed, 3 insertions(+), 1 deletion(-).
+
 - F31 verified all 128 texture-sampled RGBA pixels for PS2/PS3 projected and LOD-biased texture loads across D32/S8 and D24/S8 with Vulkan synchronization validation. Separate scratch mutations that used ordinary texture loads failed at the first projection and bias pixels. The previous color, depth, stencil and pipeline-cache assertions passed. Strict MSVC and Clang builds passed. The code diff records 1 file changed, 190 insertions, 21 deletions.
 
 - H43 removed the last two Vulkan aggregate warning suppressions. Strict Windows Clang 23.1.5 built the host and passed 6/6 GPU CTests. MSVC 19.44 Release with /W4 /WX passed 7/7 GPU tests including the updated translated-shader fixture. Both runs used core and synchronization validation. Nine portable sources and the shader GPU fixture also passed Android x64 Clang syntax checks. The code diff records 3 files changed, 3 insertions(+), 10 deletions(-).

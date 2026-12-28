@@ -293,7 +293,9 @@ if(WIN32)
 
     target_sources(PiratesVulkanHost PRIVATE win32_present.cpp win32_presenter.cpp)
     target_sources(PiratesVulkanSmoke PRIVATE presentation_diagnostic.cpp)
-    target_compile_definitions(PiratesVulkanHost PUBLIC VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(PiratesVulkanHost
+        PUBLIC VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN
+        PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
     target_link_libraries(PiratesVulkanHost PRIVATE user32)
 
     option(PIRATES_ENABLE_PRESENT_TEST "Run the Win32 swapchain smoke test through CTest" OFF)
