@@ -14,6 +14,7 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -319,9 +320,19 @@ void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format) 
 using Texel = std::array<std::uint8_t, 4>;
 constexpr Texel projected_texel{41, 73, 149, 255};
 constexpr Texel other_base_texel{211, 57, 19, 255};
-constexpr Texel biased_texel{23, 195, 62, 255};
+constexpr Texel mip_one_texel{23, 195, 62, 255};
 constexpr vk::ImageSubresourceRange texture_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 2, .layerCount = 1,
+};
+
+enum class SampleOpcode : std::uint32_t {
+    projected = 0x03010042u, biased = 0x03020042u, gradient = 0x0500005Du, lod = 0x0300005Fu,
+};
+
+struct TextureSample {
+    SampleOpcode opcode;
+    bool sm3;
+    const char* label;
 };
 
 void upload_texture(const vk::raii::CommandBuffer& command, vk::Image image, const BoundBuffer& upload) {
@@ -330,7 +341,7 @@ void upload_texture(const vk::raii::CommandBuffer& command, vk::Image image, con
         texels[pixel] = pixel % 4 < 2 ? projected_texel : other_base_texel;
     }
     for (std::size_t pixel = 16; pixel < texels.size(); ++pixel) {
-        texels[pixel] = biased_texel;
+        texels[pixel] = mip_one_texel;
     }
     std::memcpy(upload.memory.mapMemory(0, sizeof(texels)), texels.data(), sizeof(texels));
     upload.memory.unmapMemory();
@@ -361,7 +372,7 @@ void upload_texture(const vk::raii::CommandBuffer& command, vk::Image image, con
 }
 
 GraphicsPipelineCache texture_cache(const vk::raii::Device& device, const DebugUtils& debug,
-                                    vk::RenderPass pass, vk::PipelineLayout layout, bool sm3, bool biased) {
+                                    vk::RenderPass pass, vk::PipelineLayout layout, TextureSample sample) {
     constexpr std::uint32_t dcl = 0x0200001Fu;
     constexpr std::uint32_t mov = 0x02000001u;
     constexpr std::array vs2{
@@ -373,20 +384,33 @@ GraphicsPipelineCache texture_cache(const vk::raii::Device& device, const DebugU
         dcl, 0x80000000u, 0xE00F0000u, dcl, 0x80000005u, 0xE00F0001u,
         mov, 0xE00F0000u, 0x90E40000u, mov, 0xE00F0001u, 0x90E40001u, 0x0000FFFFu,
     };
-    const std::array pixel{
+    const auto sm3 = sample.sm3;
+    std::vector<std::uint32_t> pixel{
         sm3 ? 0xFFFF0300u : 0xFFFF0200u, dcl, sm3 ? 0x80000005u : 0x80000000u,
         sm3 ? 0x900F0000u : 0xB00F0000u, dcl, 0x90000000u, 0xA00F0800u,
-        biased ? 0x03020042u : 0x03010042u, 0x800F0000u, sm3 ? 0x90E40000u : 0xB0E40000u, 0xA0E40800u,
-        mov, 0x800F0800u, 0x80E40000u, 0x0000FFFFu,
     };
+    const bool gradient = sample.opcode == SampleOpcode::gradient;
+    if (gradient) {
+        // A gradient of 0.5 spans two base-level texels, selecting mip 1.
+        constexpr std::uint32_t def = 0x05000051u;
+        constexpr auto half = std::bit_cast<std::uint32_t>(0.5f);
+        pixel.insert(pixel.end(), {def, 0xA00F0000u, half, 0, 0, 0, def, 0xA00F0001u, 0, half, 0, 0});
+    }
+    pixel.insert(pixel.end(), {static_cast<std::uint32_t>(sample.opcode), 0x800F0000u,
+                               sm3 ? 0x90E40000u : 0xB0E40000u, 0xA0E40800u});
+    if (gradient) {
+        pixel.insert(pixel.end(), {0xA0E40000u, 0xA0E40001u}); // c0 is dPdx and c1 is dPdy.
+    }
+    pixel.insert(pixel.end(), {mov, 0x800F0800u, 0x80E40000u, 0x0000FFFFu});
     const auto vertex = sm3 ? std::span<const std::uint32_t>(vs3) : std::span<const std::uint32_t>(vs2);
     return create_cache(device, pass, layout, create_d3d_shader(device, vertex, debug, "Texture test vertex shader"),
-                        create_d3d_shader(device, pixel, debug, biased ? "TEXLDB test shader" : "TEXLDP test shader"));
+                        create_d3d_shader(device, pixel, debug, sample.label));
 }
 
 void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                              const DebugUtils& debug, DynamicGeometryStaging& staging, vk::RenderPass pass,
-                             vk::Framebuffer framebuffer, vk::Image color, const BoundBuffer& readback) {
+                             vk::Framebuffer framebuffer, vk::Image color, const BoundBuffer& readback,
+                             std::span<const TextureSample> samples) {
     const auto texture = create_attachment(physical, device, target_format,
         vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst, texture_range, {4, 4});
     const auto upload = host_buffer(physical, device, sizeof(Texel) * 20, vk::BufferUsageFlagBits::eTransferSrc);
@@ -420,13 +444,13 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     const auto& command = staging.command();
     upload_texture(command, *texture.image, upload);
     const auto projected_vertices = make_triangle(0.5f, {0.75f, 0.25f, 1.0f, 2.0f});
-    auto biased_vertices = make_triangle(0.5f, {0.0f, 0.0f, 0.0f, 1.0f});
-    // With a four-pixel viewport, both UV gradients are one base-mip texel per pixel.
-    biased_vertices[4].color[0] = 2.0f;
-    biased_vertices[5].color[1] = 2.0f;
+    auto varying_vertices = make_triangle(0.5f, {0.0f, 0.0f, 0.0f, 1.0f});
+    // Ordinary sampling selects mip 0. The coordinate's w requests bias or an explicit LOD of 1.
+    varying_vertices[4].color[0] = 2.0f;
+    varying_vertices[5].color[1] = 2.0f;
     const auto index_bytes = std::as_bytes(std::span(indices));
     const std::array geometry{staging.upload(std::as_bytes(std::span(projected_vertices)), index_bytes),
-                              staging.upload(std::as_bytes(std::span(biased_vertices)), index_bytes)};
+                              staging.upload(std::as_bytes(std::span(varying_vertices)), index_bytes)};
     const std::array clears{
         vk::ClearValue{.color = vk::ClearColorValue{.float32 = std::array{0.0f, 0.0f, 0.0f, 0.0f}}},
         vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = 1.0f}},
@@ -435,20 +459,22 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
                              .clearValueCount = static_cast<std::uint32_t>(clears.size()), .pClearValues = clears.data()},
                             vk::SubpassContents::eInline);
     command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 0, descriptor, {});
-    std::array<GraphicsPipelineCache::Lease, 4> pipelines;
-    constexpr auto half = target_size.width / 2;
-    for (unsigned index = 0; index < pipelines.size(); ++index) {
+    std::vector<GraphicsPipelineCache::Lease> pipelines(samples.size());
+    constexpr auto width = target_size.width / 2;
+    const auto height = target_size.height / static_cast<std::uint32_t>(samples.size() / 2);
+    for (unsigned index = 0; index < samples.size(); ++index) {
         const auto row = index / 2;
         const auto column = index % 2;
-        auto cache = texture_cache(device, debug, pass, *layout, row != 0, column != 0);
+        const auto& sample = samples[index];
+        auto cache = texture_cache(device, debug, pass, *layout, sample);
         auto& pipeline = pipelines[index];
         pipeline = cache.acquire({});
         command.bindPipeline(vk::PipelineBindPoint::eGraphics, **pipeline);
-        command.setViewport(0, vk::Viewport{.x = static_cast<float>(column * half), .y = static_cast<float>(row * half),
-            .width = static_cast<float>(half), .height = static_cast<float>(half), .maxDepth = 1.0f});
-        command.setScissor(0, vk::Rect2D{.offset = {static_cast<int>(column * half), static_cast<int>(row * half)},
-                                        .extent = {half, half}});
-        const auto& mesh = geometry[column];
+        command.setViewport(0, vk::Viewport{.x = static_cast<float>(column * width), .y = static_cast<float>(row * height),
+            .width = static_cast<float>(width), .height = static_cast<float>(height), .maxDepth = 1.0f});
+        command.setScissor(0, vk::Rect2D{.offset = {static_cast<int>(column * width), static_cast<int>(row * height)},
+                                        .extent = {width, height}});
+        const auto& mesh = geometry[sample.opcode == SampleOpcode::projected ? 0 : 1];
         command.bindVertexBuffers(0, mesh.buffer, mesh.vertex_offset);
         command.bindIndexBuffer(mesh.buffer, mesh.index_offset, vk::IndexType::eUint16);
         command.drawIndexed(3, 1, 0, 0, 0);
@@ -469,14 +495,17 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     readback.memory.unmapMemory();
     for (std::uint32_t y = 0; y < target_size.height; ++y) {
         for (std::uint32_t x = 0; x < target_size.width; ++x) {
-            const bool biased = x >= half;
-            if (pixels[y * target_size.width + x] != (biased ? biased_texel : projected_texel)) {
+            const auto& sample = samples[(y / height) * 2 + x / width];
+            const auto& expected = sample.opcode == SampleOpcode::projected ? projected_texel : mip_one_texel;
+            if (pixels[y * target_size.width + x] != expected) {
                 throw std::runtime_error(std::format("PS {} {} produced the wrong texel at ({}, {})",
-                    y < half ? 2 : 3, biased ? "TEXLDB" : "TEXLDP", x, y));
+                    sample.sm3 ? 3 : 2, sample.label, x, y));
             }
         }
     }
-    std::puts("PASS: 16 RGBA pixels each for PS 2 and PS 3 TEXLDP and TEXLDB");
+    for (const auto& sample : samples) {
+        std::printf("PASS: %u RGBA pixels for PS %u %s\n", width * height, sample.sm3 ? 3u : 2u, sample.label);
+    }
 }
 
 void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
@@ -577,7 +606,17 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
     }
 
     check_pixels(readback, depth_stencil_format);
-    verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback);
+    constexpr std::array implicit_samples{
+        TextureSample{SampleOpcode::projected, false, "TEXLDP"}, TextureSample{SampleOpcode::biased, false, "TEXLDB"},
+        TextureSample{SampleOpcode::projected, true, "TEXLDP"}, TextureSample{SampleOpcode::biased, true, "TEXLDB"},
+    };
+    constexpr std::array explicit_samples{
+        TextureSample{SampleOpcode::gradient, true, "TEXLDD"}, TextureSample{SampleOpcode::lod, true, "TEXLDL"},
+    };
+    verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
+                            implicit_samples);
+    verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
+                            explicit_samples);
 }
 
 std::string verify_adapter(VulkanValidationLog& validation) {
