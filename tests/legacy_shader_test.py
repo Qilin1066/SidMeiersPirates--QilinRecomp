@@ -51,6 +51,15 @@ def locations(instructions, storage_class):
     return {args[2] for opcode, args in instructions if opcode == 71 and args[1] == 30 and args[0] in variables}
 
 
+def check_sample_w(instructions, sample):
+    vector, = [args[2] for opcode, args in instructions
+               if opcode == 79 and args[1] == sample[3] and args[4:] == [0, 1]]
+    loads = {args[1]: args[2] for opcode, args in instructions if opcode == 61}
+    lane_constants = {args[1] for opcode, args in instructions if opcode == 43 and args[2] == 3}
+    assert any(opcode == 65 and args[1] == loads[sample[5]] and args[2] == loads[vector]
+               and args[3] in lane_constants for opcode, args in instructions), "Sampling must use the coordinate's .w"
+
+
 def check_texture_controls(tool, root):
     shader = root / "texture-control.bin"
     output = shader.with_suffix(".spv")
@@ -77,12 +86,7 @@ def check_texture_controls(tool, root):
                            for opcode, args in instructions), "Projection must use .xyw"
             else:
                 assert sample[4] == 1, "Expected the SPIR-V Bias image operand"
-                vector, = [args[2] for opcode, args in instructions
-                           if opcode == 79 and args[1] == sample[3] and args[4:] == [0, 1]]
-                registers = {args[1]: args[2] for opcode, args in instructions if opcode == 61}  # OpLoad
-                lane_constants = {args[1] for opcode, args in instructions if opcode == 43 and args[2] == 3}
-                assert any(opcode == 65 and args[1] == registers[sample[5]] and args[2] == registers[vector]
-                           and args[3] in lane_constants for opcode, args in instructions), "Bias must use .w"
+                check_sample_w(instructions, sample)
             output.unlink()
 
     sm2_coordinate = register(3, 2, source=True)
@@ -97,6 +101,71 @@ def check_texture_controls(tool, root):
           0xFFFF), "full temporary destination"),
         ((0xFFFF0200, *instruction(66 | project, destination, register(3, 2, source=True, swizzle=0), sampler),
           0xFFFF), "unmodified t# or r# coordinates"),
+    ):
+        binary(shader, words)
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and message in result.stderr, result.stderr
+        assert not output.exists()
+
+
+def check_explicit_sampling(tool, root):
+    shader = root / "explicit-sampling.bin"
+    output = shader.with_suffix(".spv")
+    destination = register(0)
+    coordinate = register(1, source=True)
+    sampler = register(10, 1, source=True)
+    sampler_declaration = instruction(31, 0x90000000, register(10, 1))
+    move_color = instruction(1, register(8), register(0, source=True))
+    binary(shader, (
+        0xFFFF0300,
+        *instruction(31, 0x80000005, register(1)),  # TEXCOORD0 v0
+        *instruction(31, 0x80010005, register(1, 1)),  # TEXCOORD1 v1
+        *instruction(31, 0x80020005, register(1, 2)),  # TEXCOORD2 v2
+        *sampler_declaration,
+        *instruction(93, destination, coordinate, register(10, 1, source=True, swizzle=0x1B),
+                     register(1, 1, source=True, swizzle=0xC6),
+                     register(1, 2, source=True, swizzle=0x93)),  # Gradient swizzles start with .zy and .wx.
+        *move_color, 0xFFFF,
+    ))
+    run(tool, "d3d", shader, output)
+    instructions = spirv(output)
+    check_stage(instructions, 4)
+    sample, = [args for opcode, args in instructions if opcode == 88]
+    assert len(sample) == 7 and sample[4] == 4, "Expected two explicit gradients"
+    swizzles = {args[1]: args[4:] for opcode, args in instructions if opcode == 79}
+    assert swizzles[sample[3]] == [0, 1]
+    assert swizzles[sample[5]] == [2, 1] and swizzles[sample[6]] == [3, 0]
+    assert any(opcode == 79 and args[2] == sample[1] and args[4:] == [3, 2, 1, 0]
+               for opcode, args in instructions), "Sampler swizzle must apply to the sampled color"
+    output.unlink()
+
+    for version, stage, declarations, stores, sampler_binding in (
+        (0xFFFF0300, 4, (), move_color, 1),
+        (0xFFFE0300, 0, (
+            *instruction(31, 0x80000000, register(6)),  # POSITION0 o0
+            *instruction(31, 0x8000000A, register(6, 1)),  # COLOR0 o1
+        ), (*instruction(1, register(6), coordinate),
+            *instruction(1, register(6, 1), register(0, source=True))), 17),
+    ):
+        binary(shader, (version, *instruction(31, 0x80000005, register(1)), *declarations, *sampler_declaration,
+                        *instruction(95, destination, coordinate, sampler), *stores, 0xFFFF))
+        run(tool, "d3d", shader, output)
+        instructions = spirv(output)
+        check_stage(instructions, stage)
+        sample, = [args for opcode, args in instructions if opcode == 88]
+        assert len(sample) == 6 and sample[4] == 2, "Expected a single explicit LOD operand"
+        check_sample_w(instructions, sample)
+        assert any(opcode == 71 and args[1:] == [33, sampler_binding] for opcode, args in instructions)
+        output.unlink()
+
+    gradient = instruction(93, destination, coordinate, sampler, coordinate, coordinate)
+    for words, message in (
+        ((0xFFFF0200, *gradient, 0xFFFF), "requires pixel shader model 3"),
+        ((0xFFFE0300, *gradient, 0xFFFF), "requires pixel shader model 3"),
+        ((0xFFFF0300, *gradient[:-1]), "truncated instruction"),
+        ((0xFFFF0300, *gradient, 0xFFFF), "requires a declared 2D sampler"),
+        ((0xFFFF0200, *instruction(95, destination, coordinate, sampler), 0xFFFF), "stage or model"),
+        ((0xFFFF0300, *instruction(93 | 0x10000, *gradient[1:]), 0xFFFF), "opcode control"),
     ):
         binary(shader, words)
         result = run(tool, "d3d", shader, output, succeeds=False)
@@ -191,6 +260,7 @@ def check(tool, root):
     assert any(opcode == 87 for opcode, _ in instructions), "Missing texture sample"
     assert any(opcode == 71 and args[1:] == [33, 1] for opcode, args in instructions), "Missing sampler s1"
     check_texture_controls(tool, root)
+    check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))

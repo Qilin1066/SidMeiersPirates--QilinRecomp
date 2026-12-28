@@ -17,7 +17,7 @@ enum class Opcode : std::uint16_t {
     nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
     min = 10, max = 11, slt = 12, sge = 13, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, abs = 35,
-    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, texldl = 95,
+    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
 };
 
@@ -304,6 +304,9 @@ void Translator::legacy_texture(Opcode opcode, std::uint32_t token) {
 
 std::string Translator::texture(Opcode opcode, TextureControl control, std::span<const std::uint32_t> operands) {
     const bool explicit_lod = opcode == Opcode::texldl;
+    if (opcode == Opcode::texldd && (vertex() || model_ != 3)) {
+        fail("TEXLDD requires pixel shader model 3");
+    }
     if ((vertex() && !explicit_lod) || (explicit_lod && model_ != 3)) {
         fail("texture opcode is unavailable for this shader stage or model");
     }
@@ -330,6 +333,11 @@ std::string Translator::texture(Opcode opcode, TextureControl control, std::span
     std::string result;
     if (explicit_lod) {
         result = std::format("textureLod(d3d_s{}, ({}).xy, ({}).w)", sampler.index, coordinates, coordinates);
+    } else if (opcode == Opcode::texldd) {
+        const auto gradient_x = source(operands[3]);
+        const auto gradient_y = source(operands[4]);
+        result = std::format("textureGrad(d3d_s{}, ({}).xy, ({}).xy, ({}).xy)",
+                             sampler.index, coordinates, gradient_x, gradient_y);
     } else if (control == TextureControl::project) {
         result = std::format("textureProj(d3d_s{}, ({}).xyw)", sampler.index, coordinates);
     } else if (control == TextureControl::bias) {
@@ -411,7 +419,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::m4x4: case Opcode::m4x3: case Opcode::m3x4: case Opcode::m3x3: case Opcode::m3x2:
         return 3;
     case Opcode::mad: case Opcode::lrp: case Opcode::cmp: case Opcode::cnd: case Opcode::dp2add: return 4;
-    case Opcode::def: return 5;
+    case Opcode::def: case Opcode::texldd: return 5;
     default: fail(std::format("unsupported opcode {}", static_cast<unsigned>(opcode)));
     }
 }
@@ -448,7 +456,7 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
     }
     const auto reg = reg_of(token);
     select_output(reg, mask);
-    auto value = opcode == Opcode::texld || opcode == Opcode::texldl
+    auto value = opcode == Opcode::texld || opcode == Opcode::texldd || opcode == Opcode::texldl
         ? texture(opcode, control, operands) : expression(opcode, operands.subspan(1));
     if (shift) value = std::format("({}) * {}", value, shift == 1 ? "2.0" : shift == 2 ? "4.0" : "0.5");
     if (modifier & 1u) value = "clamp(" + value + ", 0.0, 1.0)";
