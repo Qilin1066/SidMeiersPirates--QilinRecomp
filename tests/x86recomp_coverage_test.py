@@ -12,6 +12,7 @@ from pe32_diagnostic_test import FIXTURE_IAT, IDATA_RAW, IDATA_RVA, IMAGE_BASE, 
 
 
 WORKER_RVA = TEXT_RVA + 0x80
+HOT_WORKER, TIED_WORKER = TEXT_RVA + 0xD0, TEXT_RVA + 0xE0
 UNCOVERED_RVA = TEXT_RVA + 0x180
 RETURN_VALUE = 0x13579BDF
 
@@ -27,8 +28,8 @@ def make_target(path):
         start = TEXT_RAW + rva - TEXT_RVA
         image[start:start + len(code)] = code
 
-    def near_call(rva):
-        return b"\xe8" + struct.pack("<i", WORKER_RVA - rva - 5)
+    def near_call(rva, target=WORKER_RVA):
+        return b"\xe8" + struct.pack("<i", target - rva - 5)
 
     def import_call(iat_rva):
         return b"\xff\x15" + struct.pack("<I", IMAGE_BASE + iat_rva)
@@ -36,8 +37,9 @@ def make_target(path):
     returned_rva = TEXT_RVA + 0x30
     d3d_rva = TEXT_RVA + 0x40
     loop_rva = TEXT_RVA + 0x50
+    ranked_rva = TEXT_RVA + 0x90
     main = bytearray(near_call(TEXT_RVA) + near_call(TEXT_RVA + 5))
-    for mode, target in ((0, returned_rva), (1, d3d_rva), (3, loop_rva)):
+    for mode, target in ((0, returned_rva), (1, d3d_rva), (3, loop_rva), (4, ranked_rva)):
         main += b"\x83\x7c\x24\x04" + bytes([mode])  # cmp dword ptr [esp+4], mode
         main += b"\x74" + struct.pack("<b", target - (TEXT_RVA + len(main) + 2))
     main += b"\xb8" + struct.pack("<I", IMAGE_BASE + UNCOVERED_RVA) + b"\xff\xe0"  # jmp eax
@@ -48,7 +50,11 @@ def make_target(path):
     loop = b"\xb9" + struct.pack("<I", 300)  # mov ecx,300
     loop += near_call(loop_rva + len(loop)) + b"\x49\x75\xf8"  # dec ecx / jne call
     write_code(loop_rva, loop + returned)
-    write_code(WORKER_RVA, import_call(KERNEL_IAT) + b"\xc3")
+    targets = (TIED_WORKER, HOT_WORKER, HOT_WORKER, TIED_WORKER, HOT_WORKER)
+    ranked_calls = b"".join(near_call(ranked_rva + 5 * index, target) for index, target in enumerate(targets))
+    write_code(ranked_rva, ranked_calls + returned)
+    for worker in (WORKER_RVA, HOT_WORKER, TIED_WORKER):
+        write_code(worker, import_call(KERNEL_IAT) + b"\xc3")
     write_code(UNCOVERED_RVA, b"\xc3")
 
     d3d_module = b"d3d9.dll\0"
@@ -183,6 +189,27 @@ def verify(tool, root):
     assert len(stopped["recent_calls"]) == 32, stopped["recent_calls"]
     assert stopped["fault"]["location"]["address"] == stopped["fault"]["eip"], stopped["fault"]
     assert stopped["fault"]["gpr"]["ecx"] < 300, stopped["fault"]
+
+    result = invoke(program, root, 4, "--coverage-dump", report_path)
+    assert result.returncode == 0 and f"EAX=0x{RETURN_VALUE:08X}" in result.stdout, result
+    ranked = read_report(report_path, "returned")
+    calls = assert_calls(ranked, ["GetLastError"] * 7)
+    expected_callers = [WORKER_RVA, WORKER_RVA, TIED_WORKER, HOT_WORKER, HOT_WORKER, TIED_WORKER, HOT_WORKER]
+    assert [row["caller_function"] - IMAGE_BASE for row in calls] == expected_callers, calls
+    queue = ranked["bring_up_queue"]
+    assert [(row["kind"], row["rva"], row["bridge_calls"], row["hits"]) for row in queue] == [
+        ("function", HOT_WORKER, 3, 3), ("function", WORKER_RVA, 2, 2),
+        ("function", TIED_WORKER, 2, 2), ("function", TEXT_RVA, 0, 1),
+    ], queue
+
+    result = invoke(program, root, 4, "--trap-limit", "6", "--coverage-dump", report_path)
+    assert result.returncode and re.search(r"trap.limit", result.stderr, re.IGNORECASE), result
+    ranked = read_report(report_path, "trap_limit")
+    calls = assert_calls(ranked, ["GetLastError"] * 6)
+    assert [row["caller_function"] - IMAGE_BASE for row in calls] == expected_callers[:-1], calls
+    first = ranked["bring_up_queue"][0]
+    assert (first["kind"], first["caller_function"], first["hits"]) == (
+        "next_thunk", IMAGE_BASE + HOT_WORKER, 0), first
 
     result = invoke(program, root, 0, "--step-limit", "0")
     assert result.returncode and "--step-limit must be positive" in result.stderr, result
