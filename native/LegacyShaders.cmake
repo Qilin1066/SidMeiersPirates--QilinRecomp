@@ -59,6 +59,13 @@ set_target_properties(PiratesShaderTranslate PiratesVulkanLegacyShaders PROPERTI
 pirates_strict_warnings(PiratesLegacyShaders PiratesShaderTranslate PiratesVulkanLegacyShaders)
 
 if(BUILD_TESTING)
+    add_executable(PiratesFixedFunctionStateTests ../tests/fixed_function_state_tests.cpp)
+    target_link_libraries(PiratesFixedFunctionStateTests PRIVATE PiratesLegacyShaders)
+    set_target_properties(PiratesFixedFunctionStateTests PROPERTIES CXX_EXTENSIONS OFF)
+    pirates_strict_warnings(PiratesFixedFunctionStateTests)
+    add_test(NAME pirates-fixed-function-state COMMAND PiratesFixedFunctionStateTests)
+    set_tests_properties(pirates-fixed-function-state PROPERTIES TIMEOUT 30)
+
     add_test(NAME pirates-legacy-shaders COMMAND Python3::Interpreter -B
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/legacy_shader_test.py" $<TARGET_FILE:PiratesShaderTranslate>)
     set_tests_properties(pirates-legacy-shaders PROPERTIES TIMEOUT 45)

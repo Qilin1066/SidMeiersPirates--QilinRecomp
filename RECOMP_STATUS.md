@@ -4,7 +4,7 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
-- Active checkout at `D:/Recompilation Projects/SidMeiersPirates project`, based on `9061b49` plus existing local work. The D: volume had about 70 MB free, so verification builds used a temporary directory on C:.
+- The initial checkpoint used `9061b49` and the existing local work in `D:/Recompilation Projects/SidMeiersPirates project`. Verification builds run on C: because D: has limited free space.
 - Windows x64 Release passed 18 of 18 CTest entries. The run included Vulkan 1.3 queue readback, offscreen pixel checks, translated legacy shader rendering, presentation, and resize on the GTX 1080 Ti. Separately, the Win32 compatibility launcher built and staged successfully.
 - New PCM tests passed 1,024 named-by-configuration combinations plus a queued rate change, seek, and stop. WinMM pause and restart passed through the x86 multimedia thunk fixture.
 - The standalone Vulkan replay command passed 16 argument and six GPU scenarios, including exact PPM pixels, the pinned `bcab5869f672b325` RGBA hash, and a Unicode Windows output path.
@@ -44,6 +44,7 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - D23's guest timing suite passed three consecutive Windows x64 runs. It checks both clock modes, real monotonic delay and timed waits, virtual wrap and fractional time, shared WinMM/performance-counter epochs, and timer-period limits. Virtual infinite Sleep without a scheduler is rejected without advancing the clock.
 - F35 passed all four registered Win32 desktop CTests on the GTX 1080 Ti with synchronization validation enabled. Eight injected acquire/present status cases each rebuilt once and completed a fresh rotation through two or three slots. Real desktop resize, minimize, and restore tests presented 12 frames with each slot count. Present injection substitutes the reported status after the real Vulkan present call.
 - F36 passed a full 71,680-pixel comparison of the shared Vulkan histogram recorder in colored and empty offscreen frames. The 11 enabled Vulkan CTests in the GPU verification build passed with synchronization validation, including desktop presentation and the unchanged replay hash. Live frame capture and inspection of RenderDoc labels remain open.
+- F32's fixed-function shader regression verified that unused texture factors and stage constants yield identical GLSL, while consumed constants and sampler coordinates still produce distinct source. The direct state test, offline shader compiler suite and GPU shader CTest passed. Pipeline object caching remains open.
 - G39's linked coverage fixture verified frequency order across three workers, stable guest-address ordering for the two-way tie, and stop-before-dispatch at a six-thunk limit. The earlier lookup-miss and missing D3D import cases still passed.
 - The combined x64 Release build passed all 14 enabled CTest entries. The linked startup, coverage and trap limit, executable write detection and GPU replay suites also passed.
 
@@ -94,7 +95,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | E29 | Partial | Immediate DirectInput keyboard/mouse and acquire state tests pass. Buffered events, gamepads, and exclusive fallback remain. |
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | Shader compiler tests and Vulkan pixel fixture pass for the supported subset. Complete model coverage and stage linkage. |
-| F32 | Queued | Add state normalization, caching, and variation tests. |
+| F32 | Partial | Fixed-function GLSL normalizes unused color state. Direct equivalence and variation tests passed with offline shader compilation and GPU readback. Pipeline object caching and other state families remain. |
 | F33 | Partial | Offscreen integer target and readback are verified. Guest depth/stencil, format conversions, and StretchRect remain. |
 | F34 | Queued | Add dynamic staging and verify wrap and in-flight reuse. |
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |

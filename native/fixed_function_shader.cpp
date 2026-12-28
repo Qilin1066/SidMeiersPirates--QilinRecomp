@@ -108,14 +108,22 @@ std::string argument_expression(TextureArgument argument) {
     return expression;
 }
 
-bool samples_texture(const TextureCombiner& combiner) {
+bool references_source(const TextureCombiner& combiner, TextureSource source) {
     const auto& info = operation(combiner.operation);
     for (unsigned index = 0; index < combiner.args.size(); ++index) {
-        if ((info.args & (1u << index)) != 0 && combiner.args[index].source == TextureSource::texture) {
+        if ((info.args & (1u << index)) != 0 && combiner.args[index].source == source) {
             return true;
         }
     }
-    return info.uses_texture_alpha;
+    return false;
+}
+
+bool samples_texture(const TextureCombiner& combiner) {
+    return operation(combiner.operation).uses_texture_alpha || references_source(combiner, TextureSource::texture);
+}
+
+bool uses_factor(const TextureCombiner& combiner) {
+    return combiner.operation == TextureOp::blend_factor_alpha || references_source(combiner, TextureSource::factor);
 }
 
 bool color_only(TextureOp value) {
@@ -291,13 +299,14 @@ ShaderSource translate_fixed_function(const FixedFunctionState& state) {
     }
     declarations << "layout(location = 0) out vec4 color_output;\n";
     std::array<bool, stage_limit> coordinates{};
+    const auto factor = color_literal(state.texture_factor);
+    bool needs_factor = false;
 
     std::ostringstream source;
     source << "void main() {\n    vec4 diffuse = "
            << (state.diffuse_input ? "color0" : "vec4(1.0)") << ";\n"
            << "    vec4 specular = " << (state.specular_input ? "color1" : "vec4(1.0)") << ";\n"
-           << "    vec4 current = diffuse;\n    vec4 temporary = vec4(0.0);\n"
-           << "    const vec4 textureFactor = " << color_literal(state.texture_factor) << ";\n";
+           << "    vec4 current = diffuse;\n    vec4 temporary = vec4(0.0);\n";
 
     auto last_result = TextureSource::current;
     for (std::size_t index = 0; index < state.stages.size(); ++index) {
@@ -323,8 +332,13 @@ ShaderSource translate_fixed_function(const FixedFunctionState& state) {
         if (!dot_rgba && color_only(stage.alpha.operation)) {
             throw std::invalid_argument("The selected D3D texture operation can only be used for color");
         }
-        source << "    { // D3D texture stage " << index << "\n"
-               << "        const vec4 stageConstant = " << color_literal(stage.constant) << ";\n";
+        const auto constant = color_literal(stage.constant);
+        needs_factor = needs_factor || uses_factor(stage.color) || (!dot_rgba && uses_factor(stage.alpha));
+        source << "    { // D3D texture stage " << index << "\n";
+        if (references_source(stage.color, TextureSource::constant) ||
+            (!dot_rgba && references_source(stage.alpha, TextureSource::constant))) {
+            source << "        const vec4 stageConstant = " << constant << ";\n";
+        }
         if (sample) {
             if (!coordinates[stage.texcoord]) {
                 declarations << "layout(location = " << stage.texcoord + 2 << ") in vec4 uv" << stage.texcoord
@@ -342,6 +356,9 @@ ShaderSource translate_fixed_function(const FixedFunctionState& state) {
     }
     if (last_result != TextureSource::current) {
         throw std::invalid_argument("The last active D3D texture stage must write CURRENT");
+    }
+    if (needs_factor) {
+        declarations << "const vec4 textureFactor = " << factor << ";\n";
     }
     source << "    color_output = clamp(current, vec4(0.0), vec4(1.0));\n}\n";
     return {Stage::fragment, declarations.str() + source.str()};
