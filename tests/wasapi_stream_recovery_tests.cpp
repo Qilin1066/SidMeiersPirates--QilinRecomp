@@ -20,7 +20,7 @@ void check(bool result, const char* message) {
 }
 
 struct FixtureStream {
-    std::span<const bool> opens;
+    std::span<const OpenStatus> opens;
     std::span<const PumpStatus> pumps;
     std::size_t attempts{};
     std::size_t packets{};
@@ -28,12 +28,13 @@ struct FixtureStream {
     bool has_interfaces{};
     bool connected{};
 
-    bool open() {
+    OpenStatus open() {
         check(!has_interfaces, "Endpoint reopened before releasing interfaces");
         check(attempts < opens.size(), "Unexpected endpoint open attempt");
         has_interfaces = true;
-        connected = opens[attempts++];
-        return connected;
+        const auto result = opens[attempts++];
+        connected = result == OpenStatus::opened;
+        return result;
     }
 
     template<class Render>
@@ -54,7 +55,7 @@ struct FixtureStream {
     }
 };
 
-void exercise(std::initializer_list<bool> opens, std::initializer_list<PumpStatus> pumps,
+void exercise(std::initializer_list<OpenStatus> opens, std::initializer_list<PumpStatus> pumps,
               std::initializer_list<StreamState> expected_states,
               std::initializer_list<std::chrono::milliseconds> expected_waits,
               std::size_t expected_renders, bool cancel_at_last_wait = false) {
@@ -83,15 +84,21 @@ void exercise(std::initializer_list<bool> opens, std::initializer_list<PumpStatu
 } // namespace
 
 int main() {
+    using Open = OpenStatus;
     using enum PumpStatus;
     using enum StreamState;
     try {
-        exercise({false}, {}, {stopped}, {}, 0);
-        exercise({true}, {failed}, {running, stopped}, {}, 0);
-        exercise({true}, {active}, {running, stopped}, {4ms}, 1, true);
-        exercise({true}, {reopen}, {running, recovering, stopped}, {250ms}, 0, true);
-        exercise({true, false}, {reopen}, {running, recovering, stopped}, {250ms, 250ms}, 0, true);
-        exercise({true, false, false, true, true}, {active, reopen, active, reopen, active, failed},
+        exercise({Open::failed}, {}, {stopped}, {}, 0);
+        exercise({Open::retry, Open::opened}, {active}, {recovering, running, stopped}, {250ms, 4ms}, 1, true);
+        exercise({Open::retry, Open::retry}, {}, {recovering, stopped}, {250ms}, 0);
+        exercise({Open::retry, Open::failed}, {}, {recovering, stopped}, {250ms}, 0);
+        exercise({Open::retry}, {}, {recovering, stopped}, {250ms}, 0, true);
+        exercise({Open::opened}, {failed}, {running, stopped}, {}, 0);
+        exercise({Open::opened}, {active}, {running, stopped}, {4ms}, 1, true);
+        exercise({Open::opened}, {reopen}, {running, recovering, stopped}, {250ms}, 0, true);
+        exercise({Open::opened, Open::failed}, {reopen}, {running, recovering, stopped}, {250ms, 250ms}, 0, true);
+        exercise({Open::opened, Open::failed, Open::retry, Open::opened, Open::opened},
+                 {active, reopen, active, reopen, active, failed},
                  {running, recovering, running, recovering, running, stopped},
                  {4ms, 250ms, 250ms, 250ms, 4ms, 250ms, 4ms}, 3);
         std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and cancellation");

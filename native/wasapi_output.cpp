@@ -17,6 +17,7 @@ namespace pirates {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using wasapi::OpenStatus;
 using wasapi::PumpStatus;
 using wasapi::StreamState;
 
@@ -42,9 +43,13 @@ struct RenderStream {
     UINT32 capacity{};
     bool started{};
 
-    bool open() {
-        started = SUCCEEDED(connect());
-        return started;
+    OpenStatus open() {
+        const auto result = connect();
+        started = SUCCEEDED(result);
+        if (started) {
+            return OpenStatus::opened;
+        }
+        return classify_failure(result) == PumpStatus::reopen ? OpenStatus::retry : OpenStatus::failed;
     }
 
     void close() {
@@ -146,7 +151,7 @@ public:
             bool reported = false;
             const auto publish = [&](StreamState state) {
                 state_ = state;
-                if (!reported) {
+                if (!reported && state != StreamState::recovering) {
                     reported = true;
                     opened.set_value(state == StreamState::running);
                 }
