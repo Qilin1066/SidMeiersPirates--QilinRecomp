@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace pirates::shader {
@@ -82,6 +83,11 @@ struct FixedFunctionState {
 // Combines fragment varyings from COLOR0/1 (locations 0/1) and TEXCOORDn
 // (location 2+n). Each active 2D sampler is in set 0 at its stage index.
 [[nodiscard]] ShaderSource translate_fixed_function(const FixedFunctionState& state);
+
+using FixedFunctionSpirv = std::shared_ptr<const std::vector<std::uint32_t>>;
+
+// Reuses validated bytecode for up to 32 normalized shader sources.
+[[nodiscard]] FixedFunctionSpirv compile_fixed_function_spirv(const FixedFunctionState& state);
 [[nodiscard]] FixedFunctionState parse_fixed_function(const nlohmann::json& document);
 
 } // namespace pirates::shader

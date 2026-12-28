@@ -13,9 +13,9 @@ LegacyShaderModule create_d3d_shader(const vk::raii::Device& device, std::span<c
 LegacyShaderModule create_fixed_function_shader(const vk::raii::Device& device,
                                                 const shader::FixedFunctionState& state,
                                                 const DebugUtils& debug, std::string_view label) {
-    const auto source = shader::translate_fixed_function(state);
-    const auto words = shader::compile_spirv(source);
-    return {source.stage, create_shader_module(device, words, debug, label.empty() ? "D3D9 texture stages" : label)};
+    const auto words = shader::compile_fixed_function_spirv(state);
+    const auto shader_label = label.empty() ? "D3D9 texture stages" : label;
+    return {shader::Stage::fragment, create_shader_module(device, *words, debug, shader_label)};
 }
 
 } // namespace pirates::smoke

@@ -8,15 +8,61 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace pirates::shader {
 namespace {
 
 constexpr std::size_t stage_limit = 8;
+
+class FixedFunctionCache {
+public:
+    FixedFunctionSpirv get(ShaderSource source) {
+        {
+            const std::lock_guard lock(mutex_);
+            if (const auto cached = lookup(source.glsl)) {
+                return cached;
+            }
+        }
+
+        // Keep compiler work outside the lock, then use any entry published in the meantime.
+        const auto words = std::make_shared<const std::vector<std::uint32_t>>(compile_spirv(source));
+        const std::lock_guard lock(mutex_);
+        if (const auto cached = lookup(source.glsl)) {
+            return cached;
+        }
+        entries_.push_front({std::move(source.glsl), words});
+        if (entries_.size() > capacity) {
+            entries_.pop_back();
+        }
+        return words;
+    }
+
+private:
+    struct Entry {
+        std::string glsl;
+        FixedFunctionSpirv words;
+    };
+
+    FixedFunctionSpirv lookup(const std::string& glsl) {
+        const auto entry = std::ranges::find(entries_, glsl, &Entry::glsl);
+        if (entry == entries_.end()) {
+            return {};
+        }
+        entries_.splice(entries_.begin(), entries_, entry);
+        return entry->words;
+    }
+
+    static constexpr std::size_t capacity = 32;
+    std::mutex mutex_;
+    std::list<Entry> entries_;
+};
 
 struct Operation {
     TextureOp value;
@@ -362,6 +408,11 @@ ShaderSource translate_fixed_function(const FixedFunctionState& state) {
     }
     source << "    color_output = clamp(current, vec4(0.0), vec4(1.0));\n}\n";
     return {Stage::fragment, declarations.str() + source.str()};
+}
+
+FixedFunctionSpirv compile_fixed_function_spirv(const FixedFunctionState& state) {
+    static FixedFunctionCache cache;
+    return cache.get(translate_fixed_function(state));
 }
 
 FixedFunctionState parse_fixed_function(const nlohmann::json& document) {

@@ -89,12 +89,44 @@ void verify() {
     require_invalid(invalid);
 }
 
+void verify_cache() {
+    const TextureStage diffuse{.color = {TextureOp::select1, {TextureArgument{TextureSource::diffuse}}}};
+    const FixedFunctionState baseline{.stages = {diffuse}};
+    const auto original = compile_fixed_function_spirv(baseline);
+    auto equivalent = baseline;
+    equivalent.texture_factor[0] = 0.25f;
+    equivalent.stages.front().constant[0] = 0.5f;
+    require(compile_fixed_function_spirv(equivalent) == original, "Equivalent shader state did not reuse cached SPIR-V");
+
+    auto variant = baseline;
+    variant.stages.front().color.args[0] = {TextureSource::constant};
+    variant.stages.front().constant[0] = 0.0f;
+    const auto first_variant = compile_fixed_function_spirv(variant);
+    require(first_variant != original && *first_variant != *original, "An active state change reused the wrong SPIR-V");
+
+    constexpr unsigned capacity = 32;
+    for (unsigned index = 1; index < capacity - 1; ++index) {
+        variant.stages.front().constant[0] = static_cast<float>(index) / capacity;
+        static_cast<void>(compile_fixed_function_spirv(variant));
+    }
+    require(compile_fixed_function_spirv(baseline) == original, "The initial normalized shader was prematurely evicted");
+    variant.stages.front().constant[0] = 1.0f;
+    static_cast<void>(compile_fixed_function_spirv(variant));
+    require(compile_fixed_function_spirv(baseline) == original, "The cache evicted a recently accessed shader");
+
+    variant.stages.front().constant[0] = 0.0f;
+    const auto recompiled = compile_fixed_function_spirv(variant);
+    require(recompiled != first_variant, "The cache did not evict the least recently used shader");
+    require(*recompiled == *first_variant, "An outstanding bytecode handle changed after eviction");
+}
+
 } // namespace
 
 int main() {
     try {
         verify();
-        std::puts("PASS: fixed-function source equivalence, live state variants, and preserved validation");
+        verify_cache();
+        std::puts("PASS: fixed-function state equivalence, variant compilation, and bounded cache eviction");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
