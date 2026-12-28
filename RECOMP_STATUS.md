@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- D25/E29 added window-scoped keyboard/mouse focus and cooperative acquisition transitions. The strict MSVC x64 media fixture passed synthetic Alt-Tab, minimize, focus reset and regain, reacquisition, background dispatch, and buffered replay. The seeded run passed 128 bursts, 1,547 FIFO messages, 14 focus losses and 19 reacquisitions. Diff stat: native/win32_media.cpp (131 changed lines), tests/win32_media_tests.cpp (134 changed lines), 2 files changed, 232 insertions, 33 deletions.
+
 - F32 added bounded in-process Vulkan driver pipeline-cache reuse for offscreen replay. The GTX 1080 Ti supplied 12,073 cache bytes to each later capture. Repeated frames kept the pinned bcab5869f672b325 hash and a changed push constant still changed pixels. All 3 affected GPU CTests passed with core and synchronization validation. Diff stat: native/vulkan_replay_capture.cpp (65 changed lines), native/vulkan_replay_capture.hpp (8 changed lines), tests/vulkan_replay_capture_tests.cpp (16 changed lines), 3 files changed, 81 insertions, 8 deletions. Full pipeline-object caching by guest render state remains open.
 
 - F35/F36 verified 24 injected Vulkan WSI cases on the GTX 1080 Ti, split evenly between present fences and core queue-idle retirement. Both frame counts passed NOT_READY/TIMEOUT without rebuilding or consuming a slot, plus OUT_OF_DATE/SUBOPTIMAL with exact rebuild and slot rotation. Frame-slot and image synchronization objects now have debug names. Full Windows x64 CTest passed 23/23 with synchronization validation, including three shader tests and four desktop tests. Diff stat: native/win32_present.cpp (36 changed lines), native/win32_presenter.cpp (39 changed lines), native/win32_swapchain.hpp (6 changed lines), 3 files changed, 56 insertions, 25 deletions.
@@ -79,6 +81,8 @@ python -B tests/x86recomp_native_fault_test.py $tool
 python -B tests/x86recomp_replay_test.py $tool --gpu
 ```
 
+The current scope is C++23 runtime, media, input, windowing, Vulkan and build verification. Binary instrumentation and exception-handling tickets are deferred.
+
 ## Ticket evidence
 
 | ID | State | Evidence or outstanding work |
@@ -89,7 +93,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | A04 | Green | Native and lifted differential fixtures passed fixed and variadic cdecl, stdcall, fastcall, and thiscall argument placement, ECX/EDX, return values, and stack cleanup. The linked typed ABI fixtures also passed. |
 | A05 | Green | Named x86 ntdll probes, unaligned and nested stack access, alignment, ordered page probing, state restoration, and guard faults passed. Unnamed or statically linked compiler helper recognition remains outside the named-import path. |
 | A06 | Green | Repeated clean emission, JSON/TOML equivalence, bounded deterministic helpers, and collision checks passed. The large sharded fixture linked and ran with MSVC and with Clang-cl generated objects. |
-| A07 | Partial, next | Linked fixtures verify frame registration, the TLS callback leak guard, RaiseException, and precise UD2 search, resume, and bounded retry. Other guest faults, nested exceptions, unwinding, and try/except/finally ordering remain open. |
+| A07 | Partial | Linked fixtures verify frame registration, the TLS callback leak guard, RaiseException, and precise UD2 search, resume, and bounded retry. Other guest faults, nested exceptions, unwinding, and try/except/finally ordering remain open. |
 | A08 | Green | Clean builds and edits to an override, the packaged SDK, and the original SDK headers triggered the expected scoped compilation, archive refresh, and relink. Final no-op left 72 tracked files unchanged. |
 | B09 | Partial | The 1,673 edge cases include x87 wrap, rounding, raw 80-bit loads, pseudo-denormal handling, and deferred masked/unmasked faults. Precision-controlled arithmetic and other exceptional operations remain. |
 | B10 | Queued | Implement guarded x87 run lowering and measure equivalent results. |
@@ -107,7 +111,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
-| D25 | Partial | Win32 message and presentation tests pass. Verify full DPI, cursor, focus, and guest dispatch transitions. |
+| D25 | Partial | Win32 message and presentation tests pass. Synthetic Alt-Tab and window routing verify foreground invalidation and reacquisition. Real desktop Alt-Tab, full DPI and cursor transitions remain. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Playback retirement, stale estimates, underrun gaps and write cursors pass, as do automatic reopen simulations and silent endpoint playback. Physical disconnect/reopen and hardware overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, and all three partial-playback position units. |

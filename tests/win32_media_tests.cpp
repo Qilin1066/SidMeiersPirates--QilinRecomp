@@ -386,6 +386,7 @@ void input_transitions(Fixture& guest) {
     post(guest, hwnd, WM_KILLFOCUS, 0, 0);
     check(guest.method(key, 9, {256, state}) == DI_OK && !key_down(DIK_RMENU),
           "Focus loss left a key pressed");
+    post(guest, hwnd, WM_SETFOCUS, 0, 0);
 
     guest.copy(format, std::span(&GUID_SysMouse, 1));
     check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Mouse device did not create");
@@ -409,11 +410,103 @@ void input_transitions(Fixture& guest) {
           "Mouse deltas were not consumed independently of button state");
     post(guest, hwnd, WM_LBUTTONUP, 0, 0);
     post(guest, hwnd, WM_ACTIVATEAPP, 0, 0);
+    check(guest.method(mouse, 9, {20, state}) == static_cast<std::uint32_t>(DIERR_INPUTLOST),
+          "Foreground mouse stayed acquired after application deactivation");
+    post(guest, hwnd, WM_ACTIVATEAPP, 1, 0);
+    check(guest.method(mouse, 7, {}) == DI_OK, "Foreground mouse could not reacquire after activation");
     check(guest.method(mouse, 9, {20, state}) == DI_OK && guest.byte(state + 12) == 0 && guest.byte(state + 16) == 0,
           "Button release or focus clearing failed");
     check(guest.method(mouse, 8, {}) == DI_OK &&
           guest.method(mouse, 9, {20, state}) == static_cast<std::uint32_t>(DIERR_NOTACQUIRED),
           "Polling an unacquired mouse should fail");
+}
+
+void alt_tab_input_focus(Fixture& guest) {
+    const auto make_window = [&] {
+        return guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    };
+    const auto main = make_window();
+    const auto other = make_window();
+    check(main && other && main != other, "Could not create two guest input windows");
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "Could not create focus DirectInput");
+    const auto input = guest.get(out);
+    const auto create = [&](const GUID& id) {
+        guest.copy(format, std::span(&id, 1));
+        check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not create a focus-test device");
+        return guest.get(out);
+    };
+    const auto keyboard = create(GUID_SysKeyboard);
+    const auto mouse = create(GUID_SysMouse);
+    post(guest, main, WM_ACTIVATE, WA_ACTIVE, 0);
+    configure_device(guest, keyboard, 256, main);
+    configure_device(guest, mouse, 20, main);
+    constexpr auto keys = Fixture::data + 0x181;
+    constexpr auto pointer = Fixture::data + 0x2b1;
+    constexpr auto lost = static_cast<std::uint32_t>(DIERR_INPUTLOST);
+    constexpr auto priority = static_cast<std::uint32_t>(DIERR_OTHERAPPHASPRIO);
+    constexpr auto sentinel = 0x231f4a6du;
+    const auto require_lost = [&](std::uint32_t device, std::uint32_t size, std::uint32_t output) {
+        guest.put(output, sentinel);
+        check(guest.method(device, 9, {size, output}) == lost && guest.get(output) == sentinel,
+              "Foreground input loss changed the guest state buffer");
+    };
+
+    post(guest, main, WM_KEYDOWN, 'A', 0x001e0001);
+    post(guest, main, WM_LBUTTONDOWN, 0, 0);
+    post(guest, other, WM_KILLFOCUS, 0, 0);
+    post(guest, other, WM_ACTIVATE, WA_INACTIVE, 0);
+    check(guest.method(keyboard, 9, {256, keys}) == DI_OK && guest.byte(keys + DIK_A) == 0x80 &&
+          guest.method(mouse, 9, {20, pointer}) == DI_OK && guest.byte(pointer + 12) == 0x80,
+          "An unrelated window lost the active window's held input");
+
+    post(guest, main, WM_ACTIVATEAPP, 0, 0);
+    post(guest, main, WM_ACTIVATE, WA_INACTIVE, 0);
+    post(guest, main, WM_KILLFOCUS, 0, 0);
+    require_lost(keyboard, 256, keys);
+    require_lost(mouse, 20, pointer);
+    post(guest, main, WM_SETFOCUS, 0, 0);
+    check(guest.method(keyboard, 7, {}) == priority && guest.method(mouse, 7, {}) == priority,
+          "A stray focus message allowed foreground acquisition in an inactive application");
+    post(guest, main, WM_KEYDOWN, 'B', 0x00300001);
+    post(guest, main, WM_RBUTTONDOWN, 0, 0);
+    post(guest, main, WM_MOUSEWHEEL, 0x00780000, 0);
+    post(guest, main, WM_MOUSEMOVE, 0, 0x00280032);
+    post(guest, main, WM_ACTIVATEAPP, 1, 0);
+    require_lost(keyboard, 256, keys);
+    require_lost(mouse, 20, pointer);
+    check(guest.method(keyboard, 7, {}) == DI_OK && guest.method(mouse, 7, {}) == DI_OK,
+          "Foreground devices could not reacquire after Alt-Tab");
+    check(guest.method(keyboard, 9, {256, keys}) == DI_OK && !guest.byte(keys + DIK_A) && !guest.byte(keys + DIK_B) &&
+          guest.method(mouse, 9, {20, pointer}) == DI_OK && !guest.get(pointer + 8) &&
+          !guest.byte(pointer + 12) && !guest.byte(pointer + 13), "Inactive input leaked into the reacquired devices");
+    post(guest, main, WM_MOUSEMOVE, 0, 0xfff90005);
+    check(guest.method(mouse, 9, {20, pointer}) == DI_OK && !guest.get(pointer) && !guest.get(pointer + 4),
+          "The first mouse sample after Alt-Tab used the inactive coordinate baseline");
+    post(guest, main, WM_MOUSEMOVE, 0, 0xfff60008);
+    check(guest.method(mouse, 9, {20, pointer}) == DI_OK && guest.get(pointer) == 3 &&
+          guest.get(pointer + 4) == 0xfffffffdu, "Foreground relative motion did not resume");
+
+    post(guest, main, WM_ACTIVATE, 0x00010000u | WA_ACTIVE, 0);
+    require_lost(keyboard, 256, keys);
+    require_lost(mouse, 20, pointer);
+    post(guest, other, WM_ACTIVATE, WA_CLICKACTIVE, 0);
+    check(guest.method(keyboard, 7, {}) == priority && guest.method(mouse, 7, {}) == priority,
+          "A different active window could acquire devices bound to a minimized window");
+    post(guest, other, WM_KEYDOWN, 'D', 0x00200001);
+    post(guest, main, WM_ACTIVATE, WA_ACTIVE, 0);
+    check(guest.method(keyboard, 7, {}) == DI_OK && guest.method(mouse, 7, {}) == DI_OK &&
+          guest.method(keyboard, 9, {256, keys}) == DI_OK && !guest.byte(keys + DIK_D),
+          "Another virtual window's key state leaked when the original window returned");
+
+    const auto background = create(GUID_SysKeyboard);
+    configure_device(guest, background, 256, main, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND);
+    post(guest, main, WM_ACTIVATEAPP, 0, 0);
+    post(guest, main, WM_KEYDOWN, 'C', 0x002e0001);
+    require_lost(keyboard, 256, keys);
+    check(guest.method(background, 9, {256, keys}) == DI_OK && guest.byte(keys + DIK_C) == 0x80,
+          "A background acquisition lost explicitly dispatched input");
+    std::puts("PASS: guest Alt-Tab, minimized windows, foreground reacquisition and background input");
 }
 
 void seeded_input_bursts(Fixture& guest) {
@@ -471,15 +564,15 @@ void seeded_input_bursts(Fixture& guest) {
     };
     std::array<std::uint8_t, 256> filler;
     filler.fill(poison);
-    const auto poll = [&](std::uint32_t device, std::uint32_t address, std::uint32_t bytes, bool acquired) {
+    const auto poll = [&](std::uint32_t device, std::uint32_t address, std::uint32_t bytes, std::uint32_t expected) {
         guest.put(address - 4, guard);
         guest.put(address + bytes, guard);
         guest.copy(address, std::span<const std::uint8_t>(filler).first(bytes));
-        check(guest.method(device, 9, {bytes, address}) == (acquired ? DI_OK : not_acquired),
+        check(guest.method(device, 9, {bytes, address}) == expected,
               "Unexpected immediate DirectInput result");
         check(guest.get(address - 4) == guard && guest.get(address + bytes) == guard,
               "DirectInput wrote outside the guest state buffer");
-        if (!acquired) {
+        if (expected != DI_OK) {
             for (unsigned index = 0; index < bytes; ++index) {
                 check(guest.byte(address + index) == poison, "An unacquired device modified the guest state buffer");
             }
@@ -492,6 +585,7 @@ void seeded_input_bursts(Fixture& guest) {
     for (unsigned burst = 0; burst < burst_count; ++burst) {
         try {
             const bool cycle_acquire = burst % 11 == 6;
+            bool app_deactivated = false;
             if (cycle_acquire) {
                 check(guest.method(keyboard, 8, {}) == DI_OK && guest.method(mouse, 8, {}) == DI_OK,
                       "Could not unacquire the input devices");
@@ -500,8 +594,14 @@ void seeded_input_bursts(Fixture& guest) {
             const auto count = 3 + choose(19);
             for (unsigned index = 0; index < count; ++index) {
                 if (burst % 9 == 4 && index == count / 2) {
-                    const auto message = static_cast<std::uint32_t>(focus_losses % 2 ? WM_ACTIVATEAPP : WM_KILLFOCUS);
-                    queue.push_back({message, 0, 0});
+                    app_deactivated = focus_losses % 2 != 0;
+                    if (app_deactivated) {
+                        queue.push_back({WM_ACTIVATEAPP, 0, 0});
+                        queue.push_back({WM_ACTIVATEAPP, 1, 0});
+                    } else {
+                        queue.push_back({WM_KILLFOCUS, 0, 0});
+                        queue.push_back({WM_SETFOCUS, 0, 0});
+                    }
                     ++focus_losses;
                     expected_keys.fill(0);
                     expected_buttons.fill(0);
@@ -557,20 +657,21 @@ void seeded_input_bursts(Fixture& guest) {
                 ++messages;
             }
             check(guest.call("PeekMessageA", {msg, hwnd, 0, 0, PM_REMOVE}) == 0, "Input queue did not drain");
-            if (cycle_acquire) {
-                poll(keyboard, key_state, 256, false);
-                poll(mouse, mouse_state, 20, false);
+            if (cycle_acquire || app_deactivated) {
+                const auto expected = cycle_acquire ? not_acquired : static_cast<std::uint32_t>(DIERR_INPUTLOST);
+                poll(keyboard, key_state, 256, expected);
+                poll(mouse, mouse_state, 20, expected);
                 check(guest.method(keyboard, 7, {}) == DI_OK && guest.method(mouse, 7, {}) == DI_OK,
                       "Could not reacquire the input devices");
                 delta.fill(0);
                 ++reacquisitions;
             }
-            poll(keyboard, key_state, 256, true);
+            poll(keyboard, key_state, 256, DI_OK);
             for (unsigned index = 0; index < expected_keys.size(); ++index) {
                 check(guest.byte(key_state + index) == expected_keys[index], "Keyboard state differs from posted input");
             }
             for (unsigned sample = 0; sample < 2; ++sample) {
-                poll(mouse, mouse_state, 20, true);
+                poll(mouse, mouse_state, 20, DI_OK);
                 for (unsigned axis = 0; axis < delta.size(); ++axis) {
                     check(guest.get(mouse_state + 4 * axis) == std::bit_cast<std::uint32_t>(delta[axis]),
                           "Mouse movement differs from posted input or did not reset after read");
@@ -702,7 +803,16 @@ void buffered_input_devices(Fixture& guest, ManualWin32Clock* recording_clock) {
     dispatch(20, WM_LBUTTONDOWN, 0, 0);
     pending(keyboard, DIGDD_PEEK, DI_OK, 1);
     pending(mouse, DIGDD_PEEK, DI_OK, 1);
-    dispatch(21, WM_KILLFOCUS, 0, 0);
+    dispatch(21, WM_ACTIVATEAPP, 0, 0);
+    constexpr auto lost = static_cast<std::uint32_t>(DIERR_INPUTLOST);
+    for (const auto device : {keyboard, second_keyboard, mouse}) {
+        check(read_events(device, 1, records, 0) == lost && guest.get(count_field) == 1,
+              "Buffered foreground acquisition did not report input loss");
+    }
+    dispatch(22, WM_ACTIVATEAPP, 1, 0);
+    for (const auto device : {keyboard, second_keyboard, mouse}) {
+        check(guest.method(device, 7, {}) == DI_OK, "Buffered foreground device could not reacquire");
+    }
     pending(keyboard, DIGDD_PEEK, DI_OK, 0);
     pending(mouse, DIGDD_PEEK, DI_OK, 0);
     dispatch(22, WM_LBUTTONDOWN, 0, 0);
@@ -1086,6 +1196,8 @@ int main(int argc, char* argv[]) {
         Fixture positions;
         wave_position_units(positions);
         input_transitions(guest);
+        Fixture focus;
+        alt_tab_input_focus(focus);
         Fixture input_bursts;
         seeded_input_bursts(input_bursts);
         replay_buffered_input();

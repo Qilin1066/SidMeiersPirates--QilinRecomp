@@ -382,6 +382,9 @@ void restore_gamepad_events(const TraceResult& result, Args args, std::uint32_t 
 struct Device {
     InputDevice kind{InputDevice::keyboard};
     bool acquired{};
+    bool foreground{true};
+    bool focus_lost{};
+    std::uint32_t cooperative_window{};
     std::uint32_t format_bytes{};
     std::array<std::int64_t, 3> cursor{};
     std::uint32_t buffer_size{};
@@ -427,7 +430,12 @@ struct InputState {
     std::array<std::int64_t, 3> mouse{};
     std::optional<std::pair<std::int16_t, std::int16_t>> previous;
     std::uint32_t window{};
-    std::uint32_t focus_epoch{};
+
+    void clear_focus() {
+        keys.fill(std::byte{});
+        buttons.fill(std::byte{});
+        previous.reset();
+    }
 
     void message(const X86WindowMessage& msg, const auto& emit) {
         const auto param = signed_bits(msg.lparam);
@@ -486,15 +494,6 @@ struct InputState {
             }
             return;
         }
-        case WM_ACTIVATEAPP:
-            if (msg.wparam) { return; }
-            [[fallthrough]];
-        case WM_KILLFOCUS:
-            keys.fill(std::byte{});
-            buttons.fill(std::byte{});
-            previous.reset();
-            ++focus_epoch;
-            return;
         }
     }
 };
@@ -511,7 +510,15 @@ public:
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
     void message(const X86WindowMessage& message) {
         const std::lock_guard lock(mutex_);
-        const auto old_epoch = state_.focus_epoch;
+        if (focus_message(message)) { return; }
+        if (app_active_) {
+            if (focused_window_ && *focused_window_ != message.window) { return; }
+        } else if (std::ranges::none_of(objects_, [](const auto& entry) {
+            const auto& device = entry.second.device;
+            return device.acquired && !device.foreground && device.kind != InputDevice::gamepad;
+        })) {
+            return;
+        }
         std::optional<std::uint32_t> sequence;
         state_.message(message, [&](bool mouse, std::uint32_t offset, std::uint32_t value) {
             const auto kind = mouse ? InputDevice::mouse : InputDevice::keyboard;
@@ -526,14 +533,6 @@ public:
                 device.enqueue({offset, value, message.time, *sequence});
             }
         });
-        if (state_.focus_epoch != old_epoch) {
-            for (auto& [address, object] : objects_) {
-                object.device.discard_events();
-                if (object.device.kind == InputDevice::mouse) {
-                    object.device.cursor = state_.mouse;
-                }
-            }
-        }
     }
 
     void render(std::span<std::int16_t> samples, std::uint32_t padding, bool headless);
@@ -556,6 +555,9 @@ public:
     }
 
 private:
+    bool has_foreground(const Device& device) const;
+    bool focus_message(const X86WindowMessage& message);
+    void refresh_focus(bool clear_gamepads = false);
     std::uint32_t exports(std::uint32_t slot, Args args, const X86Memory& memory);
     std::uint32_t wave(std::uint32_t slot, Args args, const X86Memory& memory);
     static void refresh_headers(WaveDevice& wave, const X86Memory& memory);
@@ -575,6 +577,10 @@ private:
     std::unordered_map<std::uint32_t, Object> objects_;
     Win32Timing timing_;
     InputState state_;
+    bool app_active_{true};
+    // No initial activation message is required. Zero after deactivation means no active/focused guest window.
+    std::optional<std::uint32_t> active_window_;
+    std::optional<std::uint32_t> focused_window_;
     std::uint32_t input_sequence_{};
     std::unordered_map<std::uint32_t, WaveDevice> waves_;
     std::uint32_t next_wave_handle_ = 0xe2000000;
@@ -582,6 +588,78 @@ private:
     std::vector<float> mixed_;
     WasapiOutput output_;
 };
+
+bool Win32Media::Impl::has_foreground(const Device& device) const {
+    if (!device.foreground || device.kind == InputDevice::gamepad) {
+        return true;
+    }
+    return app_active_ && (!active_window_ ||
+           (*active_window_ && (!device.cooperative_window || *active_window_ == device.cooperative_window)));
+}
+
+void Win32Media::Impl::refresh_focus(bool clear_gamepads) {
+    state_.clear_focus();
+    for (auto& [address, object] : objects_) {
+        auto& device = object.device;
+        if (device.kind == InputDevice::gamepad) {
+            if (clear_gamepads) { device.discard_events(); }
+            continue;
+        }
+        if (!device.foreground) { continue; }
+        device.discard_events();
+        if (device.kind == InputDevice::mouse) {
+            device.cursor = state_.mouse;
+        }
+        if (device.acquired && !has_foreground(device)) {
+            device.acquired = false;
+            device.focus_lost = true;
+        }
+    }
+}
+
+bool Win32Media::Impl::focus_message(const X86WindowMessage& message) {
+    const auto window = message.window;
+    switch (message.message) {
+    case WM_ACTIVATEAPP: {
+        const bool active = message.wparam != 0;
+        if (app_active_ != active) {
+            app_active_ = active;
+            if (active) {
+                if (!active_window_.value_or(0)) { active_window_ = window; }
+                if (!focused_window_.value_or(0)) { focused_window_ = *active_window_; }
+            }
+            refresh_focus(!active);
+        }
+        return true;
+    }
+    case WM_ACTIVATE:
+        if (LOWORD(message.wparam) != WA_INACTIVE && !HIWORD(message.wparam)) {
+            if (active_window_ != window || focused_window_ != window) {
+                active_window_ = focused_window_ = window;
+                refresh_focus();
+            }
+        } else if (!active_window_ || active_window_ == window) {
+            active_window_ = 0;
+            if (!focused_window_ || focused_window_ == window) { focused_window_ = 0; }
+            refresh_focus();
+        }
+        return true;
+    case WM_SETFOCUS:
+        if (focused_window_ != window) {
+            focused_window_ = window;
+            refresh_focus();
+        }
+        return true;
+    case WM_KILLFOCUS:
+        if (!focused_window_ || focused_window_ == window) {
+            focused_window_ = 0;
+            refresh_focus(true);
+        }
+        return true;
+    default:
+        return false;
+    }
+}
 
 std::uint32_t Win32Media::Impl::create(Object obj, std::span<std::byte> result, const X86Memory& memory) {
     const auto slots = arities(obj.type).size();
@@ -972,6 +1050,9 @@ GamepadControls Win32Media::Impl::sample_gamepad(Device& device, std::optional<s
 std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args args, const X86Memory& memory) {
     const bool mouse = device.kind == InputDevice::mouse;
     const bool gamepad = device.kind == InputDevice::gamepad;
+    const auto require_acquired = [&] {
+        if (!device.acquired) { reject(device.focus_lost ? DIERR_INPUTLOST : DIERR_NOTACQUIRED); }
+    };
     switch (slot) {
     case 3: { // GetCapabilities
         auto bytes = memory.write(args[1], 44);
@@ -1015,18 +1096,21 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
     }
     case 7: // Acquire
         if (!device.format_bytes) { reject(DIERR_INVALIDPARAM); }
+        if (!has_foreground(device)) { reject(DIERR_OTHERAPPHASPRIO); }
         if (device.acquired) { return S_FALSE; }
         device.acquired = true;
+        device.focus_lost = false;
         device.cursor = state_.mouse;
         device.discard_events();
         return DI_OK;
     case 8: // Unacquire
+        device.focus_lost = false;
         if (!device.acquired) { return S_FALSE; }
         device.acquired = false;
         device.discard_events();
         return DI_OK;
     case 9: { // GetDeviceState
-        if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
+        require_acquired();
         if (args[1] != device.format_bytes) { reject(DIERR_INVALIDPARAM); }
         const auto bytes = memory.write(args[2], args[1]);
         if (gamepad) {
@@ -1049,7 +1133,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
     }
     case 10: { // GetDeviceData, x86 DIDEVICEOBJECTDATA and its pre-DirectInput 8 form
         if (!device.buffer_size) { reject(DIERR_NOTBUFFERED); }
-        if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
+        require_acquired();
         if (device.gamepad_lost) { reject(DIERR_INPUTLOST); }
         const auto stride = args[1];
         if ((stride != 16 && stride != 20) || (args[4] & ~DIGDD_PEEK)) { reject(DIERR_INVALIDPARAM); }
@@ -1122,11 +1206,14 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         if (!std::has_single_bit(args[2] & access) || !std::has_single_bit(args[2] & focus)) {
             reject(DIERR_INVALIDPARAM);
         }
+        if (device.acquired) { reject(DIERR_ACQUIRED); }
+        device.cooperative_window = args[1];
+        device.foreground = (args[2] & DISCL_FOREGROUND) != 0;
         // Virtual devices accept exclusive requests without locking host devices or excluding guest peers.
         return DI_OK;
     }
     case 25: // Poll
-        if (!device.acquired) { reject(DIERR_NOTACQUIRED); }
+        require_acquired();
         if (gamepad && device.buffer_size) {
             static_cast<void>(sample_gamepad(device, input_sequence_++));
             return DI_OK;
