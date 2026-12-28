@@ -589,6 +589,12 @@ void ret(GuestContext& ctx, std::uint16_t discard, std::uint8_t width) {
     }
 }
 
+void sahf(GuestContext& ctx) noexcept {
+    const auto ah = ctx.gpr[static_cast<std::size_t>(Reg::eax)] >> 8;
+    constexpr auto transferred = sf | zf | af | pf | cf;
+    set_flags(ctx, 0xffu, (ah & transferred) | 2u);
+}
+
 bool condition(const GuestContext& ctx, Condition code) noexcept {
     const bool carry = (ctx.eflags & cf) != 0;
     const bool parity = (ctx.eflags & pf) != 0;

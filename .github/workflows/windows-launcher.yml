@@ -74,6 +74,9 @@ jobs:
       - name: Compare lifted edge cases with the native x86 CPU
         run: python -B tests/x86_edge_diff.py --lifter out/native-x64/native/Release/PiratesPe32Lift.exe --build-dir out/x86-edge-diff
 
+      - name: Compare linked x87 flag chains and SAHF flags with native x86
+        run: python -B tests/x87_flag_chain_test.py out/native-x64/native/Release/x86recomp.exe --lifter out/native-x64/native/Release/PiratesPe32Lift.exe --build-dir out/x87-flag-chain
+
       - name: Verify patch manifests and incremental recompilation
         run: python -B tests/x86recomp_manifest_test.py out/native-x64/native/Release/x86recomp.exe
 

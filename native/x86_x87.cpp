@@ -23,6 +23,7 @@ constexpr std::uint64_t integer_bit = std::uint64_t{1} << 63;
 constexpr std::uint64_t quiet_bit = integer_bit >> 1;
 
 enum class Tag : std::uint16_t { valid, zero, special, empty };
+enum class Comparison { ordered, ordered_pop, unordered };
 
 struct Extended {
     std::uint64_t significand;
@@ -36,6 +37,7 @@ struct Extended {
     }
     [[nodiscard]] bool malformed() const noexcept { return exponent() != 0 && !(significand & integer_bit); }
     [[nodiscard]] bool nan() const noexcept { return exponent() == exponent_mask && significand != integer_bit; }
+    [[nodiscard]] bool signaling_nan() const noexcept { return nan() && !(significand & quiet_bit); }
 };
 
 constexpr Extended indefinite{integer_bit | quiet_bit, exponent_mask | sign_bit};
@@ -182,14 +184,19 @@ std::uint16_t compare_values(Extended left, Extended right) noexcept {
     return smaller_magnitude != left.negative() ? c0 : 0;
 }
 
-void compare_pop(X87State& x87, std::optional<Extended> source, bool source_denormal = false) {
+void compare(X87State& x87, Comparison mode, std::optional<Extended> source, bool source_denormal = false) {
     const auto physical = top(x87);
     const auto first = from_slot(x87, physical);
     const bool incomplete = empty(x87, physical) || !source;
     const bool unordered = incomplete || first.nan() || source->nan() || first.malformed() || source->malformed();
     bool can_pop = true;
     if (unordered) {
-        can_pop = record_exception(x87, static_cast<std::uint16_t>(invalid | (incomplete ? stack_fault : 0)));
+        // FUCOM reports quiet NaNs as unordered without an invalid-operation exception.
+        const bool invalid_operand = incomplete || mode != Comparison::unordered || first.malformed() ||
+                                     source->malformed() || first.signaling_nan() || source->signaling_nan();
+        if (invalid_operand) {
+            can_pop = record_exception(x87, static_cast<std::uint16_t>(invalid | (incomplete ? stack_fault : 0)));
+        }
         update_status(x87, c0 | c1 | c2 | c3, c0 | c2 | c3);
     } else {
         if (source_denormal || first.denormalized() || source->denormalized()) {
@@ -198,7 +205,20 @@ void compare_pop(X87State& x87, std::optional<Extended> source, bool source_deno
         update_status(x87, c0 | c1 | c2 | c3, compare_values(first, *source));
     }
     // The comparison status is observable even when a pending fault prevents the pop.
-    if (can_pop) pop_top(x87);
+    if (mode == Comparison::ordered_pop && can_pop) pop_top(x87);
+}
+
+void compare_register(GuestContext& ctx, Comparison mode, unsigned source) {
+    wait(ctx.x87);
+    auto& x87 = ctx.x87;
+    const auto physical = slot(x87, source);
+    compare(x87, mode, empty(x87, physical) ? std::nullopt : std::optional{from_slot(x87, physical)});
+}
+
+void compare_memory(GuestContext& ctx, Comparison mode, Operand source) {
+    wait(ctx.x87);
+    const auto input = read_float(ctx, source);
+    compare(ctx.x87, mode, input.value, input.denormalized);
 }
 
 Extended encode_integer(std::uint64_t magnitude, bool negative) noexcept {
@@ -249,17 +269,24 @@ void x87_fstp(GuestContext& ctx, unsigned destination) {
     pop_top(x87);
 }
 
+void x87_fcom(GuestContext& ctx, unsigned source) {
+    compare_register(ctx, Comparison::ordered, source);
+}
+
+void x87_fcom(GuestContext& ctx, Operand source) {
+    compare_memory(ctx, Comparison::ordered, source);
+}
+
 void x87_fcomp(GuestContext& ctx, unsigned source) {
-    wait(ctx.x87);
-    auto& x87 = ctx.x87;
-    const auto physical = slot(x87, source);
-    compare_pop(x87, empty(x87, physical) ? std::nullopt : std::optional{from_slot(x87, physical)});
+    compare_register(ctx, Comparison::ordered_pop, source);
 }
 
 void x87_fcomp(GuestContext& ctx, Operand source) {
-    wait(ctx.x87);
-    const auto input = read_float(ctx, source);
-    compare_pop(ctx.x87, input.value, input.denormalized);
+    compare_memory(ctx, Comparison::ordered_pop, source);
+}
+
+void x87_fucom(GuestContext& ctx, unsigned source) {
+    compare_register(ctx, Comparison::unordered, source);
 }
 
 void x87_fnstsw(GuestContext& ctx, Operand destination) {

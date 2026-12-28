@@ -147,6 +147,7 @@ void pop(GuestContext& ctx, Operand dst);
 void leave(GuestContext& ctx, std::uint8_t width = 4);
 void call(GuestContext& ctx, Operand target, std::uint32_t return_va, std::uint8_t width = 4);
 void ret(GuestContext& ctx, std::uint16_t discard = 0, std::uint8_t width = 4);
+void sahf(GuestContext& ctx) noexcept;
 [[nodiscard]] bool condition(const GuestContext& ctx, Condition code) noexcept;
 
 } // namespace pirates::x86

@@ -377,6 +377,10 @@ bool emit_instruction(std::ostream& output, Rva rva, const cs_insn& insn, std::u
         return true;
     case X86_INS_NOP:
         return false;
+    case X86_INS_SAHF:
+        require(0);
+        output << "    x86::sahf(ctx);\n";
+        return false;
     case X86_INS_MOV:
         require(2);
         output << std::format("    mov(ctx, {}, {});\n", op(0), op(1));
@@ -411,17 +415,25 @@ bool emit_instruction(std::ostream& output, Rva rva, const cs_insn& insn, std::u
         require(0);
         output << "    x86::x87_wait(ctx);\n";
         return false;
-    case X86_INS_FLD:
+    case X86_INS_FCOM:
     case X86_INS_FCOMP:
-    case X86_INS_FSTP: {
-        if (insn.id == X86_INS_FCOMP && x86.op_count == 0) {
-            output << "    x86::x87_fcomp(ctx, 1u);\n";
-            return false;
+    case X86_INS_FUCOM: {
+        const auto helper = insn.id == X86_INS_FCOM ? "fcom" : insn.id == X86_INS_FCOMP ? "fcomp" : "fucom";
+        if (x86.op_count == 0) {
+            output << std::format("    x86::x87_{}(ctx, 1u);\n", helper);
+        } else {
+            require(1);
+            output << std::format("    x86::x87_{}(ctx, {});\n", helper,
+                                  x87_operand(x86.operands[0], rva, insn, insn.id != X86_INS_FUCOM));
         }
+        return false;
+    }
+    case X86_INS_FLD:
+    case X86_INS_FSTP: {
         require(1);
-        const auto helper = insn.id == X86_INS_FLD ? "fld" : insn.id == X86_INS_FCOMP ? "fcomp" : "fstp";
+        const auto helper = insn.id == X86_INS_FLD ? "fld" : "fstp";
         output << std::format("    x86::x87_{}(ctx, {});\n", helper,
-                              x87_operand(x86.operands[0], rva, insn, insn.id != X86_INS_FSTP));
+                              x87_operand(x86.operands[0], rva, insn, insn.id == X86_INS_FLD));
         return false;
     }
     case X86_INS_FNSTSW:
