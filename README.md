@@ -4,7 +4,7 @@ A C++23 launcher for the original 32-bit Windows release of Sid Meier’s Pirate
 
 ## Native runtime work
 
-The 64-bit C++23 and Vulkan 1.3 build currently provides a GPU smoke test and a synthetic x86-to-x64 parity fixture. See the [native runtime scope and build instructions](native/README.md).
+The 64-bit C++23 and Vulkan 1.3 build currently provides GPU smoke tests for headless readback and Windows presentation, plus a synthetic x86-to-x64 parity fixture. See the [native runtime scope and build instructions](native/README.md).
 
 ## Download
 

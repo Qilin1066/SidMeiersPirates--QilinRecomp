@@ -17,6 +17,7 @@ if(BUILD_TESTING AND PIRATES_ENABLE_GPU_TEST)
 endif()
 
 if(WIN32)
+    target_sources(PiratesVulkanSmoke PRIVATE win32_present.cpp)
     target_compile_definitions(PiratesVulkanSmoke PRIVATE VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(PiratesVulkanSmoke PRIVATE user32)
 
