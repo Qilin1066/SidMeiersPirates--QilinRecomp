@@ -1,4 +1,5 @@
 #include "vulkan_geometry_staging.hpp"
+#include "vulkan_graphics_pipeline_cache.hpp"
 #include "vulkan_legacy_shader.hpp"
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -116,7 +118,7 @@ vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format dept
     });
 }
 
-vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUtils& debug,
+GraphicsPipelineCache create_cache(const vk::raii::Device& device, const DebugUtils& debug,
                                    vk::RenderPass pass, vk::PipelineLayout layout) {
     // Original synthetic VS 3.0: DCL POSITION0/COLOR0 for each interface, then MOV each input.
     constexpr std::uint32_t dcl = 0x0200001F;
@@ -141,60 +143,107 @@ vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUt
     stage.alpha = {TextureOp::select1, {TextureArgument{TextureSource::diffuse}}};
     stage.texture_bound = false;
     pixel_state.stages.push_back(stage);
-    const auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
-    const auto pixel = create_fixed_function_shader(device, pixel_state, debug, "Synthetic D3D9 diffuse combiner PS");
+    auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
+    auto pixel = create_fixed_function_shader(device, pixel_state, debug, "Synthetic D3D9 diffuse combiner PS");
     if (vertex.stage != Stage::vertex || pixel.stage != Stage::fragment) {
         throw std::runtime_error("The translated shaders have unexpected stages");
     }
 
-    const std::array stages{
-        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex, .module = *vertex.module, .pName = "main"},
-        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment, .module = *pixel.module, .pName = "main"},
-    };
-    const vk::VertexInputBindingDescription binding{.stride = sizeof(Vertex)};
+    const std::array bindings{vk::VertexInputBindingDescription{.stride = sizeof(Vertex)}};
     const std::array attributes{
         vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32A32Sfloat,
                                             .offset = offsetof(Vertex, position)},
         vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32A32Sfloat,
                                             .offset = offsetof(Vertex, color)},
     };
-    const vk::PipelineVertexInputStateCreateInfo inputs{
-        .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
-        .vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size()),
-        .pVertexAttributeDescriptions = attributes.data(),
-    };
-    const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
-    const vk::Viewport viewport{
-        .width = static_cast<float>(target_size.width), .height = static_cast<float>(target_size.height), .maxDepth = 1,
-    };
-    const vk::PipelineViewportStateCreateInfo bounds{.viewportCount = 1, .pViewports = &viewport, .scissorCount = 1};
-    const vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill, .lineWidth = 1};
-    const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
-    const vk::StencilOpState stencil{
+    return GraphicsPipelineCache(device, std::move(vertex.module), std::move(pixel.module), GraphicsPipelineFamily{
+        .layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes,
+    }, 2);
+}
+
+GraphicsPipelineCache::Lease check_cache(GraphicsPipelineCache& cache) {
+    constexpr vk::StencilOpState stencil{
         .failOp = vk::StencilOp::eKeep, .passOp = vk::StencilOp::eIncrementAndClamp,
         .depthFailOp = vk::StencilOp::eKeep, .compareOp = vk::CompareOp::eEqual,
         .compareMask = 0xff, .writeMask = 0xff,
     };
-    const vk::PipelineDepthStencilStateCreateInfo depth_stencil{
-        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = vk::CompareOp::eLess,
-        .stencilTestEnable = VK_TRUE, .front = stencil, .back = stencil,
+    constexpr GraphicsPipelineState draw_state{
+        .depth_test = true, .depth_write = true, .depth_compare = vk::CompareOp::eLess,
+        .stencil_test = true, .front = stencil, .back = stencil,
     };
-    const vk::PipelineColorBlendAttachmentState blend_attachment{
-        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+    const auto require = [](bool condition, const char* message) {
+        if (!condition) {
+            throw std::runtime_error(message);
+        }
     };
-    const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1, .pAttachments = &blend_attachment};
-    constexpr std::array dynamic_states{vk::DynamicState::eScissor, vk::DynamicState::eStencilReference};
-    const vk::PipelineDynamicStateCreateInfo dynamic{
-        .dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size()), .pDynamicStates = dynamic_states.data(),
+
+    const auto pipeline = cache.acquire(draw_state);
+    auto equivalent = draw_state;
+    equivalent.blend.srcColorBlendFactor = vk::BlendFactor::eSrcAlpha;
+    equivalent.blend.alphaBlendOp = vk::BlendOp::eReverseSubtract;
+    equivalent.front.reference = 9;
+    equivalent.back.reference = 10;
+    equivalent.depth_bias_slope = 7;
+    require(cache.acquire(equivalent) == pipeline, "Disabled blend/bias or dynamic stencil reference split a pipeline");
+
+    auto inactive = draw_state;
+    inactive.depth_test = false;
+    inactive.stencil_test = false;
+    const auto disabled = cache.acquire(inactive);
+    require(**disabled != **pipeline, "Independent active depth/stencil state shared a pipeline");
+    inactive.depth_write = false;
+    inactive.depth_compare = vk::CompareOp::eNever;
+    inactive.front.passOp = vk::StencilOp::eReplace;
+    inactive.back.writeMask = 0x34;
+    require(cache.acquire(inactive) == disabled, "Disabled depth/stencil parameters split a pipeline");
+    require(cache.acquire(draw_state) == pipeline, "Recently used draw pipeline was lost");
+
+    auto enabled_blend = draw_state;
+    enabled_blend.blend.blendEnable = VK_TRUE;
+    enabled_blend.blend.colorBlendOp = vk::BlendOp::eMin;
+    const auto blend_pipeline = cache.acquire(enabled_blend);
+    require(**blend_pipeline != **pipeline, "Active blend state shared a pipeline");
+    enabled_blend.blend.srcColorBlendFactor = vk::BlendFactor::eSrcAlpha;
+    enabled_blend.blend.dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
+    require(cache.acquire(enabled_blend) == blend_pipeline, "Ignored min-blend factors split a pipeline");
+    require(cache.acquire(draw_state) == pipeline, "LRU evicted the recently used draw pipeline");
+    require(**cache.acquire(inactive) != **disabled, "Evicted pipeline was returned instead of recreated");
+    require(**cache.acquire(enabled_blend) != **blend_pipeline, "LRU did not evict the least recently used pipeline");
+
+    const auto require_variant = [&](const GraphicsPipelineState& state, const char* message) {
+        const auto base = cache.acquire(draw_state);
+        require(**cache.acquire(state) != **base, message);
     };
-    return device.createGraphicsPipeline(nullptr, vk::GraphicsPipelineCreateInfo{
-        .stageCount = static_cast<std::uint32_t>(stages.size()), .pStages = stages.data(),
-        .pVertexInputState = &inputs, .pInputAssemblyState = &assembly, .pViewportState = &bounds,
-        .pRasterizationState = &raster, .pMultisampleState = &samples, .pDepthStencilState = &depth_stencil,
-        .pColorBlendState = &blend, .pDynamicState = &dynamic,
-        .layout = layout, .renderPass = pass,
-    });
+    auto variant = draw_state;
+    variant.depth_compare = vk::CompareOp::eGreater;
+    require_variant(variant, "Active depth comparison split was lost");
+    variant = draw_state;
+    variant.back.writeMask = 0;
+    require_variant(variant, "Active back stencil mask split was lost");
+    variant = draw_state;
+    variant.cull = vk::CullModeFlagBits::eBack;
+    require_variant(variant, "Cull mode split was lost");
+    variant = draw_state;
+    variant.front_face = vk::FrontFace::eClockwise;
+    require_variant(variant, "Front winding split was lost");
+    variant = draw_state;
+    variant.depth_bias = true;
+    variant.depth_bias_constant = 1;
+    const auto bias = cache.acquire(variant);
+    const auto unbiased = cache.acquire(draw_state);
+    require(**bias != **unbiased, "Enabled depth bias shared a pipeline with disabled bias");
+    variant.depth_bias_constant = 2;
+    require(**cache.acquire(variant) != **bias, "Active depth bias parameters split was lost");
+    require(**unbiased != **pipeline, "Original draw pipeline was never evicted");
+    variant.depth_bias_constant = std::numeric_limits<float>::quiet_NaN();
+    bool rejected = false;
+    try {
+        static_cast<void>(cache.acquire(variant));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && cache.acquire(draw_state) == unbiased, "Invalid depth bias disrupted the pipeline cache");
+    return pipeline;
 }
 
 struct Attachment {
@@ -279,8 +328,9 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         .width = target_size.width, .height = target_size.height, .layers = 1,
     });
     const auto layout = device.createPipelineLayout({});
-    const auto pipeline = create_pipeline(device, debug, *pass, *layout);
-    debug.name(device, *pipeline, "D3D9 triangle pipeline", guest);
+    auto pipeline_cache = create_cache(device, debug, *pass, *layout);
+    const auto pipeline = check_cache(pipeline_cache);
+    debug.name(device, **pipeline, "D3D9 triangle pipeline", guest);
     const auto readback = host_buffer(physical, device, readback_size, vk::BufferUsageFlagBits::eTransferDst);
     debug.name(device, *readback.buffer, "D3D9 triangle color, depth and stencil readback", guest);
 
@@ -307,7 +357,12 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
             .renderPass = *pass, .framebuffer = *framebuffer, .renderArea = {.extent = target_size},
             .clearValueCount = static_cast<std::uint32_t>(clears.size()), .pClearValues = clears.data(),
         }, vk::SubpassContents::eInline);
-        command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+        command.bindPipeline(vk::PipelineBindPoint::eGraphics, **pipeline);
+        constexpr vk::Viewport viewport{
+            .width = static_cast<float>(target_size.width), .height = static_cast<float>(target_size.height),
+            .maxDepth = 1,
+        };
+        command.setViewport(0, viewport);
         const auto draw = [&](UploadedGeometry geometry, vk::Rect2D scissor, std::uint32_t reference, const char* label) {
             const DebugUtils::ScopedLabel draw_label(debug, command, label, guest);
             command.setScissor(0, scissor);
@@ -321,8 +376,13 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         constexpr auto half_height = target_size.height / 2;
         draw(seed, {.extent = {half_width, target_size.height}}, 0, "Write depth and stencil");
         draw(far_geometry, {.extent = {half_width, half_height}}, 1, "Reject farther triangle by depth");
+        command.setViewport(0, vk::Viewport{
+            .y = static_cast<float>(half_height), .width = static_cast<float>(half_width),
+            .height = static_cast<float>(half_height), .maxDepth = 1,
+        });
         draw(near_geometry, {.offset = {0, half_height}, .extent = {half_width, half_height}}, 1,
              "Accept nearer triangle");
+        command.setViewport(0, viewport);
         draw(near_geometry, {.offset = {half_width, 0}, .extent = {half_width, target_size.height}}, 1,
              "Reject by stencil");
         command.endRenderPass();
@@ -387,7 +447,8 @@ int main() {
         VulkanValidationLog validation;
         const auto adapter = verify_adapter(validation);
         validation.require_clean();
-        std::printf("PASS: translated D3D9 indexed draws with depth and stencil tests on %s\n", adapter.c_str());
+        std::printf("PASS: translated D3D9 pipeline reuse, variants, LRU eviction and retained draws on %s\n",
+                    adapter.c_str());
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Translated draw failed: %s\n", error.what());

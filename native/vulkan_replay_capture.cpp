@@ -1,5 +1,6 @@
 #include "vulkan_replay_capture.hpp"
 
+#include "vulkan_graphics_pipeline_cache.hpp"
 #include "vulkan_histogram.hpp"
 #include "vulkan_smoke.hpp"
 
@@ -44,8 +45,10 @@ struct Capture {
 };
 
 struct ReplayGraphics {
+    vk::raii::RenderPass pass{nullptr};
     vk::raii::PipelineLayout layout{nullptr};
-    vk::raii::Pipeline pipeline{nullptr};
+    std::unique_ptr<GraphicsPipelineCache> family;
+    GraphicsPipelineCache::Lease previous_pipeline;
 };
 
 struct PipelineCacheKey {
@@ -206,37 +209,6 @@ vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format form
     });
 }
 
-vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUtils& debug,
-                                   const vk::raii::PipelineCache& cache, vk::RenderPass pass,
-                                   vk::PipelineLayout layout) {
-    const auto vertex = create_shader_module(device, vertex_spirv, debug, "Replay full-screen triangle VS");
-    const auto fragment = create_shader_module(device, fragment_spirv, debug, "Replay integer color PS");
-    const std::array stages{
-        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex, .module = *vertex, .pName = "main"},
-        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment, .module = *fragment, .pName = "main"},
-    };
-    const vk::PipelineVertexInputStateCreateInfo inputs{};
-    const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
-    const vk::PipelineViewportStateCreateInfo bounds{.viewportCount = 1, .scissorCount = 1};
-    constexpr std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
-    const vk::PipelineDynamicStateCreateInfo dynamic{
-        .dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size()), .pDynamicStates = dynamic_states.data(),
-    };
-    constexpr vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill, .lineWidth = 1};
-    constexpr vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
-    constexpr vk::PipelineColorBlendAttachmentState attachment{
-        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
-    };
-    const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1, .pAttachments = &attachment};
-    return device.createGraphicsPipeline(cache, vk::GraphicsPipelineCreateInfo{
-        .stageCount = static_cast<std::uint32_t>(stages.size()), .pStages = stages.data(),
-        .pVertexInputState = &inputs, .pInputAssemblyState = &assembly, .pViewportState = &bounds,
-        .pRasterizationState = &raster, .pMultisampleState = &samples, .pColorBlendState = &blend,
-        .pDynamicState = &dynamic, .layout = layout, .renderPass = pass,
-    });
-}
-
 void draw_replay_bands(const vk::raii::CommandBuffer& command, const DebugUtils& debug,
                        const vk::raii::Pipeline& pipeline, const vk::raii::PipelineLayout& layout,
                        vk::Extent2D extent, std::uint32_t state) {
@@ -319,12 +291,18 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
     const auto view = device.createImageView(vk::ImageViewCreateInfo{
         .image = *image, .viewType = vk::ImageViewType::e2D, .format = format, .subresourceRange = color_range,
     });
-    const auto pass = create_pass(device, format);
+    vk::raii::RenderPass histogram_pass{nullptr};
+    if (!capture.replay_state) {
+        histogram_pass = create_pass(device, format);
+    } else if (!*replay.pass) {
+        replay.pass = create_pass(device, format);
+    }
+    const auto pass = capture.replay_state ? *replay.pass : *histogram_pass;
     const auto framebuffer = device.createFramebuffer(vk::FramebufferCreateInfo{
-        .renderPass = *pass, .attachmentCount = 1, .pAttachments = &*view,
+        .renderPass = pass, .attachmentCount = 1, .pAttachments = &*view,
         .width = extent.width, .height = extent.height, .layers = 1,
     });
-    if (capture.replay_state && !*replay.pipeline) {
+    if (capture.replay_state && !replay.family) {
         constexpr vk::PushConstantRange push_color{
             .stageFlags = vk::ShaderStageFlagBits::eFragment, .size = sizeof(ReplayColor),
         };
@@ -336,18 +314,25 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
         PipelineCacheKey key{properties.vendorID, properties.deviceID};
         std::ranges::copy(properties.pipelineCacheUUID, key.uuid.begin());
         const auto bytes = reusable.seed(key);
-        const auto cache = device.createPipelineCache(vk::PipelineCacheCreateInfo{
-            .initialDataSize = bytes ? bytes->size() : 0,
-            .pInitialData = bytes ? bytes->data() : nullptr,
-        });
-        debug.name(device, *cache, "Replay graphics pipeline cache");
-        replay.pipeline = create_pipeline(device, debug, cache, *pass, *replay.layout);
+        const auto seed = bytes ? std::span<const std::uint8_t>(*bytes) : std::span<const std::uint8_t>{};
+        replay.family = std::make_unique<GraphicsPipelineCache>(
+            device, create_shader_module(device, vertex_spirv, debug, "Replay full-screen triangle VS"),
+            create_shader_module(device, fragment_spirv, debug, "Replay integer color PS"),
+            GraphicsPipelineFamily{.layout = *replay.layout, .render_pass = pass, .bindings = {}, .attributes = {}},
+            1, seed);
+        replay.previous_pipeline = replay.family->acquire({});
         // Replay uses one pipeline. Changed guest colors are push constants and do not change it.
-        const auto stored = bytes ? 0 : reusable.remember(key, cache.getData());
+        const auto stored = bytes ? 0 : reusable.remember(key, replay.family->driver_data());
         if (cache_stats) {
             *cache_stats = {bytes ? bytes->size() : 0, stored, 1};
         }
-        debug.name(device, *replay.pipeline, "Replay screenshot graphics pipeline");
+        debug.name(device, **replay.previous_pipeline, "Replay screenshot graphics pipeline");
+    } else if (capture.replay_state) {
+        const auto pipeline = replay.family->acquire({});
+        if (cache_stats && pipeline != replay.previous_pipeline) {
+            ++cache_stats->pipelines_created;
+        }
+        replay.previous_pipeline = pipeline;
     }
 
     vk::raii::DeviceMemory blit_memory{nullptr};
@@ -383,11 +368,11 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
     {
         const DebugUtils::ScopedLabel pass_label(debug, command, label + " render pass", guest);
         command.beginRenderPass(vk::RenderPassBeginInfo{
-            .renderPass = *pass, .framebuffer = *framebuffer, .renderArea = {.extent = extent},
+            .renderPass = pass, .framebuffer = *framebuffer, .renderArea = {.extent = extent},
             .clearValueCount = 1, .pClearValues = &capture.clear,
         }, vk::SubpassContents::eInline);
         if (capture.replay_state) {
-            draw_replay_bands(command, debug, replay.pipeline, replay.layout, extent, *capture.replay_state);
+            draw_replay_bands(command, debug, *replay.previous_pipeline, replay.layout, extent, *capture.replay_state);
         } else {
             const DebugUtils::ScopedLabel overlay(debug, command, "Frame-time histogram");
             draw_frame_histogram(command, extent, capture.histogram);
