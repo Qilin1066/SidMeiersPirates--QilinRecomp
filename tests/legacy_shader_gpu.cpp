@@ -2,6 +2,7 @@
 #include "vulkan_legacy_shader.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,9 +19,15 @@ using namespace pirates::smoke;
 
 constexpr vk::Format target_format = vk::Format::eR8G8B8A8Unorm;
 constexpr vk::Extent2D target_size{8, 8};
-constexpr vk::DeviceSize target_bytes = target_size.width * target_size.height * 4;
+constexpr std::uint32_t target_pixels = target_size.width * target_size.height;
+constexpr vk::DeviceSize depth_offset = target_pixels * 4;
+constexpr vk::DeviceSize stencil_offset = depth_offset + target_pixels * 4;
+constexpr vk::DeviceSize readback_size = stencil_offset + target_pixels;
 constexpr vk::ImageSubresourceRange color_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1,
+};
+constexpr vk::ImageSubresourceRange depth_stencil_range{
+    .aspectMask = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, .levelCount = 1, .layerCount = 1,
 };
 constexpr GuestDrawLabel guest{.eip = 0x00401000u, .draw_id = 17u, .state_key = 0xD3900001u};
 
@@ -29,12 +36,15 @@ struct Vertex {
     std::array<float, 4> color;
 };
 
-constexpr std::array<float, 4> vertex_color{0.25f, 0.5f, 0.75f, 1.0f};
-constexpr Vertex degenerate_vertex{{0, 0, 0.5f, 1}, {}};
-constexpr std::array vertices{degenerate_vertex, degenerate_vertex, degenerate_vertex,
-                              Vertex{{-1, -1, 0.5f, 1}, vertex_color},
-                              Vertex{{3, -1, 0.5f, 1}, vertex_color},
-                              Vertex{{-1, 3, 0.5f, 1}, vertex_color}};
+constexpr auto make_triangle(float depth, std::array<float, 4> color) {
+    const Vertex degenerate{{0, 0, depth, 1}, {}};
+    return std::array{degenerate, degenerate, degenerate, Vertex{{-1, -1, depth, 1}, color},
+                      Vertex{{3, -1, depth, 1}, color}, Vertex{{-1, 3, depth, 1}, color}};
+}
+
+constexpr auto seed_vertices = make_triangle(0.5f, {0.25f, 0.5f, 0.75f, 1.0f});
+constexpr auto far_vertices = make_triangle(0.75f, {0.0f, 1.0f, 0.0f, 1.0f});
+constexpr auto near_vertices = make_triangle(0.25f, {1.0f, 0.25f, 0.5f, 1.0f});
 constexpr std::array<std::uint16_t, 3> indices{5, 3, 4};
 
 std::uint32_t memory_type(const vk::raii::PhysicalDevice& physical, vk::MemoryRequirements requirements,
@@ -65,33 +75,43 @@ BoundBuffer host_buffer(const vk::raii::PhysicalDevice& physical, const vk::raii
     return {std::move(memory), std::move(buffer)};
 }
 
-vk::raii::RenderPass create_pass(const vk::raii::Device& device) {
-    const vk::AttachmentDescription attachment{
-        .format = target_format,
-        .samples = vk::SampleCountFlagBits::e1,
-        .loadOp = vk::AttachmentLoadOp::eClear,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-        .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
-        .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
-        .initialLayout = vk::ImageLayout::eUndefined,
-        .finalLayout = vk::ImageLayout::eTransferSrcOptimal,
+vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format depth_stencil_format) {
+    const std::array attachments{
+        vk::AttachmentDescription{
+            .format = target_format, .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+            .initialLayout = vk::ImageLayout::eUndefined, .finalLayout = vk::ImageLayout::eTransferSrcOptimal,
+        },
+        vk::AttachmentDescription{
+            .format = depth_stencil_format, .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eClear, .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+            .initialLayout = vk::ImageLayout::eUndefined, .finalLayout = vk::ImageLayout::eTransferSrcOptimal,
+        },
     };
-    const vk::AttachmentReference reference{.attachment = 0, .layout = vk::ImageLayout::eColorAttachmentOptimal};
+    const vk::AttachmentReference color{.attachment = 0, .layout = vk::ImageLayout::eColorAttachmentOptimal};
+    const vk::AttachmentReference depth_stencil{
+        .attachment = 1, .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+    };
     const vk::SubpassDescription subpass{
         .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
         .colorAttachmentCount = 1,
-        .pColorAttachments = &reference,
+        .pColorAttachments = &color,
+        .pDepthStencilAttachment = &depth_stencil,
     };
     const vk::SubpassDependency readback{
         .srcSubpass = 0,
         .dstSubpass = VK_SUBPASS_EXTERNAL,
-        .srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        .srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput |
+                        vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
         .dstStageMask = vk::PipelineStageFlagBits::eTransfer,
-        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eDepthStencilAttachmentWrite,
         .dstAccessMask = vk::AccessFlagBits::eTransferRead,
     };
     return device.createRenderPass(vk::RenderPassCreateInfo{
-        .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass,
+        .attachmentCount = static_cast<std::uint32_t>(attachments.size()), .pAttachments = attachments.data(),
+        .subpassCount = 1, .pSubpasses = &subpass,
         .dependencyCount = 1, .pDependencies = &readback,
     });
 }
@@ -147,87 +167,177 @@ vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUt
     const vk::Viewport viewport{
         .width = static_cast<float>(target_size.width), .height = static_cast<float>(target_size.height), .maxDepth = 1,
     };
-    const vk::Rect2D scissor{.extent = target_size};
-    const vk::PipelineViewportStateCreateInfo bounds{
-        .viewportCount = 1, .pViewports = &viewport, .scissorCount = 1, .pScissors = &scissor,
-    };
+    const vk::PipelineViewportStateCreateInfo bounds{.viewportCount = 1, .pViewports = &viewport, .scissorCount = 1};
     const vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill, .lineWidth = 1};
     const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
+    const vk::StencilOpState stencil{
+        .failOp = vk::StencilOp::eKeep, .passOp = vk::StencilOp::eIncrementAndClamp,
+        .depthFailOp = vk::StencilOp::eKeep, .compareOp = vk::CompareOp::eEqual,
+        .compareMask = 0xff, .writeMask = 0xff,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo depth_stencil{
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = vk::CompareOp::eLess,
+        .stencilTestEnable = VK_TRUE, .front = stencil, .back = stencil,
+    };
     const vk::PipelineColorBlendAttachmentState blend_attachment{
         .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                           vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
     };
     const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1, .pAttachments = &blend_attachment};
+    constexpr std::array dynamic_states{vk::DynamicState::eScissor, vk::DynamicState::eStencilReference};
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size()), .pDynamicStates = dynamic_states.data(),
+    };
     return device.createGraphicsPipeline(nullptr, vk::GraphicsPipelineCreateInfo{
         .stageCount = static_cast<std::uint32_t>(stages.size()), .pStages = stages.data(),
         .pVertexInputState = &inputs, .pInputAssemblyState = &assembly, .pViewportState = &bounds,
-        .pRasterizationState = &raster, .pMultisampleState = &samples, .pColorBlendState = &blend,
+        .pRasterizationState = &raster, .pMultisampleState = &samples, .pDepthStencilState = &depth_stencil,
+        .pColorBlendState = &blend, .pDynamicState = &dynamic,
         .layout = layout, .renderPass = pass,
     });
 }
 
-void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug) {
-    const auto device = create_device(physical, family);
-    const auto queue = device.getQueue(family, 0);
-    vk::raii::DeviceMemory image_memory{nullptr};
-    const auto image = device.createImage(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D, .format = target_format,
+struct Attachment {
+    vk::raii::DeviceMemory memory;
+    vk::raii::Image image;
+    vk::raii::ImageView view;
+};
+
+Attachment create_attachment(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                             vk::Format format, vk::ImageUsageFlags usage, vk::ImageSubresourceRange range) {
+    vk::raii::DeviceMemory memory{nullptr};
+    auto image = device.createImage(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D, .format = format,
         .extent = {target_size.width, target_size.height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
+        .usage = usage | vk::ImageUsageFlagBits::eTransferSrc,
     });
     const auto requirements = image.getMemoryRequirements();
-    image_memory = device.allocateMemory(vk::MemoryAllocateInfo{
+    memory = device.allocateMemory(vk::MemoryAllocateInfo{
         .allocationSize = requirements.size,
         .memoryTypeIndex = memory_type(physical, requirements, vk::MemoryPropertyFlagBits::eDeviceLocal),
     });
-    image.bindMemory(*image_memory, 0);
-    debug.name(device, *image, "D3D9 triangle color target", guest);
-    const auto view = device.createImageView(vk::ImageViewCreateInfo{
-        .image = *image, .viewType = vk::ImageViewType::e2D, .format = target_format, .subresourceRange = color_range,
+    image.bindMemory(*memory, 0);
+    auto view = device.createImageView(vk::ImageViewCreateInfo{
+        .image = *image, .viewType = vk::ImageViewType::e2D, .format = format, .subresourceRange = range,
     });
-    const auto pass = create_pass(device);
+    return {std::move(memory), std::move(image), std::move(view)};
+}
+
+void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format) {
+    std::array<std::uint8_t, readback_size> pixels{};
+    std::memcpy(pixels.data(), readback.memory.mapMemory(0, readback_size), pixels.size());
+    readback.memory.unmapMemory();
+
+    constexpr std::array<int, 4> seed_color{32, 128, 191, 255};
+    constexpr std::array<int, 4> near_color{128, 64, 128, 255};
+    constexpr std::array<int, 4> clear_color{};
+    for (std::uint32_t y = 0; y < target_size.height; ++y) {
+        for (std::uint32_t x = 0; x < target_size.width; ++x) {
+            const auto index = y * target_size.width + x;
+            const bool left = x < target_size.width / 2;
+            const bool bottom = y >= target_size.height / 2;
+            const auto& expected_color = left ? (bottom ? near_color : seed_color) : clear_color;
+            for (std::size_t channel = 0; channel < expected_color.size(); ++channel) {
+                const auto color = pixels[index * 4 + channel];
+                if (std::abs(static_cast<int>(color) - expected_color[channel]) > 1) {
+                    throw std::runtime_error(std::format("Color at ({}, {}) channel {} was {}, expected {}",
+                                                         x, y, channel, color, expected_color[channel]));
+                }
+            }
+            std::uint32_t raw_depth{};
+            std::memcpy(&raw_depth, pixels.data() + depth_offset + index * 4, sizeof(raw_depth));
+            // Aspect copies use D32_SFLOAT or X8_D24_UNORM_PACK32 for depth, and S8_UINT for stencil.
+            const float depth = depth_stencil_format == vk::Format::eD32SfloatS8Uint
+                ? std::bit_cast<float>(raw_depth) : static_cast<float>(raw_depth & 0x00ffffffu) / 16777215.0f;
+            const float expected_depth = left ? (bottom ? 0.25f : 0.5f) : 1.0f;
+            const int expected_stencil = left ? (bottom ? 2 : 1) : 0;
+            const auto stencil = pixels[stencil_offset + index];
+            if (!(std::abs(depth - expected_depth) <= 0.000001f) || stencil != expected_stencil) {
+                throw std::runtime_error(std::format(
+                    "Depth/stencil at ({}, {}) was {}/{}, expected {}/{}", x, y, depth, stencil,
+                    expected_depth, expected_stencil));
+            }
+        }
+    }
+}
+
+void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
+                 vk::Format depth_stencil_format) {
+    const auto device = create_device(physical, family);
+    const auto queue = device.getQueue(family, 0);
+    const auto color = create_attachment(physical, device, target_format, vk::ImageUsageFlagBits::eColorAttachment,
+                                         color_range);
+    const auto depth_stencil = create_attachment(physical, device, depth_stencil_format,
+                                                 vk::ImageUsageFlagBits::eDepthStencilAttachment, depth_stencil_range);
+    debug.name(device, *color.image, "D3D9 triangle color target", guest);
+    debug.name(device, *depth_stencil.image, "D3D9 triangle depth and stencil target", guest);
+    const auto pass = create_pass(device, depth_stencil_format);
+    const std::array views{*color.view, *depth_stencil.view};
     const auto framebuffer = device.createFramebuffer(vk::FramebufferCreateInfo{
-        .renderPass = *pass, .attachmentCount = 1, .pAttachments = &*view,
+        .renderPass = *pass, .attachmentCount = static_cast<std::uint32_t>(views.size()), .pAttachments = views.data(),
         .width = target_size.width, .height = target_size.height, .layers = 1,
     });
     const auto layout = device.createPipelineLayout({});
     const auto pipeline = create_pipeline(device, debug, *pass, *layout);
     debug.name(device, *pipeline, "D3D9 triangle pipeline", guest);
-    const auto readback = host_buffer(physical, device, target_bytes, vk::BufferUsageFlagBits::eTransferDst);
-    debug.name(device, *readback.buffer, "D3D9 triangle color readback", guest);
+    const auto readback = host_buffer(physical, device, readback_size, vk::BufferUsageFlagBits::eTransferDst);
+    debug.name(device, *readback.buffer, "D3D9 triangle color, depth and stencil readback", guest);
 
-    DynamicGeometryStaging staging(physical, device, queue, family, 2, sizeof(vertices) + sizeof(indices));
+    constexpr auto triangle_bytes = sizeof(seed_vertices) + 8; // Three uint16 indices round up to four-byte alignment.
+    DynamicGeometryStaging staging(physical, device, queue, family, 2, triangle_bytes * 3);
     const auto frame_slot = staging.begin_frame();
     if (!frame_slot) {
         throw std::runtime_error("Initial geometry frame slot was busy");
     }
     const auto& command = staging.command();
     debug.name(device, *command, "Translated D3D9 triangle commands", guest);
-    const auto geometry = staging.upload(std::as_bytes(std::span(vertices)), std::as_bytes(std::span(indices)));
-    debug.name(device, geometry.buffer, "D3D9 triangle vertices and indices", guest);
+    const auto index_bytes = std::as_bytes(std::span(indices));
+    const auto seed = staging.upload(std::as_bytes(std::span(seed_vertices)), index_bytes);
+    const auto far_geometry = staging.upload(std::as_bytes(std::span(far_vertices)), index_bytes);
+    const auto near_geometry = staging.upload(std::as_bytes(std::span(near_vertices)), index_bytes);
+    debug.name(device, seed.buffer, "D3D9 triangle vertices and indices", guest);
     {
         const DebugUtils::ScopedLabel frame(debug, command, "D3D9 offscreen pass", guest);
-        const vk::ClearValue clear{.color = vk::ClearColorValue{.float32 = std::array{0.0f, 0.0f, 0.0f, 0.0f}}};
+        const std::array clears{
+            vk::ClearValue{.color = vk::ClearColorValue{.float32 = std::array{0.0f, 0.0f, 0.0f, 0.0f}}},
+            vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = 1.0f, .stencil = 0}},
+        };
         command.beginRenderPass(vk::RenderPassBeginInfo{
             .renderPass = *pass, .framebuffer = *framebuffer, .renderArea = {.extent = target_size},
-            .clearValueCount = 1, .pClearValues = &clear,
+            .clearValueCount = static_cast<std::uint32_t>(clears.size()), .pClearValues = clears.data(),
         }, vk::SubpassContents::eInline);
         command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
-        const std::array offsets{geometry.vertex_offset};
-        command.bindVertexBuffers(0, geometry.buffer, offsets);
-        command.bindIndexBuffer(geometry.buffer, geometry.index_offset, vk::IndexType::eUint16);
-        {
-            const DebugUtils::ScopedLabel draw(debug, command, "D3D9 DrawIndexedPrimitive triangle", guest);
+        const auto draw = [&](UploadedGeometry geometry, vk::Rect2D scissor, std::uint32_t reference, const char* label) {
+            const DebugUtils::ScopedLabel draw_label(debug, command, label, guest);
+            command.setScissor(0, scissor);
+            command.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, reference);
+            const std::array offsets{geometry.vertex_offset};
+            command.bindVertexBuffers(0, geometry.buffer, offsets);
+            command.bindIndexBuffer(geometry.buffer, geometry.index_offset, vk::IndexType::eUint16);
             command.drawIndexed(3, 1, 0, 0, 0);
-        }
+        };
+        constexpr auto half_width = target_size.width / 2;
+        constexpr auto half_height = target_size.height / 2;
+        draw(seed, {.extent = {half_width, target_size.height}}, 0, "Write depth and stencil");
+        draw(far_geometry, {.extent = {half_width, half_height}}, 1, "Reject farther triangle by depth");
+        draw(near_geometry, {.offset = {0, half_height}, .extent = {half_width, half_height}}, 1,
+             "Accept nearer triangle");
+        draw(near_geometry, {.offset = {half_width, 0}, .extent = {half_width, target_size.height}}, 1,
+             "Reject by stencil");
         command.endRenderPass();
     }
-    const vk::BufferImageCopy copy{
-        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
-        .imageExtent = {target_size.width, target_size.height, 1},
+    const auto region = [](vk::ImageAspectFlagBits aspect, vk::DeviceSize offset) {
+        return vk::BufferImageCopy{
+            .bufferOffset = offset, .imageSubresource = {.aspectMask = aspect, .layerCount = 1},
+            .imageExtent = {target_size.width, target_size.height, 1},
+        };
     };
-    command.copyImageToBuffer(*image, vk::ImageLayout::eTransferSrcOptimal, *readback.buffer, copy);
+    command.copyImageToBuffer(*color.image, vk::ImageLayout::eTransferSrcOptimal, *readback.buffer,
+                              region(vk::ImageAspectFlagBits::eColor, 0));
+    const std::array aspects{region(vk::ImageAspectFlagBits::eDepth, depth_offset),
+                             region(vk::ImageAspectFlagBits::eStencil, stencil_offset)};
+    command.copyImageToBuffer(*depth_stencil.image, vk::ImageLayout::eTransferSrcOptimal, *readback.buffer, aspects);
     const vk::MemoryBarrier2 transfer_barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eCopy, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead,
@@ -238,19 +348,7 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         throw std::runtime_error("Translated draw timed out");
     }
 
-    constexpr auto pixel_offset = (target_size.width * (target_size.height / 2) + target_size.width / 2) * 4;
-    std::array<std::uint8_t, 4> pixel{};
-    const auto* bytes = static_cast<const std::uint8_t*>(readback.memory.mapMemory(0, target_bytes));
-    std::memcpy(pixel.data(), bytes + pixel_offset, pixel.size());
-    readback.memory.unmapMemory();
-    constexpr std::array<int, 4> expected{32, 128, 191, 255};
-    for (std::size_t channel = 0; channel < pixel.size(); ++channel) {
-        if (std::abs(static_cast<int>(pixel[channel]) - expected[channel]) > 1) {
-            throw std::runtime_error(std::format(
-                "Translated draw RGBA was ({}, {}, {}, {}), expected approximately (32, 128, 191, 255)",
-                pixel[0], pixel[1], pixel[2], pixel[3]));
-        }
-    }
+    check_pixels(readback, depth_stencil_format);
 }
 
 std::string verify_adapter(VulkanValidationLog& validation) {
@@ -261,7 +359,21 @@ std::string verify_adapter(VulkanValidationLog& validation) {
     const DebugUtils debug(debug_enabled);
     for (const auto& physical : instance.enumeratePhysicalDevices()) {
         if (const auto adapter = find_graphics_queue(physical)) {
-            verify_draw(physical, adapter->queue_family, debug);
+            constexpr std::array formats{vk::Format::eD32SfloatS8Uint, vk::Format::eD24UnormS8Uint};
+            constexpr auto required =
+                vk::FormatFeatureFlagBits::eDepthStencilAttachment | vk::FormatFeatureFlagBits::eTransferSrc;
+            bool verified = false;
+            for (const auto format : formats) {
+                if ((physical.getFormatProperties(format).optimalTilingFeatures & required) == required) {
+                    verify_draw(physical, adapter->queue_family, debug, format);
+                    verified = true;
+                    std::printf("PASS: all 64 color, depth and stencil pixels matched for %s\n",
+                                vk::to_string(format).c_str());
+                }
+            }
+            if (!verified) {
+                continue;
+            }
             return adapter->properties.deviceName.data();
         }
     }
@@ -275,7 +387,7 @@ int main() {
         VulkanValidationLog validation;
         const auto adapter = verify_adapter(validation);
         validation.require_clean();
-        std::printf("PASS: translated D3D9 triangle and fixed-function pixel readback on %s\n", adapter.c_str());
+        std::printf("PASS: translated D3D9 indexed draws with depth and stencil tests on %s\n", adapter.c_str());
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Translated draw failed: %s\n", error.what());
