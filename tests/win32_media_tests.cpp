@@ -1,4 +1,5 @@
 #include "pcm_ring.hpp"
+#include "wasapi_output.hpp"
 #include "win32_media.hpp"
 #include "win32_replay.hpp"
 
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <optional>
 #include <random>
@@ -1327,6 +1329,67 @@ void silent_wasapi() {
     throw std::runtime_error("WASAPI did not retire rendered frames");
 }
 
+void silent_wasapi_underrun() {
+    constexpr std::uint32_t frame_bytes = WasapiOutput::channels * sizeof(std::int16_t);
+    PcmRing ring({WasapiOutput::sample_rate, WasapiOutput::channels, 16}, WasapiOutput::sample_rate * frame_bytes);
+    ring.play(true);
+    std::vector<float> mixed;
+    std::uint64_t submitted{};
+    std::uint64_t stall_at{};
+    std::uint64_t first_resumed_position{};
+    std::uint32_t callbacks{};
+    std::uint32_t resumed{};
+    bool finished{};
+    std::promise<void> completion;
+    auto result = completion.get_future();
+    WasapiOutput output([&](std::span<std::int16_t> samples, std::uint32_t padding) {
+        std::ranges::fill(samples, std::int16_t{});
+        if (finished) { return; }
+        try {
+            ++callbacks;
+            const auto retired = submitted - std::min<std::uint64_t>(submitted, padding);
+            const auto previous = ring.played_bytes();
+            ring.retire(retired);
+            check(ring.played_bytes() >= previous && ring.played_bytes() == retired * frame_bytes &&
+                  ring.play_cursor() == ring.played_bytes() % ring.size(), "WASAPI retirement rewound or skipped the PCM cursor");
+
+            const auto frames = static_cast<std::uint32_t>(samples.size() / WasapiOutput::channels);
+            if (stall_at) {
+                if (++resumed == 1) {
+                    // Only the stalled callback's packet can still be queued here.
+                    check(retired >= stall_at, "WASAPI carried pre-stall frames across the underrun");
+                    first_resumed_position = ring.played_bytes();
+                }
+            } else if (callbacks >= 3 && padding) {
+                stall_at = submitted;
+                const auto capacity = frames + padding;
+                const auto buffer_time = std::chrono::ceil<std::chrono::milliseconds>(
+                    std::chrono::duration<std::uint32_t, std::ratio<1, WasapiOutput::sample_rate>>(capacity));
+                check(buffer_time < 1s, "WASAPI endpoint buffer is too long for the underrun diagnostic");
+                std::this_thread::sleep_for(buffer_time + 100ms);
+                std::printf("WASAPI stalled for %lld ms with %u queued frames in a %u-frame buffer\n",
+                            static_cast<long long>((buffer_time + 100ms).count()), padding, capacity);
+            }
+
+            mixed.assign(samples.size(), 0.f);
+            check(ring.mix(mixed, submitted) == frames, "WASAPI diagnostic did not submit a full packet");
+            submitted += frames;
+            if (resumed >= 4 && ring.played_bytes() > first_resumed_position) {
+                std::printf("WASAPI resumed %u callbacks and retired %llu further PCM bytes\n", resumed,
+                            static_cast<unsigned long long>(ring.played_bytes() - first_resumed_position));
+                finished = true;
+                completion.set_value();
+            }
+        } catch (...) {
+            finished = true;
+            completion.set_exception(std::current_exception());
+        }
+    });
+    check(output.start(), "WASAPI default render endpoint could not start for the underrun diagnostic");
+    check(result.wait_for(4s) == std::future_status::ready, "WASAPI did not resume after the render callback stall");
+    result.get();
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -1334,6 +1397,11 @@ int main(int argc, char* argv[]) {
         if (argc == 2 && std::string_view(argv[1]) == "--wasapi") {
             silent_wasapi();
             std::puts("PASS: silent WASAPI playback and cursor advancement");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--wasapi-underrun") {
+            silent_wasapi_underrun();
+            std::puts("PASS: silent WASAPI underrun recovery and monotonic PCM cursor");
             return 0;
         }
         Fixture guest;
