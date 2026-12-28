@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- F33 verified a linear BGRA8-to-RGBA8 Vulkan blit from a source subrectangle into an inset target. All 143,360 pixels, including 12,800 border pixels, matched the independent bilinear and clear-color reference within two channel units. All 3 affected GPU CTests passed with core and synchronization validation. Diff stat: native/vulkan_replay_capture.cpp (110 changed lines), native/vulkan_replay_capture.hpp (3 added lines), tests/vulkan_histogram_tests.cpp (55 changed lines), 3 files changed, 122 insertions, 46 deletions.
+
 - E29 buffered gamepad input passed the isolated Windows x64 MSVC /W4 /WX media suite (exit 0). It verified polling, bounded FIFO and overflow, input sequencing across keyboard and gamepad, disconnect/reconnect, 16- and 20-byte guest records, and replay address validation before guest writes. Gamepad enumeration and physical-device validation remain open. Diff stat: native/win32_media.cpp (160 changed lines), tests/win32_media_tests.cpp (158 added lines), 2 files changed, 293 insertions, 25 deletions.
 
 - The initial checkpoint used `9061b49` and the existing local work in `D:/Recompilation Projects/SidMeiersPirates project`. Verification builds run on C: because D: has limited free space.
@@ -107,7 +109,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | Shader compiler tests and Vulkan pixel fixture pass for the supported subset. Complete model coverage and stage linkage. |
 | F32 | Partial | Fixed-function GLSL normalizes unused color state and reuses validated SPIR-V through a bounded LRU. Equivalence, active variants, eviction and GPU readback passed. Pipeline object caching and other state families remain. |
-| F33 | Partial | Offscreen readback covers integer targets and a Vulkan nearest-filter BGRA8-to-RGBA8 blit. Guest StretchRect, arbitrary rectangles, linear filtering and depth/stencil remain. |
+| F33 | Partial | Offscreen readback covers integer targets and a Vulkan nearest-filter BGRA8-to-RGBA8 blit. Independent readback also verifies linear filtering into an inset rectangle with untouched border pixels. Guest StretchRect and depth/stencil remain. |
 | F34 | Queued | Add dynamic staging and verify wrap and in-flight reuse. |
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
 | F36 | Partial | The resize smoke verifies frame pacing. Offscreen comparisons verify that the shared overlay commands produce the expected pixels. Live capture and debug-label inspection remain open. |

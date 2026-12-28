@@ -22,6 +22,9 @@ struct ReplayFrame {
 // Reads a 2x nearest-filter blit from BGRA8 UNORM into RGBA8 UNORM.
 [[nodiscard]] ReplayFrame capture_scaled_histogram(std::span<const std::uint32_t> bins);
 
+// Reads an inset linear BGRA8-to-RGBA8 blit with a precleared border.
+[[nodiscard]] ReplayFrame capture_linear_histogram(std::span<const std::uint32_t> bins);
+
 // FNV-1a over the row-major RGBA bytes read back from the Vulkan image.
 [[nodiscard]] std::uint64_t hash_replay_frame(const ReplayFrame& frame) noexcept;
 void write_replay_ppm(const std::filesystem::path& path, const ReplayFrame& frame);
