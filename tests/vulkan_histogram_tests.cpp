@@ -90,6 +90,14 @@ Pixel flipped_reference_pixel(unsigned x, unsigned y) {
     return interpolate_source(static_cast<unsigned>(quarter_x), static_cast<unsigned>(quarter_y));
 }
 
+Pixel fractional_reference_pixel(unsigned x, unsigned y) {
+    if (x >= 537 || y < 6 || y >= 246) {
+        return destination_clear;
+    }
+    // The nominal destination starts at (-7,6). Cropping seven columns leaves the original 2x phase.
+    return interpolate_source(29u + 2u * x, 15u + 2u * (y - 6));
+}
+
 void check_blit_geometry() {
     using pirates::smoke::clip_color_blit;
     const auto clipped = clip_color_blit({{-6, -4}, {266, 132}}, {280, 128},
@@ -150,6 +158,44 @@ void check_blit_geometry() {
     }
 }
 
+void check_scratch_plan() {
+    using pirates::smoke::ColorBlitScratchPlan;
+    using pirates::smoke::plan_color_blit;
+    if (!std::holds_alternative<vk::ImageBlit2>(
+            plan_color_blit({{0, 0}, {4, 4}}, {4, 4}, {{0, 0}, {8, 8}}, {8, 8}, {})) ||
+        !std::holds_alternative<std::monostate>(
+            plan_color_blit({{0, 0}, {4, 4}}, {4, 4}, {{9, 9}, {17, 17}}, {8, 8}, {}))) {
+        throw std::runtime_error("Direct and fully clipped blits unexpectedly require scratch storage");
+    }
+
+    const auto plan = plan_color_blit({{0, 0}, {4, 4}}, {4, 4}, {{7, 8}, {-1, 0}}, {6, 6}, {8, 8});
+    const auto* scratch = std::get_if<ColorBlitScratchPlan>(&plan);
+    if (!scratch || scratch->extent != vk::Extent2D{8, 8} ||
+        scratch->blit.srcOffsets[0] != vk::Offset3D{0, 0, 0} ||
+        scratch->blit.srcOffsets[1] != vk::Offset3D{4, 4, 1} ||
+        scratch->blit.dstOffsets[0] != vk::Offset3D{8, 8, 0} ||
+        scratch->blit.dstOffsets[1] != vk::Offset3D{0, 0, 1} ||
+        scratch->copy.srcOffset != vk::Offset3D{1, 0, 0} ||
+        scratch->copy.dstOffset != vk::Offset3D{0, 0, 0} || scratch->copy.extent != vk::Extent3D{6, 6, 1}) {
+        throw std::runtime_error("Fractional scratch blit changed the full transform or copied the wrong crop");
+    }
+    bool limit_rejected = false;
+    try {
+        static_cast<void>(plan_color_blit({{0, 0}, {4, 4}}, {4, 4}, {{7, 8}, {-1, 0}}, {6, 6}, {7, 8}));
+    } catch (const std::length_error&) {
+        limit_rejected = true;
+    }
+    bool source_rejected = false;
+    try {
+        static_cast<void>(plan_color_blit({{-1, 0}, {3, 4}}, {4, 4}, {{0, 0}, {7, 8}}, {8, 8}, {8, 8}));
+    } catch (const std::invalid_argument&) {
+        source_rejected = true;
+    }
+    if (!limit_rejected || !source_rejected) {
+        throw std::runtime_error("Scratch planning accepted an oversized image or unsupported clipped source");
+    }
+}
+
 void check_pixels(const pirates::smoke::ReplayFrame& frame, const char* name, unsigned width, unsigned height,
                   const auto& expected_pixel, int tolerance = 1) {
     if (frame.width != width || frame.height != height || frame.rgba.size() != width * height * 4u) {
@@ -182,6 +228,8 @@ int main() {
     try {
         check_blit_geometry();
         std::puts("PASS: forward and flipped affine blit geometry, empty intersections and fractional rejection");
+        check_scratch_plan();
+        std::puts("PASS: scratch blit geometry preserves scale, reversal and integer crop");
         const std::array<std::uint32_t, 16> bins{8, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2};
         check_pixels(pirates::smoke::capture_frame_histogram(bins), "colored", 280, 128,
                      [](unsigned x, unsigned y) { return reference_pixel(x, y, true, background); });
@@ -200,6 +248,9 @@ int main() {
         check_pixels(pirates::smoke::capture_flipped_histogram(bins), "flipped clipped linear blit", 560, 256,
                      flipped_reference_pixel, 2);
         std::puts("PASS: 143,360 RGBA pixels matched the flipped, source/destination-clipped linear blit reference");
+        check_pixels(pirates::smoke::capture_fractional_histogram(bins), "fractional scratch blit", 560, 256,
+                     fractional_reference_pixel, 2);
+        std::puts("PASS: 143,360 RGBA pixels matched the phase-preserving fractional scratch blit reference");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
