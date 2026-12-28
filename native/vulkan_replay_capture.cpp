@@ -1,5 +1,6 @@
 #include "vulkan_replay_capture.hpp"
 
+#include "vulkan_color_blit.hpp"
 #include "vulkan_graphics_pipeline_cache.hpp"
 #include "vulkan_histogram.hpp"
 #include "vulkan_smoke.hpp"
@@ -30,7 +31,8 @@ constexpr vk::Extent2D scaled_histogram_extent{2 * histogram_extent.width, 2 * h
 
 struct Blit {
     vk::Extent2D extent;
-    vk::ImageBlit2 region;
+    ColorBlitRect source;
+    ColorBlitRect destination;
     vk::Filter filter;
     std::optional<vk::ClearColorValue> clear;
 };
@@ -229,7 +231,7 @@ void draw_replay_bands(const vk::raii::CommandBuffer& command, const DebugUtils&
     }
 }
 
-void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source,
+void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source, vk::Extent2D source_extent,
                        vk::Image destination, const Blit& blit) {
     using Stage = vk::PipelineStageFlagBits2;
     vk::ImageMemoryBarrier2 barrier{
@@ -251,12 +253,12 @@ void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source,
         barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
         command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     }
-    command.blitImage2(vk::BlitImageInfo2{
-        .srcImage = source, .srcImageLayout = vk::ImageLayout::eTransferSrcOptimal,
-        .dstImage = destination, .dstImageLayout = vk::ImageLayout::eTransferDstOptimal,
-        .regionCount = 1, .pRegions = &blit.region, .filter = blit.filter,
-    });
-    barrier.srcStageMask = Stage::eBlit;
+    const bool blitted = record_clipped_color_blit(command, source, blit.source, source_extent, destination,
+                                                   blit.destination, blit.extent, blit.filter);
+    if (!blitted && !blit.clear) {
+        throw std::invalid_argument("An empty Vulkan capture blit requires a clear color");
+    }
+    barrier.srcStageMask = blitted ? Stage::eBlit : Stage::eClear;
     if (blit.clear) {
         barrier.srcStageMask |= Stage::eClear;
     }
@@ -381,7 +383,7 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
     }
     if (capture.blit) {
         const DebugUtils::ScopedLabel blit_label(debug, command, "Scale BGRA to RGBA");
-        blit_for_readback(command, *image, *blit_target, *capture.blit);
+        blit_for_readback(command, *image, extent, *blit_target, *capture.blit);
     }
     {
         const DebugUtils::ScopedLabel readback_label(debug, command, label + " readback", guest);
@@ -512,12 +514,8 @@ ReplayFrame capture_frame_histogram(std::span<const std::uint32_t> bins) {
 ReplayFrame capture_scaled_histogram(std::span<const std::uint32_t> bins) {
     return capture_histogram_blit(bins, {
         .extent = scaled_histogram_extent,
-        .region = {
-            .srcSubresource = color_layer,
-            .srcOffsets = std::array{vk::Offset3D{}, vk::Offset3D{280, 128, 1}},
-            .dstSubresource = color_layer,
-            .dstOffsets = std::array{vk::Offset3D{}, vk::Offset3D{560, 256, 1}},
-        },
+        .source = {{0, 0}, {280, 128}},
+        .destination = {{0, 0}, {560, 256}},
         .filter = vk::Filter::eNearest,
         .clear = std::nullopt,
     });
@@ -526,12 +524,18 @@ ReplayFrame capture_scaled_histogram(std::span<const std::uint32_t> bins) {
 ReplayFrame capture_linear_histogram(std::span<const std::uint32_t> bins) {
     return capture_histogram_blit(bins, {
         .extent = scaled_histogram_extent,
-        .region = {
-            .srcSubresource = color_layer,
-            .srcOffsets = std::array{vk::Offset3D{4, 4, 0}, vk::Offset3D{276, 124, 1}},
-            .dstSubresource = color_layer,
-            .dstOffsets = std::array{vk::Offset3D{12, 6, 0}, vk::Offset3D{556, 246, 1}},
-        },
+        .source = {{4, 4}, {276, 124}},
+        .destination = {{12, 6}, {556, 246}},
+        .filter = vk::Filter::eLinear,
+        .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
+    });
+}
+
+ReplayFrame capture_clipped_histogram(std::span<const std::uint32_t> bins) {
+    return capture_histogram_blit(bins, {
+        .extent = scaled_histogram_extent,
+        .source = {{-6, -4}, {266, 132}},
+        .destination = {{-10, 8}, {534, 280}},
         .filter = vk::Filter::eLinear,
         .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
     });

@@ -1,3 +1,4 @@
+#include "vulkan_color_blit.hpp"
 #include "vulkan_replay_capture.hpp"
 
 #include <algorithm>
@@ -5,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -21,6 +23,7 @@ struct Rectangle {
 
 constexpr Pixel background{64, 128, 191, 255};
 constexpr Pixel translucent_background{64, 128, 191, 128};
+constexpr Pixel destination_clear{191, 64, 128, 64};
 constexpr std::array reference{
     Rectangle{8, 8, 252, 108, {4, 5, 7, 255}},
     Rectangle{16, 99, 244, 100, {89, 102, 122, 255}},
@@ -41,15 +44,7 @@ Pixel reference_pixel(unsigned x, unsigned y, bool histogram, Pixel clear) {
     return color;
 }
 
-Pixel linear_reference_pixel(unsigned x, unsigned y) {
-    if (x < 12 || x >= 556 || y < 6 || y >= 246) {
-        return {191, 64, 128, 64};
-    }
-
-    // The source rectangle begins at (4,4). With 2x scaling, destination pixel
-    // centers land one quarter or three quarters of the way between source centers.
-    const auto quarter_x = 15u + 2u * (x - 12);
-    const auto quarter_y = 15u + 2u * (y - 6);
+Pixel interpolate_source(unsigned quarter_x, unsigned quarter_y) {
     const auto src_x = quarter_x / 4;
     const auto src_y = quarter_y / 4;
     const auto wx = quarter_x % 4;
@@ -65,6 +60,64 @@ Pixel linear_reference_pixel(unsigned x, unsigned y) {
         output[channel] = static_cast<std::uint8_t>(((4 - wx) * left + wx * right + 8) / 16);
     }
     return output;
+}
+
+Pixel linear_reference_pixel(unsigned x, unsigned y) {
+    if (x < 12 || x >= 556 || y < 6 || y >= 246) {
+        return destination_clear;
+    }
+    // Destination centers land on quarter positions between source texel centers.
+    return interpolate_source(15u + 2u * (x - 12), 15u + 2u * (y - 6));
+}
+
+Pixel clipped_reference_pixel(unsigned x, unsigned y) {
+    if (x < 2 || x >= 534 || y < 16) {
+        return destination_clear;
+    }
+    // Use the original unclipped 2x transform and clamp before interpolating at the source edge.
+    const auto quarter_x = std::max(0, 2 * static_cast<int>(x) - 5);
+    const auto quarter_y = std::max(0, 2 * static_cast<int>(y) - 33);
+    return interpolate_source(static_cast<unsigned>(quarter_x), static_cast<unsigned>(quarter_y));
+}
+
+void check_blit_geometry() {
+    using pirates::smoke::clip_color_blit;
+    const auto clipped = clip_color_blit({{-6, -4}, {266, 132}}, {280, 128},
+                                         {{-10, 8}, {534, 280}}, {560, 256});
+    if (!clipped || clipped->srcOffsets[0] != vk::Offset3D{0, 0, 0} ||
+        clipped->srcOffsets[1] != vk::Offset3D{266, 120, 1} ||
+        clipped->dstOffsets[0] != vk::Offset3D{2, 16, 0} ||
+        clipped->dstOffsets[1] != vk::Offset3D{534, 256, 1}) {
+        throw std::runtime_error("Affine clipping changed the source phase or destination coverage");
+    }
+    if (clip_color_blit({{-10, 0}, {10, 10}}, {10, 10}, {{0, 0}, {20, 10}}, {8, 10}) ||
+        clip_color_blit({{0, 0}, {0, 10}}, {10, 10}, {{0, 0}, {10, 10}}, {10, 10}) ||
+        clip_color_blit({{0, 0}, {10, 10}}, {10, 10}, {{-1, 20}, {19, 30}}, {20, 10})) {
+        throw std::runtime_error("An empty color blit produced a Vulkan region");
+    }
+    constexpr auto min_offset = std::numeric_limits<std::int32_t>::min();
+    constexpr auto max_offset = std::numeric_limits<std::int32_t>::max();
+    constexpr pirates::smoke::ColorBlitRect wide{{min_offset, min_offset}, {max_offset, max_offset}};
+    const auto large = clip_color_blit(wide, {23, 29}, wide, {17, 19});
+    if (!large || large->srcOffsets[1] != vk::Offset3D{17, 19, 1} ||
+        large->dstOffsets[1] != vk::Offset3D{17, 19, 1}) {
+        throw std::runtime_error("Color blit clipping overflowed on distant rectangle endpoints");
+    }
+    bool fractional_rejected = false;
+    try {
+        static_cast<void>(clip_color_blit({{0, 0}, {10, 10}}, {10, 10}, {{-1, 0}, {19, 10}}, {20, 10}));
+    } catch (const std::invalid_argument&) {
+        fractional_rejected = true;
+    }
+    bool reversed_rejected = false;
+    try {
+        static_cast<void>(clip_color_blit({{10, 0}, {0, 10}}, {10, 10}, {{0, 0}, {10, 10}}, {10, 10}));
+    } catch (const std::invalid_argument&) {
+        reversed_rejected = true;
+    }
+    if (!fractional_rejected || !reversed_rejected) {
+        throw std::runtime_error("An unsupported color blit was not rejected before recording");
+    }
 }
 
 void check_pixels(const pirates::smoke::ReplayFrame& frame, const char* name, unsigned width, unsigned height,
@@ -97,6 +150,8 @@ void check_pixels(const pirates::smoke::ReplayFrame& frame, const char* name, un
 
 int main() {
     try {
+        check_blit_geometry();
+        std::puts("PASS: affine color blit geometry, empty intersections and unsupported offsets");
         const std::array<std::uint32_t, 16> bins{8, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2};
         check_pixels(pirates::smoke::capture_frame_histogram(bins), "colored", 280, 128,
                      [](unsigned x, unsigned y) { return reference_pixel(x, y, true, background); });
@@ -109,6 +164,9 @@ int main() {
         check_pixels(pirates::smoke::capture_linear_histogram(bins), "linear subrectangle blit", 560, 256,
                      linear_reference_pixel, 2);
         std::puts("PASS: 143,360 RGBA pixels matched the linear blit and preserved border reference");
+        check_pixels(pirates::smoke::capture_clipped_histogram(bins), "clipped linear blit", 560, 256,
+                     clipped_reference_pixel, 2);
+        std::puts("PASS: 143,360 RGBA pixels matched the source/destination-clipped linear blit reference");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
