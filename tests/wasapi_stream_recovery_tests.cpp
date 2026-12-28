@@ -1,4 +1,4 @@
-#include "wasapi_stream_worker.hpp"
+#include "wasapi_render_packet.hpp"
 
 #include <array>
 #include <chrono>
@@ -81,6 +81,96 @@ void exercise(std::initializer_list<OpenStatus> opens, std::initializer_list<Pum
     check(renders == expected_renders, "Unexpected number of renders across reconnection");
 }
 
+void packet_transactions() {
+    constexpr std::uint32_t capacity = 8;
+    struct Endpoint {
+        std::uint32_t padding{};
+        PumpStatus position{PumpStatus::active};
+        AcquireStatus acquisition{AcquireStatus::ready};
+        PumpStatus submission{PumpStatus::active};
+        std::array<std::int16_t, capacity * 2> samples{};
+        std::uint32_t held{};
+        unsigned acquires{};
+        unsigned releases{};
+        bool released_silence{};
+
+        PumpStatus read_padding(std::uint32_t& frames) {
+            check(!held, "Read endpoint padding with an outstanding packet");
+            frames = padding;
+            return position;
+        }
+        AcquiredPacket acquire(std::uint32_t frames) {
+            check(!held && frames && frames == capacity - padding, "Acquisition ignored available endpoint space");
+            ++acquires;
+            if (acquisition != AcquireStatus::ready) { return {acquisition}; }
+            held = frames;
+            return {acquisition, std::span(samples).first(frames * 2)};
+        }
+        PumpStatus release(std::uint32_t frames, bool silence) {
+            check(held && held == frames, "Release did not match its acquisition");
+            held = 0;
+            ++releases;
+            released_silence = silence;
+            return submission;
+        }
+    } endpoint;
+    RenderPackets packets;
+    unsigned rendered{};
+    const auto render = [&](std::span<std::int16_t> samples, std::uint32_t padding) {
+        check(samples.data() == endpoint.samples.data() && samples.size() == endpoint.held * 2 &&
+              padding == endpoint.padding, "Render did not receive the acquired packet and matching padding");
+        ++rendered;
+    };
+    const auto pump = [&] { return packets.pump(endpoint, capacity, render); };
+    using enum PumpStatus;
+
+    endpoint.padding = capacity;
+    check(pump() == active && !endpoint.acquires && !endpoint.releases && !rendered,
+          "A full endpoint should be polled again without acquiring or rendering");
+    endpoint.padding = capacity + 1;
+    check(pump() == failed && !endpoint.acquires, "Invalid padding reached the buffer acquisition");
+    endpoint.padding = 5;
+    endpoint.position = reopen;
+    check(pump() == reopen && !endpoint.acquires, "Position invalidation reached the buffer acquisition");
+    endpoint.position = active;
+    endpoint.acquisition = AcquireStatus::reopen;
+    check(pump() == reopen && endpoint.acquires == 1 && !endpoint.releases && !rendered,
+          "Acquisition invalidation touched the render cursor");
+    endpoint.acquisition = AcquireStatus::failed;
+    check(pump() == failed && endpoint.acquires == 2 && !endpoint.releases && !rendered,
+          "Fatal acquisition failure entered the render transaction");
+    endpoint.acquisition = AcquireStatus::retry;
+    for (unsigned attempt = 0; attempt < 7; ++attempt) {
+        check(pump() == active && !endpoint.releases && !rendered, "Temporary unavailability touched the render cursor");
+    }
+    endpoint.acquisition = AcquireStatus::ready;
+    endpoint.padding = 3;
+    check(pump() == active && rendered == 1 && endpoint.releases == 1 && !endpoint.released_silence,
+          "The first available packet was not rendered and released once");
+
+    endpoint.acquisition = AcquireStatus::retry;
+    for (unsigned attempt = 0; attempt < 7; ++attempt) {
+        check(pump() == active && endpoint.releases == 1 && rendered == 1,
+              "A successful packet did not reset the temporary failure budget");
+    }
+    check(pump() == reopen && endpoint.releases == 1 && rendered == 1,
+          "Repeated acquisition failure did not request stream recovery");
+    packets.reset();
+    check(pump() == active && rendered == 1, "A replacement stream inherited the old retry budget");
+
+    endpoint.acquisition = AcquireStatus::ready;
+    endpoint.submission = reopen;
+    check(pump() == reopen && rendered == 2 && endpoint.releases == 2 && !endpoint.held,
+          "Packet release invalidation was not propagated to the worker");
+    endpoint.submission = failed;
+    check(pump() == failed && rendered == 3 && endpoint.releases == 3 && !endpoint.held,
+          "Fatal packet release failure was not propagated to the worker");
+    check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t) {
+              throw std::runtime_error("Injected render failure");
+          }) == failed && endpoint.releases == 4 && endpoint.released_silence && !endpoint.held,
+          "Render exception did not release the packet as silence");
+}
+
 } // namespace
 
 int main() {
@@ -102,7 +192,9 @@ int main() {
                  {active, reopen, active, reopen, active, failed},
                  {running, recovering, running, recovering, running, stopped},
                  {4ms, 250ms, 250ms, 250ms, 4ms, 250ms, 4ms}, 3);
+        packet_transactions();
         std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and cancellation");
+        std::puts("PASS: WASAPI packet backpressure, bounded acquisition retry and release ordering");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "WASAPI recovery test failed: %s\n", error.what());

@@ -1,5 +1,5 @@
 #include "wasapi_output.hpp"
-#include "wasapi_stream_worker.hpp"
+#include "wasapi_render_packet.hpp"
 
 #include <windows.h>
 #include <audioclient.h>
@@ -17,6 +17,8 @@ namespace pirates {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using wasapi::AcquiredPacket;
+using wasapi::AcquireStatus;
 using wasapi::OpenStatus;
 using wasapi::PumpStatus;
 using wasapi::StreamState;
@@ -45,10 +47,12 @@ OpenStatus classify_open(HRESULT result) {
 struct RenderStream {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> renderer;
+    wasapi::RenderPackets packets;
     UINT32 capacity{};
     bool started{};
 
     OpenStatus open() {
+        packets.reset();
         const auto status = connect();
         started = status == OpenStatus::opened;
         return status;
@@ -64,33 +68,38 @@ struct RenderStream {
     }
 
     PumpStatus pump(const WasapiOutput::Render& render) {
-        UINT32 padding{};
-        const auto position = client->GetCurrentPadding(&padding);
-        if (FAILED(position)) {
-            return classify_failure(position);
-        }
-        if (padding > capacity) {
-            return PumpStatus::failed;
-        }
-        const auto frames = capacity - padding;
-        if (!frames) {
-            return PumpStatus::active;
-        }
+        return packets.pump(*this, capacity, render);
+    }
 
+    PumpStatus read_padding(std::uint32_t& padding) {
+        const auto position = client->GetCurrentPadding(&padding);
+        return SUCCEEDED(position) ? PumpStatus::active : classify_failure(position);
+    }
+
+    AcquiredPacket acquire(std::uint32_t frames) {
         BYTE* bytes{};
         const auto acquired = renderer->GetBuffer(frames, &bytes);
+        switch (acquired) {
+        case AUDCLNT_E_BUFFER_ERROR:
+        case AUDCLNT_E_BUFFER_OPERATION_PENDING:
+        case AUDCLNT_E_BUFFER_TOO_LARGE:
+            return {AcquireStatus::retry};
+        default:
+            break;
+        }
         if (FAILED(acquired)) {
-            return classify_failure(acquired);
+            return {classify_failure(acquired) == PumpStatus::reopen ? AcquireStatus::reopen : AcquireStatus::failed};
         }
-        const std::span samples(reinterpret_cast<std::int16_t*>(bytes),
-                                static_cast<std::size_t>(frames) * WasapiOutput::channels);
-        try {
-            render(samples, padding);
-        } catch (...) {
-            renderer->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
-            return PumpStatus::failed;
+        if (!bytes) {
+            renderer->ReleaseBuffer(0, 0);
+            return {AcquireStatus::failed};
         }
-        const auto submitted = renderer->ReleaseBuffer(frames, 0);
+        return {AcquireStatus::ready, {reinterpret_cast<std::int16_t*>(bytes),
+                                      static_cast<std::size_t>(frames) * WasapiOutput::channels}};
+    }
+
+    PumpStatus release(std::uint32_t frames, bool silence) {
+        const auto submitted = renderer->ReleaseBuffer(frames, silence ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
         return SUCCEEDED(submitted) ? PumpStatus::active : classify_failure(submitted);
     }
 
