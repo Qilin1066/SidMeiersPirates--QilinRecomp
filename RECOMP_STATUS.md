@@ -38,6 +38,7 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - A07 linked seven synthetic checks through Kernel32 and KernelBase using JSON and TOML manifests. They verified nested search, exact exception records and post-stdcall ESP, edited EAX, EIP and carry flag on resume, and distinct stops for unhandled and noncontinuable exceptions. The duplicate handler fixture rejected repeated normalized RVAs before emission.
 - B09 matched 1,574 native Win32 and lifted x64 edge cases. The added cases covered observable deferred exceptions, stack and result commit behavior, and WAIT with no pending status. The runtime unit test confirmed that FNSTSW can observe an unmasked stack fault before WAIT delivers it.
 - E30 matched an independent circular PCM model over 1,024 bursts with 482 wrapped writes, 15,401 frames and 57 seeks. Seeded DirectInput matched FIFO and device-state models over 128 bursts with 1,533 messages, 14 focus losses and 12 reacquisitions. Both suites passed strict MSVC x64 and AddressSanitizer and check output sentinel bytes. Each failure reports its seed and burst index.
+- D22 passed the guest registry API matrix. Enumeration returned immediate keys in case-insensitive ordinal order and kept the same names and indices after a JSON reload. Tests covered permission masks, short and read-only buffers, invalid parameters, output guards, end of enumeration, and hive and runtime isolation.
 - The combined x64 Release build passed all 14 enabled CTest entries. The linked startup, coverage and trap limit, executable write detection and GPU replay suites also passed.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
@@ -77,7 +78,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | C19 | Partial | Linked bring-up verifies static TLS and process attach. Dynamic per-thread callbacks and DLL detach/error paths remain. |
 | C20 | Queued | Audit allocation coverage and implement the guard-byte and guest-heap ownership cases. |
 | D21 | Partial | Existing thunk tests exercise file operations. Complete case-insensitive enumeration, configured-root isolation, and link escape coverage. |
-| D22 | Partial | Existing thunk tests and virtual registry provide basic data paths. Verify RegEnumKeyExA, size negotiation, and stable JSON round trips. |
+| D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Partial | Virtual clock and replay checks pass. Verify the complete timer API matrix, real clock mode, and wraparound. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
 | D25 | Partial | Win32 message and presentation tests pass. Verify full DPI, cursor, focus, and guest dispatch transitions. |

@@ -4,7 +4,7 @@
 
 namespace pirates {
 
-enum class RegistryCall { open, query, set, close };
+enum class RegistryCall { open, query, set, close, enumerate };
 
 class VirtualRegistry {
 public:

@@ -45,7 +45,7 @@ enum class Api : std::uint32_t {
     InitializeCriticalSection, EnterCriticalSection, LeaveCriticalSection, DeleteCriticalSection,
     CreateWindow, PostMessage, PeekMessage, DispatchMessage,
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
-    FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand
+    FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey
 };
 
 struct Definition {
@@ -87,8 +87,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "SizeofResource", 2, 0},
     Definition{"msvcrt.dll", "rand", 0, 0, true},
     Definition{"msvcrt.dll", "srand", 1, 0, true},
+    Definition{"advapi32.dll", "RegEnumKeyExA", 8, ERROR_NOACCESS},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::Srand) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::RegEnumKey) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -808,10 +809,12 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::RegOpenKey:
     case Api::RegQueryValue:
     case Api::RegSetValue:
+    case Api::RegEnumKey:
     case Api::RegCloseKey:
         try {
-            return registry_.call(static_cast<RegistryCall>(static_cast<std::uint32_t>(api) -
-                                                            static_cast<std::uint32_t>(Api::RegOpenKey)), args, memory);
+            const auto operation = api == Api::RegEnumKey ? RegistryCall::enumerate :
+                static_cast<RegistryCall>(static_cast<std::uint32_t>(api) - static_cast<std::uint32_t>(Api::RegOpenKey));
+            return registry_.call(operation, args, memory);
         } catch (const X86MemoryFault& fault) {
             trace_guest_memory_fault(thread, fault);
             return ERROR_NOACCESS;

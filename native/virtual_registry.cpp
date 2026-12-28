@@ -79,17 +79,18 @@ std::wstring decode(std::string_view text, UINT code_page) {
     return result;
 }
 
-std::string encode(std::wstring_view text) {
+std::string encode(std::wstring_view text, UINT code_page = CP_UTF8) {
     if (text.empty()) {
         return {};
     }
     const auto chars = static_cast<int>(text.size());
-    const auto size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), chars, nullptr, 0, nullptr, nullptr);
+    const DWORD flags = code_page == CP_UTF8 ? WC_ERR_INVALID_CHARS : 0;
+    const auto size = WideCharToMultiByte(code_page, flags, text.data(), chars, nullptr, 0, nullptr, nullptr);
     if (!size) {
         fail(GetLastError());
     }
     std::string result(static_cast<std::size_t>(size), '\0');
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), chars, result.data(), size, nullptr, nullptr)) {
+    if (!WideCharToMultiByte(code_page, flags, text.data(), chars, result.data(), size, nullptr, nullptr)) {
         fail(GetLastError());
     }
     return result;
@@ -282,6 +283,9 @@ private:
     std::uint32_t open(Args args, const X86Memory& memory);
     std::uint32_t query(Args args, const X86Memory& memory) const;
     std::uint32_t set(Args args, const X86Memory& memory);
+    std::uint32_t enumerate(Args args, const X86Memory& memory) const;
+
+    static constexpr auto supported_rights = KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_ENUMERATE_SUB_KEYS;
 
     std::filesystem::path config_file_;
     std::mutex mutex_;
@@ -292,7 +296,7 @@ private:
 
 VirtualRegistry::Impl::Handle VirtualRegistry::Impl::resolve(std::uint32_t token) const {
     if (const auto* root = root_handle(token)) {
-        return {std::wstring(root->path), KEY_QUERY_VALUE | KEY_SET_VALUE};
+        return {std::wstring(root->path), supported_rights};
     }
     const auto found = handles_.find(token);
     if (found == handles_.end()) {
@@ -329,12 +333,12 @@ std::uint32_t VirtualRegistry::Impl::open(Args args, const X86Memory& memory) {
     if (next_handle_ == 0xe4000000) {
         return ERROR_TOO_MANY_OPEN_FILES;
     }
-    auto rights = args[3] & (KEY_QUERY_VALUE | KEY_SET_VALUE);
+    auto rights = args[3] & supported_rights;
     if (args[3] & (MAXIMUM_ALLOWED | GENERIC_ALL)) {
-        rights |= KEY_QUERY_VALUE | KEY_SET_VALUE;
+        rights |= supported_rights;
     }
     if (args[3] & GENERIC_READ) {
-        rights |= KEY_QUERY_VALUE;
+        rights |= KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS;
     }
     if (args[3] & GENERIC_WRITE) {
         rights |= KEY_SET_VALUE;
@@ -396,12 +400,59 @@ std::uint32_t VirtualRegistry::Impl::set(Args args, const X86Memory& memory) {
     return ERROR_SUCCESS;
 }
 
+std::uint32_t VirtualRegistry::Impl::enumerate(Args args, const X86Memory& memory) const {
+    if (args[4] || (args[5] && !args[6])) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    const auto key = resolve(args[0]);
+    if (!(key.rights & KEY_ENUMERATE_SUB_KEYS)) {
+        return ERROR_ACCESS_DENIED;
+    }
+
+    const auto prefix = key.path + L'\\';
+    const auto same_prefix = [&](std::wstring_view path) {
+        return path.size() > prefix.size() &&
+               CompareStringOrdinal(path.data(), static_cast<int>(prefix.size()),
+                                    prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+    };
+    auto index = args[1];
+    for (auto entry = keys_.lower_bound(prefix); entry != keys_.end() && same_prefix(entry->first); ++entry) {
+        const auto name = std::wstring_view(entry->first).substr(prefix.size());
+        if (name.contains(L'\\')) {
+            continue;
+        }
+        if (index != 0) {
+            --index;
+            continue;
+        }
+        const auto label = encode(name, CP_ACP);
+        const auto count = memory.write(args[3], 4);
+        const auto class_count = args[6] ? memory.write(args[6], 4) : std::span<std::byte>{};
+        if (read32(count) <= label.size() || (args[5] && read32(class_count) == 0)) {
+            return ERROR_MORE_DATA;
+        }
+        const auto output = memory.write(args[2], label.size() + 1);
+        const auto class_name = args[5] ? memory.write(args[5], 1) : std::span<std::byte>{};
+        const auto timestamp = args[7] ? memory.write(args[7], 8) : std::span<std::byte>{};
+        std::ranges::copy(std::as_bytes(std::span{label.c_str(), label.size() + 1}), output.begin());
+        write32(count, 0, static_cast<std::uint32_t>(label.size()));
+        std::ranges::fill(class_name, std::byte{});
+        if (!class_count.empty()) {
+            write32(class_count, 0, 0);
+        }
+        std::ranges::fill(timestamp, std::byte{});
+        return ERROR_SUCCESS;
+    }
+    return ERROR_NO_MORE_ITEMS;
+}
+
 std::uint32_t VirtualRegistry::Impl::call(RegistryCall operation, Args args, const X86Memory& memory) {
     const std::lock_guard lock(mutex_);
     switch (operation) {
     case RegistryCall::open: return open(args, memory);
     case RegistryCall::query: return query(args, memory);
     case RegistryCall::set: return set(args, memory);
+    case RegistryCall::enumerate: return enumerate(args, memory);
     case RegistryCall::close:
         return root_handle(args[0]) || handles_.erase(args[0]) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
     }

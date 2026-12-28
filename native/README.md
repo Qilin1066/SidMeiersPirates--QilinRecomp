@@ -193,7 +193,7 @@ The default registry is in memory. Set `Win32ThunkOptions::registry_file` to loa
 }
 ```
 
-`RegOpenKeyExA` opens existing virtual keys. Seed subkeys in the file before starting the runtime. A successful write replaces the file atomically. Use a single runtime writer per file.
+`RegOpenKeyExA` opens existing virtual keys. Seed subkeys in the file before starting the runtime. `RegEnumKeyExA` enumerates immediate subkeys in case-insensitive ordinal order and returns an empty class and a zero last-write time. A successful write replaces the file atomically. Use a single runtime writer per file.
 
 `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `timeGetTime`, and `Sleep` share a monotonic clock. The performance counter uses nanosecond ticks with a 1 GHz frequency, and `timeGetTime` returns elapsed milliseconds modulo 2³². WinMM timer-period requests are tracked within the runtime. [Microsoft performance counter documentation](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter) and [Microsoft timeGetTime documentation](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegettime).
 

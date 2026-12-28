@@ -315,12 +315,18 @@ void registry_calls(const std::filesystem::path& root) {
     constexpr auto type = Guest::data + 0x204;
     constexpr auto count = Guest::data + 0x208;
     constexpr auto bytes = Guest::data + 0x20c;
+    constexpr auto name = Guest::data + 0x220;
+    constexpr auto class_count = Guest::data + 0x240;
+    constexpr auto class_name = Guest::data + 0x244;
+    constexpr auto timestamp = Guest::data + 0x248;
 
     {
         std::ofstream file(root / L"registry.json", std::ios::binary);
         file << R"json({
             "version": 1,
             "keys": {
+                "HKEY_CURRENT_USER\\Software\\alpha\\Nested": {},
+                "HKEY_CURRENT_USER\\Software\\zebra": {},
                 "HKEY_CURRENT_USER\\Software\\Pilot": {
                     "Label": {"type": 1, "data": [79, 75, 0]},
                     "": {"type": 3, "data": [0, 255]}
@@ -338,6 +344,42 @@ void registry_calls(const std::filesystem::path& root) {
         check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, KEY_READ, handle_out}) == ERROR_SUCCESS,
               "Implicit virtual registry parent could not open");
         const auto parent = guest.get(handle_out);
+        const auto enumerate = [&](unsigned index, unsigned capacity, const char* expected) {
+            guest.put(count, capacity);
+            check(guest.call(runtime, "RegEnumKeyExA", {parent, index, name, count, 0, 0, 0, 0}) == ERROR_SUCCESS &&
+                  guest.get(count) == std::strlen(expected) &&
+                  std::memcmp(guest.memory.read(name, guest.get(count) + 1).data(), expected, guest.get(count) + 1) == 0,
+                  "Virtual registry enumeration order or name mismatch");
+        };
+        enumerate(0, 6, "alpha");
+        enumerate(1, 6, "Pilot");
+        enumerate(2, 6, "zebra");
+        guest.put(name, 0x1234abcd);
+        guest.put(count, 5);
+        check(guest.call(runtime, "RegEnumKeyExA", {parent, 0, name, count, 0, 0, 0, 0}) == ERROR_MORE_DATA &&
+              guest.get(name) == 0x1234abcd && guest.get(count) == 5,
+              "Registry enumeration wrote to a short buffer");
+        check(guest.call(runtime, "RegEnumKeyExA", {parent, 3, name, count, 0, 0, 0, 0}) == ERROR_NO_MORE_ITEMS &&
+              guest.get(name) == 0x1234abcd && guest.get(count) == 5, "Enumeration included a grandchild");
+        guest.put(count, 9);
+        guest.put(class_count, 1);
+        guest.put(class_name, 0xaabbccffu);
+        guest.put(timestamp, 1);
+        guest.put(timestamp + 4, 2);
+        check(guest.call(runtime, "RegEnumKeyExA", {hkcu, 0, name, count, 0, class_name, class_count, timestamp}) ==
+              ERROR_SUCCESS && guest.get(count) == 8 &&
+              std::memcmp(guest.memory.read(name, 9).data(), "Software", 9) == 0 &&
+              guest.get(class_name) == 0xaabbcc00u && guest.get(class_count) == 0 &&
+              guest.get(timestamp) == 0 && guest.get(timestamp + 4) == 0,
+              "Virtual registry enumeration metadata mismatch");
+        check(guest.call(runtime, "RegEnumKeyExA", {parent, 0, name, count, 1, 0, 0, 0}) == ERROR_INVALID_PARAMETER &&
+              guest.call(runtime, "RegEnumKeyExA", {parent, 0, name, count, 0, class_name, 0, 0}) ==
+              ERROR_INVALID_PARAMETER, "Registry accepted invalid enumeration parameters");
+        guest.put(count, 6);
+        guest.put(name, 0x1234abcd);
+        check(guest.call(runtime, "RegEnumKeyExA", {parent, 0, name, count, 0, 0, 0, Guest::read_only}) ==
+              ERROR_NOACCESS && guest.get(name) == 0x1234abcd && guest.get(count) == 6,
+              "Registry enumeration wrote outputs before validating them");
         guest.string(path, "pIlOt");
         check(guest.call(runtime, "RegOpenKeyExA", {parent, path, 0, KEY_READ, handle_out}) == ERROR_SUCCESS,
               "Case-insensitive subkey open failed");
@@ -373,6 +415,8 @@ void registry_calls(const std::filesystem::path& root) {
         check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, handle_out}) ==
               ERROR_SUCCESS, "Virtual registry write handle could not open");
         const auto write_key = guest.get(handle_out);
+        check(guest.call(runtime, "RegEnumKeyExA", {write_key, 0, name, count, 0, 0, 0, 0}) == ERROR_ACCESS_DENIED,
+              "Registry enumeration ignored the handle access mask");
         guest.string(value_name, "Ticks");
         guest.put(bytes, 0xdeadbeef);
         check(guest.call(runtime, "RegSetValueExA", {write_key, value_name, 0, REG_DWORD, bytes, 4}) == ERROR_SUCCESS,
@@ -387,9 +431,18 @@ void registry_calls(const std::filesystem::path& root) {
         guest.string(value_name, "TICKS");
         check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, KEY_READ, handle_out}) == ERROR_SUCCESS,
               "Persisted registry key did not reopen");
+        const auto read_key = guest.get(handle_out);
+        guest.string(path, "software");
+        check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, GENERIC_READ, handle_out}) == ERROR_SUCCESS,
+              "Persisted parent could not reopen for enumeration");
+        guest.put(count, 6);
+        check(guest.call(runtime, "RegEnumKeyExA", {guest.get(handle_out), 1, name, count, 0, 0, 0, 0}) ==
+              ERROR_SUCCESS && guest.get(count) == 5 &&
+              std::memcmp(guest.memory.read(name, 6).data(), "Pilot", 6) == 0,
+              "Persisted enumeration changed key order or spelling");
         guest.put(count, 4);
         guest.put(bytes, 0);
-        check(guest.call(runtime, "RegQueryValueExA", {guest.get(handle_out), value_name, 0, type, bytes, count}) ==
+        check(guest.call(runtime, "RegQueryValueExA", {read_key, value_name, 0, type, bytes, count}) ==
               ERROR_SUCCESS && guest.get(type) == REG_DWORD && guest.get(count) == 4 && guest.get(bytes) == 0xdeadbeef,
               "Persisted registry value did not round-trip");
     }
