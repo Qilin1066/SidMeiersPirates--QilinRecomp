@@ -42,6 +42,17 @@ int main() {
         if (cold.stored_bytes && variant.seed_bytes != cold.stored_bytes) {
             throw std::runtime_error("A push-constant change discarded the compatible Vulkan pipeline cache");
         }
+        ReplayPipelineCacheStats sequence{};
+        const std::array states{fixture, fixture ^ 0x01000000u, fixture};
+        const auto frames = capture_replay_frames(states, &sequence);
+        if (sequence.pipelines_created != 1 || frames.size() != states.size() ||
+            frames[0].rgba != frame.rgba || frames[1].rgba != mismatch.rgba || frames[2].rgba != frame.rgba) {
+            throw std::runtime_error("Replay frame sequence failed to share a pipeline or reproduce its pixels");
+        }
+        if (!capture_replay_frames({}, &sequence).empty() || sequence.pipelines_created) {
+            throw std::runtime_error("An empty replay frame sequence performed GPU work");
+        }
+        std::puts("PASS: three replay frames reuse one graphics pipeline and match their independent captures");
         std::printf("PASS: replay pipeline cache seeded later captures with %zu bytes\n", warm.seed_bytes);
         std::printf("PASS: headless Vulkan screenshot reference and mismatch detection (%016llx)\n", reference_hash);
         return 0;

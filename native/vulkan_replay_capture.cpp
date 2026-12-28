@@ -41,7 +41,11 @@ struct Capture {
     std::optional<std::uint32_t> replay_state;
     std::span<const std::uint32_t> histogram;
     std::optional<Blit> blit;
-    ReplayPipelineCacheStats* cache_stats{};
+};
+
+struct ReplayGraphics {
+    vk::raii::PipelineLayout layout{nullptr};
+    vk::raii::Pipeline pipeline{nullptr};
 };
 
 struct PipelineCacheKey {
@@ -204,7 +208,7 @@ vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format form
 
 vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUtils& debug,
                                    const vk::raii::PipelineCache& cache, vk::RenderPass pass,
-                                   vk::PipelineLayout layout, vk::Extent2D extent) {
+                                   vk::PipelineLayout layout) {
     const auto vertex = create_shader_module(device, vertex_spirv, debug, "Replay full-screen triangle VS");
     const auto fragment = create_shader_module(device, fragment_spirv, debug, "Replay integer color PS");
     const std::array stages{
@@ -213,12 +217,11 @@ vk::raii::Pipeline create_pipeline(const vk::raii::Device& device, const DebugUt
     };
     const vk::PipelineVertexInputStateCreateInfo inputs{};
     const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
-    const vk::Viewport viewport{
-        .width = static_cast<float>(extent.width), .height = static_cast<float>(extent.height), .maxDepth = 1,
+    const vk::PipelineViewportStateCreateInfo bounds{.viewportCount = 1, .scissorCount = 1};
+    constexpr std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size()), .pDynamicStates = dynamic_states.data(),
     };
-    const vk::PipelineViewportStateCreateInfo bounds{.viewportCount = 1, .pViewports = &viewport, .scissorCount = 1};
-    constexpr auto scissor = vk::DynamicState::eScissor;
-    const vk::PipelineDynamicStateCreateInfo dynamic{.dynamicStateCount = 1, .pDynamicStates = &scissor};
     constexpr vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill, .lineWidth = 1};
     constexpr vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
     constexpr vk::PipelineColorBlendAttachmentState attachment{
@@ -238,6 +241,8 @@ void draw_replay_bands(const vk::raii::CommandBuffer& command, const DebugUtils&
                        const vk::raii::Pipeline& pipeline, const vk::raii::PipelineLayout& layout,
                        vk::Extent2D extent, std::uint32_t state) {
     command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+    command.setViewport(0, vk::Viewport{.width = static_cast<float>(extent.width),
+                                        .height = static_cast<float>(extent.height), .maxDepth = 1});
     const auto red = state & 0xff;
     const auto green = (state >> 8) & 0xff;
     const auto blue = (state >> 16) & 0xff;
@@ -291,13 +296,13 @@ void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source,
     command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
 }
 
-ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
-                   const Capture& capture) {
+ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, std::uint32_t family,
+                   const DebugUtils& debug, const Capture& capture, ReplayGraphics& replay,
+                   ReplayPipelineCacheStats* cache_stats = nullptr) {
     const auto extent = capture.extent;
     const auto format = capture.format;
     const auto output_extent = capture.blit ? capture.blit->extent : extent;
     const auto pixel_bytes = vk::DeviceSize{output_extent.width} * output_extent.height * 4;
-    const auto device = create_device(physical, family);
     const auto queue = device.getQueue(family, 0);
     const GuestDrawLabel guest{.state_key = capture.replay_state};
     const std::string label = capture.replay_state ? "Replay screenshot" : "Histogram screenshot";
@@ -319,13 +324,11 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
         .renderPass = *pass, .attachmentCount = 1, .pAttachments = &*view,
         .width = extent.width, .height = extent.height, .layers = 1,
     });
-    vk::raii::PipelineLayout layout{nullptr};
-    vk::raii::Pipeline pipeline{nullptr};
-    if (capture.replay_state) {
+    if (capture.replay_state && !*replay.pipeline) {
         constexpr vk::PushConstantRange push_color{
             .stageFlags = vk::ShaderStageFlagBits::eFragment, .size = sizeof(ReplayColor),
         };
-        layout = device.createPipelineLayout(vk::PipelineLayoutCreateInfo{
+        replay.layout = device.createPipelineLayout(vk::PipelineLayoutCreateInfo{
             .pushConstantRangeCount = 1, .pPushConstantRanges = &push_color,
         });
         static ReplayPipelineCache reusable;
@@ -338,13 +341,13 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
             .pInitialData = bytes ? bytes->data() : nullptr,
         });
         debug.name(device, *cache, "Replay graphics pipeline cache");
-        pipeline = create_pipeline(device, debug, cache, *pass, *layout, extent);
+        replay.pipeline = create_pipeline(device, debug, cache, *pass, *replay.layout);
         // Replay uses one pipeline. Changed guest colors are push constants and do not change it.
         const auto stored = bytes ? 0 : reusable.remember(key, cache.getData());
-        if (capture.cache_stats) {
-            *capture.cache_stats = {bytes ? bytes->size() : 0, stored};
+        if (cache_stats) {
+            *cache_stats = {bytes ? bytes->size() : 0, stored, 1};
         }
-        debug.name(device, *pipeline, "Replay screenshot graphics pipeline", guest);
+        debug.name(device, *replay.pipeline, "Replay screenshot graphics pipeline");
     }
 
     vk::raii::DeviceMemory blit_memory{nullptr};
@@ -384,7 +387,7 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
             .clearValueCount = 1, .pClearValues = &capture.clear,
         }, vk::SubpassContents::eInline);
         if (capture.replay_state) {
-            draw_replay_bands(command, debug, pipeline, layout, extent, *capture.replay_state);
+            draw_replay_bands(command, debug, replay.pipeline, replay.layout, extent, *capture.replay_state);
         } else {
             const DebugUtils::ScopedLabel overlay(debug, command, "Frame-time histogram");
             draw_frame_histogram(command, extent, capture.histogram);
@@ -424,7 +427,7 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, std::uint32_t famil
     return frame;
 }
 
-ReplayFrame capture(const Capture& settings, VulkanValidationLog& validation) {
+auto with_capture_device(const Capture& settings, VulkanValidationLog& validation, const auto& work) {
     const VulkanLoader loader;
     bool debug_enabled = false;
     const auto instance = loader.create_instance({}, &debug_enabled, &validation);
@@ -454,13 +457,22 @@ ReplayFrame capture(const Capture& settings, VulkanValidationLog& validation) {
         const auto families = physical.getQueueFamilyProperties();
         for (std::uint32_t family = 0; family < families.size(); ++family) {
             if (families[family].queueCount && (families[family].queueFlags & vk::QueueFlagBits::eGraphics)) {
-                return render(physical, family, debug, settings);
+                const auto device = create_device(physical, family);
+                return work(physical, device, family, debug);
             }
         }
     }
     throw std::runtime_error(settings.blit
         ? "No Vulkan 1.3 graphics queue supports BGRA-to-RGBA blit readback"
         : "No Vulkan 1.3 graphics queue supports offscreen readback");
+}
+
+ReplayFrame capture(const Capture& settings, VulkanValidationLog& validation) {
+    return with_capture_device(settings, validation, [&](const auto& physical, const auto& device, auto family,
+                                                         const DebugUtils& debug) {
+        ReplayGraphics replay;
+        return render(physical, device, family, debug, settings, replay);
+    });
 }
 
 ReplayFrame capture_histogram_blit(std::span<const std::uint32_t> bins, const Blit& blit) {
@@ -474,11 +486,34 @@ ReplayFrame capture_histogram_blit(std::span<const std::uint32_t> bins, const Bl
 } // namespace
 
 ReplayFrame capture_replay_frame(std::uint32_t frame_state, ReplayPipelineCacheStats* cache_stats) {
+    auto frames = capture_replay_frames(std::span{&frame_state, 1}, cache_stats);
+    return std::move(frames.front());
+}
+
+std::vector<ReplayFrame> capture_replay_frames(std::span<const std::uint32_t> frame_states,
+                                             ReplayPipelineCacheStats* cache_stats) {
+    if (cache_stats) {
+        *cache_stats = {};
+    }
+    if (frame_states.empty()) {
+        return {};
+    }
     VulkanValidationLog validation;
     constexpr vk::ClearValue clear{.color = vk::ClearColorValue{.uint32 = std::array{0u, 0u, 0u, 0u}}};
-    auto frame = capture({{64, 64}, vk::Format::eR8G8B8A8Uint, clear, frame_state, {}, std::nullopt, cache_stats}, validation);
+    Capture settings{{64, 64}, vk::Format::eR8G8B8A8Uint, clear, std::nullopt, {}, std::nullopt};
+    auto frames = with_capture_device(settings, validation, [&](const auto& physical, const auto& device, auto family,
+                                                                const DebugUtils& debug) {
+        ReplayGraphics replay;
+        std::vector<ReplayFrame> output;
+        output.reserve(frame_states.size());
+        for (const auto state : frame_states) {
+            settings.replay_state = state;
+            output.push_back(render(physical, device, family, debug, settings, replay, cache_stats));
+        }
+        return output;
+    });
     validation.require_clean();
-    return frame;
+    return frames;
 }
 
 ReplayFrame capture_frame_histogram(std::span<const std::uint32_t> bins) {
