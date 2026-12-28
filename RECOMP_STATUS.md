@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- E28 verified 32 kHz waveOut position at 119 samples and 476 bytes while one header was partially played and a second was queued. A short position query left output untouched, unsupported units fell back to byte count, and reset completed both headers and restarted the next queue from zero. The integrated audio CTests passed 3/3. The focus change also passed an isolated full media AddressSanitizer run. Diff stat: tests/win32_media_tests.cpp (30 added lines), 1 file changed, 30 insertions.
+
 - E27 classified transient WASAPI startup errors and retries once after releasing the initial endpoint interfaces. The new startup regression failed the old worker. All 10 deterministic worker scenarios passed, and the isolated Windows x64 audio CTest sweep passed 3/3. The physical check had no working default endpoint in this run. Three pre-patch builds failed the same live check. Diff stat: native/wasapi_output.cpp (13 changed lines), native/wasapi_stream_worker.hpp (9 changed lines), tests/wasapi_stream_recovery_tests.cpp (29 changed lines), 3 files changed, 34 insertions, 17 deletions.
 
 - D25/E29 added window-scoped keyboard/mouse focus and cooperative acquisition transitions. The strict MSVC x64 media fixture passed synthetic Alt-Tab, minimize, focus reset and regain, reacquisition, background dispatch, and buffered replay. The seeded run passed 128 bursts, 1,547 FIFO messages, 14 focus losses and 19 reacquisitions. Diff stat: native/win32_media.cpp (131 changed lines), tests/win32_media_tests.cpp (134 changed lines), 2 files changed, 232 insertions, 33 deletions.
@@ -116,7 +118,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | D25 | Partial | Win32 message and presentation tests pass. Synthetic Alt-Tab and window routing verify foreground invalidation and reacquisition. Real desktop Alt-Tab, full DPI and cursor transitions remain. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Playback retirement, stale estimates, underrun gaps and write cursors pass, as do bounded startup retries and automatic reopen simulations. Earlier silent endpoint playback passed. Physical disconnect/reopen and hardware overrun proof remain. |
-| E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, and all three partial-playback position units. |
+| E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |
 | E29 | Partial | Immediate and buffered keyboard and mouse passed, as did gamepad polling through a known virtual instance and deterministic replay. Buffered gamepad polling and replay also pass. Gamepad enumeration, custom formats and physical-device proof remain. |
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | Shader compiler tests and Vulkan pixel fixture pass for the supported subset. Complete model coverage and stage linkage. |

@@ -324,9 +324,39 @@ void wave_position_units(Fixture& guest) {
     verify_position(64, 256, 2);
     render(71);
     verify_position(112, 448, 3);
+
+    for (auto header : headers) {
+        check(guest.call("waveOutWrite", {wave, header, 32}) == MMSYSERR_NOERROR,
+              "Could not requeue completed waveform headers");
+    }
+    render(11);
+    verify_position(119, 476, 3);
+    guest.put(position, TIME_SMPTE);
+    guest.put(position + 4, sentinel);
+    check(guest.call("waveOutGetPosition", {wave, position, mmtime_size - 1}) == MMSYSERR_INVALPARAM &&
+          guest.get(position) == TIME_SMPTE && guest.get(position + 4) == sentinel,
+          "A short MMTIME request changed guest output");
+    check(guest.call("waveOutGetPosition", {wave, position, mmtime_size}) == MMSYSERR_NOERROR &&
+          guest.get(position) == TIME_BYTES && guest.get(position + 4) == 476 &&
+          guest.get(position + mmtime_size) == sentinel,
+          "Unsupported position format did not fall back to the current byte count");
     check(guest.call("waveOutReset", {wave}) == MMSYSERR_NOERROR, "Could not reset the resampled waveform");
     verify_position(0, 0, 0);
+    for (auto header : headers) {
+        check(guest.get(header + 16) == (WHDR_PREPARED | WHDR_DONE),
+              "Reset did not retire both the partial waveform and the queued waveform");
+    }
+    render(24);
+    verify_position(0, 0, 0);
+    check(guest.call("waveOutWrite", {wave, headers.back(), 32}) == MMSYSERR_NOERROR,
+          "Could not requeue the second waveform after reset");
+    render(3);
+    verify_position(2, 8, 0);
+    check(guest.call("waveOutClose", {wave}) == WAVERR_STILLPLAYING &&
+          guest.call("waveOutReset", {wave}) == MMSYSERR_NOERROR, "Closing a partial waveform did not require reset");
     check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Could not close the resampled waveform");
+    check(guest.call("waveOutGetPosition", {wave, position, mmtime_size}) == MMSYSERR_INVALHANDLE,
+          "Closed waveform handle still returned a playback position");
 }
 
 void configure_device(Fixture& guest, std::uint32_t device, std::uint32_t bytes, std::uint32_t hwnd,
