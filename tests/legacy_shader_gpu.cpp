@@ -1,11 +1,14 @@
+#include "vulkan_geometry_staging.hpp"
 #include "vulkan_legacy_shader.hpp"
 
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -27,9 +30,12 @@ struct Vertex {
 };
 
 constexpr std::array<float, 4> vertex_color{0.25f, 0.5f, 0.75f, 1.0f};
-constexpr std::array vertices{Vertex{{-1, -1, 0.5f, 1}, vertex_color},
+constexpr Vertex degenerate_vertex{{0, 0, 0.5f, 1}, {}};
+constexpr std::array vertices{degenerate_vertex, degenerate_vertex, degenerate_vertex,
+                              Vertex{{-1, -1, 0.5f, 1}, vertex_color},
                               Vertex{{3, -1, 0.5f, 1}, vertex_color},
                               Vertex{{-1, 3, 0.5f, 1}, vertex_color}};
+constexpr std::array<std::uint16_t, 3> indices{5, 3, 4};
 
 std::uint32_t memory_type(const vk::raii::PhysicalDevice& physical, vk::MemoryRequirements requirements,
                           vk::MemoryPropertyFlags flags) {
@@ -188,20 +194,18 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
     const auto layout = device.createPipelineLayout({});
     const auto pipeline = create_pipeline(device, debug, *pass, *layout);
     debug.name(device, *pipeline, "D3D9 triangle pipeline", guest);
-    const auto vertex = host_buffer(physical, device, sizeof(vertices), vk::BufferUsageFlagBits::eVertexBuffer);
     const auto readback = host_buffer(physical, device, target_bytes, vk::BufferUsageFlagBits::eTransferDst);
-    debug.name(device, *vertex.buffer, "D3D9 triangle vertices", guest);
     debug.name(device, *readback.buffer, "D3D9 triangle color readback", guest);
-    std::memcpy(vertex.memory.mapMemory(0, sizeof(vertices)), vertices.data(), sizeof(vertices));
-    vertex.memory.unmapMemory();
 
-    const auto pool = device.createCommandPool(vk::CommandPoolCreateInfo{.queueFamilyIndex = family});
-    const auto commands = device.allocateCommandBuffers(vk::CommandBufferAllocateInfo{
-        .commandPool = *pool, .commandBufferCount = 1,
-    });
-    const auto& command = commands.front();
+    DynamicGeometryStaging staging(physical, device, queue, family, 2, sizeof(vertices) + sizeof(indices));
+    const auto frame_slot = staging.begin_frame();
+    if (!frame_slot) {
+        throw std::runtime_error("Initial geometry frame slot was busy");
+    }
+    const auto& command = staging.command();
     debug.name(device, *command, "Translated D3D9 triangle commands", guest);
-    command.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    const auto geometry = staging.upload(std::as_bytes(std::span(vertices)), std::as_bytes(std::span(indices)));
+    debug.name(device, geometry.buffer, "D3D9 triangle vertices and indices", guest);
     {
         const DebugUtils::ScopedLabel frame(debug, command, "D3D9 offscreen pass", guest);
         const vk::ClearValue clear{.color = vk::ClearColorValue{.float32 = std::array{0.0f, 0.0f, 0.0f, 0.0f}}};
@@ -210,11 +214,12 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
             .clearValueCount = 1, .pClearValues = &clear,
         }, vk::SubpassContents::eInline);
         command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
-        constexpr std::array<vk::DeviceSize, 1> offsets{0};
-        command.bindVertexBuffers(0, *vertex.buffer, offsets);
+        const std::array offsets{geometry.vertex_offset};
+        command.bindVertexBuffers(0, geometry.buffer, offsets);
+        command.bindIndexBuffer(geometry.buffer, geometry.index_offset, vk::IndexType::eUint16);
         {
-            const DebugUtils::ScopedLabel draw(debug, command, "D3D9 DrawPrimitive triangle", guest);
-            command.draw(3, 1, 0, 0);
+            const DebugUtils::ScopedLabel draw(debug, command, "D3D9 DrawIndexedPrimitive triangle", guest);
+            command.drawIndexed(3, 1, 0, 0, 0);
         }
         command.endRenderPass();
     }
@@ -228,12 +233,8 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead,
     };
     command.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &transfer_barrier});
-    command.end();
-    const auto fence = device.createFence({});
-    const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
-    queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
-    if (device.waitForFences(*fence, VK_TRUE, 5'000'000'000) != vk::Result::eSuccess) {
-        device.waitIdle();
+    staging.submit();
+    if (!staging.wait_for_frame(*frame_slot, 5'000'000'000)) {
         throw std::runtime_error("Translated draw timed out");
     }
 
