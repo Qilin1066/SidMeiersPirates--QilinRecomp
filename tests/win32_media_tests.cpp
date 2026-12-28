@@ -519,6 +519,31 @@ void alt_tab_input_focus(Fixture& guest) {
     check(guest.method(mouse, 9, {20, pointer}) == DI_OK && guest.get(pointer) == 3 &&
           guest.get(pointer + 4) == 0xfffffffdu, "Foreground relative motion did not resume");
 
+    post(guest, other, WM_MOVE, 0, 0xff4c001e);
+    post(guest, main, WM_MOUSEMOVE, 0, 0xfff4000a);
+    check(guest.method(mouse, 9, {20, pointer}) == DI_OK && guest.get(pointer) == 2 &&
+          guest.get(pointer + 4) == 0xfffffffeu, "Another window's move interrupted foreground mouse polling");
+    post(guest, main, WM_MOVE, 0, 0xffe401ed);
+    post(guest, main, WM_MOUSEMOVE, 0, 0xffb4002a);
+    check(guest.method(mouse, 9, {20, pointer}) == DI_OK && !guest.get(pointer) && !guest.get(pointer + 4),
+          "A moved client generated artificial mouse motion");
+    post(guest, main, WM_MOUSEMOVE, 0, 0xffb50027);
+    check(guest.method(mouse, 9, {20, pointer}) == DI_OK && guest.get(pointer) == 0xfffffffdu &&
+          guest.get(pointer + 4) == 1, "Mouse polling did not resume with the new coordinates");
+
+    post(guest, other, WM_SIZE, SIZE_MINIMIZED, 0);
+    check(guest.method(keyboard, 9, {256, keys}) == DI_OK && guest.method(mouse, 9, {20, pointer}) == DI_OK,
+          "Minimizing an unrelated window dropped foreground access");
+    post(guest, main, WM_SIZE, SIZE_MINIMIZED, 0);
+    require_lost(keyboard, 256, keys);
+    require_lost(mouse, 20, pointer);
+    post(guest, main, WM_SIZE, SIZE_RESTORED, 0x00fb016f);
+    check(guest.method(keyboard, 7, {}) == priority && guest.method(mouse, 7, {}) == priority,
+          "Resize alone allowed a minimized window to regain foreground access");
+    post(guest, main, WM_ACTIVATE, WA_ACTIVE, 0);
+    check(guest.method(keyboard, 7, {}) == DI_OK && guest.method(mouse, 7, {}) == DI_OK,
+          "The restored active window could not reacquire input");
+
     post(guest, main, WM_ACTIVATE, 0x00010000u | WA_ACTIVE, 0);
     require_lost(keyboard, 256, keys);
     require_lost(mouse, 20, pointer);

@@ -561,6 +561,11 @@ struct InputState {
             }
             return;
         }
+        case WM_MOVE:
+            if (msg.window == window) {
+                previous.reset();
+            }
+            return;
         case WM_MOUSEMOVE: {
             const auto x = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(param));
             const auto y = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(param >> 16));
@@ -727,8 +732,13 @@ bool Win32Media::Impl::focus_message(const X86WindowMessage& message) {
         }
         return true;
     }
+    case WM_SIZE:
+        if (message.wparam != SIZE_MINIMIZED) {
+            return false;
+        }
+        [[fallthrough]];
     case WM_ACTIVATE:
-        if (LOWORD(message.wparam) != WA_INACTIVE && !HIWORD(message.wparam)) {
+        if (message.message == WM_ACTIVATE && LOWORD(message.wparam) != WA_INACTIVE && !HIWORD(message.wparam)) {
             if (active_window_ != window || focused_window_ != window) {
                 active_window_ = focused_window_ = window;
                 refresh_focus();

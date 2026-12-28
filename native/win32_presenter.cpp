@@ -168,7 +168,7 @@ private:
             lparam = 0; // Host window and thread identifiers are not guest identifiers.
             break;
         case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
-        case WM_SIZE: case WM_CLOSE:
+        case WM_MOVE: case WM_SIZE: case WM_CLOSE:
             break;
         case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
             point = POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
@@ -464,7 +464,18 @@ void run_swapchain_recovery_diagnostic() {
             })) {
             throw std::runtime_error("Host input forwarding missed the client resize");
         }
-        std::puts("PASS: real HWND keyboard, mouse, focus and resize forwarding");
+        events.clear();
+        RECT outer{};
+        if (!GetWindowRect(hwnd, &outer) ||
+            !SetWindowPos(hwnd, nullptr, outer.left + 8, outer.top + 5, 0, 0,
+                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+            win32_error("Moving the input diagnostic window");
+        }
+        window.check_input_failure();
+        if (std::ranges::none_of(events, [](const HostWindowMessage& event) { return event.message == WM_MOVE; })) {
+            throw std::runtime_error("Host input forwarding missed a client move");
+        }
+        std::puts("PASS: real HWND keyboard, mouse, focus, move and resize forwarding");
     }
     validation.require_clean();
     std::puts("PASS: all injected Vulkan swapchain results recovered with two and three frame slots");
