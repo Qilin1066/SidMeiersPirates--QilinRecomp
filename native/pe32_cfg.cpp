@@ -45,6 +45,8 @@ struct Instruction {
     std::optional<Rva> direct;
     std::optional<OperandMemory> memory;
     std::optional<CompareBound> bound;
+    std::optional<std::uint32_t> addend;
+    x86_reg operand_reg{X86_REG_INVALID};
     bool restores_frame{};
 
     Rva end() const noexcept { return rva + size; }
@@ -63,6 +65,16 @@ std::optional<Rva> to_rva(std::uint32_t image_base, std::uint32_t address) {
         return std::nullopt;
     }
     return address - image_base;
+}
+
+std::optional<OperandMemory> dword_memory(const cs_x86_op& operand) {
+    if (operand.type == X86_OP_MEM && operand.size == 4 &&
+        (operand.mem.segment == X86_REG_INVALID || operand.mem.segment == X86_REG_DS)) {
+        if (const auto displacement = address32(operand.mem.disp)) {
+            return OperandMemory{operand.mem.base, operand.mem.index, operand.mem.scale, *displacement};
+        }
+    }
+    return std::nullopt;
 }
 
 class Decoder {
@@ -120,17 +132,24 @@ public:
                 if (const auto value = address32(operand.imm)) {
                     result.direct = to_rva(image_base, *value);
                 }
-            } else if (x86.op_count == 1 && operand.type == X86_OP_MEM && operand.size == 4 &&
-                       (operand.mem.segment == X86_REG_INVALID || operand.mem.segment == X86_REG_DS)) {
-                if (const auto address_value = address32(operand.mem.disp)) {
-                    result.memory = OperandMemory{operand.mem.base, operand.mem.index, operand.mem.scale, *address_value};
+            } else if (x86.op_count == 1) {
+                result.memory = dword_memory(operand);
+                if (result.opcode == X86_INS_JMP && operand.type == X86_OP_REG && operand.size == 4) {
+                    result.operand_reg = operand.reg;
                 }
             }
-        } else if (result.opcode == X86_INS_CMP && x86.op_count == 2 &&
-                   x86.operands[0].type == X86_OP_REG && x86.operands[0].size == 4 &&
-                   x86.operands[1].type == X86_OP_IMM && x86.operands[1].imm >= 0 &&
-                   x86.operands[1].imm <= std::numeric_limits<std::uint32_t>::max()) {
-            result.bound = CompareBound{x86.operands[0].reg, static_cast<std::uint32_t>(x86.operands[1].imm)};
+        } else if (x86.op_count == 2 && x86.operands[0].type == X86_OP_REG && x86.operands[0].size == 4) {
+            const auto& source = x86.operands[1];
+            if (result.opcode == X86_INS_MOV) {
+                result.memory = dword_memory(source);
+                result.operand_reg = x86.operands[0].reg;
+            } else if (result.opcode == X86_INS_ADD && source.type == X86_OP_IMM) {
+                result.addend = address32(source.imm);
+                result.operand_reg = x86.operands[0].reg;
+            } else if (result.opcode == X86_INS_CMP && source.type == X86_OP_IMM && source.imm >= 0 &&
+                       source.imm <= std::numeric_limits<std::uint32_t>::max()) {
+                result.bound = CompareBound{x86.operands[0].reg, static_cast<std::uint32_t>(source.imm)};
+            }
         }
 
         return result;
@@ -251,31 +270,55 @@ void Analysis::seed(Rva rva, Origin origin, std::string_view name) {
 }
 
 std::optional<JumpTable> Analysis::jump_table(std::map<Rva, Instruction>::const_iterator jump) const {
-    const auto& operand = *jump->second.memory;
     if (const auto override = jump_overrides_.find(jump->first); override != jump_overrides_.end()) {
-        const auto table_rva = operand.base == X86_REG_INVALID ? to_rva(image_.image_base, operand.address)
-                                                               : std::nullopt;
+        const auto& memory = jump->second.memory;
+        const auto table_rva = memory && memory->base == X86_REG_INVALID ? to_rva(image_.image_base, memory->address)
+                                                                         : std::nullopt;
         return JumpTable{table_rva, {override->second.begin(), override->second.end()}, true};
     }
-    if (operand.base != X86_REG_INVALID || operand.index == X86_REG_INVALID || operand.scale != 4 ||
-        jump == instructions_.begin() || branch_targets_.contains(jump->first) || seeds_.contains(jump->first)) {
+
+    // Every interior instruction must be reached only by falling through from the previous instruction.
+    const auto predecessor = [&](auto current) {
+        if (current == instructions_.begin() || branch_targets_.contains(current->first) || seeds_.contains(current->first)) {
+            return instructions_.end();
+        }
+        const auto previous = std::prev(current);
+        return previous->second.end() == current->first ? previous : instructions_.end();
+    };
+
+    auto indexed = jump;
+    std::uint32_t relative_base = 0;
+    if (const auto target_reg = jump->second.operand_reg; target_reg != X86_REG_INVALID) {
+        // CMP/JA(E), MOV reg,[index*4+table], ADD reg,base, JMP reg.
+        const auto add = predecessor(jump);
+        if (add == instructions_.end() || add->second.operand_reg != target_reg || !add->second.addend) {
+            return std::nullopt;
+        }
+        indexed = predecessor(add);
+        if (indexed == instructions_.end() || indexed->second.opcode != X86_INS_MOV ||
+            indexed->second.operand_reg != target_reg) {
+            return std::nullopt;
+        }
+        relative_base = *add->second.addend;
+    }
+
+    const auto& memory = indexed->second.memory;
+    if (!memory || memory->base != X86_REG_INVALID || memory->index == X86_REG_INVALID || memory->scale != 4) {
         return std::nullopt;
     }
-    const auto guard = std::prev(jump);
-    if (guard == instructions_.begin() || guard->second.end() != jump->first ||
-        (guard->second.opcode != X86_INS_JA && guard->second.opcode != X86_INS_JAE) ||
-        !guard->second.direct || branch_targets_.contains(guard->first) || seeds_.contains(guard->first)) {
+    const auto guard = predecessor(indexed);
+    if (guard == instructions_.end() ||
+        (guard->second.opcode != X86_INS_JA && guard->second.opcode != X86_INS_JAE) || !guard->second.direct) {
         return std::nullopt;
     }
-    const auto compare = std::prev(guard);
-    if (compare->second.end() != guard->first || !compare->second.bound ||
-        compare->second.bound->reg != operand.index ||
+    const auto compare = predecessor(guard);
+    if (compare == instructions_.end() || !compare->second.bound || compare->second.bound->reg != memory->index ||
         (*guard->second.direct >= compare->first && *guard->second.direct < jump->second.end()) ||
         code_at(*guard->second.direct).empty()) {
         return std::nullopt;
     }
 
-    const auto table_rva = to_rva(image_.image_base, operand.address);
+    const auto table_rva = to_rva(image_.image_base, memory->address);
     if (!table_rva) {
         return std::nullopt;
     }
@@ -292,8 +335,10 @@ std::optional<JumpTable> Analysis::jump_table(std::map<Rva, Instruction>::const_
         std::uint32_t address{};
         static_assert(std::endian::native == std::endian::little);
         std::memcpy(&address, data.data() + 4 * index, sizeof(address));
+        address += relative_base; // DWORD arithmetic matches x86 ADD for signed table displacements.
         const auto target = to_rva(image_.image_base, address);
         if (!target || code_at(*target).empty() || intersects_decoded(*target, *target) ||
+            (*target >= guard->first && *target < jump->second.end()) ||
             (*target >= *table_rva && *target < *table_rva + count * 4)) {
             return std::nullopt;
         }
@@ -325,7 +370,9 @@ void Analysis::discover_instructions() {
         if (instruction.flow == Flow::next || instruction.flow == Flow::call || instruction.flow == Flow::conditional) {
             schedule(instruction.end());
         }
-        if (instruction.flow == Flow::jump && instruction.memory && instruction.memory->index != X86_REG_INVALID) {
+        if (instruction.flow == Flow::jump &&
+            ((instruction.memory && instruction.memory->index != X86_REG_INVALID) ||
+             instruction.operand_reg != X86_REG_INVALID)) {
             indirect_jumps_.insert(rva);
         }
     }

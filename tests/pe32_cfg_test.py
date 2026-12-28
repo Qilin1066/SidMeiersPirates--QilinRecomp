@@ -28,6 +28,14 @@ IAT_SITE = TEXT_RVA + 8
 IAT_RVA = IDATA_RVA + 0x80
 TABLE_RVA = RELOC_RVA
 JUMP_SITE = TEXT_RVA + 0x13
+RELATIVE_LOAD = ENTRY + 9
+RELATIVE_ADD = RELATIVE_LOAD + 7
+RELATIVE_JUMP = RELATIVE_ADD + 5
+RELATIVE_BASE = TEXT_RVA + 0x40
+RELATIVE_NEGATIVE = TEXT_RVA + 0x30
+RELATIVE_POSITIVE = TEXT_RVA + 0x50
+RELATIVE_DEFAULT = TEXT_RVA + 0x58
+RELATIVE_TARGETS = [RELATIVE_NEGATIVE, RELATIVE_POSITIVE, RELATIVE_NEGATIVE]
 
 
 def make_cfg_fixture(path):
@@ -83,6 +91,35 @@ def make_cfg_fixture(path):
     struct.pack_into("<H", image, RELOC_RAW + 0x80, 0)
     for offset, string in [(0x90, b"Exported\x00"), (0xA0, b"cfg.exe\x00"), (0xB0, b"fixture.Other\x00")]:
         image[RELOC_RAW + offset:RELOC_RAW + offset + len(string)] = string
+    path.write_bytes(image)
+
+
+def make_relative_cfg_fixture(path, *, use_jae=False, table_rva=TABLE_RVA):
+    """Author a callable switch that reads its first x86 argument at [esp+4]."""
+    make_cfg_fixture(path)
+    image = bytearray(path.read_bytes())
+    nt, = struct.unpack_from("<I", image, 0x3C)
+    struct.pack_into("<II", image, nt + 24 + 96, 0, 0)
+    image[TEXT_RAW:TEXT_RAW + 0x200] = b"\xcc" * 0x200
+    image[RELOC_RAW:RELOC_RAW + 0x200] = bytes(0x200)
+
+    def write_text(rva, data):
+        raw = TEXT_RAW + rva - TEXT_RVA
+        image[raw:raw + len(data)] = data
+
+    write_text(ENTRY, b"\x8b\x4c\x24\x04\x83\xf9" + bytes([3 if use_jae else 2]))
+    write_text(ENTRY + 7, bytes([0x73 if use_jae else 0x77, RELATIVE_DEFAULT - RELATIVE_LOAD]))
+    write_text(RELATIVE_LOAD, b"\x8b\x04\x8d" + struct.pack("<I", IMAGE_BASE + table_rva))
+    write_text(RELATIVE_ADD, b"\x05" + struct.pack("<I", IMAGE_BASE + RELATIVE_BASE))
+    write_text(RELATIVE_JUMP, b"\xff\xe0")
+    for rva, result in ((RELATIVE_NEGATIVE, 0x10203040), (RELATIVE_POSITIVE, 0xA1B2C3D4),
+                        (RELATIVE_DEFAULT, 0xDEFA0170)):
+        write_text(rva, b"\xb8" + struct.pack("<I", result) + b"\xc3")
+
+    table_raw = RELOC_RAW + table_rva - TABLE_RVA
+    available = (RELOC_RAW + 0x200 - table_raw) // 4
+    for index, target in enumerate(RELATIVE_TARGETS[:available]):
+        struct.pack_into("<i", image, table_raw + index * 4, target - RELATIVE_BASE)
     path.write_bytes(image)
 
 
@@ -183,6 +220,55 @@ def check_bad_table_target(tool, path):
     assert {"site_rva": JUMP_SITE, "kind": "jump"} in cfg["unresolved_indirect"], cfg["unresolved_indirect"]
 
 
+def check_relative_cfg(tool, path):
+    for use_jae in (False, True):
+        make_relative_cfg_fixture(path, use_jae=use_jae)
+        cfg = analyze(tool, path)
+        assert cfg["jump_tables"] == [
+            {"site_rva": RELATIVE_JUMP, "table_rva": TABLE_RVA, "targets": RELATIVE_TARGETS},
+        ], cfg["jump_tables"]
+        assert cfg["unresolved_indirect"] == [], cfg["unresolved_indirect"]
+        assert len(cfg["functions"]) == 1 and cfg["functions"][0]["rva"] == ENTRY, cfg["functions"]
+        blocks = {block["rva"]: block for block in cfg["functions"][0]["blocks"]}
+        assert set(blocks) == {ENTRY, RELATIVE_LOAD, RELATIVE_NEGATIVE, RELATIVE_POSITIVE, RELATIVE_DEFAULT}, blocks
+        assert blocks[ENTRY]["successors"] == [RELATIVE_LOAD, RELATIVE_DEFAULT], blocks[ENTRY]
+        assert blocks[RELATIVE_LOAD]["instruction_rvas"] == [RELATIVE_LOAD, RELATIVE_ADD, RELATIVE_JUMP], blocks[RELATIVE_LOAD]
+        assert blocks[RELATIVE_LOAD]["successors"] == [RELATIVE_NEGATIVE, RELATIVE_POSITIVE], blocks[RELATIVE_LOAD]
+        for target in (RELATIVE_NEGATIVE, RELATIVE_POSITIVE, RELATIVE_DEFAULT):
+            assert blocks[target]["instruction_rvas"] == [target, target + 5] and not blocks[target]["successors"]
+
+
+def check_bad_relative_tables(tool, path):
+    def expect_unresolved(label):
+        cfg = analyze(tool, path)
+        assert cfg["jump_tables"] == [], (label, cfg["jump_tables"])
+        assert {"site_rva": RELATIVE_JUMP, "kind": "jump"} in cfg["unresolved_indirect"], (label, cfg)
+
+    def at(rva):
+        return TEXT_RAW + rva - TEXT_RVA
+
+    def jump(source, destination):
+        return b"\xeb" + (destination - source - 2).to_bytes(1, "little", signed=True)
+
+    make_relative_cfg_fixture(path, table_rva=TABLE_RVA + 0x1FC)
+    expect_unresolved("truncated table")
+    make_relative_cfg_fixture(path)
+    original = path.read_bytes()
+    for label, offset, replacement in (
+        ("nonexecuting data target", RELOC_RAW + 4, struct.pack("<i", IDATA_RVA - RELATIVE_BASE)),
+        ("mid-instruction target", RELOC_RAW + 4, struct.pack("<i", ENTRY + 1 - RELATIVE_BASE)),
+        ("guard index mismatch", at(ENTRY + 5), b"\xfa"),  # CMP EDX instead of CMP ECX.
+        ("different jump register", at(RELATIVE_JUMP + 1), b"\xe2"),
+        ("load bypass", at(RELATIVE_DEFAULT), jump(RELATIVE_DEFAULT, RELATIVE_ADD)),
+        ("full dispatch bypass", at(RELATIVE_DEFAULT), jump(RELATIVE_DEFAULT, RELATIVE_JUMP)),
+        ("case edge invalidates guard", at(RELATIVE_POSITIVE), jump(RELATIVE_POSITIVE, RELATIVE_LOAD)),
+    ):
+        image = bytearray(original)
+        image[offset:offset + len(replacement)] = replacement
+        path.write_bytes(image)
+        expect_unresolved(label)
+
+
 def main():
     tool = Path(sys.argv[1]).resolve()
     if len(sys.argv) > 2:
@@ -190,6 +276,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-cfg-") as folder:
         check_exact_cfg(tool, Path(folder) / "cfg.exe")
         check_bad_table_target(tool, Path(folder) / "bad-table.exe")
+        check_relative_cfg(tool, Path(folder) / "relative-table.exe")
+        check_bad_relative_tables(tool, Path(folder) / "bad-relative-table.exe")
 
 
 if __name__ == "__main__":

@@ -14,9 +14,10 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - E27 recovery passed six isolated synthetic worker scenarios under MSVC x64 with warnings treated as errors, plus silent playback through the real default WASAPI endpoint. Physical disconnect remains outstanding. Samples submitted to the old endpoint before invalidation may be dropped during recovery.
 - E28 now checks byte, sample, and millisecond positions at eight points in partial playback, pause/resume, header completion, and reset. The x86 stdcall multimedia fixture passed in an isolated Windows x64 build.
 - H46 preflight passed on a linked synthetic x64 guest and the GTX 1080 Ti. Preflight produced no guest coverage file, an invalid 32-bit argument blocked launch, and a valid preflight plus run produced the expected EAX and coverage file. The native probe suite also exercised malformed or missing probes, subprocess errors, and timeouts.
-- A01 passed the exact CFG fixture and a compiled Win32 pilot. The fixture covers named and ordinal exports, direct callees, detached framed routines with reachable epilogues, a frame-restoring tail jump, and rejection of embedded signatures, unreachable epilogues and detached prologue-like data.
+- A01 passed the exact CFG fixture and a compiled Win32 pilot. The fixture covers named and ordinal exports, direct callees, detached framed routines with reachable epilogues, a frame-restoring tail jump, and rejection of embedded signatures, unreachable epilogues and detached prologue-like data. The finalized analyzer and lifter matched all 100,064 x86 register and EFLAGS snapshots.
 - The linked coverage harness verified full guest registers, resolved thunk metadata, the bounded 32-call history, and an explicit dispatch-step cutoff. Native exception handler integration remains outstanding for G38.
 - The integrated x64 build passed 20 of 20 CTest entries. The Khronos 1.4.357 layer was loaded from a temporary local directory. With synchronization validation enabled, six real GPU/desktop CTest targets and the separate linked Vulkan replay completed without warnings or errors. A seventh GPU-labeled test independently verified detection of one injected warning and one injected error, and ignored an informational message. Silent WASAPI playback also passed on the default hardware endpoint.
+- H44 MSVC x64 AddressSanitizer checks passed. An isolated RelWithDebInfo build using `/EHsc /fsanitize=address`, `/DEBUG /INCREMENTAL:NO` and `ASAN_OPTIONS=halt_on_error=1` passed eight CTest entries, including x86 lift runtime, PE32 loading, and Vulkan host/readback/replay. Vulkan ran with synchronization validation. The separate ASan audio build passed the PCM matrix and simulated WASAPI recovery. The live WASAPI worker and full UBSan matrix remain outside this evidence.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
 
@@ -76,7 +77,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | G41 | Green | `x86recomp_replay_test.py --gpu` passed input/RNG/timer replay and mutated trace/frame rejection. |
 | G42 | Green | `pirates-vulkan-replay-frame` passed exact RGBA, pinned hash, and changed-state checks. The GPU replay fixture and the CTest capture CLI check passed. |
 | H43 | Partial | Windows x64 Release passed for current strict targets. Extend warning enforcement to all owned tests and verify a second compiler. |
-| H44 | Queued | Configure sanitizer builds and capture separate toolchain results. |
+| H44 | Partial | MSVC x64 ASan passed the portable mixer, simulated WASAPI worker, x86 lift runtime, PE32 loader, Vulkan readback and replay. Complete UBSan and broader live media coverage. |
 | H45 | Partial | Native x64 Windows preset and GPU/desktop tests pass. Linux host WSI/audio implementation and execution proof remain. |
 | H46 | Green | Manifest checks, real Windows x64 launch, and both opt-in preflight checks passed. Linux-format and signal behavior were exercised with fixtures on Windows. |
 

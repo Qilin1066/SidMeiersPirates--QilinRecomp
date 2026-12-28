@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from pe32_diagnostic_test import IMAGE_BASE, KERNEL_IAT, TEXT_RAW, TEXT_RVA, fixture
+from pe32_cfg_test import make_relative_cfg_fixture
 
 
 def pe_header(image, machine, magic):
@@ -55,7 +56,7 @@ def run_native(build, expected_eax, arguments=(0, 0)):
     assert executable.is_file(), f"Missing generated executable {executable}"
     pe_header(executable.read_bytes(), 0x8664, 0x020B)
     standalone = build / "standalone"
-    standalone.mkdir()
+    standalone.mkdir(exist_ok=True)
     executable = Path(shutil.copy2(executable, standalone))
     command = [executable]
     for value in arguments:
@@ -280,6 +281,22 @@ def check_abi(tool, folder):
     assert not (conflict_build / "generated").exists(), conflict_build
 
 
+def check_relative_switch(tool, folder):
+    target = folder / "relative switch.exe"
+    make_relative_cfg_fixture(target)
+    build = folder / "relative switch build"
+    subprocess.run([tool, target, "--build-dir", build, "--shard-size", "1"], check=True, timeout=300)
+    target.unlink()
+    for selector, expected in (
+        (0, 0x10203040),
+        (1, 0xA1B2C3D4),
+        (2, 0x10203040),
+        (3, 0xDEFA0170),
+        (0xFFFFFFFF, 0xDEFA0170),
+    ):
+        run_native(build, expected, arguments=(selector,))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
@@ -326,8 +343,9 @@ def main():
 
         check_scale(tool, Path(folder))
         check_abi(tool, Path(folder))
+        check_relative_switch(tool, Path(folder))
 
-    print("PASS: standalone AMD64 pilot, entry overrides, large-image generation, and ABI/SEH frames across calls")
+    print("PASS: standalone AMD64 pilot, entry overrides, large-image generation, ABI/SEH, and relative switches")
 
 
 if __name__ == "__main__":

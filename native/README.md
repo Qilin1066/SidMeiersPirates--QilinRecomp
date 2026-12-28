@@ -203,6 +203,8 @@ Pass a shared `ManualWin32Clock` in `Win32ThunkOptions::clock` for deterministic
 
 The x64 analysis tool reads a local PE32 file and writes a JSON control-flow graph to standard output. It follows direct control transfers from the entry point and exports, discovers direct callees, and reports call sites through known IAT slots. For a speculative frame prologue, a bounded search looks for a reachable frame teardown followed by a near return or a direct jump to a known function. The scanner respects already decoded instruction boundaries and identified jump-table data. The output includes function origins, basic blocks and branch successors, recognized jump tables, and imported call sites. Unrecognized indirect branches stay unresolved. The analysis uses the x86 decoder in [Capstone](https://www.capstone-engine.org/).
 
+The analyzer recognizes unsigned `JA` and `JAE` guards before indexed DWORD pointer tables and before a relative table dispatch that loads a DWORD, adds an immediate base, and jumps through the resulting register. It reports targets in table order, then lists distinct CFG successors. Alternate entries into a recognized guard sequence or targets outside executable code invalidate automated recovery.
+
 ```powershell
 cmake -S . -B out/native-x64 -G "Visual Studio 17 2022" -A x64 -DPIRATES_BUILD_PE32_ANALYZER=ON
 cmake --build out/native-x64 --config Release --target PiratesPe32Analyze
@@ -341,6 +343,8 @@ Run the linked `recompiled.exe` with `--coverage-dump FILE` to write a JSON repo
 ```
 
 `function_hits` counts entries at lifted guest functions, with names when `generated/symbols.json` is available alongside the linked output. `recomp_lookup_misses` records missing guest dispatch addresses. The `thunk_calls` array gives the ordered call prefix, with the caller when known. D3D imports are identified by module, including unresolved imports. A dump without a trap limit keeps the first 256 calls and reports the full total in `thunk_call_count`. `bring_up_queue` puts lookup misses and unimplemented calls first, then the call held by the trap limit, then lifted functions by blocker, thunk, and entry counts. Guest addresses and RVAs in the JSON are numbers.
+
+Use `--step-limit N` for a shorter diagnostic run. The default limit is 10 million dispatch steps. On a limit or fault, the report includes the current EIP, general-purpose registers, EFLAGS, resolved thunk or function where available, and the 32 most recent guest calls. The explicit step limit writes `coverage.json` by default.
 
 ### PE startup bring-up
 
