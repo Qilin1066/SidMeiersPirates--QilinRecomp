@@ -5,6 +5,7 @@
 #include "x86_recomp_replay.hpp"
 #include "x86_recomp_seh.hpp"
 
+#include "guest_harness.hpp"
 #include "vulkan_replay_capture.hpp"
 #include "win32_media.hpp"
 #include "win32_presenter.hpp"
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -41,6 +43,17 @@ constexpr std::uint32_t default_step_limit = 10'000'000;
 constexpr x86::CallSignature process_attach_abi{x86::CallConvention::stdcall_call, 3};
 constexpr auto eax = static_cast<std::size_t>(x86::Reg::eax);
 constexpr auto esp = static_cast<std::size_t>(x86::Reg::esp);
+
+struct LiftedInvocation {
+    bool (*step)(x86::GuestContext&);
+    x86::GuestContext& guest;
+    bool executed{};
+};
+
+void run_lifted_step(void* context) {
+    auto& invocation = *static_cast<LiftedInvocation*>(context);
+    invocation.executed = invocation.step(invocation.guest);
+}
 
 struct Options {
     std::filesystem::path data_directory = L".";
@@ -473,6 +486,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         }
     };
     try {
+        const NativeGuestFaultGuard native_fault_guard;
         start_next();
         for (std::uint32_t step = 0; step < options.step_limit.value_or(default_step_limit); ++step) {
             if (guest.eip == SoftwareException::handler_return && exception) {
@@ -601,10 +615,22 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                 if (watches_code && (!program.is_replacement || program.is_replacement(address))) {
                     begin_unchecked(address);
                 }
-                const bool executed = program.step(guest);
+                LiftedInvocation invocation{program.step, guest};
+                if (const auto fault = native_fault_guard.invoke(run_lifted_step, &invocation)) {
+                    if (coverage) {
+                        coverage->stop("native_exception");
+                    }
+                    auto message = std::format("Native guest dispatch exception 0x{:08x} at host IP 0x{:016x}",
+                                               fault->code, fault->host_ip);
+                    if (fault->memory) {
+                        message += std::format(" ({} at host address 0x{:016x})", fault->memory->name(),
+                                               fault->memory->address);
+                    }
+                    throw std::runtime_error(message);
+                }
                 end_unchecked();
                 fallback_active = guest.code_write_pending;
-                if (executed) {
+                if (invocation.executed) {
                     if (coverage) {
                         coverage->leave_block(address, function);
                     }

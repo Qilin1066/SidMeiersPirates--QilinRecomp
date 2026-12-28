@@ -14,16 +14,12 @@
 namespace pirates {
 namespace {
 
-struct NativeFault {
+struct FaultCapture {
     const EXCEPTION_RECORD* record{};
-    DWORD code{};
-    std::uintptr_t host_ip{};
-    ULONG_PTR access{};
-    std::uintptr_t address{};
-    bool has_address{};
+    NativeGuestFault fault;
 };
 
-thread_local NativeFault* active_fault = nullptr;
+thread_local FaultCapture* active_fault = nullptr;
 thread_local GuestHarness* active_trace = nullptr;
 
 LONG CALLBACK capture_exception(EXCEPTION_POINTERS* pointers) noexcept {
@@ -46,33 +42,16 @@ LONG CALLBACK capture_exception(EXCEPTION_POINTERS* pointers) noexcept {
     }
 
     active_fault->record = record;
-    active_fault->code = record->ExceptionCode;
-    active_fault->host_ip = reinterpret_cast<std::uintptr_t>(record->ExceptionAddress);
-    active_fault->has_address = (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
-                                 record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && record->NumberParameters >= 2;
-    if (active_fault->has_address) {
-        active_fault->access = record->ExceptionInformation[0];
-        active_fault->address = record->ExceptionInformation[1];
+    auto& fault = active_fault->fault;
+    fault.code = record->ExceptionCode;
+    fault.host_ip = reinterpret_cast<std::uintptr_t>(record->ExceptionAddress);
+    fault.memory.reset();
+    if ((fault.code == EXCEPTION_ACCESS_VIOLATION || fault.code == EXCEPTION_IN_PAGE_ERROR) &&
+        record->NumberParameters >= 2) {
+        fault.memory = NativeGuestFault::MemoryAccess{record->ExceptionInformation[1], record->ExceptionInformation[0]};
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
-
-class VectoredHandler {
-public:
-    VectoredHandler() : handle_(AddVectoredExceptionHandler(1, capture_exception)) {
-        if (!handle_) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
-                                    "AddVectoredExceptionHandler");
-        }
-    }
-
-    ~VectoredHandler() { RemoveVectoredExceptionHandler(handle_); }
-    VectoredHandler(const VectoredHandler&) = delete;
-    VectoredHandler& operator=(const VectoredHandler&) = delete;
-
-private:
-    void* handle_;
-};
 
 template<class T>
 class ThreadLocalScope {
@@ -87,30 +66,33 @@ private:
     T* previous_;
 };
 
-int filter_exception(const EXCEPTION_POINTERS* pointers, const NativeFault& fault) noexcept {
-    return pointers->ExceptionRecord == fault.record && fault.code != 0 &&
-           pointers->ExceptionRecord->ExceptionCode == fault.code ?
+int filter_exception(const EXCEPTION_POINTERS* pointers, const FaultCapture& capture) noexcept {
+    return pointers->ExceptionRecord == capture.record && capture.fault.code != 0 &&
+           pointers->ExceptionRecord->ExceptionCode == capture.fault.code ?
            EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
-__declspec(noinline) bool guarded_step(GuestExecutor executor, void* context, X86ThreadState& thread, const X86Memory& memory,
-                  GuestStep& step, NativeFault& fault) {
+__declspec(noinline) bool invoke_leaf(void (*leaf)(void*), void* context, const FaultCapture& capture) {
     // This frame has no C++ objects requiring unwind. The caller owns all diagnostic scopes.
     __try {
-        step = executor(context, thread, memory);
+        leaf(context);
         return true;
-    } __except (filter_exception(GetExceptionInformation(), fault)) {
+    } __except (filter_exception(GetExceptionInformation(), capture)) {
         return false;
     }
 }
 
-std::string_view native_access(ULONG_PTR access) noexcept {
-    switch (access) {
-    case 0: return "read";
-    case 1: return "write";
-    case 8: return "execute";
-    default: return "unknown";
-    }
+struct GuestInvocation {
+    GuestExecutor executor;
+    void* context;
+    X86ThreadState& thread;
+    const X86Memory& memory;
+    GuestStep result{};
+};
+
+void run_guest_step(void* context) {
+    auto& invocation = *static_cast<GuestInvocation*>(context);
+    invocation.result = invocation.executor(invocation.context, invocation.thread, invocation.memory);
 }
 
 std::string_view guest_access(X86MemoryAccess access) noexcept {
@@ -163,13 +145,40 @@ bool attach_symbol(std::ostream& out, std::span<const Pe32ImportThunk> entries, 
 
 } // namespace
 
+std::string_view NativeGuestFault::MemoryAccess::name() const noexcept {
+    switch (operation) {
+    case 0: return "read";
+    case 1: return "write";
+    case 8: return "execute";
+    default: return "unknown";
+    }
+}
+
+NativeGuestFaultGuard::NativeGuestFaultGuard() : handle_(AddVectoredExceptionHandler(1, capture_exception)) {
+    if (!handle_) {
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                "AddVectoredExceptionHandler");
+    }
+}
+
+NativeGuestFaultGuard::~NativeGuestFaultGuard() { RemoveVectoredExceptionHandler(handle_); }
+
+std::optional<NativeGuestFault> NativeGuestFaultGuard::invoke(void (*leaf)(void*), void* context) const {
+    if (!leaf) {
+        throw std::invalid_argument("Native guest leaf is required");
+    }
+    FaultCapture capture{};
+    const ThreadLocalScope fault_scope(active_fault, &capture);
+    return invoke_leaf(leaf, context, capture) ? std::nullopt : std::optional{capture.fault};
+}
+
 struct GuestHarness::Event {
     std::string_view kind;
     std::string_view severity;
     std::string_view source;
     std::string_view detail{};
     const X86MemoryFault* guest_memory{};
-    const NativeFault* native_fault{};
+    const NativeGuestFault* native_fault{};
     std::optional<std::uint32_t> target{};
     std::optional<std::uint32_t> result_eax{};
 };
@@ -220,9 +229,9 @@ void GuestHarness::emit(const X86ThreadState& thread, const Event& event) noexce
             const auto& fault = *event.native_fault;
             field(line, "exception_code", hex32(fault.code));
             field(line, "host_ip", hex64(fault.host_ip));
-            if (fault.has_address) {
-                field(line, "access", native_access(fault.access));
-                field(line, "host_address", hex64(fault.address));
+            if (fault.memory) {
+                field(line, "access", fault.memory->name());
+                field(line, "host_address", hex64(fault.memory->address));
             }
         }
         line << "}\n";
@@ -239,33 +248,27 @@ GuestRunResult GuestHarness::run(X86ThreadState& thread, const X86Memory& memory
         if (!executor) {
             throw std::invalid_argument("Guest executor is required");
         }
-        const VectoredHandler registration;
+        const NativeGuestFaultGuard guard;
         const ThreadLocalScope trace_scope(active_trace, this);
         for (;;) {
-            GuestStep step{};
-            NativeFault fault{};
-            bool stepped{};
-            {
-                const ThreadLocalScope fault_scope(active_fault, &fault);
-                stepped = guarded_step(executor, context, thread, memory, step, fault);
-            }
-            if (!stepped) {
-                const auto kind = fault.has_address ? "invalid_guest_memory" :
-                                  fault.code == EXCEPTION_ILLEGAL_INSTRUCTION ||
-                                  fault.code == EXCEPTION_PRIV_INSTRUCTION ? "unhandled_instruction" :
+            GuestInvocation invocation{executor, context, thread, memory};
+            if (const auto fault = guard.invoke(run_guest_step, &invocation)) {
+                const auto kind = fault->memory ? "invalid_guest_memory" :
+                                  fault->code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+                                  fault->code == EXCEPTION_PRIV_INSTRUCTION ? "unhandled_instruction" :
                                   "native_execution_fault";
-                emit(thread, Event{.kind = kind, .severity = "fatal", .source = "windows", .native_fault = &fault});
+                emit(thread, Event{.kind = kind, .severity = "fatal", .source = "windows", .native_fault = &*fault});
                 return GuestRunResult::fault;
             }
 
-            switch (step.kind) {
+            switch (invocation.result.kind) {
             case GuestStepKind::advance:
                 continue;
             case GuestStepKind::halt:
                 return GuestRunResult::completed;
             case GuestStepKind::unsupported_instruction:
                 emit(thread, Event{.kind = "unhandled_instruction", .severity = "fatal",
-                                   .source = "executor", .detail = step.instruction});
+                                   .source = "executor", .detail = invocation.result.instruction});
                 return GuestRunResult::fault;
             case GuestStepKind::import_call: {
                 const auto before = thread;

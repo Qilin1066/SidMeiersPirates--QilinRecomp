@@ -89,6 +89,9 @@ jobs:
       - name: Verify guest software exception dispatch
         run: python -B tests/x86recomp_seh_test.py out/native-x64/native/Release/x86recomp.exe
 
+      - name: Verify native fault reporting in linked guest code
+        run: python -B tests/x86recomp_native_fault_test.py out/native-x64/native/Release/x86recomp.exe
+
       - name: Verify executable-page writes and fallback dispatch
         run: python -B tests/x86recomp_codewatch_test.py out/native-x64/native/Release/x86recomp.exe
 

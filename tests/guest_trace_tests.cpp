@@ -63,6 +63,32 @@ void handled_native_exception() {
     }
 }
 
+void check_guard_reuse() {
+    const NativeGuestFaultGuard guard;
+    struct Nested {
+        const NativeGuestFaultGuard& guard;
+        bool inner_caught{};
+    } nested{guard};
+    const auto fault = guard.invoke([](void* opaque) {
+        auto& state = *static_cast<Nested*>(opaque);
+        const auto inner = state.guard.invoke([](void*) { __ud2(); }, nullptr);
+        state.inner_caught = inner && inner->code == EXCEPTION_ILLEGAL_INSTRUCTION &&
+                             inner->host_ip != 0 && !inner->memory;
+        RaiseException(EXCEPTION_INT_DIVIDE_BY_ZERO, 0, 0, nullptr);
+    }, &nested);
+    check(nested.inner_caught && fault && fault->code == EXCEPTION_INT_DIVIDE_BY_ZERO &&
+          fault->host_ip != 0 && !fault->memory, "Native fault guard lost the outer capture after a nested invocation");
+    check(!guard.invoke([](void*) { handled_native_exception(); }, nullptr),
+          "Native fault guard returned a first-chance exception handled inside its leaf");
+    try {
+        static_cast<void>(guard.invoke([](void*) { throw std::runtime_error("synthetic C++ exception"); }, nullptr));
+        check(false, "Native fault guard consumed a C++ exception");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "synthetic C++ exception", "Native fault guard changed a C++ exception");
+    }
+    check(!guard.invoke([](void*) {}, nullptr), "Native fault guard retained a previous fault");
+}
+
 GuestStep step(void* arg, X86ThreadState& thread, const X86Memory& mem) {
     const auto& context = *static_cast<Context*>(arg);
     if (thread.eip == return_to) {
@@ -122,6 +148,9 @@ int main(int argc, char** argv) {
     try {
         check(argc == 2, "Expected one diagnostic scenario");
         const auto mode = parse_mode(argv[1]);
+        if (mode == Mode::handled) {
+            check_guard_reuse();
+        }
         Context context{mode};
 
         std::array<std::byte, 0x1000> stack{};

@@ -47,7 +47,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - E29 now supports buffered keyboard and relative mouse events through the guest DirectInput device calls. Strict MSVC tests verified FIFO order, peek and flush, overflow, both x86 record sizes, output guards, focus and reacquisition, and independent virtual exclusive requests. Modern replay verifies recorded writes, and a version 1 report reproduced the legacy unsupported result through the production replay reader. Gamepad input remains open.
 - F32's fixed-function shader regression verified that unused texture factors and stage constants yield identical GLSL, while consumed constants and sampler coordinates still produce distinct source. The direct state test, offline shader compiler suite and GPU shader CTest passed. Pipeline object caching remains open.
 - G39's linked coverage fixture verified frequency order across three workers, stable guest-address ordering for the two-way tie, and stop-before-dispatch at a six-thunk limit. The earlier lookup-miss and missing D3D import cases still passed.
-- The combined x64 Release build passed all 14 enabled CTest entries. The linked startup, coverage and trap limit, executable write detection and GPU replay suites also passed.
+- G38's linked replacement fixture raised a host access fault after 40 guest thunk calls. The report preserved the original exit code and native stop reason, the Windows fault code and access details, exact guest EIP, all GPRs and EFLAGS, the resolved symbol, and the last 32 guest calls. The bounded-step hang and lifted-fault regressions still passed.
+- The final Windows x64 Release build passed all 20 enabled CTests with Khronos core and synchronization validation enabled. The linked startup/resources, guest SEH dispatch, native fault reporting, coverage and trap limits, and GPU replay fixtures passed. The separate executable write detection suite and all 1,574 native CPU differential cases passed.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
 
@@ -58,6 +59,7 @@ ctest --test-dir $build -C Release --output-on-failure --no-tests=error
 python -B tests/x86recomp_bringup_test.py $tool
 python -B tests/x86recomp_seh_test.py $tool
 python -B tests/x86recomp_coverage_test.py $tool
+python -B tests/x86recomp_native_fault_test.py $tool
 python -B tests/x86recomp_replay_test.py $tool --gpu
 ```
 
@@ -102,7 +104,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
 | F36 | Partial | The resize smoke verifies frame pacing. Offscreen comparisons verify that the shared overlay commands produce the expected pixels. Live capture and debug-label inspection remain open. |
 | F37 | Green | Required Khronos and synchronization validation passed smoke, readback, replay, translated-shader rendering and desktop presentation. The injected-message test verified warning/error escalation. |
-| G38 | Partial | Linked coverage verifies EIP, ESP, all GPRs, EFLAGS, resolved thunks and a bounded 32-call history for guest faults and the new `--step-limit`. Integrating and testing native exception capture remains. |
+| G38 | Green | A linked host exception, lifted guest faults, and the dispatch step cutoff preserve stop reason, guest register and symbol context, and the bounded recent call history. |
 | G39 | Partial | Synthetic coverage fixture passes trap limit, missing imports, lookup misses, and a D3D import blocker. The linked fixture verifies frequency ordering, address ties and pending-thunk priority. Dedicated render-state blockers remain. |
 | G40 | Green | `x86recomp_manifest_test.py` passed JSON/TOML, function replacements, byte patches, jump overrides, labels, and selective rebuild checks. |
 | G41 | Green | `x86recomp_replay_test.py --gpu` passed input/RNG/timer replay and mutated trace/frame rejection. |

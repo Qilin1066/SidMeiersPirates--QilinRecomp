@@ -2,10 +2,39 @@
 
 #include "win32_thunks.hpp"
 
+#include <cstdint>
 #include <iosfwd>
 #include <mutex>
+#include <optional>
 
 namespace pirates {
+
+struct NativeGuestFault {
+    struct MemoryAccess {
+        std::uintptr_t address;
+        std::uintptr_t operation;
+
+        [[nodiscard]] std::string_view name() const noexcept;
+    };
+
+    std::uint32_t code{};
+    std::uintptr_t host_ip{};
+    std::optional<MemoryAccess> memory{};
+};
+
+class NativeGuestFaultGuard {
+public:
+    NativeGuestFaultGuard();
+    ~NativeGuestFaultGuard();
+    NativeGuestFaultGuard(const NativeGuestFaultGuard&) = delete;
+    NativeGuestFaultGuard& operator=(const NativeGuestFaultGuard&) = delete;
+
+    // The leaf must publish its faultable state and keep host resources outside this boundary.
+    [[nodiscard]] std::optional<NativeGuestFault> invoke(void (*leaf)(void*), void* context) const;
+
+private:
+    void* handle_;
+};
 
 enum class GuestStepKind { advance, halt, import_call, unsupported_instruction };
 
