@@ -8,8 +8,8 @@ import subprocess
 import tempfile
 
 
-def register(kind, index=0, *, source=False, mask=0xF):
-    field = 0xE4 if source else mask
+def register(kind, index=0, *, source=False, mask=0xF, swizzle=0xE4):
+    field = swizzle if source else mask
     return 0x80000000 | ((kind & 7) << 28) | ((kind & 0x18) << 8) | (field << 16) | index
 
 
@@ -46,6 +46,66 @@ def check_stage(instructions, model):
     assert [operands[0] for opcode, operands in instructions if opcode == 15] == [model]
 
 
+def locations(instructions, storage_class):
+    variables = {args[1] for opcode, args in instructions if opcode == 59 and args[2] == storage_class}
+    return {args[2] for opcode, args in instructions if opcode == 71 and args[1] == 30 and args[0] in variables}
+
+
+def check_dp2add(tool, root):
+    vertex = root / "packed-vs30.bin"
+    vertex_spv = vertex.with_suffix(".spv")
+    binary(vertex, (
+        0xFFFE0300,
+        *instruction(31, 0x80000000, register(1)),  # POSITION0 v0
+        *instruction(31, 0x80020005, register(1, 1)),  # TEXCOORD2 v1
+        *instruction(31, 0x80000000, register(6)),  # POSITION0 o0
+        *instruction(31, 0x80020005, register(6, 1, mask=3)),  # TEXCOORD2 o1.xy
+        *instruction(31, 0x8000000A, register(6, 1, mask=12)),  # COLOR0 o1.zw
+        *instruction(1, register(6), register(1, source=True)),
+        *instruction(1, register(6, 1), register(1, 1, source=True)),
+        0xFFFF,
+    ))
+    run(tool, "d3d", vertex, vertex_spv)
+    vertex_instructions = spirv(vertex_spv)
+    check_stage(vertex_instructions, 0)
+    vertex_outputs = locations(vertex_instructions, 3)  # Output storage class
+    assert vertex_outputs == {0, 4}
+
+    pixel = root / "dp2add.bin"
+    pixel_spv = pixel.with_suffix(".spv")
+    for version, declarations, coordinate, bias in (
+        (0xFFFF0200, instruction(31, 0x80000000, register(3, 2)),
+         register(3, 2, source=True), register(2, source=True, swizzle=0xAA)),  # c0.z
+        (0xFFFF0300, (
+            *instruction(31, 0x80020005, register(1, 3, mask=3)),  # TEXCOORD2 v3.xy
+            *instruction(31, 0x8000000A, register(1, 3, mask=12)),  # COLOR0 v3.zw
+        ), register(1, 3, source=True), register(1, 3, source=True, swizzle=0xAA)),  # v3.z
+    ):
+        binary(pixel, (version, *declarations,
+                       *instruction(90, register(0), coordinate, register(2, source=True), bias),
+                       *instruction(1, register(8), register(0, source=True)), 0xFFFF))
+        run(tool, "d3d", pixel, pixel_spv)
+        instructions = spirv(pixel_spv)
+        check_stage(instructions, 4)
+        assert locations(instructions, 1) == (vertex_outputs if version == 0xFFFF0300 else {4})
+        dot, = [args[1] for opcode, args in instructions if opcode == 148]
+        scalar_sum, = [args[1] for opcode, args in instructions if opcode == 129 and dot in args[2:]]
+        assert any(opcode == 80 and args[2:] == [scalar_sum] * 4 for opcode, args in instructions)
+
+    operands = (register(0), register(2, source=True), register(2, source=True))
+    invalid = root / "invalid-dp2add.bin"
+    output = invalid.with_suffix(".spv")
+    for words, diagnostic in (
+        ((0xFFFF0200, *instruction(90, *operands, register(2, source=True)), 0xFFFF), "replicate swizzle"),
+        ((0xFFFE0300, *instruction(90, *operands, register(2, source=True, swizzle=0)), 0xFFFF), "pixel shader"),
+        ((0xFFFF0103, 90, *operands, register(2, source=True, swizzle=0), 0xFFFF), "pixel shader"),
+    ):
+        binary(invalid, words)
+        result = run(tool, "d3d", invalid, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and diagnostic in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -77,6 +137,7 @@ def check(tool, root):
     check_stage(instructions, 4)
     assert any(opcode == 87 for opcode, _ in instructions), "Missing texture sample"
     assert any(opcode == 71 and args[1:] == [33, 1] for opcode, args in instructions), "Missing sampler s1"
+    check_dp2add(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)

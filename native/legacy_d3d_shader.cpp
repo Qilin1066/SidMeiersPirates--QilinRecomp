@@ -17,7 +17,8 @@ enum class Opcode : std::uint16_t {
     nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
     min = 10, max = 11, slt = 12, sge = 13, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, abs = 35,
-    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, texldl = 95, comment = 0xfffe, end = 0xffff,
+    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, texldl = 95,
+    comment = 0xfffe, end = 0xffff,
 };
 
 enum class File : unsigned {
@@ -355,6 +356,12 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::lrp: return std::format("mix({}, {}, {})", c, b, a);
         case Opcode::cnd: return std::format("({}).a > 0.5 ? {} : {}", a, b, c);
         case Opcode::cmp: return std::format("mix({}, {}, greaterThanEqual({}, vec4(0.0)))", c, b, a);
+        case Opcode::dp2add: {
+            if (vertex() || model_ < 2) fail("DP2ADD requires pixel shader model 2 or 3");
+            const auto swizzle = (args[2] >> 16) & 0xffu;
+            if (swizzle != (swizzle & 3u) * 0x55u) fail("DP2ADD requires a third-source replicate swizzle");
+            return std::format("vec4(dot(({}).xy, ({}).xy) + ({}).x)", a, b, c);
+        }
         default: fail("unsupported ternary arithmetic opcode");
         }
     }
@@ -383,7 +390,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::max: case Opcode::slt: case Opcode::sge: case Opcode::texldl:
     case Opcode::m4x4: case Opcode::m4x3: case Opcode::m3x4: case Opcode::m3x3: case Opcode::m3x2:
         return 3;
-    case Opcode::mad: case Opcode::lrp: case Opcode::cmp: case Opcode::cnd: return 4;
+    case Opcode::mad: case Opcode::lrp: case Opcode::cmp: case Opcode::cnd: case Opcode::dp2add: return 4;
     case Opcode::def: return 5;
     default: fail(std::format("unsupported opcode {}", static_cast<unsigned>(opcode)));
     }

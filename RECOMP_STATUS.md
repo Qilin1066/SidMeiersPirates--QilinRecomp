@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- F31 added pixel shader model 2/3 DP2ADD lowering and exact DWORD errors for invalid stage, model and swizzle. Authored PS2 and PS3 SPIR-V validation and packed VS3/PS3 COLOR0 and TEXCOORD2 location checks passed. An isolated Vulkan capture matched 64/64 RGBA, depth and stencil pixels on each D32/S8 and D24/S8 target, with synchronization validation. Diff stat: native/legacy_d3d_shader.cpp and tests/legacy_shader_test.py, 2 files changed, 72 insertions, 4 deletions.
+
 - E27 passed six silent live default-endpoint runs of the opt-in --wasapi-underrun diagnostic. A 140 ms application callback stall drained 960?1,440 queued frames from a 1,920-frame endpoint, then callbacks resumed and 7,680?9,600 PCM bytes retired with a monotonic cursor. The strict Windows x64 media build, scripted recovery and ordinary silent hardware checks passed. Physical endpoint invalidation and reconnect remain unverified. Diff stat: tests/win32_media_tests.cpp (68 added lines), 1 file changed, 68 insertions.
 - H44 rebuilt the 12 Windows media/runtime test translation units with Clang C++23 UBSan trap mode, excluding vptr. The linked PCM, WASAPI recovery, and custom-input multimedia tests all exited zero. Diagnostic UBSan and the remaining Vulkan and Linux matrix remain open. No source diff for this verification.
 
@@ -142,7 +144,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |
 | E29 | Green | Synthetic keyboard, mouse, and gamepad polling and buffering passed, including focus, overflow, acquisition, exclusive fallback and replay. Custom and SDK gamepad layouts pass through the known virtual instance. Guest enumeration and physical device integration remain. |
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
-| F31 | Partial | Shader compiler tests and Vulkan pixel fixture pass for the supported subset. Complete model coverage and stage linkage. |
+| F31 | Partial | Shader compiler and Vulkan pixel tests pass for the supported subset, including PS2/PS3 DP2ADD and packed VS3/PS3 semantic linkage. Complete remaining model and opcode coverage. |
 | F32 | Partial | Fixed-function GLSL normalizes unused color state and reuses validated SPIR-V through a bounded LRU. Equivalence, active variants, eviction and GPU readback passed. Offscreen replay shares a live pipeline across a frame sequence and reuses driver cache bytes across devices. General pipeline-object caching by guest render state remains. |
 | F33 | Partial | Offscreen readback covers integer targets and a Vulkan nearest-filter BGRA8-to-RGBA8 blit. Independent readback also verifies linear filtering into an inset rectangle with untouched border pixels. GPU depth/stencil results now pass in two target formats. Guest StretchRect and guest state wiring remain. |
 | F34 | Green | Timeline-gated two-slot tests and 36 three-slot readbacks verify wrap, capacity growth, fence-gated reuse and exact vertices and indices with synchronization validation. A real translated shader fixture consumes the staged indexed geometry. |
