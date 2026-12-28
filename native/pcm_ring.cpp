@@ -79,13 +79,18 @@ void PcmRing::seek(std::uint32_t bytes) {
 
 void PcmRing::retire(std::uint64_t played_frames) noexcept {
     while (!submitted_.empty()) {
-        const auto& part = submitted_.front();
+        auto& part = submitted_.front();
         if (played_frames <= part.first) {
             return;
         }
-        const auto consumed = std::min<std::uint64_t>(played_frames - part.first, part.frames);
-        played_phase_ = std::min(part.sequence_start + consumed * part.frequency, part.sequence_end);
+        const auto consumed = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(played_frames - part.first, part.frames));
+        played_phase_ = std::min(part.sequence_start + std::uint64_t{consumed} * part.frequency, part.sequence_end);
         if (consumed != part.frames) {
+            // Drop the consumed prefix so an older playback estimate cannot rewind this packet.
+            part.first += consumed;
+            part.sequence_start = played_phase_;
+            part.frames -= consumed;
             return;
         }
         submitted_.pop_front();

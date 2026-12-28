@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- E26/E27 fixed stale playback estimates rewinding a partially retired PCM packet. The regression failed against the baseline and now passes through stale reports, an underrun gap and a fractional rate change. All 3 audio CTests passed. The standalone mixer passed 1,024 compatibility cases and 1,024 seeded bursts with 482 wraps, 15,401 frames and 57 seeks. Silent playback advanced the cursor on the default WASAPI endpoint. Diff stat: native/pcm_ring.cpp (11 changed lines), tests/pcm_ring_tests.cpp (36 changed lines), 2 files changed, 42 insertions, 5 deletions.
+
 - F33 verified a linear BGRA8-to-RGBA8 Vulkan blit from a source subrectangle into an inset target. All 143,360 pixels, including 12,800 border pixels, matched the independent bilinear and clear-color reference within two channel units. All 3 affected GPU CTests passed with core and synchronization validation. Diff stat: native/vulkan_replay_capture.cpp (110 changed lines), native/vulkan_replay_capture.hpp (3 added lines), tests/vulkan_histogram_tests.cpp (55 changed lines), 3 files changed, 122 insertions, 46 deletions.
 
 - E29 buffered gamepad input passed the isolated Windows x64 MSVC /W4 /WX media suite (exit 0). It verified polling, bounded FIFO and overflow, input sequencing across keyboard and gamepad, disconnect/reconnect, 16- and 20-byte guest records, and replay address validation before guest writes. Gamepad enumeration and physical-device validation remain open. Diff stat: native/win32_media.cpp (160 changed lines), tests/win32_media_tests.cpp (158 added lines), 2 files changed, 293 insertions, 25 deletions.
@@ -103,7 +105,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
 | D25 | Partial | Win32 message and presentation tests pass. Verify full DPI, cursor, focus, and guest dispatch transitions. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
-| E27 | Partial | Playback retirement and write cursors pass, as do automatic reopen simulations and silent endpoint playback. Physical disconnect/reopen and hardware overrun proof remain. |
+| E27 | Partial | Playback retirement, stale estimates, underrun gaps and write cursors pass, as do automatic reopen simulations and silent endpoint playback. Physical disconnect/reopen and hardware overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, and all three partial-playback position units. |
 | E29 | Partial | Immediate and buffered keyboard and mouse passed, as did gamepad polling through a known virtual instance and deterministic replay. Buffered gamepad polling and replay also pass. Gamepad enumeration, custom formats and physical-device proof remain. |
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |

@@ -168,6 +168,36 @@ void verify_rate_change() {
           "A stale submission moved the cursor after stopping");
 }
 
+void verify_stale_retirement() {
+    pirates::PcmRing ring({48000, 1, 8}, 8);
+    constexpr std::array samples{std::byte{0}, std::byte{32}, std::byte{64}, std::byte{96},
+                                 std::byte{128}, std::byte{160}, std::byte{192}, std::byte{224}};
+    ring.write(ring.split(0, ring.size()), samples, {});
+    ring.play(true);
+    std::array<float, 8> first{};
+    check(ring.mix(first, 100) == 4, "The initial packet was not queued");
+    ring.frequency = 24000;
+    std::array<float, 10> second{};
+    check(ring.mix(second, 110) == 5, "The packet after the underrun gap was not queued");
+
+    ring.retire(103);
+    check(ring.played_bytes() == 3, "The first packet did not retire partially");
+    ring.retire(101);
+    check(ring.played_bytes() == 3 && ring.play_cursor() == 3, "A stale estimate rewound a partial packet");
+    ring.retire(109);
+    check(ring.played_bytes() == 4, "Source position advanced into the underrun gap");
+    ring.retire(113);
+    check(ring.played_bytes() == 5 && ring.write_cursor() == 6, "Retirement lost the new packet's rate");
+    ring.retire(111);
+    check(ring.played_bytes() == 5 && ring.play_cursor() == 5, "A stale estimate rewound the post-gap packet");
+
+    ring.stop();
+    ring.play(true);
+    std::array<float, 2> resumed{};
+    check(ring.mix(resumed, 115) == 1 && resumed == std::array{0.375f, 0.375f},
+          "Stop/Play after a stale reading repeated audio instead of resuming the last heard fractional frame");
+}
+
 struct StressTotals {
     unsigned bursts{};
     unsigned wrapped_writes{};
@@ -336,8 +366,9 @@ int main() {
     }
     try {
         verify_rate_change();
+        verify_stale_retirement();
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "Queued rate change, seek, and stop: %s\n", error.what());
+        std::fprintf(stderr, "PCM retirement, rate change, seek, and stop: %s\n", error.what());
         return 1;
     }
     StressTotals stress;
@@ -346,7 +377,8 @@ int main() {
     } catch (const std::exception&) {
         return 1;
     }
-    std::printf("PASS: %u PCM compatibility scenarios and queued rate change, seek, and stop\n", passed);
+    std::printf("PASS: %u PCM compatibility scenarios, queued rate changes, and stale retirement across an underrun gap\n",
+                passed);
     std::printf("PASS: seeded PCM stress, %u bursts, %u wrapped writes, %u output frames, %u seeks\n",
                 stress.bursts, stress.wrapped_writes, stress.output_frames, stress.seeks);
     return 0;
