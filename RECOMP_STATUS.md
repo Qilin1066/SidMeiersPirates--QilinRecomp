@@ -19,6 +19,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - The integrated x64 build passed 20 of 20 CTest entries. The Khronos 1.4.357 layer was loaded from a temporary local directory. With synchronization validation enabled, six real GPU/desktop CTest targets and the separate linked Vulkan replay completed without warnings or errors. A seventh GPU-labeled test independently verified detection of one injected warning and one injected error, and ignored an informational message. Silent WASAPI playback also passed on the default hardware endpoint.
 - H44 MSVC x64 AddressSanitizer checks passed. An isolated RelWithDebInfo build using `/EHsc /fsanitize=address`, `/DEBUG /INCREMENTAL:NO` and `ASAN_OPTIONS=halt_on_error=1` passed eight CTest entries, including x86 lift runtime, PE32 loading, and Vulkan host/readback/replay. Vulkan ran with synchronization validation. The separate ASan audio build passed the PCM matrix and simulated WASAPI recovery. The live WASAPI worker and full UBSan matrix remain outside this evidence.
 - A02 passed a fresh Windows x64 build with all 14 enabled CTest entries, plus the compiled Win32 CFG pilot and the standalone x64 recompilation suite. The previous analyzer failed the new relative fixture. The new analyzer recovered ordered table entries and distinct CFG successors for JA/JAE, including signed offsets and a duplicate target, and rejected truncated tables, invalid targets, register mismatches, and immediate or late guard bypasses. The standalone executable returned the expected EAX for selectors 0, 1, 2, 3 and `0xffffffff` after the original synthetic input was removed.
+- A03's analyzer reported the exact unclaimed UD2 range `[0x1019, 0x101b)` and retained both owners of the shared tail. The native Win32 reference and generated x64 lift matched all 1,559 edge cases, including both new tail-transfer modes. The linked fixture generated one tail helper, skipped the trap, and returned the expected continuation-address delta after removal of the synthetic PE32 source. All 14 enabled CTest entries passed again.
+- Windows x64 clang-cl 21 UBSan trap-mode audio tests also passed, with `vptr` checks excluded. The PCM and WASAPI worker objects were verified to contain sanitizer traps before running the suites.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
 
@@ -37,7 +39,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | --- | --- | --- |
 | A01 | Green | `pe32_cfg_test.py` passed synthetic exact-entry and successor fixtures and the compiled Win32 pilot. |
 | A02 | Green | Exact CFG and linked dispatch tests passed for guarded indexed absolute pointers and register-indirect DWORD relative tables. Other relative patterns, such as register-base/LEA and byte/word offsets, remain unresolved. |
-| A03 | Queued, next | Audit blocks left behind after an indirect table is invalidated. Add dead-byte diagnostics and prove shared-tail and cross-function transfer parity. |
+| A03 | Partial, next | Unclaimed `.text` diagnostics, omission of unreachable instructions in generated code, shared-tail deduplication, and native x86/lifted ESP and return-address parity passed. The cross-function tail-call optimization is still open. |
 | A04 | Partial | The linked pilot and x86 runtime tests cover calling-convention machinery. Full variadic, nesting, and native argument/ESP parity remain. |
 | A05 | Queued | Add probe and dynamic stack-allocation handling with a page-boundary fixture. |
 | A06 | Partial | The linked pilot builds a large sharded fixture with MSVC. Cross-compiler resource, naming collision, and reproducibility evidence remain. |
@@ -78,7 +80,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | G41 | Green | `x86recomp_replay_test.py --gpu` passed input/RNG/timer replay and mutated trace/frame rejection. |
 | G42 | Green | `pirates-vulkan-replay-frame` passed exact RGBA, pinned hash, and changed-state checks. The GPU replay fixture and the CTest capture CLI check passed. |
 | H43 | Partial | Windows x64 Release passed for current strict targets. Extend warning enforcement to all owned tests and verify a second compiler. |
-| H44 | Partial | MSVC x64 ASan passed the portable mixer, simulated WASAPI worker, x86 lift runtime, PE32 loader, Vulkan readback and replay. Complete UBSan and broader live media coverage. |
+| H44 | Partial | MSVC x64 ASan passed the portable mixer, simulated WASAPI worker, x86 lift runtime, PE32 loader, Vulkan readback and replay. Clang-cl UBSan in trap mode passed the mixer and recovery suites. Complete the diagnostic UBSan matrix and broader live media coverage. |
 | H45 | Partial | Native x64 Windows preset and GPU/desktop tests pass. Linux host WSI/audio implementation and execution proof remain. |
 | H46 | Green | Manifest checks, real Windows x64 launch, and both opt-in preflight checks passed. Linux-format and signal behavior were exercised with fixtures on Windows. |
 
@@ -88,4 +90,5 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | --- | --- | --- |
 | H45 and Linux portions of H43/H44 | This Windows verification host has no installed WSL distro or local container runtime. A Linux runner is required for Linux execution proof. | Linux source and CI coverage can be developed here. Record the first actual Linux run separately. |
 | E27 physical disconnect | The available endpoint can play silent samples. A controlled disconnect/reconnect was unavailable during this run. | Keep exercising cancellation and reopen against the simulated endpoint and verify on a dedicated endpoint when available. |
+| H44 diagnostic UBSan | The local clang-cl toolchain ran audio tests in UBSan trap mode with vptr checks excluded. The diagnostic runtime failed to link because the installed libraries lack the `__coe_win::ContinueOnError` and `__coe_win::RawWrite` providers. | Retain trap-mode and MSVC ASan coverage. A matching diagnostic UBSan runtime is needed for the full sweep. |
 | Native game boot and gameplay parity | Current linked and graphics proofs use synthetic inputs. | Continue generic compatibility, tooling, and runtime regressions with synthetic fixtures. |

@@ -541,6 +541,7 @@ Json Analysis::make_cfg() const {
     }
 
     auto functions = Json::array();
+    std::set<Rva> claimed_blocks;
     for (const auto& [rva, info] : seeds_) {
         if (!blocks.contains(rva)) {
             continue;
@@ -566,6 +567,7 @@ Json Analysis::make_cfg() const {
         auto owned = Json::array();
         for (const auto address : seen) {
             const auto& block = blocks.at(address);
+            claimed_blocks.insert(address);
             owned.push_back({{"rva", address}, {"end_rva", block.end}, {"instruction_rvas", block.instructions},
                              {"successors", block.successors}});
         }
@@ -612,9 +614,31 @@ Json Analysis::make_cfg() const {
         tables.push_back(std::move(description));
     }
 
+    // Use the union of owned blocks so a shared tail is counted once and provisional decoding
+    // outside the final function graph does not claim code. These ranges can also contain data.
+    auto unclaimed_text = Json::array();
+    for (const auto* section : text_) {
+        auto cursor = section->rva;
+        const auto end = section->rva + static_cast<Rva>(section->bytes.size());
+        auto next = claimed_blocks.lower_bound(cursor);
+        if (next != claimed_blocks.begin() && blocks.at(*std::prev(next)).end > cursor) {
+            --next;
+        }
+        for (; next != claimed_blocks.end() && *next < end; ++next) {
+            if (*next > cursor) {
+                unclaimed_text.push_back({{"rva", cursor}, {"end_rva", *next}});
+            }
+            cursor = std::max(cursor, std::min(end, blocks.at(*next).end));
+        }
+        if (cursor < end) {
+            unclaimed_text.push_back({{"rva", cursor}, {"end_rva", end}});
+        }
+    }
+
     return {{"image_base", image_.image_base}, {"entry_rva", image_.entry_rva}, {"functions", std::move(functions)},
             {"jump_tables", std::move(tables)}, {"direct_calls", std::move(local_calls)},
-            {"external_iat_calls", std::move(external_calls)}, {"unresolved_indirect", std::move(unresolved)}};
+            {"external_iat_calls", std::move(external_calls)}, {"unresolved_indirect", std::move(unresolved)},
+            {"unclaimed_text_ranges", std::move(unclaimed_text)}};
 }
 
 Json Analysis::run(std::span<const Rva> extra_roots) {

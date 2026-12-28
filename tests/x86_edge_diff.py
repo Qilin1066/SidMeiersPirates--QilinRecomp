@@ -10,6 +10,8 @@ import struct
 import subprocess
 import sys
 
+from pe32_cfg_test import SHARED_TAIL_FIRST, SHARED_TAIL_SECOND, shared_tail_code
+
 
 IMAGE_BASE = 0x42000000
 TEXT_RVA = 0x1000
@@ -118,6 +120,15 @@ def shift_cases():
                     yield Case(f"shift/{name}/{width}/{count}/input-{sample}", code,
                                registers=(value, 0xABCDEF00 | count, 0x76543210, 0x11223344),
                                flags=flags, flags_mask=flags_mask)
+
+
+def tail_transfer_cases():
+    shared = shared_tail_code()
+    yield Case("tail/shared-block", shared, flags_mask=ARITHMETIC & ~AF)
+    known = bytearray(shared)
+    # Retarget the first JMP to the second function, which is also a direct CALL target.
+    known[SHARED_TAIL_FIRST - TEXT_RVA + 1] = SHARED_TAIL_SECOND - SHARED_TAIL_FIRST - 2
+    yield Case("tail/known-function", bytes(known), flags_mask=ARITHMETIC & ~AF)
 
 
 def aligned(value, alignment):
@@ -245,7 +256,7 @@ def main():
     if options.max_failures < 1:
         parser.error("--max-failures must be positive")
     options.build_dir = options.build_dir.resolve()
-    cases = [case for group in (x87_cases(), condition_cases(), shift_cases()) for case in group
+    cases = [case for group in (x87_cases(), condition_cases(), shift_cases(), tail_transfer_cases()) for case in group
              if not options.case or any(fnmatchcase(case.name, pattern) for pattern in options.case)]
     if not cases:
         parser.error("No cases matched")

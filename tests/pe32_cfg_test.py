@@ -36,6 +36,10 @@ RELATIVE_NEGATIVE = TEXT_RVA + 0x30
 RELATIVE_POSITIVE = TEXT_RVA + 0x50
 RELATIVE_DEFAULT = TEXT_RVA + 0x58
 RELATIVE_TARGETS = [RELATIVE_NEGATIVE, RELATIVE_POSITIVE, RELATIVE_NEGATIVE]
+SHARED_TAIL_FIRST = ENTRY + 23
+SHARED_TAIL_TRAP = SHARED_TAIL_FIRST + 2
+SHARED_TAIL_SECOND = SHARED_TAIL_TRAP + 2
+SHARED_TAIL_BODY = SHARED_TAIL_SECOND + 2
 
 
 def make_cfg_fixture(path):
@@ -120,6 +124,35 @@ def make_relative_cfg_fixture(path, *, use_jae=False, table_rva=TABLE_RVA):
     available = (RELOC_RAW + 0x200 - table_raw) // 4
     for index, target in enumerate(RELATIVE_TARGETS[:available]):
         struct.pack_into("<i", image, table_raw + index * 4, target - RELATIVE_BASE)
+    path.write_bytes(image)
+
+
+def shared_tail_code():
+    # Return the difference between the two saved return addresses in EAX.
+    # ECX and EDX preserve the respective ESP deltas observed inside the shared tail.
+    code = bytearray(b"\x89\xe3")  # mov ebx,esp
+    code.extend(b"\xe8" + struct.pack("<i", SHARED_TAIL_FIRST - (ENTRY + len(code) + 5)))
+    code.extend(b"\x89\xc7\x89\xd1")  # mov edi,eax / mov ecx,edx
+    code.extend(b"\xe8" + struct.pack("<i", SHARED_TAIL_SECOND - (ENTRY + len(code) + 5)))
+    code.extend(b"\x29\xf8\x31\xff\x31\xdb\xc3")  # sub eax,edi / xor edi,edi / xor ebx,ebx / ret
+    assert ENTRY + len(code) == SHARED_TAIL_FIRST
+    code.extend(b"\xeb" + bytes([SHARED_TAIL_BODY - SHARED_TAIL_FIRST - 2]))
+    code.extend(b"\x0f\x0b")  # Unreachable UD2.
+    code.extend(b"\xeb" + bytes([SHARED_TAIL_BODY - SHARED_TAIL_SECOND - 2]))
+    assert ENTRY + len(code) == SHARED_TAIL_BODY
+    code.extend(b"\x8b\x04\x24\x89\xe2\x29\xda\xc3")  # mov eax,[esp] / mov edx,esp / sub edx,ebx / ret
+    return bytes(code)
+
+
+def make_shared_tail_cfg_fixture(path):
+    make_cfg_fixture(path)
+    image = bytearray(path.read_bytes())
+    nt, = struct.unpack_from("<I", image, 0x3C)
+    optional = nt + 24
+    struct.pack_into("<II", image, optional + 96, 0, 0)  # Remove the unrelated export roots.
+    code = shared_tail_code()
+    struct.pack_into("<I", image, optional + 224 + 8, len(code))
+    image[TEXT_RAW:TEXT_RAW + len(code)] = code
     path.write_bytes(image)
 
 
@@ -269,6 +302,23 @@ def check_bad_relative_tables(tool, path):
         expect_unresolved(label)
 
 
+def check_shared_tail_cfg(tool, path):
+    make_shared_tail_cfg_fixture(path)
+    cfg = analyze(tool, path)
+    functions = {function["rva"]: function for function in cfg["functions"]}
+    assert set(functions) == {ENTRY, SHARED_TAIL_FIRST, SHARED_TAIL_SECOND}, functions
+    assert cfg["direct_calls"] == [
+        {"site_rva": ENTRY + 2, "target_rva": SHARED_TAIL_FIRST},
+        {"site_rva": ENTRY + 11, "target_rva": SHARED_TAIL_SECOND},
+    ], cfg["direct_calls"]
+    for entry in (SHARED_TAIL_FIRST, SHARED_TAIL_SECOND):
+        blocks = {block["rva"]: block for block in functions[entry]["blocks"]}
+        assert set(blocks) == {entry, SHARED_TAIL_BODY}, blocks
+        assert blocks[entry]["successors"] == [SHARED_TAIL_BODY], blocks[entry]
+        assert blocks[SHARED_TAIL_BODY]["instruction_rvas"] == [SHARED_TAIL_BODY + i for i in (0, 3, 5, 7)], blocks
+    assert cfg["unclaimed_text_ranges"] == [{"rva": SHARED_TAIL_TRAP, "end_rva": SHARED_TAIL_TRAP + 2}], cfg
+
+
 def main():
     tool = Path(sys.argv[1]).resolve()
     if len(sys.argv) > 2:
@@ -278,6 +328,7 @@ def main():
         check_bad_table_target(tool, Path(folder) / "bad-table.exe")
         check_relative_cfg(tool, Path(folder) / "relative-table.exe")
         check_bad_relative_tables(tool, Path(folder) / "bad-relative-table.exe")
+        check_shared_tail_cfg(tool, Path(folder) / "shared-tail.exe")
 
 
 if __name__ == "__main__":

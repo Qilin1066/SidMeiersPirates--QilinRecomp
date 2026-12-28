@@ -205,6 +205,8 @@ The x64 analysis tool reads a local PE32 file and writes a JSON control-flow gra
 
 The analyzer recognizes unsigned `JA` and `JAE` guards before indexed DWORD pointer tables and before a relative table dispatch that loads a DWORD, adds an immediate base, and jumps through the resulting register. It reports targets in table order, then lists distinct CFG successors. Alternate entries into a recognized guard sequence or targets outside executable code invalidate automated recovery.
 
+`unclaimed_text_ranges` lists half-open RVA ranges in file-backed executable `.text` beyond the union of discovered function blocks. These ranges can contain padding, inline data, and code missed by static discovery.
+
 ```powershell
 cmake -S . -B out/native-x64 -G "Visual Studio 17 2022" -A x64 -DPIRATES_BUILD_PE32_ANALYZER=ON
 cmake --build out/native-x64 --config Release --target PiratesPe32Analyze

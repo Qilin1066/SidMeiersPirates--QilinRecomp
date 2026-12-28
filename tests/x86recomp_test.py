@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from pe32_diagnostic_test import IMAGE_BASE, KERNEL_IAT, TEXT_RAW, TEXT_RVA, fixture
-from pe32_cfg_test import make_relative_cfg_fixture
+from pe32_cfg_test import SHARED_TAIL_BODY, SHARED_TAIL_TRAP, make_relative_cfg_fixture, make_shared_tail_cfg_fixture
 
 
 def pe_header(image, machine, magic):
@@ -297,6 +297,20 @@ def check_relative_switch(tool, folder):
         run_native(build, expected, arguments=(selector,))
 
 
+def check_shared_tail(tool, folder):
+    target = folder / "shared tail.exe"
+    make_shared_tail_cfg_fixture(target)
+    build = folder / "shared tail build"
+    subprocess.run([tool, target, "--build-dir", build, "--shard-size", "1"], check=True, timeout=300)
+    lifted = "\n".join(path.read_text(encoding="utf-8") for path in (build / "generated").glob("lift_[0-9]*.cpp"))
+    trap = f"0x{IMAGE_BASE + SHARED_TAIL_TRAP:08x}u"
+    assert f"ctx.eip = {trap};" not in lifted and f"case {trap}:" not in lifted, "Unreachable trap was lifted"
+    tail = f"void xrc_block_{SHARED_TAIL_BODY:08x}(GuestContext& ctx) {{"
+    assert lifted.count(tail) == 1, "Expected one generated helper for the shared tail"
+    target.unlink()
+    run_native(build, 9, arguments=())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
@@ -344,8 +358,9 @@ def main():
         check_scale(tool, Path(folder))
         check_abi(tool, Path(folder))
         check_relative_switch(tool, Path(folder))
+        check_shared_tail(tool, Path(folder))
 
-    print("PASS: standalone AMD64 pilot, entry overrides, large-image generation, ABI/SEH, and relative switches")
+    print("PASS: standalone AMD64 pilot, entry overrides, large-image generation, ABI/SEH, switches, and shared tails")
 
 
 if __name__ == "__main__":
