@@ -21,6 +21,8 @@ enum class Opcode : std::uint16_t {
     comment = 0xfffe, end = 0xffff,
 };
 
+enum class TextureControl : unsigned { none = 0, project = 1, bias = 2 };
+
 enum class File : unsigned {
     temporary = 0, input = 1, constant = 2, texture = 3, raster = 4, color = 5,
     output = 6, target = 8, depth = 9, sampler = 10,
@@ -95,9 +97,9 @@ private:
     void legacy_texture(Opcode opcode, std::uint32_t token);
     void select_output(Register reg, unsigned mask);
     std::string source(std::uint32_t token);
-    std::string texture(Opcode opcode, std::span<const std::uint32_t> args);
+    std::string texture(Opcode opcode, TextureControl control, std::span<const std::uint32_t> operands);
     std::string expression(Opcode opcode, std::span<const std::uint32_t> args);
-    void instruction(Opcode opcode, std::span<const std::uint32_t> operands);
+    void instruction(Opcode opcode, TextureControl control, std::span<const std::uint32_t> operands);
     std::string glsl() const;
 
     std::span<const std::uint32_t> words_;
@@ -300,23 +302,41 @@ void Translator::legacy_texture(Opcode opcode, std::uint32_t token) {
     body_ += std::format("    {} = {};\n", reg_name(reg), value);
 }
 
-std::string Translator::texture(Opcode opcode, std::span<const std::uint32_t> args) {
+std::string Translator::texture(Opcode opcode, TextureControl control, std::span<const std::uint32_t> operands) {
     const bool explicit_lod = opcode == Opcode::texldl;
     if ((vertex() && !explicit_lod) || (explicit_lod && model_ != 3)) {
         fail("texture opcode is unavailable for this shader stage or model");
     }
-    const auto sampler = reg_of(args[1]);
-    check_parameter(args[1]);
-    const auto sampler_swizzle = (args[1] >> 16) & 0xffu;
+    const auto [destination, coordinate_token, sampler_token] = std::array{operands[0], operands[1], operands[2]};
+    if (model_ == 2 && control != TextureControl::none) {
+        if (reg_of(destination).file != File::temporary || write_mask(destination) != 15) {
+            fail("PS 2 projected or biased sampling requires a full temporary destination");
+        }
+        const auto coordinate_file = reg_of(coordinate_token).file;
+        if ((coordinate_file != File::texture && coordinate_file != File::temporary) ||
+            ((coordinate_token >> 16) & 0xfffu) != identity_swizzle) {
+            fail("PS 2 projected or biased sampling requires unmodified t# or r# coordinates");
+        }
+    }
+    const auto sampler = reg_of(sampler_token);
+    check_parameter(sampler_token);
+    const auto sampler_swizzle = (sampler_token >> 16) & 0xffu;
     if (sampler.file != File::sampler || !samplers_.contains(sampler.index) ||
-        ((args[1] >> 24) & 15u) != 0 || (model_ == 2 && sampler_swizzle != identity_swizzle)) {
+        ((sampler_token >> 24) & 15u) != 0 || (model_ == 2 && sampler_swizzle != identity_swizzle)) {
         fail("TEXLD requires a declared 2D sampler with supported modifiers");
     }
     used_samplers_.insert(sampler.index);
-    const auto coordinates = source(args[0]);
-    const auto result = explicit_lod
-        ? std::format("textureLod(d3d_s{}, ({}).xy, ({}).w)", sampler.index, coordinates, coordinates)
-        : std::format("texture(d3d_s{}, ({}).xy)", sampler.index, coordinates);
+    const auto coordinates = source(coordinate_token);
+    std::string result;
+    if (explicit_lod) {
+        result = std::format("textureLod(d3d_s{}, ({}).xy, ({}).w)", sampler.index, coordinates, coordinates);
+    } else if (control == TextureControl::project) {
+        result = std::format("textureProj(d3d_s{}, ({}).xyw)", sampler.index, coordinates);
+    } else if (control == TextureControl::bias) {
+        result = std::format("texture(d3d_s{}, ({}).xy, ({}).w)", sampler.index, coordinates, coordinates);
+    } else {
+        result = std::format("texture(d3d_s{}, ({}).xy)", sampler.index, coordinates);
+    }
     return result + swizzle_suffix(sampler_swizzle);
 }
 
@@ -396,7 +416,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     }
 }
 
-void Translator::instruction(Opcode opcode, std::span<const std::uint32_t> operands) {
+void Translator::instruction(Opcode opcode, TextureControl control, std::span<const std::uint32_t> operands) {
     if (opcode == Opcode::nop) return;
     if (opcode == Opcode::dcl || opcode == Opcode::def) {
         if (executable_) fail("declaration or DEF follows executable instructions");
@@ -429,7 +449,7 @@ void Translator::instruction(Opcode opcode, std::span<const std::uint32_t> opera
     const auto reg = reg_of(token);
     select_output(reg, mask);
     auto value = opcode == Opcode::texld || opcode == Opcode::texldl
-        ? texture(opcode, operands.subspan(1)) : expression(opcode, operands.subspan(1));
+        ? texture(opcode, control, operands) : expression(opcode, operands.subspan(1));
     if (shift) value = std::format("({}) * {}", value, shift == 1 ? "2.0" : shift == 2 ? "4.0" : "0.5");
     if (modifier & 1u) value = "clamp(" + value + ", 0.0, 1.0)";
     const auto suffix = mask_suffix(mask);
@@ -516,11 +536,16 @@ ShaderSource Translator::run() {
             cursor += count;
             continue;
         }
-        if ((token & 0xf0ff0000u) != 0) fail("unsupported predication, coissue, or opcode modifier");
+        if ((token & 0xf0000000u) != 0) fail("unsupported predication or coissue");
+        const auto control = static_cast<TextureControl>((token >> 16) & 0xffu);
+        if (control != TextureControl::none && (opcode != Opcode::texld || vertex() || legacy_pixel() ||
+            (control != TextureControl::project && control != TextureControl::bias))) {
+            fail("unsupported opcode control");
+        }
         const auto count = arity(opcode);
         if (((token >> 24) & 15u) != (model_ == 1 ? 0 : count)) fail("incorrect instruction length");
         if (count > words_.size() - cursor) fail("truncated instruction");
-        instruction(opcode, words_.subspan(cursor, count));
+        instruction(opcode, control, words_.subspan(cursor, count));
         cursor += count;
     }
     offset_ = words_.size();

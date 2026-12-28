@@ -51,6 +51,59 @@ def locations(instructions, storage_class):
     return {args[2] for opcode, args in instructions if opcode == 71 and args[1] == 30 and args[0] in variables}
 
 
+def check_texture_controls(tool, root):
+    shader = root / "texture-control.bin"
+    output = shader.with_suffix(".spv")
+    project = 0x10000
+    bias = 0x20000
+    sampler_declaration = instruction(31, 0x90000000, register(10, 1))
+    sampler = register(10, 1, source=True)
+    destination = register(0)
+    move_color = instruction(1, register(8), register(0, source=True))
+    for version, declaration, coordinate in (
+        (0xFFFF0200, instruction(31, 0x80000000, register(3, 2)), register(3, 2, source=True)),
+        (0xFFFF0300, instruction(31, 0x80020005, register(1, 3)), register(1, 3, source=True)),
+    ):
+        for control, sample_opcode in ((project, 91), (bias, 87)):
+            binary(shader, (version, *declaration, *sampler_declaration,
+                            *instruction(66 | control, destination, coordinate, sampler), *move_color, 0xFFFF))
+            run(tool, "d3d", shader, output)
+            instructions = spirv(output)
+            check_stage(instructions, 4)
+            sample, = [args for opcode, args in instructions if opcode == sample_opcode]
+            if control == project:
+                coordinates = sample[3]
+                assert any(opcode == 79 and args[1] == coordinates and args[4:] == [0, 1, 3]
+                           for opcode, args in instructions), "Projection must use .xyw"
+            else:
+                assert sample[4] == 1, "Expected the SPIR-V Bias image operand"
+                vector, = [args[2] for opcode, args in instructions
+                           if opcode == 79 and args[1] == sample[3] and args[4:] == [0, 1]]
+                registers = {args[1]: args[2] for opcode, args in instructions if opcode == 61}  # OpLoad
+                lane_constants = {args[1] for opcode, args in instructions if opcode == 43 and args[2] == 3}
+                assert any(opcode == 65 and args[1] == registers[sample[5]] and args[2] == registers[vector]
+                           and args[3] in lane_constants for opcode, args in instructions), "Bias must use .w"
+            output.unlink()
+
+    sm2_coordinate = register(3, 2, source=True)
+    for words, message in (
+        ((0xFFFF0200, *instruction(66 | project | bias, destination, sm2_coordinate, sampler), 0xFFFF),
+         "opcode control"),
+        ((0xFFFF0200, *instruction(1 | project, destination, sm2_coordinate), 0xFFFF), "opcode control"),
+        ((0xFFFE0300, *instruction(66 | bias, destination, register(0, source=True), sampler), 0xFFFF),
+         "opcode control"),
+        ((0xFFFF0103, 66 | project, register(3), 0xFFFF), "opcode control"),
+        ((0xFFFF0200, *instruction(66 | bias, register(0, mask=1), sm2_coordinate, sampler),
+          0xFFFF), "full temporary destination"),
+        ((0xFFFF0200, *instruction(66 | project, destination, register(3, 2, source=True, swizzle=0), sampler),
+          0xFFFF), "unmodified t# or r# coordinates"),
+    ):
+        binary(shader, words)
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and message in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check_dp2add(tool, root):
     vertex = root / "packed-vs30.bin"
     vertex_spv = vertex.with_suffix(".spv")
@@ -137,6 +190,7 @@ def check(tool, root):
     check_stage(instructions, 4)
     assert any(opcode == 87 for opcode, _ in instructions), "Missing texture sample"
     assert any(opcode == 71 and args[1:] == [33, 1] for opcode, args in instructions), "Missing sampler s1"
+    check_texture_controls(tool, root)
     check_dp2add(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
