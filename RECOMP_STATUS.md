@@ -18,6 +18,7 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - The linked coverage harness verified full guest registers, resolved thunk metadata, the bounded 32-call history, and an explicit dispatch-step cutoff. Native exception handler integration remains outstanding for G38.
 - The integrated x64 build passed 20 of 20 CTest entries. The Khronos 1.4.357 layer was loaded from a temporary local directory. With synchronization validation enabled, six real GPU/desktop CTest targets and the separate linked Vulkan replay completed without warnings or errors. A seventh GPU-labeled test independently verified detection of one injected warning and one injected error, and ignored an informational message. Silent WASAPI playback also passed on the default hardware endpoint.
 - H44 MSVC x64 AddressSanitizer checks passed. An isolated RelWithDebInfo build using `/EHsc /fsanitize=address`, `/DEBUG /INCREMENTAL:NO` and `ASAN_OPTIONS=halt_on_error=1` passed eight CTest entries, including x86 lift runtime, PE32 loading, and Vulkan host/readback/replay. Vulkan ran with synchronization validation. The separate ASan audio build passed the PCM matrix and simulated WASAPI recovery. The live WASAPI worker and full UBSan matrix remain outside this evidence.
+- A02 passed a fresh Windows x64 build with all 14 enabled CTest entries, plus the compiled Win32 CFG pilot and the standalone x64 recompilation suite. The previous analyzer failed the new relative fixture. The new analyzer recovered ordered table entries and distinct CFG successors for JA/JAE, including signed offsets and a duplicate target, and rejected truncated tables, invalid targets, register mismatches, and immediate or late guard bypasses. The standalone executable returned the expected EAX for selectors 0, 1, 2, 3 and `0xffffffff` after the original synthetic input was removed.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
 
@@ -35,8 +36,8 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | ID | State | Evidence or outstanding work |
 | --- | --- | --- |
 | A01 | Green | `pe32_cfg_test.py` passed synthetic exact-entry and successor fixtures and the compiled Win32 pilot. |
-| A02 | Partial, next | The CFG fixture covers guarded indexed pointer tables. Next, recover guarded register-indirect relative-offset tables and verify rejection of malformed or bypassed candidates. |
-| A03 | Queued | Add reachability, dead-byte diagnostics, and tail-transfer parity fixtures. |
+| A02 | Green | Exact CFG and linked dispatch tests passed for guarded indexed absolute pointers and register-indirect DWORD relative tables. Other relative patterns, such as register-base/LEA and byte/word offsets, remain unresolved. |
+| A03 | Queued, next | Audit blocks left behind after an indirect table is invalidated. Add dead-byte diagnostics and prove shared-tail and cross-function transfer parity. |
 | A04 | Partial | The linked pilot and x86 runtime tests cover calling-convention machinery. Full variadic, nesting, and native argument/ESP parity remain. |
 | A05 | Queued | Add probe and dynamic stack-allocation handling with a page-boundary fixture. |
 | A06 | Partial | The linked pilot builds a large sharded fixture with MSVC. Cross-compiler resource, naming collision, and reproducibility evidence remain. |
