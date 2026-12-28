@@ -11,6 +11,7 @@ import tempfile
 
 from pe32_diagnostic_test import IMAGE_BASE, KERNEL_IAT, TEXT_RAW, TEXT_RVA, fixture
 from pe32_cfg_test import SHARED_TAIL_BODY, SHARED_TAIL_TRAP, make_relative_cfg_fixture, make_shared_tail_cfg_fixture
+from x86_edge_diff import nested_cdecl_code
 
 
 def pe_header(image, machine, magic):
@@ -281,6 +282,51 @@ def check_abi(tool, folder):
     assert not (conflict_build / "generated").exists(), conflict_build
 
 
+def check_nested_cdecl(tool, folder):
+    target = folder / "nested cdecl fixture.exe"
+    fixture(target)
+    image = bytearray(target.read_bytes())
+    _, optional = pe_header(image, 0x014C, 0x010B)
+    # This authored fixture neither needs imports nor contains data addresses to relocate.
+    for directory in (1, 5):
+        struct.pack_into("<II", image, optional + 96 + directory * 8, 0, 0)
+    code, fixed, variadic, words, expected_eax = nested_cdecl_code((0x80000000, 0xFFFFFFFF, 0x25))
+
+    # Supply the native/differential fixture's scratch area on the guest stack.
+    wrapper = bytearray(b"\x56\x83\xec\x20\x89\xe6\xe8\x00\x00\x00\x00")
+    failure_jumps = []
+    for index, word in enumerate(words):
+        wrapper.extend(b"\x81\x7e" + bytes([index * 4]) + struct.pack("<I", word))  # cmp dword [esi+offset],word
+        wrapper.extend(b"\x75\x00")
+        failure_jumps.append(len(wrapper) - 1)
+    wrapper.extend(b"\xeb\x05")  # Leave the return value untouched when all observations match.
+    failure = len(wrapper)
+    wrapper.extend(b"\xb8\xad\x0b\xad\x0b\x83\xc4\x20\x5e\xc3")
+    for displacement in failure_jumps:
+        wrapper[displacement] = failure - displacement - 1
+    struct.pack_into("<i", wrapper, 7, len(wrapper) - 11)
+    guest = wrapper + code
+    assert len(guest) <= 0x200
+    struct.pack_into("<I", image, optional + 224 + 8, len(guest))
+    image[TEXT_RAW:TEXT_RAW + len(guest)] = guest
+    target.write_bytes(image)
+
+    # Guest code pushes/reads the variadic tail. The ABI map describes its single named stack word.
+    abi = {hex(rva): {"convention": "__cdecl", "argument_words": count} for rva, count in (
+        (TEXT_RVA, 0), (TEXT_RVA + len(wrapper) + fixed, 2), (TEXT_RVA + len(wrapper) + variadic, 1),
+    )}
+    map_path = folder / "nested cdecl ABI.json"
+    map_path.write_text(json.dumps({"abi": abi}), encoding="utf-8")
+    build = folder / "nested cdecl build"
+    subprocess.run([tool, target, "--map", map_path, "--build-dir", build], check=True, timeout=300)
+    run_native(build, expected_eax, arguments=())
+    lifted = "\n".join(path.read_text(encoding="utf-8") for path in (build / "generated").glob("lift_[0-9]*.cpp"))
+    for count in (1, 2):
+        signature = rf"x86::CallSignature\{{x86::CallConvention::cdecl_call, {count}u\}}"
+        assert re.search(rf"x86::call_abi\([^\n]+{signature}\);", lifted), count
+        assert re.search(rf"x86::ret_abi\(ctx, 0u, {signature}\);", lifted), count
+
+
 def check_relative_switch(tool, folder):
     target = folder / "relative switch.exe"
     make_relative_cfg_fixture(target)
@@ -357,6 +403,7 @@ def main():
 
         check_scale(tool, Path(folder))
         check_abi(tool, Path(folder))
+        check_nested_cdecl(tool, Path(folder))
         check_relative_switch(tool, Path(folder))
         check_shared_tail(tool, Path(folder))
 

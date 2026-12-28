@@ -21,6 +21,15 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - A02 passed a fresh Windows x64 build with all 14 enabled CTest entries, plus the compiled Win32 CFG pilot and the standalone x64 recompilation suite. The previous analyzer failed the new relative fixture. The new analyzer recovered ordered table entries and distinct CFG successors for JA/JAE, including signed offsets and a duplicate target, and rejected truncated tables, invalid targets, register mismatches, and immediate or late guard bypasses. The standalone executable returned the expected EAX for selectors 0, 1, 2, 3 and `0xffffffff` after the original synthetic input was removed.
 - A03's analyzer reported the exact unclaimed UD2 range `[0x1019, 0x101b)` and retained both owners of the shared tail. The native Win32 reference and generated x64 lift matched all 1,559 edge cases, including both new tail-transfer modes. The linked fixture generated one tail helper, skipped the trap, and returned the expected continuation-address delta after removal of the synthetic PE32 source. All 14 enabled CTest entries passed again.
 - Windows x64 clang-cl 21 UBSan trap-mode audio tests also passed, with `vptr` checks excluded. The PCM and WASAPI worker objects were verified to contain sanitizer traps before running the suites.
+- A03 now skips generated shard routing for eligible direct cross-function tails. The linked regression exercised the shortcut across shards, verified that a dispatch limit stops before the destination runs, and proved that an overwritten destination executes the replacement guest bytes through the fallback. All 14 enabled CTest entries and 1,562 native/lifted edge cases passed.
+- A04 added six native Win32 versus generated x64 ABI snapshots. Nested cdecl covers zero, one, and three variadic words. Stdcall, fastcall, and thiscall cover mixed argument locations and cleanup. The full 1,565-case differential and both typed linked suites passed. The variadic fixture exercises guest-to-guest cdecl calls.
+- A05's nested stack fixture passed unaligned DWORD writes across a 4 KiB boundary, a non-mutating probe, nested allocations and exact ESP/EBP restoration. A one-byte reservation overrun raised the expected fault without changing the stack or its contents.
+- A06 reproduced SHA-256 hashes for 18 generated implementation, header, build-list and symbol files across two clean output directories and equivalent JSON/TOML manifests. The larger fixture reproduced all 22 reusable files, with 411 unique helpers across five implementation shards. Display names `a-b` and `a_b` retained distinct RVA-derived internal identities.
+- The large A06 fixture built and ran with MSVC. Clang-cl 21 compiled all 83 generated C++ units across the bounded and routed layouts with warnings as errors. Both sets of objects linked through the Windows x64 SDK and returned `EAX=0x12340901`.
+- A08's manifest regression verified an unchanged build outside Windows `TEMP` touched no objects or executable, an override edit rebuilt only its helper, and an x87 header edit rebuilt only the x87 shard and relinked an executable with the expected result. MSBuild sometimes relinks unchanged outputs under `TEMP` because its tracker omits the linker output there. The test still checks for zero recompiled objects in that location.
+- C17 passed precise guest stores and raw override writes, including clean traps for unsupported modified instructions in either path. The optimized tail fixture executed exactly four fallback instructions across two visits to the patched helper and preserved the surrounding generated dispatch.
+- H43 added warnings-as-errors to eight owned native C++ test targets. All eight passed MSVC x64 `/W4 /WX`, including Vulkan replay and GPU shader tests with synchronization validation. Four portable test sources also passed strict Clang 21 syntax checks using the x86-64 Android target.
+- H43 also applied warnings-as-errors to the standalone parity project. Both Win32 and x64 built cleanly, with 100,064 arithmetic results, 100,064 lift register/EFLAGS snapshots, and all 1,565 edge snapshots matching.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
 
@@ -39,12 +48,12 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | --- | --- | --- |
 | A01 | Green | `pe32_cfg_test.py` passed synthetic exact-entry and successor fixtures and the compiled Win32 pilot. |
 | A02 | Green | Exact CFG and linked dispatch tests passed for guarded indexed absolute pointers and register-indirect DWORD relative tables. Other relative patterns, such as register-base/LEA and byte/word offsets, remain unresolved. |
-| A03 | Partial, next | Unclaimed `.text` diagnostics, omission of unreachable instructions in generated code, shared-tail deduplication, and native x86/lifted ESP and return-address parity passed. The cross-function tail-call optimization is still open. |
-| A04 | Partial | The linked pilot and x86 runtime tests cover calling-convention machinery. Full variadic, nesting, and native argument/ESP parity remain. |
-| A05 | Queued | Add probe and dynamic stack-allocation handling with a page-boundary fixture. |
-| A06 | Partial | The linked pilot builds a large sharded fixture with MSVC. Cross-compiler resource, naming collision, and reproducibility evidence remain. |
+| A03 | Green | Unclaimed `.text` diagnostics, shared-tail deduplication, and x86/lifted ESP and return-address parity passed. Linked direct tails skip shard routing while retaining dispatch-limit and code-write guarantees. |
+| A04 | Green | Native and lifted differential fixtures passed fixed and variadic cdecl, stdcall, fastcall, and thiscall argument placement, ECX/EDX, return values, and stack cleanup. The linked typed ABI fixtures also passed. |
+| A05 | Partial, next | The nested page-boundary fixture verifies direct stack helpers, probe atomicity, and exact restoration across two frames. Recognized compiler probe lowering and real guard-page behavior remain open. |
+| A06 | Green | Repeated clean emission, JSON/TOML equivalence, bounded deterministic helpers, and collision checks passed. The large sharded fixture linked and ran with MSVC and with Clang-cl generated objects. |
 | A07 | Partial | The linked pilot verifies SEH frame registration across synthetic calls. Exception selection, unwind/finally ordering, and markers remain. |
-| A08 | Partial | `x86recomp_manifest_test.py` passes selective override rebuilds. Verify dependency scope after a runtime header change. |
+| A08 | Partial | Generated-project tests pass unchanged, override edit, manifest edit, and packaged SDK header edit cases. Verify that editing a runtime header in the original SDK source tree rebuilds its dependent libraries and relinks consumers. |
 | B09 | Partial | The 1,557 edge cases include x87 wrap, masked faults, rounding, and raw stack values. Full precision-control and exceptional arithmetic parity remain. |
 | B10 | Queued | Implement guarded x87 run lowering and measure equivalent results. |
 | B11 | Partial | x87 compare/status instructions have edge fixtures. Verify full compare/status-to-branch chains and intervening uses. |
@@ -53,7 +62,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | B14 | Queued | Add DF, repeat, overlap, and page-fault parity for string operations. |
 | B15 | Partial | Seeded arithmetic inputs and field-level edge diffs pass. Mixed-instruction generation, minimization, and archival remain. |
 | C16 | Partial | `pirates-pe32-loader` passes mapping tests. Verify full permission and 4 GiB boundary enforcement through runtime dispatch. |
-| C17 | Partial | `x86recomp_codewatch_test.py` passes immediate invalidation and fallback. Complete unaffected-dispatch and unsupported-code proof for both instrumentation paths. |
+| C17 | Green | Linked tests passed precise guest stores and host raw-write instrumentation, including unsupported-code traps, cross-page writes, and bounded fallback at a patched tail target while surrounding generated helpers still ran. |
 | C18 | Partial | Linked bring-up verifies resource lookup and use. Complete FindResourceA/W and LoadStringA language and malformed-resource proof. |
 | C19 | Partial | Linked bring-up verifies static TLS and process attach. Dynamic per-thread callbacks and DLL detach/error paths remain. |
 | C20 | Queued | Audit allocation coverage and implement the guard-byte and guest-heap ownership cases. |
@@ -79,7 +88,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | G40 | Green | `x86recomp_manifest_test.py` passed JSON/TOML, function replacements, byte patches, jump overrides, labels, and selective rebuild checks. |
 | G41 | Green | `x86recomp_replay_test.py --gpu` passed input/RNG/timer replay and mutated trace/frame rejection. |
 | G42 | Green | `pirates-vulkan-replay-frame` passed exact RGBA, pinned hash, and changed-state checks. The GPU replay fixture and the CTest capture CLI check passed. |
-| H43 | Partial | Windows x64 Release passed for current strict targets. Extend warning enforcement to all owned tests and verify a second compiler. |
+| H43 | Partial | The native and standalone parity projects passed MSVC warnings-as-errors, and the portable test sources passed strict Clang syntax checks. A complete Linux build and removal of Vulkan aggregate warning exceptions remain. |
 | H44 | Partial | MSVC x64 ASan passed the portable mixer, simulated WASAPI worker, x86 lift runtime, PE32 loader, Vulkan readback and replay. Clang-cl UBSan in trap mode passed the mixer and recovery suites. Complete the diagnostic UBSan matrix and broader live media coverage. |
 | H45 | Partial | Native x64 Windows preset and GPU/desktop tests pass. Linux host WSI/audio implementation and execution proof remain. |
 | H46 | Green | Manifest checks, real Windows x64 launch, and both opt-in preflight checks passed. Linux-format and signal behavior were exercised with fixtures on Windows. |

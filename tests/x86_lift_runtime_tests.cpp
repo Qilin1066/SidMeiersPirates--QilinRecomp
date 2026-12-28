@@ -209,6 +209,77 @@ void frame_cases() {
     require(ctx.gpr[esp] == bottom + 2 && ctx.eflags == (cf | 2), "Failed ESP assignment changed ESP or EFLAGS");
 }
 
+void nested_dynamic_stack_cases() {
+    constexpr std::uint32_t base = 0x410000;
+    constexpr std::uint32_t bottom = base + 0x1000;
+    constexpr std::uint32_t top = base + 0x5003;
+    constexpr std::uint32_t old_frame = 0x81234567;
+    constexpr std::uint32_t outer_return = 0x401005;
+    constexpr std::uint32_t inner_return = 0x401025;
+    constexpr auto esp = static_cast<std::size_t>(Reg::esp);
+    constexpr auto ebp = static_cast<std::size_t>(Reg::ebp);
+    const auto stack_pointer = Operand::reg(Reg::esp, 4);
+    const auto frame_pointer = Operand::reg(Reg::ebp, 4);
+    std::array<std::byte, 0x5020> memory{};
+    memory.fill(std::byte{0xa5});
+    GuestContext ctx{};
+    ctx.memory = memory;
+    ctx.memory_base = base;
+    ctx.gpr[esp] = top;
+    ctx.gpr[ebp] = old_frame;
+    ctx.eflags = cf | 2;
+    configure_stack(ctx, bottom, top);
+
+    call(ctx, Operand::imm(0x401010), outer_return);
+    push(ctx, frame_pointer);
+    mov(ctx, frame_pointer, stack_pointer);
+    const auto outer_frame = ctx.gpr[ebp];
+    const auto before_probe = memory;
+    probe_stack(ctx, 0x1004);
+    require(ctx.gpr[esp] == outer_frame && ctx.eflags == (cf | 2) && memory == before_probe,
+            "A multi-page probe changed the frame before allocation");
+    const auto outer_stack = allocate_stack(ctx, 0x1004, 16);
+    require(outer_stack == base + 0x3ff0 && memory == before_probe,
+            "Outer dynamic allocation did not align ESP without changing stored bytes");
+
+    constexpr auto across_page = base + 0x3fff;
+    write_stack(ctx, across_page, 0x76543210);
+    constexpr std::array expected_bytes{std::byte{0x10}, std::byte{0x32}, std::byte{0x54}, std::byte{0x76}};
+    for (std::size_t index = 0; index < expected_bytes.size(); ++index) {
+        require(memory[across_page - base + index] == expected_bytes[index],
+                "Unaligned stack write did not preserve little-endian order across the page boundary");
+    }
+
+    call(ctx, Operand::imm(0x401030), inner_return);
+    push(ctx, frame_pointer);
+    mov(ctx, frame_pointer, stack_pointer);
+    const auto inner_stack = allocate_stack(ctx, 0x2003, 16);
+    require(inner_stack == base + 0x1fe0, "Nested dynamic allocation did not align ESP across pages");
+    probe_stack(ctx, inner_stack - bottom);
+    const auto saved_gpr = ctx.gpr;
+    const auto before_fault = memory;
+    const auto excess = inner_stack - bottom + 1;
+    try {
+        static_cast<void>(allocate_stack(ctx, excess));
+        throw std::runtime_error("Stack allocation crossed the configured lower bound");
+    } catch (const GuestMemoryFault& fault) {
+        require(fault.address == bottom - 1 && fault.bytes == excess && fault.writing,
+                "Stack fault did not identify the attempted reservation");
+    }
+    require(ctx.gpr == saved_gpr && ctx.eip == 0x401030 && ctx.eflags == (cf | 2) && memory == before_fault,
+            "Rejected stack growth partially changed guest state");
+
+    leave(ctx);
+    ret(ctx);
+    require(ctx.eip == inner_return && ctx.gpr[esp] == outer_stack && ctx.gpr[ebp] == outer_frame &&
+            read_stack(ctx, across_page) == 0x76543210,
+            "Returning from the nested frame lost the caller's dynamic stack or saved bytes");
+    leave(ctx);
+    ret(ctx);
+    require(ctx.eip == outer_return && ctx.gpr[esp] == top && ctx.gpr[ebp] == old_frame && ctx.eflags == (cf | 2),
+            "Returning from the outer dynamic frame did not restore the unaligned caller stack");
+}
+
 void seh_cases() {
     constexpr std::uint32_t base = 0x6000;
     constexpr auto esp = static_cast<std::size_t>(Reg::esp);
@@ -325,9 +396,10 @@ int main() {
         stack_cases();
         control_transfer_cases();
         frame_cases();
+        nested_dynamic_stack_cases();
         seh_cases();
         abi_entry_cases();
-        std::puts("PASS: x86 edge flags, bounded stacks, page probes, SEH markers and call conventions");
+        std::puts("PASS: x86 edge flags, bounded stacks, nested page probes, SEH markers and call conventions");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

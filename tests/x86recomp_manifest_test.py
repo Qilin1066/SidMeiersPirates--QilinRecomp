@@ -1,7 +1,9 @@
 """Exercise patch manifests and selective MSVC rebuilds on an original PE32 fixture."""
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -73,6 +75,34 @@ def run(program, index, eax):
     assert f"EAX=0x{eax:08X}" in result.stdout, result.stdout
 
 
+def compare_generated(first, second):
+    # Check reusable output while holding the inputs and replacement-body path fixed.
+    # The CMake wrapper embeds tool/SDK/input paths and the generation stamp tracks mtime.
+    def hashes(directory):
+        return {
+            path.name: hashlib.sha256(path.read_bytes()).digest()
+            for path in directory.iterdir()
+            if path.suffix in {".cpp", ".hpp"} or path.name in {"sources.cmake", "symbols.json"}
+        }
+
+    original = hashes(first)
+    repeat = hashes(second)
+    assert {"bootstrap.cpp", "lifted_program.hpp", "sources.cmake", "symbols.json"} <= original.keys()
+    assert original.keys() == repeat.keys(), sorted(original.keys() ^ repeat.keys())
+    changed = sorted(name for name in original if original[name] != repeat[name])
+    assert not changed, f"Generated files differ: {changed}"
+    return len(original)
+
+
+def verify_clean_emission(tool, target, manifest, root):
+    command = [tool, target, "--manifest", manifest, "--shard-size", "1", "--emit-only"]
+    outputs = [root / "clean emit", root / "second clean output"]
+    for output in outputs:
+        subprocess.run([*command, "--build-dir", output], check=True, timeout=30)
+    count = compare_generated(*(output / "generated" for output in outputs))
+    print(f"PASS: {count} generated source and symbol files matched across clean output directories")
+
+
 def verify(tool, root):
     # Refreshing this copied SDK must never rebuild or overwrite the original SDK.
     portable = root / "tool"
@@ -87,6 +117,7 @@ def verify(tool, root):
     body = root / "replacement body.inc"
     body.write_text("ctx.gpr[0] = 40u;\n", encoding="utf-8")
     write_toml(manifest)
+    verify_clean_emission(tool, target, manifest, root)
     output = root / "transformed"
     command = [tool, target, "--manifest", manifest, "--build-dir", output, "--shard-size", "1"]
     subprocess.run(command, check=True, timeout=240)
@@ -109,6 +140,15 @@ def verify(tool, root):
     x87_obj = x87_sources[0].with_suffix(".obj").name
     previous = objects(binary)
 
+    executable_time = program.stat().st_mtime_ns
+    rebuild(binary)
+    changed, previous = changed_objects(binary, previous)
+    assert not changed, changed
+    # MSBuild's file tracker may omit linker output under %TEMP% (MSB8029).
+    windows_temp = os.environ.get("TEMP")
+    if not windows_temp or not binary.resolve().is_relative_to(Path(windows_temp).resolve()):
+        assert program.stat().st_mtime_ns == executable_time, "An unchanged build relinked"
+
     body.write_text("ctx.gpr[0] = 41u;\n", encoding="utf-8")
     rebuild(binary)
     run(program, 0, 44)
@@ -129,11 +169,14 @@ def verify(tool, root):
     assert len(code_changes) == 1 and x87_obj not in code_changes, changed
     assert all(name.startswith("lift_data_leaf_") for name in changed - code_changes), changed
 
+    executable_time = program.stat().st_mtime_ns
     with (sdk / "include" / "x86_x87.hpp").open("a", encoding="utf-8") as header:
         header.write("\n// Scoped rebuild test.\n")
     rebuild(binary)
     changed, _ = changed_objects(binary, previous)
     assert changed == {x87_obj}, changed
+    assert program.stat().st_mtime_ns != executable_time, "Runtime header change did not relink the executable"
+    run(program, 0, 45)
 
     json_manifest = root / "patches.json"
     equivalent = {
@@ -146,8 +189,15 @@ def verify(tool, root):
     json_output = root / "json output"
     json_command = [tool, target, "--manifest", json_manifest, "--shard-size", "1", "--emit-only"]
     subprocess.run([*json_command, "--build-dir", json_output], check=True, timeout=30)
-    for cpp in generated.glob("*.cpp"):
-        assert cpp.read_bytes() == (json_output / "generated" / cpp.name).read_bytes(), cpp
+    compare_generated(generated, json_output / "generated")
+
+    equivalent["symbols"]["0x1040"] = "renamed_fixture"
+    json_manifest.write_text(json.dumps(equivalent), encoding="utf-8")
+    collision_output = root / "duplicate label"
+    result = subprocess.run([*json_command, "--build-dir", collision_output], capture_output=True, text=True, timeout=30)
+    assert result.returncode and "symbol names must be nonempty and unique" in result.stderr, result
+    assert not collision_output.exists()
+    del equivalent["symbols"]["0x1040"]
 
     equivalent["patches"].append({"rva": "0x1006", "bytes": "90"})
     json_manifest.write_text(json.dumps(equivalent), encoding="utf-8")

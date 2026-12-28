@@ -30,9 +30,8 @@ extern "C" __declspec(dllexport) __declspec(naked) void __cdecl lifter_reference
     }
 }
 
-// Preserve the C++ caller's state and capture the test function's state before any flags change.
-extern "C" __declspec(naked) void __cdecl capture_lift_state(
-    std::uint32_t value, std::uint32_t salt, std::uint32_t* result) {
+// The naked wrapper reads value, salt, and the result pointer from their cdecl stack slots.
+extern "C" __declspec(naked) void __cdecl capture_lift_state(std::uint32_t, std::uint32_t, std::uint32_t*) {
     __asm {
         pushfd
         pushad

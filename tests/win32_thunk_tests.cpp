@@ -423,7 +423,8 @@ void timing_calls(const std::filesystem::path& root) {
     Guest guest;
     const auto output = [&] {
         // An unaligned guest LARGE_INTEGER must be written as two little-endian DWORDs.
-        return (std::uint64_t{guest.get(counter_out + 4)} << 32) | guest.get(counter_out);
+        const auto bits = (std::uint64_t{guest.get(counter_out + 4)} << 32) | guest.get(counter_out);
+        return std::bit_cast<std::int64_t>(bits);
     };
     check(guest.call(runtime, "QueryPerformanceFrequency", {counter_out}) == TRUE && output() == 1'000'000'000,
           "Guest performance frequency mismatch");

@@ -32,6 +32,7 @@ class Case:
     flags_mask: int = ARITHMETIC
     status_mask: int = X87_COMPARE_STATUS
     data: bytes = SCRATCH
+    expected: tuple[tuple[str, str], ...] = ()
 
 
 def with_data(*fields):
@@ -129,6 +130,115 @@ def tail_transfer_cases():
     # Retarget the first JMP to the second function, which is also a direct CALL target.
     known[SHARED_TAIL_FIRST - TEXT_RVA + 1] = SHARED_TAIL_SECOND - SHARED_TAIL_FIRST - 2
     yield Case("tail/known-function", bytes(known), flags_mask=ARITHMETIC & ~AF)
+
+
+def nested_cdecl_code(varargs):
+    left, right = 0xFEDCBA98, 0x11223344
+    incoming_ecx, incoming_edx = 0x13579BDF, 0x2468ACE0
+    code = bytearray()
+
+    def call():
+        offset = len(code)
+        code.extend(b"\xe8\x00\x00\x00\x00")
+        return offset
+
+    def resolve(site, target):
+        struct.pack_into("<i", code, site + 1, target - site - 5)
+
+    def push(value):
+        code.extend(b"\x68" + struct.pack("<I", value))
+
+    code.extend(b"\x53\x57\x89\xe3")  # push ebx / push edi / mov ebx,esp (caller baseline).
+    code.extend(b"\xb9" + struct.pack("<I", incoming_ecx) + b"\xba" + struct.pack("<I", incoming_edx))
+    push(right)
+    push(left)
+    fixed_call = call()
+    code.extend(b"\x89\xe7\x29\xdf\x89\x7e\x18")  # Scratch[24] = ESP - EBX after the CALL returns.
+    code.extend(b"\x83\xc4\x08")  # The caller discards the two fixed argument words.
+    code.extend(b"\x89\xe7\x29\xdf\x89\x7e\x1c\x5f\x5b\xc3")  # Scratch[28], then restore EDI/EBX and return.
+
+    fixed = len(code)
+    resolve(fixed_call, fixed)
+    code.extend(b"\x89\xe0\x29\xd8\x89\x06")  # Scratch[0] = fixed entry ESP - EBX.
+    code.extend(b"\x89\x4e\x04\x89\x56\x08")  # Scratch[4,8] = incoming ECX, EDX.
+    code.extend(b"\x8b\x44\x24\x04\x2b\x44\x24\x08\x50")  # Preserve fixed arg0 - arg1 across the nested call.
+    for value in reversed(varargs):
+        push(value)
+    push(len(varargs))
+    variadic_call = call()
+    code.extend(b"\x89\xe1\x29\xd9\x89\x4e\x10")  # Scratch[16] = nested post-CALL ESP - EBX.
+    code.extend(b"\x81\xc4" + struct.pack("<I", 4 * (len(varargs) + 1)))  # Discard count and variadic words.
+    code.extend(b"\x5a\x01\xd0")  # Add the fixed result to the variadic digest.
+    code.extend(b"\x89\xe2\x29\xda\x89\x56\x14\xc3")  # Scratch[20] = fixed pre-RET ESP - EBX.
+
+    variadic = len(code)
+    resolve(variadic_call, variadic)
+    code.extend(b"\x89\xe0\x29\xd8\x89\x46\x0c")  # Scratch[12] = variadic entry ESP - EBX.
+    code.extend(b"\x8b\x4c\x24\x04\x8d\x54\x24\x08\x31\xc0")  # Load count, address the first extra, clear EAX.
+    loop = b"\x01\xc0\x03\x02\x83\xc2\x04\x49"  # EAX = EAX * 2 + [EDX], advance EDX, decrement ECX.
+    code.extend(b"\x85\xc9\x74" + bytes([len(loop) + 2]) + loop)
+    code.extend(b"\x75" + (-len(loop) - 2).to_bytes(1, "little", signed=True) + b"\xc3")
+
+    words = (-12, incoming_ecx, incoming_edx, -24 - 4 * len(varargs), -20 - 4 * len(varargs), -12, -8, 0)
+    digest = 0
+    for value in varargs:
+        digest = digest * 2 + value
+    result = (left - right + digest) & 0xFFFFFFFF
+    return bytes(code), fixed, variadic, tuple(word & 0xFFFFFFFF for word in words), result
+
+
+def abi_snapshot(words, eax, ecx, edx):
+    return (
+        ("EAX", f"0x{eax:08x}"),
+        ("ECX", f"0x{ecx:08x}"),
+        ("EDX", f"0x{edx:08x}"),
+        ("ESP_delta", "0x00000000"),
+        *((f"memory[0x{index:02x}]", f"0x{value:02x}") for index, value in enumerate(struct.pack("<8I", *words))),
+    )
+
+
+def nested_cdecl_cases():
+    for varargs in ((), (0x89ABCDEF,), (0x80000000, 0xFFFFFFFF, 0x25)):
+        code, _, _, words, result = nested_cdecl_code(varargs)
+        yield Case(f"abi/nested-cdecl/{len(varargs)}-extras", code,
+                   expected=abi_snapshot(words, result, words[4], words[5]))
+
+
+def callee_cleanup_cases():
+    stack_first, stack_second = 0x54547676, 0x22223333
+    incoming_ecx, incoming_edx = 0x13579BDF, 0x2468ACE0
+    this_offset, this_value = 28, 0xCAFEBABE
+    for convention in ("stdcall", "fastcall", "thiscall"):
+        caller = bytearray(b"\x53\x89\xe3")  # push ebx / mov ebx,esp
+        if convention == "thiscall":
+            caller.extend(b"\x8d\x4e" + bytes([this_offset]))  # ECX points to the scratch object.
+        else:
+            caller.extend(b"\xb9" + struct.pack("<I", incoming_ecx))
+        caller.extend(b"\xba" + struct.pack("<I", incoming_edx))
+        caller.extend(b"\x68" + struct.pack("<I", stack_second) + b"\x68" + struct.pack("<I", stack_first))
+        after_call = b"\x89\xe2\x29\xda\x89\x56\x18\x5b\xc3"  # Record ESP - EBX, restore EBX, return.
+        caller.extend(b"\xe8" + struct.pack("<i", len(after_call)) + after_call)
+
+        callee = bytearray(b"\x89\xe0\x29\xd8\x89\x06\x89\xc8")  # Scratch[0] = callee ESP - EBX, then copy ECX.
+        if convention == "thiscall":
+            callee.extend(b"\x29\xf0")  # Normalize the native and guest object addresses relative to scratch.
+        callee.extend(b"\x89\x46\x04\x89\x56\x08")  # Scratch[4,8] = incoming ECX, EDX.
+        callee.extend(b"\x8b\x44\x24\x04\x8b\x54\x24\x08\x89\x46\x0c\x89\x56\x10\x29\xd0")
+        result = stack_first - stack_second
+        ecx = incoming_ecx
+        if convention == "fastcall":
+            callee.extend(b"\x01\xc8\x2b\x46\x08")  # Mix both register arguments with both stack arguments.
+            result += incoming_ecx - incoming_edx
+        if convention == "thiscall":
+            callee.extend(b"\x03\x01\x29\xf1")  # Add this->value and normalize ECX for the snapshot.
+            result += this_value
+            ecx = this_offset
+        callee.extend(b"\x89\x46\x14\xc2\x08\x00")  # Record result, discard two stack words on RET.
+        callee.append(0xC3)  # The native fixture wrapper requires the buffer to end in a plain RET.
+        result &= 0xFFFFFFFF
+        words = (0xFFFFFFF4, ecx, incoming_edx, stack_first, stack_second, result, 0, this_value)
+        yield Case(f"abi/callee-cleanup/{convention}", bytes(caller + callee), data=with_data((28, "<I", this_value)),
+                   expected=abi_snapshot(words, result, ecx, 0))
 
 
 def aligned(value, alignment):
@@ -256,7 +366,10 @@ def main():
     if options.max_failures < 1:
         parser.error("--max-failures must be positive")
     options.build_dir = options.build_dir.resolve()
-    cases = [case for group in (x87_cases(), condition_cases(), shift_cases(), tail_transfer_cases()) for case in group
+    groups = (x87_cases(), condition_cases(), shift_cases(), tail_transfer_cases(), nested_cdecl_cases(),
+              callee_cleanup_cases())
+    cases = [case for group in groups
+             for case in group
              if not options.case or any(fnmatchcase(case.name, pattern) for pattern in options.case)]
     if not cases:
         parser.error("No cases matched")
@@ -280,6 +393,10 @@ def main():
     failures = 0
     for case in cases:
         differences = state_diff(oracle[case.name], lifted[case.name])
+        incorrect_oracle = {field: {"expected": expected, "x86": oracle[case.name].get(field)}
+                            for field, expected in case.expected if oracle[case.name].get(field) != expected}
+        if incorrect_oracle:
+            differences["fixture"] = incorrect_oracle
         if differences:
             failures += 1
             if failures <= options.max_failures:
