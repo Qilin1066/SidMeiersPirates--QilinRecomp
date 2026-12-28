@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <limits>
@@ -218,6 +219,82 @@ private:
 };
 
 } // namespace
+
+void run_swapchain_recovery_diagnostic() {
+    using Result = WsiResultInjection;
+    struct Case {
+        Result result;
+        const char* name;
+        bool submitted;
+        bool presented;
+    };
+    constexpr std::array cases{
+        Case{Result::acquire_out_of_date, "acquire OUT_OF_DATE", false, false},
+        Case{Result::acquire_suboptimal, "acquire SUBOPTIMAL", true, true},
+        Case{Result::present_out_of_date, "present OUT_OF_DATE", true, false},
+        Case{Result::present_suboptimal, "present SUBOPTIMAL", true, true},
+    };
+    constexpr PresentationFrame frame{};
+    VulkanValidationLog validation;
+    {
+        PresentationWindow window;
+        window.pump();
+        const auto revision = window.revision();
+        const auto verify = [&](std::uint32_t slots, const Case& scenario) {
+            WindowSwapchain renderer(window.handle(), slots, validation);
+            const auto draw = [&](std::optional<Result>* injection = nullptr) {
+                const auto deadline = Clock::now() + 5s;
+                for (;;) {
+                    window.pump();
+                    if (!window.drawable() || window.closed() || window.revision() != revision) {
+                        throw std::runtime_error("The recovery diagnostic window changed extent");
+                    }
+                    const auto outcome = renderer.render(window.width(), window.height(), revision, frame.clear,
+                                                         {}, frame.guest, injection);
+                    if (injection ? !injection->has_value() : outcome.presented) {
+                        return outcome;
+                    }
+                    if (Clock::now() >= deadline) {
+                        throw std::runtime_error(std::string("Timed out exercising ") + scenario.name);
+                    }
+                    std::this_thread::sleep_for(2ms);
+                }
+            };
+
+            const auto before = draw();
+            std::optional pending(scenario.result);
+            const auto injected = draw(&pending);
+            if (before.submission_slot != 0u ||
+                injected.submission_slot != (scenario.submitted ? std::optional{1u} : std::nullopt) ||
+                injected.recreations != before.recreations || injected.presented != scenario.presented) {
+                throw std::runtime_error(std::string("Unexpected frame outcome for ") + scenario.name);
+            }
+
+            std::uint32_t recovered_slots = 0;
+            for (std::uint32_t frame_index = 0; frame_index < slots; ++frame_index) {
+                const auto recovered = draw();
+                if (recovered.recreations != before.recreations + 1 || !recovered.submission_slot ||
+                    *recovered.submission_slot >= slots) {
+                    throw std::runtime_error(std::string("Expected one rebuild and continued rendering after ") +
+                                             scenario.name);
+                }
+                recovered_slots |= 1u << *recovered.submission_slot;
+            }
+            if (recovered_slots != (1u << slots) - 1) {
+                throw std::runtime_error(std::string("Recovery did not rotate through all slots after ") +
+                                         scenario.name);
+            }
+            std::printf("Recovered from injected %s across %u frame slots\n", scenario.name, slots);
+        };
+        for (const auto slots : {2u, 3u}) {
+            for (const auto& scenario : cases) {
+                verify(slots, scenario);
+            }
+        }
+    }
+    validation.require_clean();
+    std::puts("PASS: all four injected Vulkan swapchain results recovered with two and three frame slots");
+}
 
 class Win32Presenter::Impl {
 public:

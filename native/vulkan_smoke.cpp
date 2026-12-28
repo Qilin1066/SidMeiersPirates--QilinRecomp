@@ -113,6 +113,7 @@ static std::string verify_adapter(VulkanValidationLog& validation) {
 namespace pirates::smoke {
 
 void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize);
+void run_swapchain_recovery_diagnostic();
 
 } // namespace pirates::smoke
 #endif
@@ -208,6 +209,7 @@ int main(int argc, char* argv[]) {
 #ifdef _WIN32
         "       PiratesVulkanSmoke --present [--frames N] [--fps N]\n"
         "                          [--frames-in-flight 2|3] [--histogram] [--exercise-resize]\n"
+        "       PiratesVulkanSmoke --exercise-wsi-recovery\n"
 #endif
         "Replay state can be decimal or hexadecimal with a 0x prefix.\n"
         "Set PIRATES_VULKAN_VALIDATION=1 to enable Vulkan validation.\n";
@@ -217,6 +219,12 @@ int main(int argc, char* argv[]) {
             std::fputs(usage, stdout);
             return 0;
         }
+#ifdef _WIN32
+        if (matches(option, "--exercise-wsi-recovery") && argc == 2) {
+            pirates::smoke::run_swapchain_recovery_diagnostic();
+            return 0;
+        }
+#endif
         if (matches(option, "--capture-replay")) {
             if (argc != 4) {
                 throw std::invalid_argument("Replay capture requires a state and an output path");

@@ -39,6 +39,7 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 - B09 matched 1,574 native Win32 and lifted x64 edge cases. The added cases covered observable deferred exceptions, stack and result commit behavior, and WAIT with no pending status. The runtime unit test confirmed that FNSTSW can observe an unmasked stack fault before WAIT delivers it.
 - E30 matched an independent circular PCM model over 1,024 bursts with 482 wrapped writes, 15,401 frames and 57 seeks. Seeded DirectInput matched FIFO and device-state models over 128 bursts with 1,533 messages, 14 focus losses and 12 reacquisitions. Both suites passed strict MSVC x64 and AddressSanitizer and check output sentinel bytes. Each failure reports its seed and burst index.
 - D22 passed the guest registry API matrix. Enumeration returned immediate keys in case-insensitive ordinal order and kept the same names and indices after a JSON reload. Tests covered permission masks, short and read-only buffers, invalid parameters, output guards, end of enumeration, and hive and runtime isolation.
+- F35 passed all four registered Win32 desktop CTests on the GTX 1080 Ti with synchronization validation enabled. Eight injected acquire/present status cases each rebuilt once and completed a fresh rotation through two or three slots. Real desktop resize, minimize, and restore tests presented 12 frames with each slot count. Present injection substitutes the reported status after the real Vulkan present call.
 - The combined x64 Release build passed all 14 enabled CTest entries. The linked startup, coverage and trap limit, executable write detection and GPU replay suites also passed.
 
 The synthetic bring-up checks can be reproduced from the repository root. Configure a Windows x64 Release build with the PE32 analyzer and GPU tests enabled.
@@ -91,7 +92,7 @@ python -B tests/x86recomp_replay_test.py $tool --gpu
 | F32 | Queued | Add state normalization, caching, and variation tests. |
 | F33 | Partial | Offscreen integer target and readback are verified. Guest depth/stencil, format conversions, and StretchRect remain. |
 | F34 | Queued | Add dynamic staging and verify wrap and in-flight reuse. |
-| F35 | Partial | Desktop smoke and resize/minimize/restore pass. Deterministic OUT_OF_DATE/SUBOPTIMAL injection and validation-layer proof remain. |
+| F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
 | F36 | Partial | The resize smoke verifies frame pacing and histogram statistics. Prove visible overlay and complete debug labeling in a capture. |
 | F37 | Green | Required Khronos and synchronization validation passed smoke, readback, replay, translated-shader rendering and desktop presentation. The injected-message test verified warning/error escalation. |
 | G38 | Partial | Linked coverage verifies EIP, ESP, all GPRs, EFLAGS, resolved thunks and a bounded 32-call history for guest faults and the new `--step-limit`. Integrating and testing native exception capture remains. |

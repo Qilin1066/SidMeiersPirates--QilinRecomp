@@ -299,12 +299,21 @@ void wait_fence(const vk::raii::Device& device, vk::Fence fence) {
 
 } // namespace
 
+static bool consume_injection(std::optional<WsiResultInjection>* pending, WsiResultInjection requested) noexcept {
+    if (!pending || *pending != requested) {
+        return false;
+    }
+    pending->reset();
+    return true;
+}
+
 class WindowSwapchain::Impl {
 public:
     Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation);
     ~Impl();
     FrameOutcome render(vk::Extent2D window, std::uint64_t revision, const std::array<float, 4>& clear,
-                        std::span<const std::uint32_t> bins, const GuestDrawLabel& guest);
+                        std::span<const std::uint32_t> bins, const GuestDrawLabel& guest,
+                        std::optional<WsiResultInjection>* injection);
     std::string_view device_name() const noexcept { return adapter_.graphics.properties.deviceName.data(); }
 
 private:
@@ -419,22 +428,31 @@ bool WindowSwapchain::Impl::rebuild(vk::Extent2D window, std::uint64_t revision)
 
 FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t revision,
                                           const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
-                                          const GuestDrawLabel& guest) {
+                                          const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection) {
     if ((stale_ || revision != revision_) && !rebuild(window, revision)) {
-        return {false, recreations_, slot_mask_};
+        return {false, recreations_, slot_mask_, std::nullopt};
     }
-    auto& slot = slots_[next_slot_];
+    const auto submission_slot = next_slot_;
+    auto& slot = slots_[submission_slot];
     if (slot.finished.getStatus() == vk::Result::eNotReady) {
-        return {false, recreations_, slot_mask_};
+        return {false, recreations_, slot_mask_, std::nullopt};
     }
     slot.submitted = false;
     std::uint32_t index{};
-    const auto acquire = static_cast<vk::Result>(device_.getDispatcher()->vkAcquireNextImageKHR(
-        static_cast<VkDevice>(*device_), static_cast<VkSwapchainKHR>(*swapchain_->handle), 0,
-        static_cast<VkSemaphore>(*slot.acquired), VK_NULL_HANDLE, &index));
+    // A failed acquire supplies neither a usable image nor a semaphore signal.
+    auto acquire = vk::Result::eErrorOutOfDateKHR;
+    if (!consume_injection(injection, WsiResultInjection::acquire_out_of_date)) {
+        acquire = static_cast<vk::Result>(device_.getDispatcher()->vkAcquireNextImageKHR(
+            static_cast<VkDevice>(*device_), static_cast<VkSwapchainKHR>(*swapchain_->handle), 0,
+            static_cast<VkSemaphore>(*slot.acquired), VK_NULL_HANDLE, &index));
+        if ((acquire == vk::Result::eSuccess || acquire == vk::Result::eSuboptimalKHR) &&
+            consume_injection(injection, WsiResultInjection::acquire_suboptimal)) {
+            acquire = vk::Result::eSuboptimalKHR;
+        }
+    }
     if (acquire == vk::Result::eNotReady || acquire == vk::Result::eTimeout || acquire == vk::Result::eErrorOutOfDateKHR) {
         stale_ = acquire == vk::Result::eErrorOutOfDateKHR;
-        return {false, recreations_, slot_mask_};
+        return {false, recreations_, slot_mask_, std::nullopt};
     }
     if (acquire != vk::Result::eSuccess && acquire != vk::Result::eSuboptimalKHR) {
         throw std::runtime_error("Could not acquire a Vulkan image: " + vk::to_string(acquire));
@@ -465,7 +483,7 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     }, *slot.finished);
     ++frame_sequence_;
     slot.submitted = true;
-    slot_mask_ |= 1u << next_slot_;
+    slot_mask_ |= 1u << submission_slot;
     next_slot_ = (next_slot_ + 1) % static_cast<std::uint32_t>(slots_.size());
 
     const vk::Fence present_done = adapter_.present_fences ? *image.present_done : vk::Fence{};
@@ -478,8 +496,16 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
         .pSwapchains = &*swapchain_->handle,
         .pImageIndices = &index,
     };
-    const auto status = static_cast<vk::Result>(queue_.getDispatcher()->vkQueuePresentKHR(
+    auto status = static_cast<vk::Result>(queue_.getDispatcher()->vkQueuePresentKHR(
         static_cast<VkQueue>(*queue_), &static_cast<const VkPresentInfoKHR&>(present)));
+    // Keep the real present queued so the wait semaphore and any present fence can retire.
+    if (status == vk::Result::eSuccess || status == vk::Result::eSuboptimalKHR) {
+        if (consume_injection(injection, WsiResultInjection::present_out_of_date)) {
+            status = vk::Result::eErrorOutOfDateKHR;
+        } else if (consume_injection(injection, WsiResultInjection::present_suboptimal)) {
+            status = vk::Result::eSuboptimalKHR;
+        }
+    }
     const bool presented = status == vk::Result::eSuccess || status == vk::Result::eSuboptimalKHR;
     const bool rejected = status == vk::Result::eErrorOutOfDateKHR || status == vk::Result::eErrorSurfaceLostKHR ||
                           status == vk::Result::eErrorFullScreenExclusiveModeLostEXT;
@@ -488,7 +514,7 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
         throw std::runtime_error("Could not present a Vulkan image: " + vk::to_string(status));
     }
     stale_ = acquire == vk::Result::eSuboptimalKHR || status != vk::Result::eSuccess;
-    return {presented, recreations_, slot_mask_};
+    return {presented, recreations_, slot_mask_, submission_slot};
 }
 
 WindowSwapchain::WindowSwapchain(void* hwnd, std::uint32_t frames_in_flight, VulkanValidationLog& validation)
@@ -497,8 +523,8 @@ WindowSwapchain::~WindowSwapchain() = default;
 
 FrameOutcome WindowSwapchain::render(std::uint32_t width, std::uint32_t height, std::uint64_t revision,
                                      const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
-                                     const GuestDrawLabel& guest) {
-    return impl_->render({width, height}, revision, clear, bins, guest);
+                                     const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection) {
+    return impl_->render({width, height}, revision, clear, bins, guest, injection);
 }
 
 std::string_view WindowSwapchain::device_name() const noexcept { return impl_->device_name(); }

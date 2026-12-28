@@ -35,7 +35,7 @@ PresenterStats wait_for_state(Win32Presenter& presenter, Clock::time_point deadl
     }
 }
 
-void exercise_window_transitions(Win32Presenter& presenter, Clock::time_point start) {
+void exercise_window_transitions(Win32Presenter& presenter, Clock::time_point start, std::uint32_t slots) {
     const auto deadline = Clock::now() + 15s;
     auto first = [&](const PresenterStats& stats) {
         if (stats.presented < 2) {
@@ -85,14 +85,15 @@ void exercise_window_transitions(Win32Presenter& presenter, Clock::time_point st
 
     presenter.restore();
     const auto restored = wait_for_state(presenter, deadline, [&](const PresenterStats& stats) {
-        if (stats.drawable && stats.recreations > resized.recreations && stats.presented >= paused.presented + 2) {
+        if (stats.drawable && stats.recreations > resized.recreations &&
+            stats.presented >= paused.presented + slots) {
             return true;
         }
         presenter.present(diagnostic_frame(start));
         return false;
     }, "Restore did not recreate the swapchain and resume presentation");
-    if (std::popcount(restored.slot_mask) < 2) {
-        throw std::runtime_error("Presentation did not cycle through multiple frame slots");
+    if (restored.slot_mask != (1u << slots) - 1) {
+        throw std::runtime_error("Presentation did not cycle through all configured frame slots");
     }
 }
 
@@ -102,7 +103,7 @@ void run_presentation(const PresentationOptions& options, std::uint64_t frames, 
     const auto start = Clock::now();
     Win32Presenter presenter(options);
     if (exercise_resize) {
-        exercise_window_transitions(presenter, start);
+        exercise_window_transitions(presenter, start, options.frames_in_flight);
     }
 
     auto last_present = Clock::now();

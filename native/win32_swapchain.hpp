@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -12,10 +13,18 @@ namespace pirates::smoke {
 
 class VulkanValidationLog;
 
+enum class WsiResultInjection {
+    acquire_out_of_date,
+    acquire_suboptimal,
+    present_out_of_date,
+    present_suboptimal,
+};
+
 struct FrameOutcome {
     bool presented;
     std::uint64_t recreations;
     std::uint32_t slot_mask;
+    std::optional<std::uint32_t> submission_slot;
 };
 
 class WindowSwapchain {
@@ -27,7 +36,7 @@ public:
 
     FrameOutcome render(std::uint32_t width, std::uint32_t height, std::uint64_t revision,
                         const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
-                        const GuestDrawLabel& guest);
+                        const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection = nullptr);
     [[nodiscard]] std::string_view device_name() const noexcept;
 
 private:
