@@ -80,6 +80,16 @@ Pixel clipped_reference_pixel(unsigned x, unsigned y) {
     return interpolate_source(static_cast<unsigned>(quarter_x), static_cast<unsigned>(quarter_y));
 }
 
+Pixel flipped_reference_pixel(unsigned x, unsigned y) {
+    if (x >= 522 || y < 20) {
+        return destination_clear;
+    }
+    // Both coordinates decrease by one half texel per output pixel.
+    const auto quarter_x = std::max(0, 1041 - 2 * static_cast<int>(x));
+    const auto quarter_y = std::min(508, 549 - 2 * static_cast<int>(y));
+    return interpolate_source(static_cast<unsigned>(quarter_x), static_cast<unsigned>(quarter_y));
+}
+
 void check_blit_geometry() {
     using pirates::smoke::clip_color_blit;
     const auto clipped = clip_color_blit({{-6, -4}, {266, 132}}, {280, 128},
@@ -90,7 +100,23 @@ void check_blit_geometry() {
         clipped->dstOffsets[1] != vk::Offset3D{534, 256, 1}) {
         throw std::runtime_error("Affine clipping changed the source phase or destination coverage");
     }
+    const auto flipped = clip_color_blit({{266, -4}, {-6, 132}}, {280, 128},
+                                         {{-10, 284}, {534, 12}}, {560, 256});
+    if (!flipped || flipped->srcOffsets[0] != vk::Offset3D{261, 10, 0} ||
+        flipped->srcOffsets[1] != vk::Offset3D{0, 128, 1} ||
+        flipped->dstOffsets[0] != vk::Offset3D{0, 256, 0} ||
+        flipped->dstOffsets[1] != vk::Offset3D{522, 20, 1}) {
+        throw std::runtime_error("Affine clipping reversed or shifted a flipped axis");
+    }
+    const auto reversed = clip_color_blit({{10, 12}, {-4, -2}}, {8, 10}, {{20, 24}, {-8, -4}}, {12, 14});
+    if (!reversed || reversed->srcOffsets[0] != vk::Offset3D{6, 7, 0} ||
+        reversed->srcOffsets[1] != vk::Offset3D{0, 0, 1} ||
+        reversed->dstOffsets[0] != vk::Offset3D{12, 14, 0} ||
+        reversed->dstOffsets[1] != vk::Offset3D{0, 0, 1}) {
+        throw std::runtime_error("Affine clipping shifted jointly reversed axes");
+    }
     if (clip_color_blit({{-10, 0}, {10, 10}}, {10, 10}, {{0, 0}, {20, 10}}, {8, 10}) ||
+        clip_color_blit({{10, 0}, {-10, 10}}, {10, 10}, {{20, 0}, {0, 10}}, {8, 10}) ||
         clip_color_blit({{0, 0}, {0, 10}}, {10, 10}, {{0, 0}, {10, 10}}, {10, 10}) ||
         clip_color_blit({{0, 0}, {10, 10}}, {10, 10}, {{-1, 20}, {19, 30}}, {20, 10})) {
         throw std::runtime_error("An empty color blit produced a Vulkan region");
@@ -98,9 +124,13 @@ void check_blit_geometry() {
     constexpr auto min_offset = std::numeric_limits<std::int32_t>::min();
     constexpr auto max_offset = std::numeric_limits<std::int32_t>::max();
     constexpr pirates::smoke::ColorBlitRect wide{{min_offset, min_offset}, {max_offset, max_offset}};
+    constexpr pirates::smoke::ColorBlitRect backward{wide.end, wide.begin};
     const auto large = clip_color_blit(wide, {23, 29}, wide, {17, 19});
+    const auto large_reversed = clip_color_blit(backward, {23, 29}, backward, {17, 19});
     if (!large || large->srcOffsets[1] != vk::Offset3D{17, 19, 1} ||
-        large->dstOffsets[1] != vk::Offset3D{17, 19, 1}) {
+        large->dstOffsets[1] != vk::Offset3D{17, 19, 1} || !large_reversed ||
+        large_reversed->srcOffsets[0] != vk::Offset3D{17, 19, 0} ||
+        large_reversed->dstOffsets[0] != vk::Offset3D{17, 19, 0}) {
         throw std::runtime_error("Color blit clipping overflowed on distant rectangle endpoints");
     }
     bool fractional_rejected = false;
@@ -109,14 +139,14 @@ void check_blit_geometry() {
     } catch (const std::invalid_argument&) {
         fractional_rejected = true;
     }
-    bool reversed_rejected = false;
+    bool flipped_fraction_rejected = false;
     try {
-        static_cast<void>(clip_color_blit({{10, 0}, {0, 10}}, {10, 10}, {{0, 0}, {10, 10}}, {10, 10}));
+        static_cast<void>(clip_color_blit({{10, 0}, {0, 10}}, {10, 10}, {{-1, 0}, {19, 10}}, {20, 10}));
     } catch (const std::invalid_argument&) {
-        reversed_rejected = true;
+        flipped_fraction_rejected = true;
     }
-    if (!fractional_rejected || !reversed_rejected) {
-        throw std::runtime_error("An unsupported color blit was not rejected before recording");
+    if (!fractional_rejected || !flipped_fraction_rejected) {
+        throw std::runtime_error("A fractional color blit was not rejected before recording");
     }
 }
 
@@ -151,7 +181,7 @@ void check_pixels(const pirates::smoke::ReplayFrame& frame, const char* name, un
 int main() {
     try {
         check_blit_geometry();
-        std::puts("PASS: affine color blit geometry, empty intersections and unsupported offsets");
+        std::puts("PASS: forward and flipped affine blit geometry, empty intersections and fractional rejection");
         const std::array<std::uint32_t, 16> bins{8, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2};
         check_pixels(pirates::smoke::capture_frame_histogram(bins), "colored", 280, 128,
                      [](unsigned x, unsigned y) { return reference_pixel(x, y, true, background); });
@@ -167,6 +197,9 @@ int main() {
         check_pixels(pirates::smoke::capture_clipped_histogram(bins), "clipped linear blit", 560, 256,
                      clipped_reference_pixel, 2);
         std::puts("PASS: 143,360 RGBA pixels matched the source/destination-clipped linear blit reference");
+        check_pixels(pirates::smoke::capture_flipped_histogram(bins), "flipped clipped linear blit", 560, 256,
+                     flipped_reference_pixel, 2);
+        std::puts("PASS: 143,360 RGBA pixels matched the flipped, source/destination-clipped linear blit reference");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

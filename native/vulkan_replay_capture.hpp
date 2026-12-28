@@ -36,6 +36,8 @@ struct ReplayPipelineCacheStats {
 [[nodiscard]] ReplayFrame capture_linear_histogram(std::span<const std::uint32_t> bins);
 // Reads a linear BGRA8-to-RGBA8 blit clipped by both image bounds.
 [[nodiscard]] ReplayFrame capture_clipped_histogram(std::span<const std::uint32_t> bins);
+// Reads a clipped linear blit with the source X and destination Y axes reversed.
+[[nodiscard]] ReplayFrame capture_flipped_histogram(std::span<const std::uint32_t> bins);
 
 // FNV-1a over the row-major RGBA bytes read back from the Vulkan image.
 [[nodiscard]] std::uint64_t hash_replay_frame(const ReplayFrame& frame) noexcept;

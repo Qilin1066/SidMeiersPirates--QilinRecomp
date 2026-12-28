@@ -541,6 +541,16 @@ ReplayFrame capture_clipped_histogram(std::span<const std::uint32_t> bins) {
     });
 }
 
+ReplayFrame capture_flipped_histogram(std::span<const std::uint32_t> bins) {
+    return capture_histogram_blit(bins, {
+        .extent = scaled_histogram_extent,
+        .source = {{266, -4}, {-6, 132}},
+        .destination = {{-10, 284}, {534, 12}},
+        .filter = vk::Filter::eLinear,
+        .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
+    });
+}
+
 std::uint64_t hash_replay_frame(const ReplayFrame& frame) noexcept {
     auto hash = std::uint64_t{14695981039346656037ull};
     for (const auto byte : frame.rgba) {

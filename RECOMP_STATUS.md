@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- F33 now preserves reversed source and destination axes in the Vulkan color blit transform. The GPU capture of a source-X and destination-Y reversed clip matched all 143,360 RGBA pixels. Three targeted Windows CTests passed under core and synchronization validation. The replay hash stayed bcab5869f672b325. The pure tests cover double reversal, empty intersections, fractional rejection and the full signed endpoint range. The code diff records 4 files changed, 86 insertions(+), 33 deletions(-).
+
 - H43 declares the Windows 10 target on VulkanHost so MinGW headers expose the DPI APIs already used by the presenter. The strict LLVM-MinGW build failed on four undeclared DPI references without the target and then built under Clang 23.1.5 with diagnostic UBSan. All 11 GPU CTests passed in 15.75 seconds, including four desktop tests. The code diff records 1 file changed, 3 insertions(+), 1 deletion(-).
 
 - F31 verified all 128 texture-sampled RGBA pixels for PS2/PS3 projected and LOD-biased texture loads across D32/S8 and D24/S8 with Vulkan synchronization validation. Separate scratch mutations that used ordinary texture loads failed at the first projection and bias pixels. The previous color, depth, stencil and pipeline-cache assertions passed. Strict MSVC and Clang builds passed. The code diff records 1 file changed, 190 insertions, 21 deletions.
@@ -165,7 +167,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | SPIR-V and Vulkan pixel tests pass for the supported subset, including PS2/PS3 DP2ADD, projected and LOD-biased texture sampling and packed VS3/PS3 semantic linkage. Remaining shader model and opcode coverage is open. |
 | F32 | Green | Vulkan GPU tests verify hashed normalized pipeline and sampler keys, dynamic draw state, creation, reuse, eviction and retained handles. Replay uses the shared cache and preserves frame hashes. Guest render-state mapping remains integration work. |
-| F33 | Partial | Vulkan replay verifies nearest and linear BGRA8-to-RGBA8 blits, paired clipping and preserved borders against independent pixels. Depth/stencil results pass in two formats. Reversed and fractional endpoints are rejected explicitly. Guest StretchRect, guest state wiring and fallback for these endpoint cases remain. |
+| F33 | Partial | Vulkan replay verifies nearest and linear BGRA8-to-RGBA8 blits, paired clipping, reversed axes and preserved borders. Depth/stencil results pass in two formats. Fractional endpoints are rejected explicitly. Guest StretchRect and guest state wiring remain. |
 | F34 | Green | Timeline-gated two-slot tests and 36 three-slot readbacks verify wrap, capacity growth, fence-gated reuse and exact vertices and indices with synchronization validation. A real translated shader fixture consumes the staged indexed geometry. |
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
 | F36 | Green | Desktop frame cap and shared overlay pixels passed. RenderDoc exports of an original live Win32 frame and staged indexed draw verify pass, resource, draw and guest labels. |
