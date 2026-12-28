@@ -75,6 +75,10 @@ std::size_t memory_offset(const GuestContext& ctx, std::uint32_t address,
     if (address < ctx.memory_base || bytes > address_limit - address) {
         throw GuestMemoryFault(address, bytes, writing);
     }
+    if (bytes && ctx.stack_guard_bottom && address < ctx.stack_bottom &&
+        std::uint64_t{address} + bytes > *ctx.stack_guard_bottom) {
+        throw GuestMemoryFault(address, bytes, writing);
+    }
     const auto offset = static_cast<std::size_t>(address - ctx.memory_base);
     if (offset > ctx.memory.size() || bytes > ctx.memory.size() - offset) {
         throw GuestMemoryFault(address, bytes, writing);
@@ -187,14 +191,22 @@ std::uint32_t allocation_start(const GuestContext& ctx, std::uint32_t bytes, std
     return target;
 }
 
+void touch_stack_byte(const GuestContext& ctx, std::uint32_t address) {
+    const auto offset = memory_offset(ctx, address, 1, false);
+    if (ctx.allow_stack_probe && !ctx.allow_stack_probe(ctx.stack_probe_state, address)) {
+        throw GuestMemoryFault(address, 1, false);
+    }
+    const volatile std::byte* probe = ctx.memory.data() + offset;
+    static_cast<void>(*probe);
+}
+
 void touch_stack_pages(const GuestContext& ctx, std::uint32_t target, std::uint32_t page_size) {
     if (!std::has_single_bit(page_size)) {
         throw std::invalid_argument("Guest stack probe page size must be a power of two");
     }
     for (auto address = ctx.gpr[esp]; address > target;) {
         address -= std::min(page_size, address - target);
-        const volatile std::byte* probe = ctx.memory.data() + (address - ctx.memory_base);
-        static_cast<void>(*probe);
+        touch_stack_byte(ctx, address);
     }
 }
 
@@ -418,16 +430,21 @@ void imul(GuestContext& ctx, Operand dst, Operand left, Operand right) {
     set_flags(ctx, cf | of, flag(overflowed(product, bits), cf | of));
 }
 
-void configure_stack(GuestContext& ctx, std::uint32_t bottom, std::uint32_t top) {
+void configure_stack(GuestContext& ctx, std::uint32_t bottom, std::uint32_t top,
+                     std::optional<std::uint32_t> guard_bottom) {
     if (bottom >= top) {
         throw std::invalid_argument("Guest stack bounds must form a nonempty range");
     }
     static_cast<void>(memory_offset(ctx, bottom, top - bottom, true));
+    if (guard_bottom && (*guard_bottom < ctx.memory_base || *guard_bottom >= bottom)) {
+        throw std::invalid_argument("Guest stack guard must precede the stack in guest memory");
+    }
     if (ctx.seh_head != end_of_seh_chain) {
         throw std::invalid_argument("Cannot reconfigure the guest stack with an active SEH registration");
     }
     ctx.stack_bottom = bottom;
     ctx.stack_top = top;
+    ctx.stack_guard_bottom = guard_bottom;
 }
 
 void check_stack(const GuestContext& ctx, std::uint32_t address, std::size_t bytes, bool writing) {
@@ -460,6 +477,49 @@ std::uint32_t allocate_stack(GuestContext& ctx, std::uint32_t bytes, std::uint32
     touch_stack_pages(ctx, target, page_size);
     ctx.gpr[esp] = target;
     return target;
+}
+
+void return_stack_probe(GuestContext& ctx, std::uint32_t alignment) {
+    constexpr auto eax = static_cast<std::size_t>(Reg::eax);
+    constexpr std::uint32_t word = 4;
+    constexpr std::uint32_t page = 4096;
+    if (!std::has_single_bit(alignment)) {
+        throw std::invalid_argument("Guest stack alignment must be a power of two");
+    }
+    const auto entry = ctx.gpr[esp];
+    const auto requested = ctx.gpr[eax];
+    const auto caller = std::uint64_t{entry} + word;
+    if (entry < word || caller >= address_limit || requested > caller) {
+        throw GuestMemoryFault(entry, requested, true);
+    }
+    const auto target = static_cast<std::uint32_t>(caller - requested) & ~(alignment - 1);
+    if (target < word) {
+        throw GuestMemoryFault(entry, requested, true);
+    }
+    const auto saved_ecx = entry - word;
+    const auto return_slot = target - word;
+    const auto first = std::min(saved_ecx, return_slot);
+    check_stack(ctx, first, static_cast<std::uint32_t>(caller) - first, true);
+    const auto continuation = read_stack(ctx, entry);
+    auto page_address = saved_ecx & ~(page - 1);
+    while (return_slot < page_address) {
+        page_address -= page;
+        touch_stack_byte(ctx, page_address);
+    }
+
+    // The x86 ntdll helpers move the return address below the allocated frame.
+    write_stack(ctx, saved_ecx, ctx.gpr[ecx]);
+    write_stack(ctx, return_slot, continuation);
+    alu(ctx, Alu::Cmp, Operand::imm(return_slot), Operand::imm(page_address));
+    const auto instruction = ctx.eip;
+    ctx.gpr[eax] = continuation;
+    ctx.gpr[esp] = target;
+    ctx.eip = continuation;
+    ctx.last_control_pc = instruction;
+    if (ctx.observe_transfer) {
+        ctx.observe_transfer(ctx.transfer_observer, {ControlTransferKind::return_, instruction, continuation,
+                                                     continuation, entry});
+    }
 }
 
 void set_seh_head(GuestContext& ctx, std::uint32_t address) {

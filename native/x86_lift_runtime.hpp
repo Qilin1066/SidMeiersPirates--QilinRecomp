@@ -77,6 +77,9 @@ struct GuestContext {
     std::uint32_t last_control_pc{};
     bool code_write_pending{};
     TailDispatch tail_dispatch{};
+    std::optional<std::uint32_t> stack_guard_bottom;
+    void* stack_probe_state{};
+    bool (*allow_stack_probe)(void*, std::uint32_t address){};
 };
 
 struct Operand {
@@ -125,13 +128,15 @@ void alu(GuestContext& ctx, Alu op, Operand dst, Operand src = {});
 void imul(GuestContext& ctx, Operand dst, Operand left, Operand right);
 
 // Stack intervals use absolute guest addresses. The top is a valid empty ESP.
-void configure_stack(GuestContext& ctx, std::uint32_t bottom, std::uint32_t top);
+void configure_stack(GuestContext& ctx, std::uint32_t bottom, std::uint32_t top,
+                     std::optional<std::uint32_t> guard_bottom = {});
 void check_stack(const GuestContext& ctx, std::uint32_t address, std::size_t bytes, bool writing = false);
 [[nodiscard]] std::uint32_t read_stack(const GuestContext& ctx, std::uint32_t address, std::uint8_t width = 4);
 void write_stack(GuestContext& ctx, std::uint32_t address, std::uint32_t value, std::uint8_t width = 4);
 void probe_stack(const GuestContext& ctx, std::uint32_t bytes, std::uint32_t page_size = 4096);
 std::uint32_t allocate_stack(GuestContext& ctx, std::uint32_t bytes, std::uint32_t alignment = 1,
                              std::uint32_t page_size = 4096);
+void return_stack_probe(GuestContext& ctx, std::uint32_t alignment = 1);
 
 void set_seh_head(GuestContext& ctx, std::uint32_t address);
 [[nodiscard]] std::optional<SehFrame> current_seh_frame(const GuestContext& ctx);

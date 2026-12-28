@@ -15,12 +15,14 @@ struct CodeWrite {
     bool precise;
 };
 
-// Guest executable addresses remain logical. Host backing is always read/write data.
+// Guest executable addresses remain logical. Host backing is never executable.
 class CodeWatch {
 public:
     CodeWatch(std::uint32_t memory_base, std::size_t memory_size);
 
+    [[nodiscard]] static std::size_t host_page_size();
     [[nodiscard]] std::span<std::byte> memory() const;
+    void protect_guard_page(std::uint32_t address);
     void add_executable(std::uint32_t address, std::size_t size);
     void reset();
     [[nodiscard]] bool notify_write(std::uint32_t pc, std::uint32_t address, std::size_t size);

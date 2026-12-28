@@ -330,7 +330,11 @@ The generated CMake project tracks the PE and manifest as configure dependencies
 | `__fastcall` | First two DWORD arguments in ECX and EDX | Callee |
 | `__thiscall` | `this` in ECX | Callee |
 
-`read_stack` and `write_stack` support unaligned guest addresses. `probe_stack` checks growth within the mapped reservation, and `allocate_stack` commits ESP after probing. The modeled SEH chain at `FS:[0]` tracks guest registration records across lifted calls and Win32 thunks. `FS:[4]` and `FS:[8]` expose the configured stack top and bottom. Windows exception-handler dispatch and unwind semantics remain outside this model.
+`read_stack` and `write_stack` support unaligned guest addresses. `probe_stack` checks growth within the mapped reservation, and `allocate_stack` updates ESP after probing. The linked host backs the bottom guard with a no-access Windows page. A read or write that crosses it reports a guest memory fault before changing any bytes.
+
+The linked x86 runtime handles the named `ntdll.dll` imports `_chkstk`, `_alloca_probe`, `_alloca_probe_8`, and `_alloca_probe_16`. It probes downward, applies the helper's alignment, and resumes the caller with the relocated return address and adjusted ESP. This path matches named imports. The stack reservation has a fixed lower boundary. [Microsoft's x86 stack-probe calling-convention notes](https://devblogs.microsoft.com/oldnewthing/20260312-00/?p=112136)
+
+The modeled SEH chain at `FS:[0]` tracks guest registration records across lifted calls and Win32 thunks. `FS:[4]` and `FS:[8]` expose the configured stack top and bottom. Windows exception-handler dispatch and unwind semantics remain outside this model.
 
 Supported instructions follow the integer subset above. Direct reads of original x86 code bytes, unresolved indirect branches and unimplemented imports limit which PE32 entry points can run. The integration test covers AMD64 linking, entry overrides, call conventions, SEH frame restoration across Win32 imports, and a synthetic PE32 with a long basic block, hundreds of branch targets, and 256 KiB of initialized section data.
 

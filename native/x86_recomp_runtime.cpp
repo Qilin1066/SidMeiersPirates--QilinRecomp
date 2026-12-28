@@ -154,6 +154,19 @@ std::string symbol_name(const Pe32ImportSymbol& symbol) {
     return std::string(std::get<std::string_view>(symbol));
 }
 
+std::uint32_t stack_probe_alignment(const Import& import) {
+    if (import.ordinal || !same_module(import.module, "ntdll.dll")) {
+        return 0;
+    }
+    if (import.name == "_chkstk" || import.name == "_alloca_probe") {
+        return 1;
+    }
+    if (import.name == "_alloca_probe_8") {
+        return 8;
+    }
+    return import.name == "_alloca_probe_16" ? 16u : 0u;
+}
+
 std::uint32_t resolve_import(const Import& import) {
     if (same_module(import.module, "kernel32.dll") && !import.ordinal && import.name == "ExitProcess") {
         return exit_thunk;
@@ -244,17 +257,24 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         signature = process_attach_abi;
         options.arguments = {program.image_base, 1, 0};
     }
-    if (options.arguments.size() >= stack_size / sizeof(std::uint32_t)) {
+    const auto page = CodeWatch::host_page_size();
+    const auto image_end = std::uint64_t{program.image_base} + program.image_size;
+    const auto guard_address = (image_end + page - 1) & ~std::uint64_t{page - 1};
+    const auto stack_bottom = guard_address + page;
+    const auto stack_top = image_end + stack_size;
+    if (stack_bottom >= stack_top || options.arguments.size() >= (stack_top - stack_bottom) / sizeof(std::uint32_t)) {
         throw std::invalid_argument("Guest arguments exceed the stack capacity");
     }
 
     CodeWatch watch(program.image_base, static_cast<std::size_t>(memory_end - program.image_base));
     const auto storage = watch.memory();
     const auto image = storage.first(program.image_size);
-    const auto stack = storage.subspan(program.image_size, stack_size);
+    const auto stack_offset = static_cast<std::size_t>(stack_bottom - program.image_base);
+    const auto stack = storage.subspan(stack_offset, static_cast<std::size_t>(stack_top - stack_bottom));
     const auto arena = storage.subspan(program.image_size + stack_size, media_size);
-    const auto stack_address = program.image_base + program.image_size;
-    const auto arena_address = stack_address + stack_size;
+    const auto stack_address = static_cast<std::uint32_t>(stack_bottom);
+    const auto arena_address = static_cast<std::uint32_t>(stack_top);
+    watch.protect_guard_page(static_cast<std::uint32_t>(guard_address));
     std::vector<X86MemoryRegion> regions;
     regions.reserve(program.regions.size() + 3);
     bool watches_code = false;
@@ -305,8 +325,12 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         }
     }
 
-    std::map<std::uint32_t, const Import*> missing;
-    auto next_missing = missing_thunk_base;
+    struct SpecialImport {
+        const Import* import;
+        std::uint32_t probe_alignment;
+    };
+    std::map<std::uint32_t, SpecialImport> specials;
+    auto next_special = missing_thunk_base;
     for (const auto& import : program.imports) {
         if (import.iat_rva > image.size() || sizeof(std::uint32_t) > image.size() - import.iat_rva) {
             throw std::invalid_argument("Lifted image import slot extends outside the image");
@@ -314,11 +338,11 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         static_cast<void>(memory.read(program.image_base + import.iat_rva, sizeof(std::uint32_t)));
         auto address = resolve_import(import);
         if (address == 0) {
-            if (next_missing == missing_thunk_end) {
+            if (next_special == missing_thunk_end) {
                 throw std::invalid_argument("Too many unresolved imports in lifted image");
             }
-            address = next_missing++;
-            missing.emplace(address, &import);
+            address = next_special++;
+            specials.emplace(address, SpecialImport{&import, stack_probe_alignment(import)});
         }
         store_dword(image.subspan(import.iat_rva, sizeof(address)), address);
     }
@@ -335,7 +359,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         };
     }
     guest.gpr[esp] = arena_address;
-    x86::configure_stack(guest, stack_address, arena_address);
+    x86::configure_stack(guest, stack_address, arena_address, static_cast<std::uint32_t>(guard_address));
     if (tls) {
         guest.tls_vector = static_cast<std::uint32_t>(tls->vector_address);
     }
@@ -461,11 +485,21 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                 std::printf("EAX=%s\n", hex(guest.gpr[eax]).c_str());
                 return result(std::bit_cast<int>(code));
             }
-            if (const auto trap = missing.find(guest.eip); trap != missing.end()) {
-                const auto& import = *trap->second;
+            if (const auto trap = specials.find(guest.eip); trap != specials.end()) {
+                const auto& import = *trap->second.import;
                 const auto symbol = import.ordinal ? "#" + std::to_string(*import.ordinal) : std::string(import.name);
                 if (coverage) {
-                    record_thunk({guest.eip, import.module, symbol, {}, import.iat_rva, false, is_d3d(import.module)});
+                    record_thunk({guest.eip, import.module, symbol, {}, import.iat_rva,
+                                  trap->second.probe_alignment != 0, is_d3d(import.module)});
+                }
+                if (const auto alignment = trap->second.probe_alignment) {
+                    x86::return_stack_probe(guest, alignment);
+                    if (coverage) {
+                        coverage->finish_thunk(false);
+                    }
+                    continue;
+                }
+                if (coverage) {
                     coverage->stop("unimplemented_import");
                 }
                 throw std::runtime_error("Unimplemented import " + std::string(import.module) + "!" + symbol);

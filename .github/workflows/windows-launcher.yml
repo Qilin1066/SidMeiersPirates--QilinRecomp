@@ -86,6 +86,9 @@ jobs:
       - name: Verify executable-page writes and fallback dispatch
         run: python -B tests/x86recomp_codewatch_test.py out/native-x64/native/Release/x86recomp.exe
 
+      - name: Verify x86 stack probes and the guest stack guard
+        run: python -B tests/x86recomp_stack_probe_test.py out/native-x64/native/Release/x86recomp.exe
+
       - name: Replay deterministic guest events and compare offscreen Vulkan pixels
         run: |
           $chrome = Get-ChildItem -LiteralPath "$env:ProgramFiles\Google\Chrome\Application" -Directory -ErrorAction SilentlyContinue |

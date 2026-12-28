@@ -114,6 +114,17 @@ void expect_fault(const auto& action, const char* message) {
     throw std::runtime_error(message);
 }
 
+void expect_memory_fault(const auto& action, std::uint32_t address, std::size_t bytes, bool writing,
+                         const char* message) {
+    try {
+        action();
+    } catch (const GuestMemoryFault& fault) {
+        require(fault.address == address && fault.bytes == bytes && fault.writing == writing, message);
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
 void control_transfer_cases() {
     struct Recording {
         std::array<ControlTransfer, 4> events{};
@@ -259,13 +270,8 @@ void nested_dynamic_stack_cases() {
     const auto saved_gpr = ctx.gpr;
     const auto before_fault = memory;
     const auto excess = inner_stack - bottom + 1;
-    try {
-        static_cast<void>(allocate_stack(ctx, excess));
-        throw std::runtime_error("Stack allocation crossed the configured lower bound");
-    } catch (const GuestMemoryFault& fault) {
-        require(fault.address == bottom - 1 && fault.bytes == excess && fault.writing,
-                "Stack fault did not identify the attempted reservation");
-    }
+    expect_memory_fault([&] { static_cast<void>(allocate_stack(ctx, excess)); }, bottom - 1, excess, true,
+                        "Stack fault did not identify the attempted reservation");
     require(ctx.gpr == saved_gpr && ctx.eip == 0x401030 && ctx.eflags == (cf | 2) && memory == before_fault,
             "Rejected stack growth partially changed guest state");
 
@@ -278,6 +284,99 @@ void nested_dynamic_stack_cases() {
     ret(ctx);
     require(ctx.eip == outer_return && ctx.gpr[esp] == top && ctx.gpr[ebp] == old_frame && ctx.eflags == (cf | 2),
             "Returning from the outer dynamic frame did not restore the unaligned caller stack");
+}
+
+void guarded_probe_cases() {
+    constexpr std::uint32_t base = 0x510000;
+    constexpr auto bottom = base + 0x1000;
+    constexpr auto top = base + 0x5003;
+    constexpr auto allocation = 0x3008u;
+    constexpr auto esp = static_cast<std::size_t>(Reg::esp);
+    struct ProbeLog {
+        std::array<std::uint32_t, 4> addresses{};
+        std::size_t count{};
+        std::uint32_t blocked_page{};
+    } log;
+    std::array<std::byte, top - base> memory{};
+    memory.fill(std::byte{0x42});
+    GuestContext ctx{};
+    ctx.memory = memory;
+    ctx.memory_base = base;
+    ctx.gpr[esp] = top;
+    ctx.eip = 0x401040;
+    ctx.eflags = cf | 2;
+    configure_stack(ctx, bottom, top);
+    ctx.stack_probe_state = &log;
+    ctx.allow_stack_probe = [](void* state, std::uint32_t address) {
+        auto& visits = *static_cast<ProbeLog*>(state);
+        visits.addresses.at(visits.count++) = address;
+        return (address & ~0xfffu) != visits.blocked_page;
+    };
+
+    probe_stack(ctx, 0);
+    expect_fault<std::invalid_argument>([&] { probe_stack(ctx, 1, 3); }, "A non-power-of-two page size was accepted");
+    expect_fault([&] { probe_stack(ctx, top - bottom + 1); }, "An out-of-range probe was accepted");
+    require(log.count == 0, "A zero-length or invalid probe called the page callback");
+
+    const auto initial_bytes = memory;
+    const auto initial_regs = ctx.gpr;
+    probe_stack(ctx, allocation);
+    require(log.count == 4 &&
+            log.addresses == std::array{base + 0x4003, base + 0x3003, base + 0x2003, base + 0x1ffb},
+            "Stack probe did not visit descending pages and the unaligned final byte");
+    require(ctx.gpr == initial_regs && ctx.eip == 0x401040 && ctx.eflags == (cf | 2) && memory == initial_bytes,
+            "A successful probe changed architectural state or guest bytes");
+
+    log = {};
+    log.blocked_page = base + 0x3000;
+    expect_memory_fault([&] { static_cast<void>(allocate_stack(ctx, allocation, 16)); },
+                        base + 0x3003, 1, false, "Rejected page did not produce the precise probe read fault");
+    require(log.count == 2 && log.addresses[0] == base + 0x4003 && log.addresses[1] == base + 0x3003,
+            "Stack allocation probed past the blocked page");
+    require(ctx.gpr == initial_regs && ctx.eip == 0x401040 && ctx.eflags == (cf | 2) && memory == initial_bytes,
+            "Rejected page changed architectural state or guest bytes");
+
+    log = {};
+    require(allocate_stack(ctx, allocation, 16) == base + 0x1ff0 &&
+            log.count == 4 &&
+            log.addresses == std::array{base + 0x4003, base + 0x3003, base + 0x2003, base + 0x1ff0} &&
+            ctx.gpr[esp] == base + 0x1ff0 && memory == initial_bytes,
+            "Retry did not probe the aligned target before committing ESP");
+}
+
+void guarded_flat_access_cases() {
+    constexpr std::uint32_t base = 0x910000;
+    constexpr auto guard_bottom = base + 0x1000;
+    constexpr auto stack_bottom = base + 0x2000;
+    constexpr auto stack_top = base + 0x3003;
+    const auto flat = [](std::uint32_t address) { return Operand::mem(4, Reg::none, Reg::none, 1, address); };
+    std::array<std::byte, 0x3020> memory{};
+    GuestContext ctx{};
+    ctx.memory = memory;
+    ctx.memory_base = base;
+    configure_stack(ctx, stack_bottom, stack_top, guard_bottom);
+    mov(ctx, flat(guard_bottom - 4), Operand::imm(0x11223344));
+    mov(ctx, flat(stack_bottom), Operand::imm(0x55667788));
+    require(read(ctx, flat(guard_bottom - 4)) == 0x11223344 && read(ctx, flat(stack_bottom)) == 0x55667788,
+            "Flat memory next to the guard is not accessible");
+    const auto initial_bytes = memory;
+    std::size_t write_events = 0;
+    ctx.write_observer = &write_events;
+    ctx.observe_write = [](void* state, std::uint32_t, std::uint32_t, std::size_t) {
+        ++*static_cast<std::size_t*>(state);
+        return true;
+    };
+
+    expect_memory_fault([&] { static_cast<void>(read(ctx, flat(guard_bottom))); },
+                        guard_bottom, 4, false, "A flat load could read the stack guard");
+    expect_memory_fault([&] { static_cast<void>(read(ctx, flat(guard_bottom - 1))); },
+                        guard_bottom - 1, 4, false, "A flat load could cross into the stack guard");
+    expect_memory_fault([&] { mov(ctx, flat(guard_bottom - 1), Operand::imm(0x12345678)); },
+                        guard_bottom - 1, 4, true, "A flat store could cross into the stack guard");
+    expect_memory_fault([&] { mov(ctx, flat(stack_bottom - 1), Operand::imm(0x12345678)); },
+                        stack_bottom - 1, 4, true, "A flat store could cross out of the stack guard");
+    require(memory == initial_bytes && write_events == 0 && !ctx.code_write_pending,
+            "A rejected store partially wrote memory or notified the write observer");
 }
 
 void seh_cases() {
@@ -397,9 +496,11 @@ int main() {
         control_transfer_cases();
         frame_cases();
         nested_dynamic_stack_cases();
+        guarded_probe_cases();
+        guarded_flat_access_cases();
         seh_cases();
         abi_entry_cases();
-        std::puts("PASS: x86 edge flags, bounded stacks, nested page probes, SEH markers and call conventions");
+        std::puts("PASS: x86 edge flags, guarded stacks, nested page probes, SEH markers and call conventions");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

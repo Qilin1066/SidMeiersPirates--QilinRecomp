@@ -16,7 +16,9 @@ namespace {
 constexpr std::uint64_t address_limit = std::uint64_t{1} << 32;
 constexpr std::size_t max_instruction_bytes = 15;
 
-std::size_t host_page_size() {
+} // namespace
+
+std::size_t CodeWatch::host_page_size() {
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
     if (!std::has_single_bit(info.dwPageSize)) {
@@ -24,8 +26,6 @@ std::size_t host_page_size() {
     }
     return info.dwPageSize;
 }
-
-} // namespace
 
 void CodeWatch::Release::operator()(std::byte* address) const noexcept {
     static_cast<void>(VirtualFree(address, 0, MEM_RELEASE));
@@ -53,6 +53,18 @@ CodeWatch::CodeWatch(std::uint32_t memory_base, std::size_t memory_size)
 
 std::span<std::byte> CodeWatch::memory() const {
     return {allocation_.get() + (memory_base_ - page_base_), memory_size_};
+}
+
+void CodeWatch::protect_guard_page(std::uint32_t address) {
+    if (address < memory_base_ || address % page_size_ != 0 ||
+        std::uint64_t{address} + page_size_ > std::uint64_t{memory_base_} + memory_size_) {
+        throw std::invalid_argument("Guest stack guard is not a complete backing page");
+    }
+    DWORD previous{};
+    if (!VirtualProtect(memory().data() + (address - memory_base_), page_size_, PAGE_NOACCESS, &previous)) {
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                "Could not protect the guest stack guard page");
+    }
 }
 
 std::size_t CodeWatch::page_index(std::uint64_t address) const {
