@@ -26,8 +26,7 @@ endif()
 
 pirates_strict_warnings(PiratesVulkanSmoke PiratesVulkanHost)
 if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(PiratesVulkanSmoke PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
-    target_compile_options(PiratesVulkanHost PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+    target_compile_options(PiratesVulkanHost PRIVATE -Wno-missing-field-initializers)
 endif()
 
 add_library(PiratesX86LiftRuntime STATIC x86_lift_runtime.cpp x86_call_abi.cpp x86_x87.cpp)

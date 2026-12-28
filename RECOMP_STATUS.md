@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- H43 removed the aggregate-warning suppression from PiratesVulkanSmoke and duplicate host warning flags. C++23 builds with MSVC 19.44 and Windows Clang 23.1.5 passed smoke and capture CLI, 4/4 test runs. Clang compile commands showed warning-as-error flags and no smoke-target aggregate suppression. Diff stat: native/CMakeLists.txt (3 changed lines), 1 file changed, 1 insertion, 2 deletions.
+
 - D25/F35 made the presenter thread per-monitor DPI aware and sizes requested clients using their window DPI. All 3 desktop resize/recovery CTests passed with Vulkan synchronization validation. The recovery fixture delivered WM_DPICHANGED to a real Win32 window, verified the suggested outer rectangle, and saw exactly one swapchain rebuild followed by a steady frame. Diff stat: native/win32_presenter.cpp (69 changed lines), 1 file changed, 67 insertions, 2 deletions.
 - E27 live recheck passed silent playback and cursor advancement on the real default WASAPI endpoint after it became available again. Physical disconnect/reconnect remains unverified. No source diff for this recheck.
 
