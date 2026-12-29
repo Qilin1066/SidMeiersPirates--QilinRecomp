@@ -192,15 +192,32 @@ the pre-composite scene, including one-pixel detail. This fixture uses the
 source host without AMD's signed provider. The linked game still needs
 scene color, depth, motion and a separate overlay input.
 
+### Persistent Vulkan surface ownership
+
+VulkanSurfaceStore owns single-sample Vulkan images and views. Releasing a
+surface ID immediately prevents further lookups. Prepared work and acquired
+leases keep the images alive through command submission and completion.
+
+The opt-in Windows D3D9 surface adapter connects the existing guest COM
+bridge to this store. It handles A8R8G8B8, D16 and D24S8 surfaces and delegates
+StretchRect scheduling to the caller. The scheduler owns image layout
+transitions and retains work through GPU completion. The synthetic COM
+fixture exercises allocation, deferred recording after guest Release, and
+readback. The standard linked runner does not instantiate this adapter yet.
+
 ## Guest process heap
 
 The portable heap manages allocations within one writable guest mapping.
 It tracks ownership and block extents on the host and quarantines blocks
-after a guard-byte failure. The diagnostic PE32 runner reserves an
-independent 4 MiB mapping and binds GetProcessHeap, HeapAlloc,
-HeapReAlloc and HeapFree. The native thunk table can attach a caller-owned
-arena before binding these imports. The mapping must outlive the table.
-Private heap creation and LocalAlloc/GlobalAlloc still need coverage.
+after a guard-byte failure. The diagnostic PE32 runner reserves a dedicated
+4 MiB mapping. The native thunk table can attach a caller-owned arena before
+binding the heap imports. The mapping must outlive the table.
+
+HeapCreate and HeapDestroy manage bounded regions within that arena.
+Each private heap maintains separate allocation metadata. GlobalAlloc and
+LocalAlloc support fixed allocations and zero initialization. Their matching
+free functions check ownership. Movable allocations and heap-generated
+exceptions remain unsupported.
 
 ## Windows x64 PE32 loader
 
