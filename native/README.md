@@ -52,6 +52,23 @@ Pass `--runtime-config` and `--vulkan-probe` to check the linked executable's op
 python tools/recomp_launcher.py preflight launch.json --runtime-config --vulkan-probe out/native-x64/native/Release/PiratesVulkanSmoke.exe
 ```
 
+### Optional local console inputs
+
+Use --console-root for the local directory and --console-input PLATFORM
+FILE SHA256 for each optional input. Supply a relative filename and an
+expected digest from a separate record. Xbox accepts .xbe, .iso and .xiso
+names. Wii accepts .dol, .iso and .wbfs names.
+
+```powershell
+python tools/recomp_launcher.py emit launch.json --binary build/Release/recompiled.exe --data-dir 'D:/Local PC Data' --console-root 'D:/Local Console Inputs' --console-input xbox 'Xbox/disc.iso' '<expected SHA-256>'
+python tools/recomp_launcher.py validate launch.json
+```
+
+Console inputs use manifest version 2. Version 1 still works for PC inputs.
+The launcher checks root confinement and hashes each input during emit,
+validate, preflight and run. The manifest records only paths and digests.
+Extraction and runtime asset loading remain separate work.
+
 ## Windows x64 Vulkan smoke test
 
 Run from the project root with Visual Studio 2022 Build Tools and a working 64-bit Vulkan driver.

@@ -231,6 +231,91 @@ def exercise_image_bounds(launcher, parent):
             expect_invalid(original[:length])
 
 
+def exercise_console_inputs(script, launcher, parent, target):
+    package = parent / "console package"
+    package.mkdir()
+    dumps = parent / "local console inputs"
+    (dumps / "Xbox media").mkdir(parents=True)
+    xbox = dumps / "Xbox media" / "sample.XBE"
+    wii = dumps / "sample.dol"
+    xbox.write_bytes(b"synthetic xbox input")
+    wii_bytes = b"synthetic wii input"
+    wii.write_bytes(wii_bytes)
+    binary = package / "runtime"
+    write_fixture(binary, target)
+    manifest = package / "launch.json"
+    xbox_name = xbox.relative_to(dumps).as_posix()
+    xbox_digest, wii_digest = launcher.sha256(xbox), launcher.sha256(wii)
+
+    def cli(*args, expect=0, message=None):
+        result = subprocess.run([sys.executable, "-B", str(script), *map(str, args)],
+                                cwd=parent, capture_output=True, text=True, check=False)
+        assert result.returncode == expect, result.stdout + result.stderr
+        if message:
+            assert message in result.stderr, result.stderr
+
+    base = ["--binary", binary, "--data-dir", package]
+    root = ["--console-root", dumps]
+    xb = ["--console-input", "xbox", xbox_name, xbox_digest.upper()]
+    wi = ["--console-input", "wii", wii.name, wii_digest]
+    cli("emit", manifest, *base, *root, *xb, *wi)
+    repeat = package / "repeat.json"
+    cli("emit", repeat, *base, *root, *wi, *xb)
+    original = manifest.read_bytes()
+    assert repeat.read_bytes() == original
+    doc = json.loads(original)
+    assert doc["version"] == 2 and doc["console_root"] == "../local console inputs"
+    assert doc["console_dumps"] == [
+        {"platform": "wii", "path": wii.name, "sha256": wii_digest},
+        {"platform": "xbox", "path": xbox_name, "sha256": xbox_digest},
+    ]
+    assert set(package.iterdir()) == {binary, manifest, repeat}
+    cli("validate", manifest)
+
+    with patch.object(launcher, "host_target", return_value=target), patch.object(launcher.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert launcher.main(["run", str(manifest)]) == 0
+        run.assert_called_once_with([str(binary), "--data-dir", str(package)], cwd=package, check=False)
+        run.reset_mock()
+        wii.write_bytes(b"changed after emit")
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            assert launcher.main(["run", str(manifest)]) == 1
+        assert "SHA-256 mismatch for wii console dump" in error.getvalue()
+        run.assert_not_called()
+    wii.write_bytes(wii_bytes)
+
+    invalid = package / "invalid.json"
+    for args, error in (
+        (xb, "--console-root and at least one --console-input"),
+        (root, "--console-root and at least one --console-input"),
+        ([*root, *xb, *xb], "duplicate console dump platform"),
+        ([*root, *xb[:-1], "bad hash"], "invalid SHA-256"),
+        ([*root, *xb[:-1], "0" * 64], "SHA-256 mismatch for xbox"),
+        ([*root, "--console-input", "wii", xbox_name, xbox_digest], "unexpected file extension"),
+        ([*root, "--console-input", "wii", "../outside.dol", wii_digest], "must be relative to console_root"),
+    ):
+        cli("emit", invalid, *base, *args, expect=1, message=error)
+        assert not invalid.exists()
+
+    doc["version"] = 1
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    cli("validate", manifest, expect=1, message="manifest must contain exactly")
+    manifest.write_bytes(original)
+    wii.unlink()
+    cli("validate", manifest, expect=1, message="missing console dump file")
+    escaped = parent / "outside.dol"
+    escaped.write_bytes(wii_bytes)
+    try:
+        wii.symlink_to(escaped)
+    except (NotImplementedError, OSError):
+        pass
+    else:
+        cli("validate", manifest, expect=1, message="console dump path escapes console_root")
+        wii.unlink()
+    wii.write_bytes(wii_bytes)
+    cli("validate", manifest)
+
+
 def main():
     script = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent.parent / "tools/recomp_launcher.py"
     script = script.resolve()
@@ -245,6 +330,7 @@ def main():
         exercise_image_bounds(launcher, parent)
         for target in ("windows-x64", "linux-x64"):
             exercise(script, launcher, parent, target)
+        exercise_console_inputs(script, launcher, parent, native or "windows-x64")
     print("Validated reproducible Windows and Linux launch bundles, host checks, and preboot failures.")
 
 

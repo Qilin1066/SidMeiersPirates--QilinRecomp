@@ -13,6 +13,12 @@ import subprocess
 import sys
 
 
+CONSOLE_EXTENSIONS = {
+    "xbox": {".xbe", ".iso", ".xiso"},
+    "wii": {".dol", ".iso", ".wbfs"},
+}
+
+
 class ManifestError(ValueError):
     pass
 
@@ -123,20 +129,20 @@ def reject_duplicate_fields(pairs):
     return result
 
 
-def required_path(root, value, kind):
-    name = string(value, "required_data path")
+def required_path(root, value, kind, *, field="required data", root_field="data_dir"):
+    name = string(value, f"{field} path")
     # The manifest uses portable relative paths within the canonical data directory.
     if "\\" in name or ":" in name or any(part in ("", ".", "..") for part in name.split("/")):
-        raise ManifestError(f"required data path must be relative to data_dir: {name}")
+        raise ManifestError(f"{field} path must be relative to {root_field}: {name}")
     target = (root / name).resolve()
     if not target.is_relative_to(root):
-        raise ManifestError(f"required data path escapes data_dir: {name}")
+        raise ManifestError(f"{field} path escapes {root_field}: {name}")
     if kind == "file":
         if not target.is_file():
-            raise ManifestError(f"missing required data file: {name} ({target})")
+            raise ManifestError(f"missing {field} file: {name} ({target})")
     else:
         if not target.is_dir():
-            raise ManifestError(f"missing required data directory: {name} ({target})")
+            raise ManifestError(f"missing {field} directory: {name} ({target})")
         # Opening the iterator checks that the directory can be listed.
         with os.scandir(target):
             pass
@@ -148,6 +154,30 @@ def check_digest(path, expected, field):
         raise ManifestError(f"invalid SHA-256 for {field}")
     if sha256(path) != expected:
         raise ManifestError(f"SHA-256 mismatch for {field}: {path}")
+
+
+def check_console_dumps(root, records):
+    if not isinstance(records, list) or not records:
+        raise ManifestError("console_dumps must be a nonempty array")
+    platforms = set()
+    paths = set()
+    for record in records:
+        require_fields(record, {"platform", "path", "sha256"}, "console dump entry")
+        platform_name = string(record["platform"], "console dump platform")
+        if platform_name not in CONSOLE_EXTENSIONS:
+            raise ManifestError("console dump platform must be xbox or wii")
+        if platform_name in platforms:
+            raise ManifestError(f"duplicate console dump platform: {platform_name}")
+        platforms.add(platform_name)
+
+        name = string(record["path"], "console dump path")
+        if Path(name).suffix.lower() not in CONSOLE_EXTENSIONS[platform_name]:
+            raise ManifestError(f"unexpected file extension for {platform_name} console dump: {name}")
+        path = required_path(root, name, "file", field="console dump", root_field="console_root")
+        if path in paths:
+            raise ManifestError(f"duplicate console dump file: {name}")
+        paths.add(path)
+        check_digest(path, record["sha256"], f"{platform_name} console dump")
 
 
 def validate_arguments(arguments):
@@ -176,7 +206,7 @@ def manifest_path(path, base):
         return path.as_posix()
 
 
-def emit(manifest, binary, root, files, directories, arguments):
+def emit(manifest, binary, root, files, directories, arguments, console_root=None, console_inputs=()):
     if not manifest.parent.is_dir():
         raise ManifestError(f"manifest directory does not exist: {manifest.parent}")
     target = executable_target(binary)
@@ -205,6 +235,17 @@ def emit(manifest, binary, root, files, directories, arguments):
         "required_data": [required[name] for name in sorted(required)],
         "args": arguments,
     }
+    if console_root is not None or console_inputs:
+        if console_root is None or not console_inputs:
+            raise ManifestError("--console-root and at least one --console-input must be used together")
+        console_root = data_directory(console_root.resolve())
+        records = [{"platform": name, "path": Path(path).as_posix(), "sha256": digest.lower()}
+                   for name, path, digest in console_inputs]
+        check_console_dumps(console_root, records)
+        document["version"] = 2
+        document["console_root"] = manifest_path(console_root, manifest.parent)
+        document["console_dumps"] = sorted(records, key=lambda entry: entry["platform"])
+
     contents = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     # Preserve existing manifests and input files if the caller chooses an occupied output path.
     with manifest.open("x", encoding="utf-8", newline="\n") as stream:
@@ -215,9 +256,12 @@ def validate(manifest):
     with manifest.open(encoding="utf-8") as stream:
         document = json.load(stream, object_pairs_hook=reject_duplicate_fields)
 
-    require_fields(document, {"version", "target", "binary", "data_dir", "required_data", "args"}, "manifest")
-    if type(document["version"]) is not int or document["version"] != 1:
+    if not isinstance(document, dict) or type(document.get("version")) is not int or document["version"] not in (1, 2):
         raise ManifestError("unsupported launch manifest version")
+    fields = {"version", "target", "binary", "data_dir", "required_data", "args"}
+    if document["version"] == 2:
+        fields.update(("console_root", "console_dumps"))
+    require_fields(document, fields, "manifest")
     target = document["target"]
     if target not in ("windows-x64", "linux-x64"):
         raise ManifestError("target must be windows-x64 or linux-x64")
@@ -244,6 +288,9 @@ def validate(manifest):
         if item["kind"] == "file":
             check_digest(path, item["sha256"], item["path"])
     validate_arguments(document["args"])
+    if document["version"] == 2:
+        console_root = (manifest.parent / string(document["console_root"], "console_root")).resolve()
+        check_console_dumps(data_directory(console_root), document["console_dumps"])
     return target, [str(binary), "--data-dir", str(root), *document["args"]]
 
 
@@ -305,6 +352,10 @@ def main(argv=None):
     emitter.add_argument("--data-dir", type=Path, required=True)
     emitter.add_argument("--require", metavar="FILE", action="append", default=[], help="required data file")
     emitter.add_argument("--require-dir", metavar="DIR", action="append", default=[], help="required data directory")
+    emitter.add_argument("--console-root", type=Path, help="directory containing the optional local console inputs")
+    emitter.add_argument("--console-input", nargs=3, metavar=("PLATFORM", "FILE", "SHA256"),
+                         action="append", default=[],
+                         help="verify an Xbox or Wii file relative to --console-root against an expected hash")
     commands.add_parser("validate", help="verify paths and hashes").add_argument("manifest", type=Path)
     for command, description in (("preflight", "verify a manifest and check the local host"),
                                  ("run", "verify and run a manifest")):
@@ -324,7 +375,7 @@ def main(argv=None):
         manifest = options.manifest.absolute()
         if options.command == "emit":
             emit(manifest, options.binary.absolute(), options.data_dir, options.require,
-                 options.require_dir, runtime_arguments)
+                 options.require_dir, runtime_arguments, options.console_root, options.console_input)
             print(f"Wrote {manifest}")
         else:
             target, command = validate(manifest)
