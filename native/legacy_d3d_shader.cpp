@@ -18,7 +18,7 @@ enum class Opcode : std::uint16_t {
     nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
-    crs = 33, abs = 35, nrm = 36, sincos = 37,
+    crs = 33, sgn = 34, abs = 35, nrm = 36, sincos = 37,
     texcoord = 64, texkill = 65, texld = 66, expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88,
     dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
@@ -404,6 +404,10 @@ std::string Translator::texture(Opcode opcode, TextureControl control, std::span
 
 std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t> args) {
     const auto a = source(args[0]);
+    if (opcode == Opcode::sgn) {
+        // The two scratch operands have undefined contents after SGN.
+        return "sign(" + a + ')';
+    }
     if (opcode >= Opcode::m4x4 && opcode <= Opcode::m3x2) {
         const auto first = reg_of(args[1]);
         if (!vertex() || first.file != File::constant || ((args[1] >> 16) & 0xfffu) != identity_swizzle) {
@@ -509,7 +513,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::max: case Opcode::slt: case Opcode::sge: case Opcode::texldl:
     case Opcode::m4x4: case Opcode::m4x3: case Opcode::m3x4: case Opcode::m3x3: case Opcode::m3x2:
         return 3;
-    case Opcode::mad: case Opcode::lrp: case Opcode::cmp: case Opcode::cnd: case Opcode::dp2add: return 4;
+    case Opcode::mad: case Opcode::lrp: case Opcode::cmp: case Opcode::cnd: case Opcode::dp2add: case Opcode::sgn: return 4;
     case Opcode::def: case Opcode::texldd: return 5;
     default: fail(std::format("unsupported opcode {}", static_cast<unsigned>(opcode)));
     }
@@ -544,6 +548,20 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
     }
     if (opcode == Opcode::cnd && (!legacy_pixel() || operands[1] != 0x80ff0000u)) {
         fail("CND requires r0.a in pixel shader model 1.1–1.3");
+    }
+    if (opcode == Opcode::sgn) {
+        if (!vertex() || model_ < 2) fail("SGN requires vertex shader model 2 or 3");
+        const auto first = operands[2];
+        const auto second = operands[3];
+        const auto scratch = [this](std::uint32_t parameter) {
+            check_parameter(parameter);
+            const auto reg = reg_of(parameter);
+            return reg.file == File::temporary && reg.index < temporary_limit() &&
+                   ((parameter >> 16) & 0xfffu) == identity_swizzle;
+        };
+        if (!scratch(first) || !scratch(second) || reg_of(first) == reg_of(second)) {
+            fail("SGN requires two different unmodified temporary registers for scratch");
+        }
     }
     if (opcode == Opcode::exp || opcode == Opcode::log) {
         if (legacy_pixel()) fail("EXP and LOG require a vertex shader or pixel shader model 2 or 3");

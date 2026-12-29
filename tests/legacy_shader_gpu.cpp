@@ -146,7 +146,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
 
 enum class DrawShader {
     fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log, sm2_sincos,
-    legacy_texkill, texkill, masked_texkill, depth_output,
+    legacy_texkill, texkill, masked_texkill, depth_output, sign,
 };
 
 struct DrawTest {
@@ -291,6 +291,26 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
         return create_cache(device, pass, layout,
             create_d3d_shader(device, lighting_vertex, debug, "Synthetic D3D9 DST and LIT VS"),
             create_d3d_shader(device, passthrough_pixel, debug, "Synthetic D3D9 color passthrough PS"));
+    }
+    if (shader == DrawShader::sign) {
+        constexpr std::array sign_vertex{
+            0xFFFE0300u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
+            dcl, position, 0xE00F0000u, dcl, color, 0xE00F0001u,
+            def, 0xA00F0000u, 0x3F000000u, 0x3E800000u, 0u, 0u, // c0 = (.5, .25, 0, 0).
+            def, 0xA00F0001u, 0x3E800000u, 0x3F000000u, 0u, 0u, // c1 = (.25, .5, 0, 0).
+            mov, 0xE00F0000u, 0x90E40000u,
+            mov, 0x800F0000u, 0xA0E40000u,
+            0x03000003u, 0x800F0003u, 0x90E40001u, 0xA0E40000u, // SUB r3, v1, c0.
+            0x04000022u, 0x800B0000u, 0x81B10003u, 0x80E40001u, 0x80E40002u, // SGN r0.xyw, -r3.yxwz, r1, r2.
+            0x04000004u, 0xE00F0001u, 0x80E40000u, 0xA0000001u, 0xA0550001u, // MAD o1, r0, c1.x, c1.y.
+            0x0000FFFFu,
+        };
+        constexpr std::array pass_color{
+            0xFFFF0300u, dcl, color, 0x900F0000u, mov, 0x800F0800u, 0x90E40000u, 0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, sign_vertex, debug, "Synthetic D3D9 VS3 SGN"),
+            create_d3d_shader(device, pass_color, debug, "Synthetic D3D9 color passthrough PS"));
     }
     auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
     if (shader == DrawShader::depth_output) {
@@ -951,6 +971,7 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::texkill, "PS3 TEXKILL", {64, 128, 191, 255}, {255, 64, 128, 255}, true},
         DrawTest{DrawShader::masked_texkill, "PS3 TEXKILL.xyz", {64, 128, 191, 255}, {255, 64, 128, 255}},
         DrawTest{DrawShader::depth_output, "PS2 oDepth", {64, 128, 191, 255}, {255, 64, 128, 255}},
+        DrawTest{DrawShader::sign, "VS3 SGN", {64, 191, 128, 64}, {128, 64, 128, 64}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;

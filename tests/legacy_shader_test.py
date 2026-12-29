@@ -78,6 +78,40 @@ def check_depth_output(tool, root):
         assert not output.exists()
 
 
+def check_sign(tool, root):
+    shader = root / "sign.bin"
+    output = shader.with_suffix(".spv")
+    r0 = register(0)
+    scratch = register(0, 2, source=True)
+    input_value = register(1, source=True, swizzle=0x1B) | (1 << 24)
+    sign = instruction(34, r0, input_value, register(0, source=True), scratch)
+    for model in (2, 3):
+        declaration = instruction(31, 0x80000000, register(1))
+        if model == 3:
+            declaration += instruction(31, 0x80000000, register(6))
+        mov_position = instruction(1, register(4 if model == 2 else 6), register(0, source=True))
+        binary(shader, (0xFFFE0000 | (model << 8), *declaration, *sign, *mov_position, 0xFFFF))
+        run(tool, "d3d", shader, output)
+        module = spirv(output)
+        check_stage(module, 0)
+        assert any(opcode == 12 and args[3] == 6 for opcode, args in module), "Missing GLSL.std.450 FSign"
+        output.unlink()
+
+    for version, operation, reason in (
+        (0xFFFE0101, (34, *sign[1:]), "vertex shader model 2 or 3"),
+        (0xFFFF0300, sign, "vertex shader model 2 or 3"),
+        (0xFFFE0300, instruction(34, r0, input_value), "incorrect instruction length"),
+        (0xFFFE0200, instruction(34, r0, input_value, scratch, scratch), "temporary registers for scratch"),
+        (0xFFFE0200, instruction(34, r0, input_value, register(2, source=True), scratch), "temporary registers for scratch"),
+        (0xFFFE0300, instruction(34, r0, input_value, register(0, source=True, swizzle=0x55), scratch),
+         "temporary registers for scratch"),
+    ):
+        binary(shader, (version, *operation, 0xFFFF))
+        bad = run(tool, "d3d", shader, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in bad.stderr and reason in bad.stderr, bad.stderr
+        assert not output.exists()
+
+
 def locations(instructions, storage_class):
     variables = {args[1] for opcode, args in instructions if opcode == 59 and args[2] == storage_class}
     return {args[2] for opcode, args in instructions if opcode == 71 and args[1] == 30 and args[0] in variables}
@@ -627,6 +661,7 @@ def check(tool, root):
     check_shader_model_two_sincos(tool, root)
     check_texkill(tool, root)
     check_depth_output(tool, root)
+    check_sign(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)
