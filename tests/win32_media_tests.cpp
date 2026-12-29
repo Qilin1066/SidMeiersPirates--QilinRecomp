@@ -1183,6 +1183,65 @@ void directinput_device_info() {
     std::puts("PASS: DirectInput ANSI device identity, DX3 and current capability sizes, and guest output bounds");
 }
 
+void directinput_axis_modes() {
+    Fixture guest(true, {}, [] { return std::optional{Win32GamepadState{}}; });
+    const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK,
+          "Could not create DirectInput for axis property queries");
+    const auto input = guest.get(out);
+    const auto open = [&](const GUID& guid) {
+        guest.copy(format, std::span(&guid, 1));
+        check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not create an axis property fixture device");
+        return guest.get(out);
+    };
+    const auto keyboard = open(GUID_SysKeyboard);
+    const auto mouse = open(GUID_SysMouse);
+    const auto gamepad = open(win32_gamepad_instance);
+    constexpr auto property = Fixture::data + 0x140;
+    constexpr auto selector = 2u; // 32-bit DIPROP_AXISMODE special GUID reference.
+    constexpr auto sentinel = 0x7d6c5b4au;
+    guest.put(property, 20);
+    guest.put(property + 4, 16);
+    guest.put(property + 8, 0);
+    guest.put(property + 12, DIPH_DEVICE);
+    guest.put(property + 20, sentinel);
+    const auto expect_mode = [&](std::uint32_t device, std::uint32_t mode) {
+        guest.put(property + 16, sentinel);
+        check(guest.method(device, 5, {selector, property}) == DI_OK && guest.get(property + 16) == mode &&
+              guest.get(property + 20) == sentinel, "Axis mode query reported the wrong value or overwrote adjacent memory");
+    };
+    for (const auto device : {keyboard, mouse, gamepad}) { expect_mode(device, DIPROPAXISMODE_ABS); }
+    configure_device(guest, keyboard, 256, hwnd);
+    configure_device(guest, mouse, 20, hwnd);
+    expect_mode(keyboard, DIPROPAXISMODE_REL);
+    expect_mode(mouse, DIPROPAXISMODE_REL);
+
+    guest.put(property + 16, DIPROPAXISMODE_ABS);
+    check(guest.method(keyboard, 6, {selector, property}) == static_cast<std::uint32_t>(DIERR_ACQUIRED),
+          "An acquired keyboard accepted an axis mode write");
+    check(guest.method(keyboard, 8, {}) == DI_OK && guest.method(mouse, 8, {}) == DI_OK,
+          "Could not unacquire the axis property fixture devices");
+    check(guest.method(keyboard, 6, {selector, property}) == DI_PROPNOEFFECT,
+          "Keyboard mode switch did not report an axis-free device");
+    expect_mode(keyboard, DIPROPAXISMODE_ABS);
+    check(guest.method(mouse, 6, {selector, property}) == static_cast<std::uint32_t>(DIERR_INVALIDPARAM),
+          "The relative virtual mouse accepted an unimplemented absolute mode");
+    expect_mode(mouse, DIPROPAXISMODE_REL);
+    guest.put(property + 16, DIPROPAXISMODE_REL);
+    check(guest.method(gamepad, 6, {selector, property}) == static_cast<std::uint32_t>(DIERR_INVALIDPARAM),
+          "The absolute virtual gamepad accepted an unimplemented relative mode");
+    expect_mode(gamepad, DIPROPAXISMODE_ABS);
+    guest.put(property + 12, DIPH_BYOFFSET);
+    guest.put(property + 16, sentinel);
+    check(guest.method(mouse, 5, {selector, property}) == static_cast<std::uint32_t>(DIERR_INVALIDPARAM) &&
+          guest.get(property + 16) == sentinel, "Invalid axis property selection modified guest output");
+    for (const auto device : {keyboard, mouse, gamepad, input}) {
+        check(guest.method(device, 2, {}) == 0, "Could not release an axis property fixture device");
+    }
+    std::puts("PASS: DirectInput device axis modes, acquisition guards and validated guest queries");
+}
+
 void directinput_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) {
     const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
     guest.copy(format, std::span(&IID_IDirectInput8A, 1));
@@ -1721,6 +1780,7 @@ int main(int argc, char* argv[]) {
         replay_buffered_input();
         replay_legacy_buffered_input();
         directinput_device_info();
+        directinput_axis_modes();
         replay_gamepad();
         replay_custom_gamepad();
         replay_buffered_gamepad();

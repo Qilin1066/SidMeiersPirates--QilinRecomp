@@ -495,6 +495,7 @@ struct Device {
     bool focus_lost{};
     std::uint32_t cooperative_window{};
     std::uint32_t format_bytes{};
+    std::uint32_t axis_mode{DIPROPAXISMODE_ABS};
     std::array<std::int64_t, 3> cursor{};
     std::uint32_t buffer_size{};
     std::deque<BufferedInputEvent> events{};
@@ -1229,7 +1230,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
     case 5: case 6: { // GetProperty / SetProperty
         const auto property_id = args[1];
         const bool get = slot == 5;
-        if (property_id != buffer_size_property && (get || property_id != axis_mode_property)) {
+        if (property_id != buffer_size_property && property_id != axis_mode_property) {
             reject(DIERR_UNSUPPORTED);
         }
         if (!get && device.acquired) { reject(DIERR_ACQUIRED); }
@@ -1239,12 +1240,21 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
             reject(DIERR_INVALIDPARAM);
         }
         if (get) {
-            write32(memory.write(args[2], 20), 16, device.buffer_size);
+            const auto value = property_id == buffer_size_property ? device.buffer_size : device.axis_mode;
+            write32(memory.write(args[2], 20), 16, value);
         } else if (property_id == buffer_size_property) {
             device.buffer_size = read32(property, 16);
             device.discard_events();
-        } else if (read32(property, 16) != static_cast<std::uint32_t>(gamepad ? DIPROPAXISMODE_ABS : DIPROPAXISMODE_REL)) {
-            reject(DIERR_INVALIDPARAM);
+        } else {
+            const auto mode = read32(property, 16);
+            const std::uint32_t supported = gamepad ? DIPROPAXISMODE_ABS : DIPROPAXISMODE_REL;
+            if (device.kind == InputDevice::keyboard) {
+                if (mode != DIPROPAXISMODE_ABS && mode != DIPROPAXISMODE_REL) { reject(DIERR_INVALIDPARAM); }
+                device.axis_mode = mode;
+                return DI_PROPNOEFFECT; // Key reports have no axes to reinterpret.
+            }
+            if (mode != supported) { reject(DIERR_INVALIDPARAM); }
+            device.axis_mode = mode;
         }
         return DI_OK;
     }
@@ -1349,6 +1359,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
             seen[offset] = true;
         }
         device.format_bytes = size;
+        device.axis_mode = flags == DIDF_RELAXIS ? DIPROPAXISMODE_REL : DIPROPAXISMODE_ABS;
         return DI_OK;
     }
     case 13: { // SetCooperativeLevel
