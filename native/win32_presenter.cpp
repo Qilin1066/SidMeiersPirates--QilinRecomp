@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -57,6 +58,41 @@ PresentationExtent checked_initial_extent(PresentationExtent extent) {
         throw std::invalid_argument("Initial Win32 client dimensions must be between 1 and 65535");
     }
     return extent;
+}
+
+struct LinkedPresentation {
+    PresentationExtent client{};
+    std::uint32_t max_fps{};
+};
+
+std::optional<LinkedPresentation> linked_presentation() {
+    constexpr auto key = "PIRATES_LINKED_PRESENTATION";
+    std::array<char, 32> value{};
+    const auto length = GetEnvironmentVariableA(key, value.data(), static_cast<DWORD>(value.size()));
+    if (!length) {
+        return std::nullopt;
+    }
+    if (length < value.size()) {
+        LinkedPresentation config;
+        const auto* current = value.data();
+        const auto end = current + length;
+        const auto read_dimension = [&](std::uint32_t& dimension, char separator) {
+            const auto parsed = std::from_chars(current, end, dimension);
+            if (parsed.ec != std::errc{} || parsed.ptr == end || *parsed.ptr != separator ||
+                dimension == 0 || dimension > 16384) {
+                return false;
+            }
+            current = parsed.ptr + 1;
+            return true;
+        };
+        if (read_dimension(config.client.width, 'x') && read_dimension(config.client.height, '@')) {
+            const auto rate = std::from_chars(current, end, config.max_fps);
+            if (rate.ec == std::errc{} && rate.ptr == end && config.max_fps <= 1000) {
+                return config;
+            }
+        }
+    }
+    throw std::invalid_argument("Invalid PIRATES_LINKED_PRESENTATION. Expected WIDTHxHEIGHT@FPS");
 }
 
 class WindowDpiAwareness {
@@ -691,7 +727,14 @@ private:
     std::jthread owner_;
 };
 
-Win32Presenter::Win32Presenter(PresentationOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
+Win32Presenter::Win32Presenter(PresentationOptions options) {
+    std::optional<PresentationExtent> initial_client;
+    if (const auto config = linked_presentation()) {
+        options.max_fps = config->max_fps;
+        initial_client = config->client;
+    }
+    impl_ = std::make_unique<Impl>(std::move(options), initial_client);
+}
 Win32Presenter::Win32Presenter(PresentationOptions options, PresentationExtent initial_client)
     : impl_(std::make_unique<Impl>(std::move(options), checked_initial_extent(initial_client))) {}
 Win32Presenter::~Win32Presenter() = default;

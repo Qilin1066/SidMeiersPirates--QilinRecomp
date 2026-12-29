@@ -271,6 +271,17 @@ def exercise_console_inputs(script, launcher, parent, target):
     ]
     assert set(package.iterdir()) == {binary, manifest, repeat}
     cli("validate", manifest)
+    if target == "windows-x64":
+        presentation = package / "presentation.json"
+        cli("emit", presentation, *base, *root, *xb, "--display-size", 640, 480, "--frame-cap", 1000)
+        combined = json.loads(presentation.read_bytes())
+        assert combined["version"] == 3
+        assert combined["presentation"] == {"display_size": [640, 480], "frame_cap": 1000}
+        assert combined["console_dumps"] == [doc["console_dumps"][1]]
+        cli("validate", presentation)
+        del combined["console_root"]
+        presentation.write_text(json.dumps(combined), encoding="utf-8")
+        cli("validate", presentation, expect=1, message="manifest must contain exactly")
 
     with patch.object(launcher, "host_target", return_value=target), patch.object(launcher.subprocess, "run") as run:
         run.return_value.returncode = 0
@@ -316,6 +327,94 @@ def exercise_console_inputs(script, launcher, parent, target):
     cli("validate", manifest)
 
 
+def exercise_presentation(launcher, parent):
+    binary = parent / "presentation-runtime"
+    write_fixture(binary, "windows-x64")
+    base = ["--binary", str(binary), "--data-dir", str(parent)]
+    manifest = parent / "presentation.json"
+    path = str(manifest)
+    settings = ["--display-size", "2560", "1080", "--internal-size", "1280", "540", "--frame-cap", "0"]
+    assert launcher.main(["emit", path, *base, *settings]) == 0
+    original = manifest.read_bytes()
+    document = json.loads(original)
+    assert document["version"] == 3
+    assert document["presentation"] == {"display_size": [2560, 1080], "internal_size": [1280, 540], "frame_cap": 0}
+    assert launcher.main(["validate", path]) == 0
+
+    with patch.object(launcher.subprocess, "run") as run:
+        for command in ("run", "preflight"):
+            with contextlib.redirect_stderr(io.StringIO()) as error:
+                assert launcher.main([command, path, "--runtime-config"]) == 1
+            assert "linked runtime does not support a separate internal render size" in error.getvalue()
+        run.assert_not_called()
+
+    for value, message in (
+        ({}, "presentation must contain"),
+        ({"unknown": 1}, "presentation must contain"),
+        ({"display_size": [True, 1080]}, "presentation.display_size must contain"),
+        ({"display_size": [1, 16385]}, "presentation.display_size must contain"),
+        ({"display_size": [2560]}, "presentation.display_size must contain"),
+        ({"internal_size": [1280, 540]}, "presentation must contain display_size"),
+        ({"display_size": [1280, 540], "internal_size": [1280, 541]}, "presentation.internal_size must fit"),
+        ({"display_size": [1, 1], "frame_cap": 0.0}, "presentation.frame_cap must be an integer"),
+        ({"display_size": [1, 1], "frame_cap": -1}, "presentation.frame_cap must be an integer"),
+        ({"display_size": [1, 1], "frame_cap": 1001}, "presentation.frame_cap must be an integer"),
+    ):
+        document["presentation"] = value
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            assert launcher.main(["validate", path]) == 1
+        assert message in error.getvalue()
+
+    document["presentation"] = {"display_size": [1, 16384], "internal_size": [1, 16384]}
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    assert launcher.main(["validate", path]) == 0
+    command = [str(binary), "--data-dir", str(parent), "--vulkan"]
+    probe = parent / "presentation-probe"
+    write_fixture(probe, "windows-x64")
+    option_key = "PIRATES_LINKED_PRESENTATION"
+    with patch.object(launcher, "host_target", return_value="windows-x64"), \
+            patch.dict(launcher.os.environ, {option_key: "unchanged"}), \
+            patch.object(launcher.subprocess, "run") as run:
+        run.side_effect = [
+            subprocess.CompletedProcess([*command, "--help"], 0, "Usage: lifted-program [--vulkan]\n", ""),
+            subprocess.CompletedProcess([str(probe)], 0, "PASS: 64-bit Vulkan 1.3 queue submission and readback on GPU\n", ""),
+            subprocess.CompletedProcess(command, 0),
+        ]
+        assert launcher.main(["run", path, "--runtime-config", "--vulkan-probe", str(probe)]) == 0
+        help_call, probe_call, launch_call = run.call_args_list
+        assert help_call.args == ([*command, "--help"],)
+        assert help_call.kwargs["env"][option_key] == "1x16384@0"
+        assert probe_call.args == ([str(probe)],) and "env" not in probe_call.kwargs
+        assert launch_call.args == (command,)
+        assert launch_call.kwargs["env"][option_key] == "1x16384@0"
+        assert launcher.os.environ[option_key] == "unchanged"
+
+        document["args"] = ["--vulkan"]
+        document["presentation"] = {"display_size": [709, 363], "frame_cap": 24}
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        run.reset_mock(side_effect=True)
+        run.return_value.returncode = 0
+        assert launcher.main(["run", path]) == 0
+        assert run.call_args.args == (command,)
+        assert run.call_args.kwargs["env"][option_key] == "709x363@24"
+
+    manifest.unlink()
+    with contextlib.redirect_stderr(io.StringIO()) as error:
+        assert launcher.main(["emit", path, *base, "--display-size", "0", "1"]) == 1
+    assert "presentation.display_size must contain" in error.getvalue()
+    assert not manifest.exists()
+    assert launcher.main(["emit", path, *base, *settings]) == 0
+    assert manifest.read_bytes() == original
+    manifest.unlink()
+    foreign = parent / "linux-presentation-runtime"
+    write_fixture(foreign, "linux-x64")
+    with contextlib.redirect_stderr(io.StringIO()) as error:
+        assert launcher.main(["emit", path, "--binary", str(foreign), "--data-dir", str(parent), *settings]) == 1
+    assert "presentation settings require a Windows x64 linked runtime" in error.getvalue()
+    assert not manifest.exists()
+
+
 def main():
     script = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent.parent / "tools/recomp_launcher.py"
     script = script.resolve()
@@ -331,7 +430,8 @@ def main():
         for target in ("windows-x64", "linux-x64"):
             exercise(script, launcher, parent, target)
         exercise_console_inputs(script, launcher, parent, native or "windows-x64")
-    print("Validated reproducible Windows and Linux launch bundles, host checks, and preboot failures.")
+        exercise_presentation(launcher, parent)
+    print("Validated reproducible Windows and Linux launch bundles, presentation settings, host checks, and preboot failures.")
 
 
 if __name__ == "__main__":

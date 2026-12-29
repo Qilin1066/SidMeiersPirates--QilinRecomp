@@ -69,6 +69,28 @@ The launcher checks root confinement and hashes each input during emit,
 validate, preflight and run. The manifest records only paths and digests.
 Extraction and runtime asset loading remain separate work.
 
+### Windows Vulkan presentation settings
+
+Use `--display-size WIDTH HEIGHT` to set the Vulkan window's initial client
+size in pixels. Each dimension accepts an integer from 1 to 16384. Use
+`--frame-cap FPS` for an optional cap from 0 to 1000. The default is 0
+for uncapped presentation. These options create a version 3 manifest, which can
+also contain the optional console inputs. Build the Windows x64 linked runner
+from a revision with version 3 presentation support before running the manifest.
+The launcher enables Vulkan and passes the settings to the linked runtime.
+
+```powershell
+python tools/recomp_launcher.py emit display.json --binary build/Release/recompiled.exe --data-dir 'D:/Local PC Data' --display-size 1600 900 --frame-cap 60
+python tools/recomp_launcher.py validate display.json
+python tools/recomp_launcher.py run display.json
+```
+
+For planning an upscaled presentation, `--internal-size WIDTH HEIGHT` records a
+scene render size up to the corresponding display dimensions. A distinct scene
+size can be checked with `validate`. Running or preflighting that configuration
+requires renderer support for a separate internal target. The `--runtime-config`
+preflight checks runtime arguments without opening a Vulkan window.
+
 ## Windows x64 Vulkan smoke test
 
 Run from the project root with Visual Studio 2022 Build Tools and a working 64-bit Vulkan driver.

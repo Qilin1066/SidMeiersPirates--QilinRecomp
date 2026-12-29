@@ -4,10 +4,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 
 
@@ -105,8 +107,9 @@ def make_target(path, *, windowed=False):
     path.write_bytes(image)
 
 
-def execute(program, root, *arguments):
-    return subprocess.run([program, *map(str, arguments)], cwd=root, capture_output=True, text=True, timeout=45)
+def execute(program, root, *arguments, env=None):
+    return subprocess.run([program, *map(str, arguments)], cwd=root, capture_output=True,
+                          text=True, timeout=45, env=env)
 
 
 def eax(result):
@@ -218,11 +221,26 @@ def verify_desktop(tool, root):
     linked = root / "linked-desktop"
     make_target(target, windowed=True)
     subprocess.run([tool, target, "--build-dir", linked], check=True, timeout=240)
-    result = execute(linked / "recompiled.exe", root, "--vulkan")
+    program = linked / "recompiled.exe"
+    env = dict(os.environ)
+    env.pop("PIRATES_LINKED_PRESENTATION", None)
+    result = execute(program, root, "--vulkan", env=env)
     dimensions = eax(result)
     width, height = dimensions & 0xffff, dimensions >> 16
     assert "Vulkan 1.3 frame presented" in result.stdout and width > 64 and height > 64, result
     print(f"PASS: linked guest received live Vulkan presenter WM_SIZE ({width}x{height})")
+
+    launcher = Path(__file__).resolve().parents[1] / "tools" / "recomp_launcher.py"
+    manifest = root / "desktop-launch.json"
+    subprocess.run([sys.executable, "-B", launcher, "emit", manifest, "--binary", program,
+                    "--data-dir", root, "--display-size", "703", "367", "--frame-cap", "24"],
+                   check=True, timeout=45, env=env)
+    result = execute(sys.executable, root, "-B", launcher, "run", manifest, "--runtime-config", env=env)
+    assert "Vulkan 1.3 frame presented" in result.stdout and eax(result) == ((367 << 16) | 703), result
+    env["PIRATES_LINKED_PRESENTATION"] = "703x367@1001"
+    result = execute(program, root, "--vulkan", env=env)
+    assert result.returncode != 0 and "Invalid PIRATES_LINKED_PRESENTATION" in result.stderr, result
+    print("PASS: linked Vulkan configured client size and rejected an invalid frame cap")
 
 
 def main():

@@ -190,6 +190,28 @@ def validate_arguments(arguments):
             raise ManifestError("set the runtime data directory through data_dir")
 
 
+def check_presentation(settings, target):
+    if target != "windows-x64":
+        raise ManifestError("presentation settings require a Windows x64 linked runtime")
+    fields = {"display_size", "internal_size", "frame_cap"}
+    if not isinstance(settings, dict) or "display_size" not in settings or not settings.keys() <= fields:
+        raise ManifestError("presentation must contain display_size with optional internal_size and frame_cap")
+    for field in ("display_size", "internal_size"):
+        if field not in settings:
+            continue
+        size = settings[field]
+        if (not isinstance(size, list) or len(size) != 2 or
+                any(type(extent) is not int or not 1 <= extent <= 16384 for extent in size)):
+            raise ManifestError(f"presentation.{field} must contain width and height integers from 1 to 16384")
+    if "internal_size" in settings:
+        if any(internal > output for internal, output in zip(settings["internal_size"], settings["display_size"])):
+            raise ManifestError("presentation.internal_size must fit within presentation.display_size")
+    if "frame_cap" in settings:
+        cap = settings["frame_cap"]
+        if type(cap) is not int or not 0 <= cap <= 1000:
+            raise ManifestError("presentation.frame_cap must be an integer from 0 to 1000")
+
+
 def data_directory(path):
     if not path.is_dir():
         raise ManifestError(f"missing data directory: {path}")
@@ -206,12 +228,15 @@ def manifest_path(path, base):
         return path.as_posix()
 
 
-def emit(manifest, binary, root, files, directories, arguments, console_root=None, console_inputs=()):
+def emit(manifest, binary, root, files, directories, arguments, console_root=None, console_inputs=(),
+         *, presentation=None):
     if not manifest.parent.is_dir():
         raise ManifestError(f"manifest directory does not exist: {manifest.parent}")
     target = executable_target(binary)
     root = data_directory(root.resolve())
     validate_arguments(arguments)
+    if presentation is not None:
+        check_presentation(presentation, target)
 
     required = {}
     seen_paths = set()
@@ -245,6 +270,9 @@ def emit(manifest, binary, root, files, directories, arguments, console_root=Non
         document["version"] = 2
         document["console_root"] = manifest_path(console_root, manifest.parent)
         document["console_dumps"] = sorted(records, key=lambda entry: entry["platform"])
+    if presentation is not None:
+        document["version"] = 3
+        document["presentation"] = presentation
 
     contents = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     # Preserve existing manifests and input files if the caller chooses an occupied output path.
@@ -256,15 +284,23 @@ def validate(manifest):
     with manifest.open(encoding="utf-8") as stream:
         document = json.load(stream, object_pairs_hook=reject_duplicate_fields)
 
-    if not isinstance(document, dict) or type(document.get("version")) is not int or document["version"] not in (1, 2):
+    if not isinstance(document, dict) or type(document.get("version")) is not int or document["version"] not in (1, 2, 3):
         raise ManifestError("unsupported launch manifest version")
+    version = document["version"]
     fields = {"version", "target", "binary", "data_dir", "required_data", "args"}
-    if document["version"] == 2:
-        fields.update(("console_root", "console_dumps"))
+    console_fields = {"console_root", "console_dumps"}
+    has_console = version == 2 or (version == 3 and bool(console_fields.intersection(document)))
+    if has_console:
+        fields.update(console_fields)
+    if version == 3:
+        fields.add("presentation")
     require_fields(document, fields, "manifest")
     target = document["target"]
     if target not in ("windows-x64", "linux-x64"):
         raise ManifestError("target must be windows-x64 or linux-x64")
+    presentation = document.get("presentation")
+    if version == 3:
+        check_presentation(presentation, target)
 
     record = require_fields(document["binary"], {"path", "sha256"}, "binary")
     binary = (manifest.parent / string(record["path"], "binary path")).resolve()
@@ -288,10 +324,10 @@ def validate(manifest):
         if item["kind"] == "file":
             check_digest(path, item["sha256"], item["path"])
     validate_arguments(document["args"])
-    if document["version"] == 2:
+    if has_console:
         console_root = (manifest.parent / string(document["console_root"], "console_root")).resolve()
         check_console_dumps(data_directory(console_root), document["console_dumps"])
-    return target, [str(binary), "--data-dir", str(root), *document["args"]]
+    return target, [str(binary), "--data-dir", str(root), *document["args"]], presentation
 
 
 def host_target():
@@ -303,11 +339,11 @@ def host_target():
     return None
 
 
-def run_check(label, command, cwd, success_prefix):
+def run_check(label, command, cwd, success_prefix, **process_options):
     timeout = 15
     try:
         result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=timeout, check=False)
+                                errors="replace", timeout=timeout, check=False, **process_options)
     except subprocess.TimeoutExpired as error:
         raise ManifestError(f"{label} timed out after {timeout} seconds") from error
     except OSError as error:
@@ -322,13 +358,13 @@ def run_check(label, command, cwd, success_prefix):
     raise ManifestError(f"{label} returned an unrecognized result")
 
 
-def preflight(target, command, cwd, probe, check_runtime):
+def preflight(target, command, cwd, probe, check_runtime, **runtime_options):
     if host_target() != target:
         raise ManifestError(f"this host cannot run a {target} executable")
 
     if check_runtime:
         # The linked runtime parses the full option list before --help returns without executing guest code.
-        run_check("runtime configuration check", [*command, "--help"], cwd, "Usage: lifted-program ")
+        run_check("runtime configuration check", [*command, "--help"], cwd, "Usage: lifted-program ", **runtime_options)
         print("Runtime configuration accepted by the linked program", flush=True)
 
     if probe is not None:
@@ -356,7 +392,13 @@ def main(argv=None):
     emitter.add_argument("--console-input", nargs=3, metavar=("PLATFORM", "FILE", "SHA256"),
                          action="append", default=[],
                          help="verify an Xbox or Wii file relative to --console-root against an expected hash")
-    commands.add_parser("validate", help="verify paths and hashes").add_argument("manifest", type=Path)
+    emitter.add_argument("--display-size", nargs=2, metavar=("WIDTH", "HEIGHT"), type=int,
+                         help="set the Windows Vulkan output size in pixels")
+    emitter.add_argument("--internal-size", nargs=2, metavar=("WIDTH", "HEIGHT"), type=int,
+                         help="record the scene render size in pixels for validation")
+    emitter.add_argument("--frame-cap", metavar="FPS", type=int,
+                         help="set the Windows Vulkan frame cap (0 for uncapped)")
+    commands.add_parser("validate", help="verify paths, hashes, and presentation settings").add_argument("manifest", type=Path)
     for command, description in (("preflight", "verify a manifest and check the local host"),
                                  ("run", "verify and run a manifest")):
         launch = commands.add_parser(command, help=description)
@@ -374,15 +416,29 @@ def main(argv=None):
     try:
         manifest = options.manifest.absolute()
         if options.command == "emit":
+            settings = {"display_size": options.display_size, "internal_size": options.internal_size,
+                        "frame_cap": options.frame_cap}
+            presentation = {field: value for field, value in settings.items() if value is not None}
             emit(manifest, options.binary.absolute(), options.data_dir, options.require,
-                 options.require_dir, runtime_arguments, options.console_root, options.console_input)
+                 options.require_dir, runtime_arguments, options.console_root, options.console_input,
+                 presentation=presentation or None)
             print(f"Wrote {manifest}")
         else:
-            target, command = validate(manifest)
+            target, command, presentation = validate(manifest)
+            runtime_options = {}
             if options.command in ("preflight", "run"):
-                preflight(target, command, manifest.parent, options.vulkan_probe, options.runtime_config)
+                if presentation is not None:
+                    display_size = presentation["display_size"]
+                    if presentation.get("internal_size", display_size) != display_size:
+                        raise ManifestError("linked runtime does not support a separate internal render size yet")
+                    if "--vulkan" not in command:
+                        command.append("--vulkan")
+                    width, height = display_size
+                    frame_cap = presentation.get("frame_cap", 0)
+                    runtime_options["env"] = dict(os.environ, PIRATES_LINKED_PRESENTATION=f"{width}x{height}@{frame_cap}")
+                preflight(target, command, manifest.parent, options.vulkan_probe, options.runtime_config, **runtime_options)
             if options.command == "run":
-                status = subprocess.run(command, cwd=manifest.parent, check=False).returncode
+                status = subprocess.run(command, cwd=manifest.parent, check=False, **runtime_options).returncode
                 if target == "linux-x64" and status < 0:
                     signal = -status
                     print(f"Launcher: native process terminated by signal {signal}", file=sys.stderr)
