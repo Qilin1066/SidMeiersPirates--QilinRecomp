@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <mmsystem.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <array>
@@ -59,6 +60,7 @@ public:
         std::error_code error;
         std::filesystem::remove(path / L"MiXeD" / L"Demo.BIN", error);
         std::filesystem::remove(path / L"MiXeD" / L"new.bin", error);
+        std::filesystem::remove(path / L"MiXeD" / L"Link.BIN", error);
         std::filesystem::remove(path / L"MiXeD", error);
         std::filesystem::remove(path / L"registry.json", error);
         std::filesystem::remove(path, error);
@@ -228,6 +230,105 @@ void file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
     check(guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, security,
                                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0}) == 0xffffffffu &&
           guest.cpu.last_error == ERROR_NOT_SUPPORTED, "Guest security descriptor pointer was accepted");
+}
+
+void make_directory_junction(const std::filesystem::path& link, const std::filesystem::path& target) {
+    const auto substitute = L"\\??\\" + target.native();
+    struct MountPoint {
+        DWORD tag;
+        WORD data_size;
+        WORD reserved;
+        WORD substitute_offset;
+        WORD substitute_size;
+        WORD print_offset;
+        WORD print_size;
+        std::array<wchar_t, 1024> names;
+    } data{};
+    static_assert(offsetof(MountPoint, names) == 16);
+    check(substitute.size() + 2 <= data.names.size(), "Junction target path is too long for the fixture");
+    data.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    data.substitute_size = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    data.print_offset = static_cast<WORD>(data.substitute_size + sizeof(wchar_t));
+    data.data_size = static_cast<WORD>(8 + data.print_offset + sizeof(wchar_t));
+    std::ranges::copy(substitute, data.names.begin());
+    check(std::filesystem::create_directory(link), "Could not create the junction's temporary directory");
+    const auto handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    check(handle != INVALID_HANDLE_VALUE, "Could not open the junction's temporary directory");
+    DWORD written{};
+    const auto created = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &data,
+                                         8 + data.data_size, nullptr, 0, &written, nullptr);
+    CloseHandle(handle);
+    check(created != FALSE, "Could not create the directory junction for the confinement test");
+}
+
+void file_search_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
+    constexpr auto path = Guest::data;
+    constexpr auto output = Guest::data + 0x100;
+    constexpr std::size_t find_data_bytes = 320;
+    const DataDirectory outside;
+    make_directory_junction(root / L"MiXeD" / L"Link.BIN", outside.path);
+
+    Guest guest;
+    const auto check_entry = [&] {
+        const auto name = guest.memory.string(output + 44);
+        check(name == "Demo.BIN" || name == "new.bin", "Wildcard leaked a link or returned the wrong name");
+        check(!(guest.get(output) & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+              guest.get(output + 20) != 0 && guest.get(output + 28) == 0 &&
+              guest.get(output + 32) == (name == "Demo.BIN" ? 8u : 0u) &&
+              guest.get(output + 36) == 0 && guest.get(output + 40) == 0,
+              "x86 WIN32_FIND_DATAA properties, times or size were wrong");
+        return name;
+    };
+    guest.string(path, "Z:\\mIxEd/*.b?n");
+    check(guest.call(runtime, "FindFirstFileA", {path, Guest::read_only}) == 0xffffffffu &&
+          guest.cpu.last_error == ERROR_NOACCESS, "FindFirstFileA accepted a read-only output");
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    const auto token = guest.call(runtime, "FindFirstFileA", {path, output});
+    check(token != 0xffffffffu && guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "Case-insensitive DOS wildcard search failed");
+    const auto first = check_entry();
+    check(guest.call(runtime, "CloseHandle", {token}) == FALSE && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "CloseHandle accepted a find handle");
+    const auto event = guest.call(runtime, "CreateEventA", {0, 0, 0, 0});
+    check(event != 0 && guest.call(runtime, "FindClose", {event}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE && guest.call(runtime, "CloseHandle", {event}) == TRUE,
+          "FindClose accepted an ordinary handle");
+    check(guest.call(runtime, "FindNextFileA", {token, Guest::last_byte - 318}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS, "FindNextFileA accepted a short output region");
+    check(guest.call(runtime, "FindNextFileA", {token, output}) == TRUE && check_entry() != first,
+          "An invalid output consumed the next match");
+
+    const auto record = guest.memory.write(output, find_data_bytes);
+    std::ranges::fill(record, std::byte{0x5a});
+    check(guest.call(runtime, "FindNextFileA", {token, output}) == FALSE &&
+          guest.cpu.last_error == ERROR_NO_MORE_FILES &&
+          std::ranges::all_of(record, [](std::byte value) { return value == std::byte{0x5a}; }),
+          "Exhausted search modified its output or returned the wrong error");
+    check(guest.call(runtime, "FindClose", {token}) == TRUE &&
+          guest.call(runtime, "FindNextFileA", {token, output}) == FALSE && guest.cpu.last_error == ERROR_INVALID_HANDLE &&
+          guest.call(runtime, "FindClose", {token}) == FALSE && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "FindClose did not invalidate the guest search token");
+
+    guest.string(path, "mixed\\DeMo.bIn");
+    const auto exact = guest.call(runtime, "FindFirstFileA", {path, output});
+    check(exact != 0xffffffffu && check_entry() == "Demo.BIN" &&
+          guest.call(runtime, "FindClose", {exact}) == TRUE, "Case-insensitive exact-name search failed");
+    guest.string(path, "mixed\\absent*.bin");
+    check(guest.call(runtime, "FindFirstFileA", {path, output}) == 0xffffffffu &&
+          guest.cpu.last_error == ERROR_FILE_NOT_FOUND, "Missing wildcard match reported the wrong error");
+
+    for (const auto pattern : {"..\\*.bin", "mixed\\..\\*.bin", "m*\\*.bin", "\\\\host\\share\\*", "\\\\?\\C:\\*",
+                               "mixed\\Demo.BIN:*", "NUL", "X:*.bin"}) {
+        guest.string(path, pattern);
+        check(guest.call(runtime, "FindFirstFileA", {path, output}) == 0xffffffffu &&
+              guest.cpu.last_error == ERROR_INVALID_NAME, "Search accepted an invalid or escaping guest path");
+    }
+    for (const auto pattern : {"mixed\\Link.BIN", "mixed\\Link.BIN\\*"}) {
+        guest.string(path, pattern);
+        check(guest.call(runtime, "FindFirstFileA", {path, output}) == 0xffffffffu &&
+              guest.cpu.last_error == ERROR_ACCESS_DENIED, "Search exposed a junction name or traversed it");
+    }
 }
 
 void event_calls(Win32Thunks& runtime) {
@@ -1110,6 +1211,7 @@ int main(int argc, char** argv) {
         Guest guest;
         check_dispatch_frame(runtime, guest);
         file_calls(runtime, data.path);
+        file_search_calls(runtime, data.path);
         event_calls(runtime);
         critical_calls(runtime);
         window_calls(runtime, dispatched);

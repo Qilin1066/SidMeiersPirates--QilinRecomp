@@ -32,6 +32,7 @@ constexpr std::uint64_t guest_limit = std::uint64_t{1} << 32;
 constexpr std::size_t max_ansi_string = 32768;
 constexpr std::size_t guest_msg_size = 28;
 constexpr std::size_t guest_cs_size = 24;
+constexpr std::size_t guest_find_data_size = 320;
 constexpr std::uint32_t thunk_base = 0xf1000000;
 constexpr std::uint32_t thunk_stride = 16;
 
@@ -49,7 +50,7 @@ enum class Api : std::uint32_t {
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
     FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
     ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage, DestroyWindow,
-    GetFileAttributes
+    GetFileAttributes, FindFirst, FindNext, FindClose
 };
 
 struct Definition {
@@ -104,8 +105,11 @@ constexpr std::array definitions{
     Definition{"user32.dll", "GetMessageA", 4, 0xffffffffu},
     Definition{"user32.dll", "DestroyWindow", 1, 0},
     Definition{"kernel32.dll", "GetFileAttributesA", 1, INVALID_FILE_ATTRIBUTES},
+    Definition{"kernel32.dll", "FindFirstFileA", 2, 0xffffffffu},
+    Definition{"kernel32.dll", "FindNextFileA", 2, FALSE},
+    Definition{"kernel32.dll", "FindClose", 1, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetFileAttributes) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::FindClose) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -265,6 +269,7 @@ NativeHandle checked_handle(HANDLE handle) {
 struct CloseSearch {
     void operator()(void* handle) const noexcept { FindClose(handle); }
 };
+using SearchHandle = std::unique_ptr<void, CloseSearch>;
 
 bool equal_ordinal(std::wstring_view left, std::wstring_view right) {
     return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
@@ -311,7 +316,7 @@ std::optional<std::wstring> lookup_component(const std::filesystem::path& direct
         }
         api_error(GetLastError());
     }
-    const std::unique_ptr<void, CloseSearch> handle(first);
+    const SearchHandle handle(first);
     std::optional<std::wstring> matched;
     do {
         if (equal_ordinal(entry.cFileName, component)) {
@@ -335,7 +340,10 @@ struct VirtualPath {
     std::vector<NativeHandle> parents;
 };
 
-VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name) {
+enum class PathPurpose { access, search };
+
+VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
+                         PathPurpose purpose = PathPurpose::access) {
     std::ranges::replace(name, L'/', L'\\');
     if (name.empty() || name.starts_with(L"\\\\") || name.back() == L'\\') {
         api_error(ERROR_INVALID_NAME);
@@ -354,6 +362,15 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name) {
         const auto separator = name.find(L'\\', offset);
         const auto last = separator == std::wstring::npos;
         const auto component = std::wstring_view(name).substr(offset, last ? separator : separator - offset);
+        if (last && purpose == PathPurpose::search && component.find_first_of(L"*?") != std::wstring_view::npos) {
+            // The host implements DOS wildcard matching. Only the leaf can be a pattern.
+            if (component.back() == L' ' || component.find_first_of(L"<>:\\\"|") != std::wstring_view::npos ||
+                std::ranges::any_of(component, [](wchar_t character) { return character < L' '; })) {
+                api_error(ERROR_INVALID_NAME);
+            }
+            result.path /= std::wstring(component);
+            return result;
+        }
         if (component != L"." || last) {
             if (invalid_component(component)) {
                 api_error(ERROR_INVALID_NAME);
@@ -361,6 +378,9 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name) {
             const auto matched = lookup_component(result.path, component);
             if (!matched && !last) {
                 api_error(ERROR_PATH_NOT_FOUND);
+            }
+            if (!matched && purpose == PathPurpose::search) {
+                api_error(ERROR_FILE_NOT_FOUND);
             }
             result.path /= matched ? *matched : std::wstring(component);
             if (!last) {
@@ -372,6 +392,40 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name) {
         }
         offset = separator + 1;
     }
+}
+
+struct DirectorySearch {
+    std::vector<NativeHandle> directories;
+    SearchHandle handle;
+};
+
+void skip_hidden_search_entries(HANDLE search, WIN32_FIND_DATAW& entry, DWORD end_error) {
+    while ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || invalid_component(entry.cFileName)) {
+        if (!FindNextFileW(search, &entry)) {
+            const auto error = GetLastError();
+            api_error(error == ERROR_NO_MORE_FILES ? end_error : error);
+        }
+    }
+}
+
+void write_find_data(std::span<std::byte> output, const WIN32_FIND_DATAW& entry) {
+    std::array<std::byte, guest_find_data_size> record{};
+    write32(record, 0, entry.dwFileAttributes);
+    write32(record, 4, entry.ftCreationTime.dwLowDateTime);
+    write32(record, 8, entry.ftCreationTime.dwHighDateTime);
+    write32(record, 12, entry.ftLastAccessTime.dwLowDateTime);
+    write32(record, 16, entry.ftLastAccessTime.dwHighDateTime);
+    write32(record, 20, entry.ftLastWriteTime.dwLowDateTime);
+    write32(record, 24, entry.ftLastWriteTime.dwHighDateTime);
+    write32(record, 28, entry.nFileSizeHigh);
+    write32(record, 32, entry.nFileSizeLow);
+    // Reserved fields and alignment padding stay zero.
+    auto* bytes = reinterpret_cast<char*>(record.data());
+    if (!WideCharToMultiByte(CP_ACP, 0, entry.cFileName, -1, bytes + 44, 260, nullptr, nullptr) ||
+        !WideCharToMultiByte(CP_ACP, 0, entry.cAlternateFileName, -1, bytes + 304, 14, nullptr, nullptr)) {
+        api_error(GetLastError());
+    }
+    std::ranges::copy(record, output.begin());
 }
 
 enum class HandleType { file, event };
@@ -531,6 +585,8 @@ private:
     std::shared_ptr<Object> object(std::uint32_t token, std::optional<HandleType> type = {});
     std::uint32_t insert(std::shared_ptr<Object> object);
     std::uint32_t create_file(std::span<const std::uint32_t> args, X86ThreadState& thread, const X86Memory& memory);
+    std::uint32_t find_first(std::uint32_t pattern, std::uint32_t output, const X86Memory& memory);
+    std::uint32_t find_next(std::uint32_t token, std::uint32_t output, const X86Memory& memory);
     std::uint32_t create_event(std::span<const std::uint32_t> args, X86ThreadState& thread, const X86Memory& memory);
     std::uint32_t file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                           const X86Memory& memory);
@@ -562,6 +618,7 @@ private:
     std::mutex paths_;
     std::uint32_t next_token_ = 1;
     std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
+    std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
     std::unordered_map<std::wstring, std::weak_ptr<Object>> named_events_;
     std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
     struct Window {
@@ -657,6 +714,41 @@ std::uint32_t Win32Thunks::Impl::create_file(std::span<const std::uint32_t> args
         thread.last_error = open_error;
     }
     return token;
+}
+
+std::uint32_t Win32Thunks::Impl::find_first(std::uint32_t pattern, std::uint32_t address, const X86Memory& memory) {
+    const auto output = memory.write(address, guest_find_data_size);
+    const std::lock_guard paths_lock(paths_);
+    auto search = virtual_path(root_, widen(memory.string(pattern)), PathPurpose::search);
+    WIN32_FIND_DATAW entry{};
+    const auto first = FindFirstFileW(search.path.c_str(), &entry);
+    if (first == INVALID_HANDLE_VALUE) {
+        api_error(GetLastError());
+    }
+    SearchHandle handle(first);
+    skip_hidden_search_entries(first, entry, ERROR_FILE_NOT_FOUND);
+    const std::lock_guard lock(mutex_);
+    const auto token = new_token();
+    write_find_data(output, entry);
+    file_searches_.emplace(token, DirectorySearch{std::move(search.parents), std::move(handle)});
+    return token;
+}
+
+std::uint32_t Win32Thunks::Impl::find_next(std::uint32_t token, std::uint32_t address, const X86Memory& memory) {
+    const std::lock_guard lock(mutex_);
+    const auto found = file_searches_.find(token);
+    if (found == file_searches_.end()) {
+        api_error(ERROR_INVALID_HANDLE);
+    }
+    const auto output = memory.write(address, guest_find_data_size);
+    WIN32_FIND_DATAW entry{};
+    const auto search = found->second.handle.get();
+    if (!FindNextFileW(search, &entry)) {
+        api_error(GetLastError());
+    }
+    skip_hidden_search_entries(search, entry, ERROR_NO_MORE_FILES);
+    write_find_data(output, entry);
+    return TRUE;
 }
 
 std::uint32_t Win32Thunks::Impl::file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
@@ -1226,6 +1318,17 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
             api_error(ERROR_ACCESS_DENIED);
         }
         return info.FileAttributes;
+    }
+    case Api::FindFirst:
+        return find_first(args[0], args[1], memory);
+    case Api::FindNext:
+        return find_next(args[0], args[1], memory);
+    case Api::FindClose: {
+        const std::lock_guard lock(mutex_);
+        if (file_searches_.erase(args[0]) == 0) {
+            api_error(ERROR_INVALID_HANDLE);
+        }
+        return TRUE;
     }
     case Api::ReadFile:
     case Api::SetFilePointer:
