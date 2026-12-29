@@ -4,6 +4,12 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- Final isolated Windows x64 C++23 Release build passed all 27 CTests in 23.02 seconds with Vulkan synchronization validation, including 13 GPU and five desktop tests. Win32 thunks passed in 0.17 seconds, the linked-window CTest in 0.76 seconds, the media suite in 0.02 seconds, and the GPU shader fixture in 1.06 seconds. Linked bring-up and input, RNG and timer replay passed. The linked desktop guest received the real 464-by-281 WM_SIZE.
+
+- H44 MSVC AddressSanitizer passed the PCM, WASAPI worker and Win32 media suites. It also passed the two project-owned shader suites in 14.73 seconds with 69 offline translator calls, and the instrumented depth/stencil Vulkan fixture matched 640 destination texels across both formats. Cached third-party shader libraries stayed outside instrumentation, and the scratch builds disabled STL annotations to match those archives. The three audio suites also passed diagnostic UBSan.
+
+- This verification checkpoint made no runtime source changes. No compiler or linker warnings appeared in the final build. All eight original D: edits were verified by SHA-256, using inverse application of only the staged startup patch for the runtime file that received new code. Twenty-four isolated build inputs matched committed bytes. The live WASAPI startup retry found no default render endpoint.
+
 - D25 retains the latest native focus and activation state during startup. The primary-window regression checked that a focus loss and deactivation replace earlier activation, with the newest geometry and close order preserved. The headless thunk test passed in 0.17 seconds and the real HWND-to-guest test passed in 0.76 seconds under Vulkan synchronization validation. The code diff records 2 files changed, 24 insertions(+), 6 deletions(-).
 
 - E27 tracks endpoint generations so an empty replacement queue cannot retire old unconfirmed audio. The mixer re-renders that suffix from current PCM, preserves confirmed positions and completed headers, and honors edited, stopped and reset buffers. A scratch build that ignored generation failed the regression. Strict MSVC and diagnostic UBSan passed PCM, recovery and media tests. The live endpoint lookup returned 0x80070490. The code diff records 9 files changed, 215 insertions(+), 23 deletions(-).
@@ -238,7 +244,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | G41 | Green | `x86recomp_replay_test.py --gpu` passed input/RNG/timer replay and mutated trace/frame rejection. |
 | G42 | Green | `pirates-vulkan-replay-frame` passed exact RGBA, pinned hash, and changed-state checks. The GPU replay fixture and the CTest capture CLI check passed. |
 | H43 | Partial | The strict Windows MSVC runtime build and Windows Clang media and Vulkan builds passed with warnings treated as errors. Project CMake now has no Vulkan aggregate-warning suppressions. A native Linux build and full Clang lifter/test compilation remain. |
-| H44 | Partial | Diagnostic Windows UBSan passed PCM, WASAPI recovery, the Win32 media suite, PE32 loader and the Vulkan GPU and desktop suite. MSVC ASan passed the updated media and Vulkan GPU and desktop suites, with earlier x86 lift runtime and PE32 loader proof. Full lifter UBSan, remaining shader tooling sanitizer coverage, and the Linux matrix are open. |
+| H44 | Partial | Windows diagnostic UBSan passed PCM, WASAPI, Win32 media, PE32 loading and Vulkan GPU and desktop suites. MSVC ASan passed the new audio generation path, project-owned offline shader tooling and the depth/stencil copy fixture in addition to earlier runtime and Vulkan suites. Full lifter UBSan, third-party instrumentation and the Linux matrix remain open. |
 | H45 | Partial | Native x64 Windows preset and GPU/desktop tests pass. Linux host WSI/audio implementation and execution proof remain. |
 | H46 | Green | Manifest checks, real Windows x64 launch, and both opt-in preflight checks passed. Linux-format and signal behavior were exercised with fixtures on Windows. |
 
