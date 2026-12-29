@@ -44,16 +44,19 @@ OpenStatus classify_open(HRESULT result) {
 }
 
 struct RenderStream {
+    explicit RenderStream(std::uint64_t& generation) : generation_source(generation) {}
+
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> renderer;
     wasapi::RenderPackets packets;
+    std::uint64_t& generation_source;
     UINT32 capacity{};
     bool started{};
 
     OpenStatus open() {
-        packets.reset();
         const auto status = connect();
         started = status == OpenStatus::opened;
+        if (started) { packets.begin_stream(++generation_source); }
         return status;
     }
 
@@ -161,7 +164,7 @@ public:
                 return;
             }
 
-            RenderStream stream;
+            RenderStream stream(generation_);
             bool reported = false;
             const auto publish = [&](StreamState state) {
                 state_ = state;
@@ -186,14 +189,13 @@ private:
     RenderAndSubmit render_;
     std::mutex start_mutex_;
     std::atomic<StreamState> state_{StreamState::stopped};
+    // Only the current worker changes the generation. Start joins the old worker before creating another.
+    std::uint64_t generation_{};
     std::jthread thread_;
 };
 
 WasapiOutput::WasapiOutput(Render render)
-    : WasapiOutput(TransactionalTag{}, [render = std::move(render)](auto samples, auto padding, const Submit& submit) {
-          render(samples, padding);
-          static_cast<void>(submit());
-      }) {}
+    : WasapiOutput(TransactionalTag{}, wasapi::submit_after_render(std::move(render))) {}
 
 WasapiOutput WasapiOutput::with_submit(RenderAndSubmit render) {
     return WasapiOutput(TransactionalTag{}, std::move(render));

@@ -608,7 +608,7 @@ public:
         : arena_(config), headless_(config.headless),
           poll_gamepad_(std::move(config.poll_gamepad)), physical_gamepad_(!headless_ && !poll_gamepad_),
           output_(WasapiOutput::with_submit([this](auto samples, auto padding, const WasapiOutput::Submit& submit) {
-              render(samples, padding, Sink::wasapi, submit);
+              render(samples, padding, Sink::wasapi, submit.stream_generation(), submit);
           })) {}
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
@@ -640,10 +640,11 @@ public:
     }
 
     void render_headless(std::span<std::int16_t> samples) {
-        render(samples, 0, Sink::headless, [] { return true; });
+        render(samples, 0, Sink::headless, 0, [] { return true; });
     }
-    void render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted) {
-        render(samples, padding, Sink::headless_packet, [accepted] { return accepted; });
+    void render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted,
+                                std::uint64_t generation) {
+        render(samples, padding, Sink::headless_packet, generation, [accepted] { return accepted; });
     }
     TraceInputFormat trace_input_format(std::uint32_t address) {
         const std::lock_guard lock(mutex_);
@@ -665,7 +666,9 @@ public:
 
 private:
     template<class Submit>
-    void render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, const Submit& submit);
+    void render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, std::uint64_t generation,
+                const Submit& submit);
+    void replace_audio_endpoint(std::uint64_t generation) noexcept;
     bool has_foreground(const Device& device) const;
     bool focus_message(const X86WindowMessage& message);
     void refresh_focus(bool clear_gamepads = false);
@@ -696,6 +699,7 @@ private:
     std::unordered_map<std::uint32_t, WaveDevice> waves_;
     std::uint32_t next_wave_handle_ = 0xe2000000;
     std::uint64_t submitted_frames_{};
+    std::uint64_t endpoint_generation_{};
     std::vector<float> mixed_;
     std::vector<std::pair<PcmRing*, PcmRing::RenderCheckpoint>> render_checkpoints_;
     WasapiOutput output_;
@@ -1379,15 +1383,30 @@ std::uint32_t Win32Media::Impl::call(Interface type, std::uint32_t slot, Args ar
     }
 }
 
+void Win32Media::Impl::replace_audio_endpoint(std::uint64_t generation) noexcept {
+    if (endpoint_generation_) {
+        // The old endpoint's final position is unknown. Remix its unconfirmed tail, which may repeat
+        // frames played since the last observed padding. The new queue never credits that tail as played.
+        for (auto& [address, object] : objects_) {
+            if (object.buffer) { object.buffer->pcm.discard_unretired(); }
+        }
+        for (auto& [handle, wave] : waves_) {
+            for (auto& job : wave.jobs) { job.pcm.discard_unretired(); }
+        }
+        submitted_frames_ = 0;
+    }
+    endpoint_generation_ = generation;
+}
+
 template<class Submit>
-void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, const Submit& submit) {
-    if ((sink != Sink::wasapi) != headless_ || samples.size() % WasapiOutput::channels) {
+void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, std::uint64_t generation,
+                             const Submit& submit) {
+    if ((sink != Sink::wasapi) != headless_ || samples.size() % WasapiOutput::channels ||
+        (sink != Sink::headless && !generation)) {
         throw std::invalid_argument("Invalid multimedia render sink or frame size");
     }
     const std::lock_guard lock(mutex_);
-    // On invalidation, only frames retired through the last padding snapshot used by this mixer are confirmed.
-    // A replacement's empty queue cannot reveal whether the old endpoint read its remaining frames.
-    // This mixer currently retires that old queue on the replacement's first render.
+    if (generation && generation != endpoint_generation_) { replace_audio_endpoint(generation); }
     const auto played = submitted_frames_ - std::min<std::uint64_t>(submitted_frames_, padding);
     for (auto& [address, object] : objects_) {
         if (object.buffer) { object.buffer->pcm.retire(played); }
@@ -1608,8 +1627,9 @@ void Win32Media::on_message(const X86WindowMessage& message) { impl_->message(me
 
 void Win32Media::render_headless(std::span<std::int16_t> samples) { impl_->render_headless(samples); }
 
-void Win32Media::render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted) {
-    impl_->render_headless_packet(samples, padding, accepted);
+void Win32Media::render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted,
+                                        std::uint64_t generation) {
+    impl_->render_headless_packet(samples, padding, accepted, generation);
 }
 
 } // namespace pirates

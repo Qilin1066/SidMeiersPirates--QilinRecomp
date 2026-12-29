@@ -97,6 +97,18 @@ void PcmRing::retire(std::uint64_t played_frames) noexcept {
     }
 }
 
+void PcmRing::discard_unretired() noexcept {
+    if (submitted_.empty()) { return; }
+    render_phase_ = submitted_.front().sequence_start;
+    // The guest can disable looping with earlier looped output still queued.
+    if (!looping_) {
+        const auto limit = std::uint64_t{size() / format.frame_bytes()} * output_rate;
+        render_phase_ %= limit;
+    }
+    rendering_ = true;
+    submitted_.clear();
+}
+
 PcmRing::RenderCheckpoint PcmRing::checkpoint_render() const noexcept {
     return {submitted_.size(), render_phase_, rendering_};
 }

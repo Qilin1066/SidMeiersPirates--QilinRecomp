@@ -40,6 +40,8 @@ public:
     void stop() noexcept;
     void seek(std::uint32_t bytes);
     void retire(std::uint64_t played_frames) noexcept;
+    // Forget an endpoint's unconfirmed output and resume from the first pending source frame.
+    void discard_unretired() noexcept;
     // Save or restore speculative mix state while leaving earlier retirement intact.
     // Only mix may mutate the ring between checkpoint and restore.
     [[nodiscard]] RenderCheckpoint checkpoint_render() const noexcept;

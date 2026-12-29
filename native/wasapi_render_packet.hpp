@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace pirates::wasapi {
 
@@ -20,18 +21,33 @@ public:
     SubmitPacket(const SubmitPacket&) = delete;
     SubmitPacket& operator=(const SubmitPacket&) = delete;
     [[nodiscard]] bool operator()() const { return submit_(state_); }
+    [[nodiscard]] std::uint64_t stream_generation() const noexcept { return generation_; }
 
 private:
     friend class RenderPackets;
-    SubmitPacket(void* state, bool (*submit)(void*)) : state_(state), submit_(submit) {}
+    SubmitPacket(void* state, bool (*submit)(void*), std::uint64_t generation)
+        : state_(state), submit_(submit), generation_(generation) {}
 
     void* state_;
     bool (*submit_)(void*);
+    std::uint64_t generation_;
 };
+
+template<class Render>
+auto submit_after_render(Render render) {
+    return [render = std::move(render)](std::span<std::int16_t> samples, std::uint32_t padding, const SubmitPacket& submit) {
+        render(samples, padding);
+        static_cast<void>(submit());
+    };
+}
 
 class RenderPackets {
 public:
     void reset() noexcept { unavailable_ = 0; }
+    void begin_stream(std::uint64_t generation) noexcept {
+        generation_ = generation;
+        reset();
+    }
 
     template<class Endpoint, class Render>
     PumpStatus pump(Endpoint& endpoint, std::uint32_t capacity, const Render& render) {
@@ -67,7 +83,7 @@ public:
                 pending.status = pending.endpoint.release(pending.frames, false);
             }
             return *pending.status == PumpStatus::active;
-        });
+        }, generation_);
         try {
             render(packet.samples, padding, submit);
         } catch (...) {
@@ -83,6 +99,7 @@ public:
 
 private:
     unsigned unavailable_{};
+    std::uint64_t generation_{};
 };
 
 } // namespace pirates::wasapi

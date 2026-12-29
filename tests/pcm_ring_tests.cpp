@@ -198,6 +198,40 @@ void verify_stale_retirement() {
           "Stop/Play after a stale reading repeated audio instead of resuming the last heard fractional frame");
 }
 
+void verify_discarded_endpoint() {
+    constexpr std::array source{std::byte{128}, std::byte{144}, std::byte{160}, std::byte{192}};
+    pirates::PcmRing fractional({24000, 1, 8}, 4);
+    fractional.write(fractional.split(0, fractional.size()), source, {});
+    fractional.play(false);
+    std::array<float, 12> old{};
+    check(fractional.mix(old, 100) == 6, "Could not submit fractional-rate fixture");
+    fractional.retire(103);
+    fractional.discard_unretired();
+    check(fractional.played_bytes() == 1 && fractional.write_cursor() == 1 && fractional.playing(),
+          "Endpoint replacement rewound confirmed fractional playback");
+    std::array<float, 4> partial{};
+    check(fractional.mix(partial, 0) == 2 && partial == std::array<float, 4>{0.1875f, 0.1875f, 0.25f, 0.25f},
+          "Endpoint replacement lost the unconfirmed fractional phase");
+    fractional.retire(2);
+    check(fractional.played_bytes() == 2, "Replacement interval did not retire on its own timeline");
+
+    pirates::PcmRing loop({48000, 1, 8}, 4);
+    loop.write(loop.split(0, loop.size()), source, {});
+    loop.play(true);
+    std::array<float, 18> looped{};
+    check(loop.mix(looped, 200) == 9, "Could not submit looping fixture");
+    loop.retire(207);
+    loop.play(false);
+    loop.discard_unretired();
+    check(loop.play_cursor() == 3 && loop.write_cursor() == 3 && !loop.looping(),
+          "Replacement failed to respect transition from looping to one-shot playback");
+    std::array<float, 4> final{};
+    check(loop.mix(final, 0) == 1 && final == std::array<float, 4>{0.5f, 0.5f, 0.f, 0.f},
+          "Replacement did not resume the correct last frame of the current one-shot");
+    loop.retire(1);
+    check(!loop.playing() && loop.play_cursor() == 0, "Replacement did not retire the last frame of the one-shot");
+}
+
 struct StressTotals {
     unsigned bursts{};
     unsigned wrapped_writes{};
@@ -367,6 +401,7 @@ int main() {
     try {
         verify_rate_change();
         verify_stale_retirement();
+        verify_discarded_endpoint();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "PCM retirement, rate change, seek, and stop: %s\n", error.what());
         return 1;
@@ -379,6 +414,7 @@ int main() {
     }
     std::printf("PASS: %u PCM compatibility scenarios, queued rate changes, and stale retirement across an underrun gap\n",
                 passed);
+    std::puts("PASS: PCM endpoint replacement preserves fractional and wrapped source positions");
     std::printf("PASS: seeded PCM stress, %u bursts, %u wrapped writes, %u output frames, %u seeks\n",
                 stress.bursts, stress.wrapped_writes, stress.output_frames, stress.seeks);
     return 0;

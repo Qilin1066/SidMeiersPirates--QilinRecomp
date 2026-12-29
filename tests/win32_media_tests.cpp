@@ -325,6 +325,93 @@ void rejected_audio_packets(Fixture& guest) {
     std::puts("PASS: rejected render packets keep earlier DirectSound and waveOut retirement");
 }
 
+void replacement_endpoint(Fixture& guest) {
+    const auto write_sound = [&](std::uint32_t buffer, std::uint32_t offset, std::span<const std::int16_t> input) {
+        const auto bytes = static_cast<std::uint32_t>(input.size_bytes());
+        check(guest.method(buffer, 11, {offset, bytes, lock_out, lock_out + 4, 0, 0, 0}) == DS_OK,
+              "Could not lock DirectSound PCM during endpoint replacement test");
+        const auto locked = guest.get(lock_out);
+        guest.copy(locked, input);
+        check(guest.method(buffer, 19, {locked, bytes, 0, 0}) == DS_OK,
+              "Could not unlock DirectSound PCM during endpoint replacement test");
+    };
+    constexpr std::array<std::int16_t, 10> active_samples{100, -100, 200, -200, 300, -300, 400, -400, 500, -500};
+    constexpr std::array<std::int16_t, 8> stopped_samples{1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000};
+    const auto active_sound = make_sound(guest, static_cast<std::uint32_t>(sizeof(active_samples)));
+    const auto stopped_sound = make_sound(guest, static_cast<std::uint32_t>(sizeof(stopped_samples)));
+    write_sound(active_sound, 0, active_samples);
+    write_sound(stopped_sound, 0, stopped_samples);
+    check(guest.method(active_sound, 12, {0, 0, 0}) == DS_OK && guest.method(stopped_sound, 12, {0, 0, 0}) == DS_OK,
+          "Could not start DirectSound PCM for endpoint replacement test");
+
+    const auto open_wave = [&] {
+        check(guest.call("waveOutOpen", {out, WAVE_MAPPER, format, 0, 0, CALLBACK_NULL}) == MMSYSERR_NOERROR,
+              "Could not open waveform device for endpoint replacement test");
+        return guest.get(out);
+    };
+    const auto active_wave = open_wave();
+    const auto reset_wave = open_wave();
+    constexpr auto first_header = Fixture::data + 0x120;
+    constexpr auto second_header = Fixture::data + 0x140;
+    constexpr auto reset_header = Fixture::data + 0x160;
+    constexpr auto audio = Fixture::data + 0x1a0;
+    constexpr std::array<std::int16_t, 10> waveform{10, -10, 20, -20, 30, -30, 40, -40, 50, -50};
+    constexpr std::array<std::int16_t, 8> reset_samples{2000, -2000, 2000, -2000, 2000, -2000, 2000, -2000};
+    guest.copy(audio, std::span<const std::int16_t>(waveform));
+    guest.copy(audio + 20, std::span<const std::int16_t>(reset_samples));
+    const auto queue_wave = [&](std::uint32_t wave, std::uint32_t header, std::uint32_t data, std::uint32_t bytes) {
+        guest.put(header, data);
+        guest.put(header + 4, bytes);
+        check(guest.call("waveOutPrepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.call("waveOutWrite", {wave, header, 32}) == MMSYSERR_NOERROR,
+              "Could not queue waveform PCM for endpoint replacement test");
+    };
+    queue_wave(active_wave, first_header, audio, 4);
+    queue_wave(active_wave, second_header, audio + 4, 16);
+    queue_wave(reset_wave, reset_header, audio + 20, 16);
+    const auto sound_cursors = [&](std::uint32_t buffer, std::uint32_t play, std::uint32_t write) {
+        return guest.method(buffer, 4, {out, out + 4}) == DS_OK && guest.get(out) == play && guest.get(out + 4) == write;
+    };
+    const auto wave_position = [&](std::uint32_t wave, std::uint32_t frames) {
+        guest.put(out, TIME_SAMPLES);
+        return guest.call("waveOutGetPosition", {wave, out, 12}) == MMSYSERR_NOERROR && guest.get(out + 4) == frames;
+    };
+
+    std::array<std::int16_t, 6> mixed{};
+    guest.media->render_headless_packet(mixed, 0, true, 11);
+    check(mixed == std::array<std::int16_t, 6>{3110, -3110, 3220, -3220, 3330, -3330}, "Unexpected original endpoint mix");
+    guest.media->render_headless_packet({}, 2, false, 11);
+    check(sound_cursors(active_sound, 4, 12) && wave_position(active_wave, 1) &&
+          guest.get(first_header + 16) == (WHDR_PREPARED | WHDR_DONE) &&
+          guest.get(second_header + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "Old endpoint did not confirm exactly one frame");
+
+    constexpr std::array<std::int16_t, 2> edit{900, -900};
+    write_sound(active_sound, 4, edit);
+    check(guest.method(stopped_sound, 18, {}) == DS_OK && guest.call("waveOutReset", {reset_wave}) == MMSYSERR_NOERROR,
+          "Could not stop or reset audio queued on the old endpoint");
+
+    std::array<std::int16_t, 4> replacement{};
+    constexpr std::array<std::int16_t, 4> expected{920, -920, 330, -330};
+    guest.media->render_headless_packet(replacement, 0, false, 12);
+    check(replacement == expected && sound_cursors(active_sound, 4, 4) && sound_cursors(stopped_sound, 4, 4) &&
+          wave_position(active_wave, 1) && wave_position(reset_wave, 0) &&
+          guest.get(reset_header + 16) == (WHDR_PREPARED | WHDR_DONE),
+          "Replacement retired old frames, resurrected stopped or reset audio, or ignored a PCM edit");
+    guest.media->render_headless_packet(replacement, 0, true, 12);
+    check(replacement == expected && sound_cursors(active_sound, 4, 12) && wave_position(active_wave, 1),
+          "Replacement did not retry the unconfirmed tail from the last retired frame");
+    guest.media->render_headless_packet(replacement, 1, true, 12);
+    check(replacement == std::array<std::int16_t, 4>{440, -440, 550, -550} && sound_cursors(active_sound, 8, 0) &&
+          wave_position(active_wave, 2), "Replacement padding did not advance exactly one replacement frame");
+    guest.media->render_headless_packet({}, 0, true, 12);
+    check(sound_cursors(active_sound, 0, 0) && wave_position(active_wave, 5) && wave_position(reset_wave, 0) &&
+          guest.get(first_header + 16) == (WHDR_PREPARED | WHDR_DONE) &&
+          guest.get(second_header + 16) == (WHDR_PREPARED | WHDR_DONE) &&
+          guest.call("waveOutClose", {active_wave}) == MMSYSERR_NOERROR &&
+          guest.call("waveOutClose", {reset_wave}) == MMSYSERR_NOERROR, "Replacement playback did not finish cleanly");
+    std::puts("PASS: replacement audio endpoint re-renders only unconfirmed and still-active PCM");
+}
+
 void wave_position_units(Fixture& guest) {
     // Use stereo PCM at 32 kHz so both byte alignment and conversion from the 48 kHz render clock matter.
     guest.put(format, 0x00020001);
@@ -1495,6 +1582,8 @@ int main(int argc, char* argv[]) {
         wave_playback(waveform);
         Fixture rejected;
         rejected_audio_packets(rejected);
+        Fixture replacement;
+        replacement_endpoint(replacement);
         Fixture positions;
         wave_position_units(positions);
         input_transitions(guest);

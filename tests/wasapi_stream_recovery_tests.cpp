@@ -173,10 +173,13 @@ void packet_transactions() {
         }
     } endpoint;
     RenderPackets packets;
+    std::uint64_t generation = 7;
+    packets.begin_stream(generation);
     unsigned rendered{};
     const auto render = [&](std::span<std::int16_t> samples, std::uint32_t padding, const SubmitPacket& submit) {
         check(samples.data() == endpoint.samples.data() && samples.size() == endpoint.held * 2 &&
-              padding == endpoint.padding, "Render did not receive the acquired packet and matching padding");
+              padding == endpoint.padding && submit.stream_generation() == generation,
+              "Render did not receive the acquired packet, matching padding and endpoint generation");
         ++rendered;
         const auto accepted = submit();
         check(!endpoint.held && accepted == (endpoint.submission == PumpStatus::active) && submit() == accepted,
@@ -216,7 +219,7 @@ void packet_transactions() {
     }
     check(pump() == reopen && endpoint.releases == 1 && rendered == 1,
           "Repeated acquisition failure did not request stream recovery");
-    packets.reset();
+    packets.begin_stream(++generation);
     check(pump() == active && rendered == 1, "A replacement stream inherited the old retry budget");
 
     endpoint.acquisition = AcquireStatus::ready;
@@ -238,6 +241,15 @@ void packet_transactions() {
     check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket&) {}) == failed &&
           endpoint.releases == 6 && endpoint.released_silence && !endpoint.held,
           "A callback that omitted submission leaked the packet");
+    endpoint.submission = active;
+    const auto legacy = submit_after_render([&](std::span<std::int16_t> samples, std::uint32_t padding) {
+        check(endpoint.held && padding == endpoint.padding && samples.data() == endpoint.samples.data(),
+              "Legacy callback did not run before the endpoint released its packet");
+        ++rendered;
+    });
+    check(packets.pump(endpoint, capacity, legacy) == active && rendered == 4 &&
+          endpoint.releases == 7 && !endpoint.released_silence && !endpoint.held,
+          "Legacy two-argument callback did not release exactly once");
 }
 
 } // namespace

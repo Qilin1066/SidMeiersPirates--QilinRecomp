@@ -52,7 +52,9 @@ public:
     // Sends interleaved stereo S16 frames through the same mixer without an endpoint.
     void render_headless(std::span<std::int16_t> samples);
     // Models a single endpoint submission. Padding describes previously accepted frames still queued.
-    void render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted);
+    // Supply a different nonzero generation to model a replacement endpoint.
+    void render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted,
+                                std::uint64_t generation = 1);
 
 private:
     class Impl;
