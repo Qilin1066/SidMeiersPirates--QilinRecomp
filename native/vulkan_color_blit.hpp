@@ -160,10 +160,22 @@ inline ColorBlitSourcePadding make_source_padding(vk::Extent2D original, vk::Ext
 
 inline void record_blit(const vk::raii::CommandBuffer& command, vk::Image source, vk::Image destination,
                         const vk::ImageBlit2& region, vk::Filter filter) {
+    if (source == destination) {
+        throw std::invalid_argument("A same-image Vulkan color blit requires a source snapshot");
+    }
     command.blitImage2(vk::BlitImageInfo2{
         .srcImage = source, .srcImageLayout = vk::ImageLayout::eTransferSrcOptimal,
         .dstImage = destination, .dstImageLayout = vk::ImageLayout::eTransferDstOptimal,
         .regionCount = 1, .pRegions = &region, .filter = filter,
+    });
+}
+
+inline void record_copy(const vk::raii::CommandBuffer& command, vk::Image source, vk::Image destination,
+                        const vk::ImageCopy2& region) {
+    command.copyImage2(vk::CopyImageInfo2{
+        .srcImage = source, .srcImageLayout = vk::ImageLayout::eTransferSrcOptimal,
+        .dstImage = destination, .dstImageLayout = vk::ImageLayout::eTransferDstOptimal,
+        .regionCount = 1, .pRegions = &region,
     });
 }
 
@@ -189,17 +201,24 @@ inline void fill_padded_source(const vk::raii::CommandBuffer& command, vk::Image
     using Stage = vk::PipelineStageFlagBits2;
     constexpr auto write = Stage::eCopy | Stage::eBlit;
     transition_scratch(command, padded, write);
-    command.copyImage2(vk::CopyImageInfo2{
-        .srcImage = source, .srcImageLayout = vk::ImageLayout::eTransferSrcOptimal,
-        .dstImage = padded, .dstImageLayout = vk::ImageLayout::eTransferDstOptimal,
-        .regionCount = 1, .pRegions = &padding.center,
-    });
+    record_copy(command, source, padded, padding.center);
     command.blitImage2(vk::BlitImageInfo2{
         .srcImage = source, .srcImageLayout = vk::ImageLayout::eTransferSrcOptimal,
         .dstImage = padded, .dstImageLayout = vk::ImageLayout::eTransferDstOptimal,
         .regionCount = padding.border_count, .pRegions = padding.border.data(), .filter = vk::Filter::eNearest,
     });
     transition_scratch(command, padded, write, Stage::eBlit);
+}
+
+inline void validate_scratch_images(vk::Image source, vk::Image destination, vk::Image scratch,
+                                    const ColorBlitScratchPlan& plan, vk::Image padded_source) {
+    if (!scratch || scratch == source || scratch == destination) {
+        throw std::invalid_argument("Fractional color blit requires a separate scratch image");
+    }
+    if (plan.source_padding &&
+        (!padded_source || padded_source == source || padded_source == destination || padded_source == scratch)) {
+        throw std::invalid_argument("Fractional source blit requires a separate padded source image");
+    }
 }
 
 } // namespace color_blit_detail
@@ -325,13 +344,11 @@ inline void fill_padded_source(const vk::raii::CommandBuffer& command, vk::Image
     if (!fallback) {
         return false;
     }
-    if (!scratch || scratch == source || scratch == destination) {
-        throw std::invalid_argument("Fractional color blit requires a separate scratch image");
+    if (source == destination) {
+        throw std::invalid_argument("A same-image Vulkan color blit requires a source snapshot");
     }
+    color_blit_detail::validate_scratch_images(source, destination, scratch, *fallback, padded_source);
     if (fallback->source_padding) {
-        if (!padded_source || padded_source == source || padded_source == destination || padded_source == scratch) {
-            throw std::invalid_argument("Fractional source blit requires a separate padded source image");
-        }
         color_blit_detail::fill_padded_source(command, source, padded_source, *fallback->source_padding);
         source = padded_source;
     }
@@ -339,11 +356,47 @@ inline void fill_padded_source(const vk::raii::CommandBuffer& command, vk::Image
     color_blit_detail::transition_scratch(command, scratch, Stage::eBlit);
     color_blit_detail::record_blit(command, source, scratch, fallback->blit, filter);
     color_blit_detail::transition_scratch(command, scratch, Stage::eBlit, Stage::eCopy);
-    command.copyImage2(vk::CopyImageInfo2{
-        .srcImage = scratch, .srcImageLayout = vk::ImageLayout::eTransferSrcOptimal,
-        .dstImage = destination, .dstImageLayout = vk::ImageLayout::eTransferDstOptimal,
-        .regionCount = 1, .pRegions = &fallback->copy,
-    });
+    color_blit_detail::record_copy(command, scratch, destination, fallback->copy);
+    return true;
+}
+
+// The original image starts and ends in transfer-source layout. The caller makes
+// prior writes available to transfer reads and provides a discardable same-format,
+// same-extent snapshot whose memory is separate from the color image and scratch.
+// An empty plan leaves the image untouched and needs no snapshot.
+[[nodiscard]] inline bool record_in_place_color_blit(
+    const vk::raii::CommandBuffer& command, vk::Image image, vk::Extent2D extent, vk::Image snapshot,
+    const ColorBlitPlan& plan, vk::Filter filter, vk::Image scratch = {}, vk::Image padded_source = {}) {
+    using Stage = vk::PipelineStageFlagBits2;
+    if (std::holds_alternative<std::monostate>(plan)) {
+        return false;
+    }
+    if (!snapshot || snapshot == image) {
+        throw std::invalid_argument("In-place color blit requires a separate source snapshot");
+    }
+    const auto* fallback = std::get_if<ColorBlitScratchPlan>(&plan);
+    if (fallback) {
+        color_blit_detail::validate_scratch_images(snapshot, image, scratch, *fallback, padded_source);
+    }
+    color_blit_detail::transition_scratch(command, snapshot, Stage::eCopy);
+    const vk::ImageCopy2 copy{
+        .srcSubresource = color_blit_detail::layer, .dstSubresource = color_blit_detail::layer,
+        .extent = {extent.width, extent.height, 1},
+    };
+    color_blit_detail::record_copy(command, image, snapshot, copy);
+    color_blit_detail::transition_scratch(command, snapshot, Stage::eCopy, Stage::eCopy | Stage::eBlit);
+    const auto write_stage = fallback ? Stage::eCopy : Stage::eBlit;
+    const vk::ImageMemoryBarrier2 target{
+        .srcStageMask = Stage::eCopy, .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+        .dstStageMask = write_stage, .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eTransferSrcOptimal, .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1},
+    };
+    command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &target});
+    static_cast<void>(record_color_blit(command, snapshot, image, scratch, plan, filter, padded_source));
+    color_blit_detail::transition_scratch(command, image, write_stage, Stage::eCopy | Stage::eBlit);
     return true;
 }
 

@@ -36,6 +36,7 @@ struct Blit {
     ColorBlitRect destination;
     vk::Filter filter;
     std::optional<vk::ClearColorValue> clear;
+    bool in_place{};
 };
 
 struct Capture {
@@ -296,16 +297,24 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
     const auto extent = capture.extent;
     const auto format = capture.format;
     const auto output_extent = capture.blit ? capture.blit->extent : extent;
+    const bool in_place = capture.blit && capture.blit->in_place;
+    if (in_place && (format != rgba_unorm || output_extent != extent)) {
+        throw std::invalid_argument("In-place replay blit requires an equal-sized RGBA capture target");
+    }
     const auto pixel_bytes = vk::DeviceSize{output_extent.width} * output_extent.height * 4;
     const auto queue = device.getQueue(family, 0);
     const GuestDrawLabel guest{.state_key = capture.replay_state};
     const std::string label = capture.replay_state ? "Replay screenshot" : "Histogram screenshot";
+    auto image_usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc;
+    if (in_place) {
+        image_usage |= vk::ImageUsageFlagBits::eTransferDst;
+    }
     vk::raii::DeviceMemory image_memory{nullptr};
     const auto image = device.createImage(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D, .format = format,
         .extent = {extent.width, extent.height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
+        .usage = image_usage,
     });
     image_memory = allocate_memory(device, physical, image.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
     image.bindMemory(*image_memory, 0);
@@ -360,6 +369,7 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
     std::optional<TransferImage> blit_target;
     std::optional<TransferImage> scratch_target;
     std::optional<TransferImage> padded_source;
+    std::optional<TransferImage> snapshot;
     ColorBlitPlan blit_plan;
     if (capture.blit) {
         const auto limits = physical.getImageFormatProperties(
@@ -373,8 +383,13 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
         }
         blit_plan = plan_color_blit(capture.blit->source, extent, capture.blit->destination, output_extent,
                                     {limits.width, limits.height}, padding_limit);
-        blit_target.emplace(create_transfer_image(physical, device, output_extent, rgba_unorm));
-        debug.name(device, *blit_target->image, label + " RGBA blit target", guest);
+        if (!in_place) {
+            blit_target.emplace(create_transfer_image(physical, device, output_extent, rgba_unorm));
+            debug.name(device, *blit_target->image, label + " RGBA blit target", guest);
+        } else if (!std::holds_alternative<std::monostate>(blit_plan)) {
+            snapshot.emplace(create_transfer_image(physical, device, extent, format));
+            debug.name(device, *snapshot->image, label + " in-place blit snapshot", guest);
+        }
         if (const auto* scratch = std::get_if<ColorBlitScratchPlan>(&blit_plan)) {
             scratch_target.emplace(create_transfer_image(physical, device, scratch->extent, rgba_unorm));
             debug.name(device, *scratch_target->image, label + " RGBA scratch blit target", guest);
@@ -415,10 +430,17 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
         command.endRenderPass();
     }
     if (capture.blit) {
-        const DebugUtils::ScopedLabel blit_label(debug, command, "Scale BGRA to RGBA");
         const auto scratch = scratch_target ? *scratch_target->image : vk::Image{};
         const auto padding = padded_source ? *padded_source->image : vk::Image{};
-        blit_for_readback(command, *image, *blit_target->image, scratch, padding, *capture.blit, blit_plan);
+        if (in_place) {
+            const DebugUtils::ScopedLabel blit_label(debug, command, "Blit in place from snapshot");
+            const auto saved = snapshot ? *snapshot->image : vk::Image{};
+            static_cast<void>(record_in_place_color_blit(
+                command, *image, extent, saved, blit_plan, capture.blit->filter, scratch, padding));
+        } else {
+            const DebugUtils::ScopedLabel blit_label(debug, command, "Scale BGRA to RGBA");
+            blit_for_readback(command, *image, *blit_target->image, scratch, padding, *capture.blit, blit_plan);
+        }
     }
     {
         const DebugUtils::ScopedLabel readback_label(debug, command, label + " readback", guest);
@@ -604,6 +626,22 @@ ReplayFrame capture_padded_histogram(std::span<const std::uint32_t> bins) {
         .filter = vk::Filter::eLinear,
         .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
     });
+}
+
+ReplayFrame capture_in_place_histogram(std::span<const std::uint32_t> bins, bool fully_clipped) {
+    VulkanValidationLog validation;
+    constexpr vk::ClearValue clear{.color = vk::ClearColorValue{.float32 = std::array{0.25f, 0.5f, 0.75f, 0.5f}}};
+    const Blit blit{
+        .extent = histogram_extent,
+        .source = {{4, 4}, {140, 60}},
+        .destination = fully_clipped ? ColorBlitRect{{280, 128}, {552, 240}} : ColorBlitRect{{70, 16}, {342, 128}},
+        .filter = vk::Filter::eLinear,
+        .clear = std::nullopt,
+        .in_place = true,
+    };
+    auto frame = capture({histogram_extent, rgba_unorm, clear, std::nullopt, bins, blit}, validation);
+    validation.require_clean();
+    return frame;
 }
 
 std::uint64_t hash_replay_frame(const ReplayFrame& frame) noexcept {

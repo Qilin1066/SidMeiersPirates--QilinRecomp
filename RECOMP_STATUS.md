@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- F33 records overlapping same-image blits through a distinct source snapshot. Empty clips allocate and record nothing, and incompatible aliases are rejected. Both GPU cases matched all 71,680 reference pixels in total. Three targeted Vulkan CTests passed with synchronization validation. The replay hash stayed bcab5869f672b325. The code diff records 4 files changed, 164 insertions(+), 20 deletions(-).
+
 - F31 added EXP and LOG to the documented VS1.1/2.0/3.0 and PS2.0/3.0 models. Five authored modules passed SPIR-V validation, and three invalid forms reported DWORD 1. All 128 Vulkan reference pixels matched across D32/S8 and D24/S8, including exact negative-zero LOG and signed input. Strict MSVC and Clang checks passed. The integrated CTests passed the offline shader suite in 2.34 seconds and the GPU fixture in 0.73 seconds. The code diff records 3 files changed, 112 insertions(+), 22 deletions(-).
 
 - D25 connects a real Win32 Vulkan presenter to a synthetic guest's Win32 thunk message queue. The desktop test checked actual presentation, resize, minimize, guest clip release, restore and guest dispatch across two threads. The desktop test passed in 1.07 seconds under Vulkan core and synchronization validation. The separate headless thunk test passed in 0.17 seconds. The code diff records 2 files changed, 94 insertions(+), 2 deletions(-).
@@ -203,7 +205,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | SPIR-V and Vulkan pixels pass for EXP, LOG, CRS, NRM, DP2ADD, and the supported projected, biased, gradient and LOD sampling paths. Remaining shader model and opcode coverage is open. |
 | F32 | Green | Vulkan GPU tests verify hashed normalized pipeline and sampler keys, dynamic draw state, creation, reuse, eviction and retained handles. Replay uses the shared cache and preserves frame hashes. Guest render-state mapping remains integration work. |
-| F33 | Partial | Vulkan color blits pass nearest and linear format conversion, paired clipping, reversed axes and fractional source and destination clipping against independent readbacks. Scratch limits are checked before allocation. Readback verifies depth/stencil in two formats. Guest StretchRect and guest state wiring remain. |
+| F33 | Partial | Color blits pass nearest and linear conversion, paired clipping, flips, fractional source and destination clipping, and overlap-safe same-image blits. Multiple depth/stencil formats pass readback. Guest StretchRect and guest state wiring remain. |
 | F34 | Green | Timeline-gated two-slot tests and 36 three-slot readbacks verify wrap, capacity growth, fence-gated reuse and exact vertices and indices with synchronization validation. A real translated shader fixture consumes the staged indexed geometry. |
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
 | F36 | Green | Desktop frame cap and shared overlay pixels passed. RenderDoc exports of an original live Win32 frame and staged indexed draw verify pass, resource, draw and guest labels. |

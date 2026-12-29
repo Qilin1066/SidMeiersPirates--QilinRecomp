@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
@@ -108,6 +109,14 @@ Pixel padded_reference_pixel(unsigned x, unsigned y) {
     const auto sx = std::clamp(4 * static_cast<int>(x) - 39, 0, 279 * 6);
     const auto sy = std::clamp(4 * static_cast<int>(y) - 31, 0, 127 * 6);
     return interpolate_source(static_cast<unsigned>(sx), static_cast<unsigned>(sy), 6);
+}
+
+Pixel in_place_reference_pixel(unsigned x, unsigned y) {
+    if (x < 70 || y < 16) {
+        return reference_pixel(x, y, true, translucent_background);
+    }
+    // Read exclusively from the original image, including where the scaled copy overlaps its source.
+    return interpolate_source(15u + 2u * (x - 70), 15u + 2u * (y - 16));
 }
 
 void check_blit_geometry() {
@@ -243,6 +252,41 @@ void check_padded_plan() {
     }
 }
 
+template<typename Handle>
+Handle fake_handle(std::uintptr_t value) {
+    if constexpr (std::is_pointer_v<Handle>) {
+        return reinterpret_cast<Handle>(value);
+    } else {
+        return static_cast<Handle>(value);
+    }
+}
+
+void check_in_place_recording_contract() {
+    using namespace pirates::smoke;
+    // Validation and empty-plan handling must complete without a live Vulkan recorder.
+    const vk::raii::CommandBuffer no_command{nullptr};
+    const vk::Image image{fake_handle<VkImage>(1)};
+    if (record_in_place_color_blit(no_command, image, {4, 4}, {}, {}, vk::Filter::eNearest)) {
+        throw std::runtime_error("An empty in-place blit required Vulkan commands");
+    }
+    const auto plan = plan_color_blit({{0, 0}, {4, 4}}, {4, 4}, {{0, 0}, {4, 4}}, {4, 4}, {});
+    bool direct_alias_rejected = false;
+    try {
+        static_cast<void>(record_color_blit(no_command, image, image, {}, plan, vk::Filter::eNearest));
+    } catch (const std::invalid_argument&) {
+        direct_alias_rejected = true;
+    }
+    bool snapshot_alias_rejected = false;
+    try {
+        static_cast<void>(record_in_place_color_blit(no_command, image, {4, 4}, image, plan, vk::Filter::eNearest));
+    } catch (const std::invalid_argument&) {
+        snapshot_alias_rejected = true;
+    }
+    if (!direct_alias_rejected || !snapshot_alias_rejected) {
+        throw std::runtime_error("An incompatible same-subresource alias reached Vulkan recording");
+    }
+}
+
 void check_pixels(const pirates::smoke::ReplayFrame& frame, const char* name, unsigned width, unsigned height,
                   const auto& expected_pixel, int tolerance = 1) {
     if (frame.width != width || frame.height != height || frame.rgba.size() != width * height * 4u) {
@@ -279,6 +323,8 @@ int main() {
         std::puts("PASS: scratch blit geometry preserves scale, reversal and integer crop");
         check_padded_plan();
         std::puts("PASS: padded blit geometry replicates source edges and covers the half-open center crop");
+        check_in_place_recording_contract();
+        std::puts("PASS: empty in-place recording and incompatible alias rejection");
         const std::array<std::uint32_t, 16> bins{8, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2};
         check_pixels(pirates::smoke::capture_frame_histogram(bins), "colored", 280, 128,
                      [](unsigned x, unsigned y) { return reference_pixel(x, y, true, background); });
@@ -303,6 +349,11 @@ int main() {
         check_pixels(pirates::smoke::capture_padded_histogram(bins), "fractional padded source blit", 560, 256,
                      padded_reference_pixel, 2);
         std::puts("PASS: 143,360 RGBA pixels matched the fractional padded source and half-open crop reference");
+        check_pixels(pirates::smoke::capture_in_place_histogram(bins), "overlapping in-place blit", 280, 128,
+                     in_place_reference_pixel, 2);
+        check_pixels(pirates::smoke::capture_in_place_histogram(bins, true), "fully clipped in-place blit", 280, 128,
+                     [](unsigned x, unsigned y) { return reference_pixel(x, y, true, translucent_background); });
+        std::puts("PASS: 71,680 RGBA pixels matched the overlapping snapshot and empty in-place references");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
