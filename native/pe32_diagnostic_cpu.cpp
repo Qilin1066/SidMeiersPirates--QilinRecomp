@@ -21,6 +21,7 @@
 #include <format>
 #include <set>
 #include <system_error>
+#include <vector>
 
 namespace pirates {
 namespace {
@@ -32,6 +33,9 @@ constexpr std::uint32_t page_size = 4096;
 constexpr std::uint32_t stack_size = 256 * 1024;
 constexpr std::uint32_t first_thunk_page = 0xf1000000;
 constexpr std::uint32_t media_thunk_base = 0xf2000000;
+constexpr std::uint32_t initializer_return = 0xf1100070;
+constexpr std::size_t max_initializer_depth = 64;
+constexpr std::size_t max_initializers = 65536;
 
 struct FreePages {
     void operator()(std::byte* address) const noexcept { VirtualFree(address, 0, MEM_RELEASE); }
@@ -87,6 +91,7 @@ public:
     std::uint32_t exit_code() const noexcept { return exit_code_; }
     std::uint32_t crt_data_address() const noexcept { return teb_address_ + 3 * page_size; }
     std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
+    void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     Json snapshot() const;
     GuestStep step(X86ThreadState& thread, const X86Memory& memory);
 
@@ -98,12 +103,18 @@ private:
     void map_image(const Pe32Image& image);
     void map_environment(const Pe32Image& image);
     void map_traps(std::span<const Pe32ImportThunk> imports, std::span<const Pe32UnimplementedImport> unresolved);
+    void advance_initializers(X86ThreadState& thread, const X86Memory& memory);
     std::uint32_t reg(int id) const;
     void reg(int id, std::uint32_t value);
 
     std::vector<std::unique_ptr<std::byte, FreePages>> allocations_;
     std::unique_ptr<uc_engine, CloseCpu> engine_;
     std::vector<X86MemoryRegion> regions_;
+    struct ExecutableRange {
+        std::uint32_t base;
+        std::size_t size;
+    };
+    std::vector<ExecutableRange> executable_image_;
     std::set<std::uint32_t> traps_;
     X86ThreadState initial_{};
     std::uint64_t remaining_;
@@ -114,6 +125,15 @@ private:
     bool hit_trap_{};
     bool exhausted_{};
     std::optional<X86FaultAccess> memory_fault_;
+    struct InitializerFrame {
+        std::uint32_t cursor;
+        std::uint32_t end;
+        std::uint32_t return_address;
+        std::uint32_t entry_esp;
+        std::uint32_t entry_eax;
+        std::uint32_t active_target{};
+    };
+    std::vector<InitializerFrame> initializers_;
 };
 
 DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
@@ -157,7 +177,11 @@ void DiagnosticCpu::Impl::map_image(const Pe32Image& image) {
         const auto size = std::min<std::size_t>(end - reinterpret_cast<std::uintptr_t>(image.data() + offset),
                                                image.size() - offset);
         if (const auto flags = permissions(info.Protect); info.State == MEM_COMMIT && flags) {
-            const auto bytes = map(image.base() + static_cast<std::uint32_t>(offset), size, flags);
+            const auto base = image.base() + static_cast<std::uint32_t>(offset);
+            const auto bytes = map(base, size, flags);
+            if (flags & UC_PROT_EXEC) {
+                executable_image_.push_back({base, size});
+            }
             std::memcpy(bytes.data(), image.data() + offset, size);
         }
         offset += size;
@@ -299,10 +323,65 @@ std::uint32_t DiagnosticCpu::Impl::control_fp(std::uint32_t value, std::uint32_t
     throw std::runtime_error("Unsupported diagnostic _controlfp mask or precision");
 }
 
+void DiagnosticCpu::Impl::begin_initializers(X86ThreadState& thread, const X86Memory& memory) {
+    const auto frame = memory.read(thread.esp, 3 * sizeof(std::uint32_t));
+    const auto begin = read32(frame, 4);
+    const auto end = read32(frame, 8);
+    if (end < begin || ((begin | end) % sizeof(std::uint32_t)) != 0 ||
+        (end - begin) / sizeof(std::uint32_t) > max_initializers) {
+        throw std::runtime_error("Invalid diagnostic _initterm initializer table");
+    }
+    if (initializers_.size() == max_initializer_depth) {
+        throw std::runtime_error("Diagnostic _initterm nesting limit exceeded");
+    }
+    initializers_.push_back({begin, end, read32(frame), thread.esp, thread.eax});
+    advance_initializers(thread, memory);
+}
+
+void DiagnosticCpu::Impl::advance_initializers(X86ThreadState& thread, const X86Memory& memory) {
+    if (initializers_.empty() || initializers_.back().entry_esp != thread.esp) {
+        throw std::runtime_error("Invalid diagnostic _initterm callback stack");
+    }
+    auto& frame = initializers_.back();
+    while (frame.cursor < frame.end) {
+        const auto target = read32(memory.read(frame.cursor, 4));
+        frame.cursor += 4;
+        if (!target) {
+            continue;
+        }
+        if (std::ranges::none_of(executable_image_, [target](const auto& range) {
+                return target >= range.base && target - range.base < range.size;
+            })) {
+            throw X86MemoryFault("Diagnostic _initterm callback is outside executable image memory",
+                                 {X86MemoryAccess::execute, target, 1});
+        }
+        if (thread.esp < sizeof(std::uint32_t)) {
+            throw X86MemoryFault("Guest _initterm callback push wraps the address space",
+                                 {X86MemoryAccess::write, thread.esp, sizeof(std::uint32_t)});
+        }
+        const auto callback_esp = thread.esp - static_cast<std::uint32_t>(sizeof(std::uint32_t));
+        write32(memory.write(callback_esp, 4), 0, initializer_return);
+        frame.active_target = target;
+        thread.esp = callback_esp;
+        thread.eip = target;
+        return;
+    }
+    thread.esp += 4;
+    thread.eip = frame.return_address;
+    thread.eax = frame.entry_eax;
+    initializers_.pop_back();
+}
+
 GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& memory) {
-    if (thread.eip == diagnostic_return) {
+    const auto return_from_entry = [&] {
+        if (!initializers_.empty()) {
+            throw std::runtime_error("Guest entry returned with pending diagnostic _initterm callbacks");
+        }
         exit_code_ = thread.eax;
-        return {GuestStepKind::halt};
+        return GuestStep{GuestStepKind::halt};
+    };
+    if (thread.eip == diagnostic_return) {
+        return return_from_entry();
     }
     reg(UC_X86_REG_EAX, thread.eax);
     reg(UC_X86_REG_ESP, thread.esp);
@@ -331,13 +410,16 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
         throw std::runtime_error(timed_out ? "Guest execution timed out" :
                                  "Guest execution stopped before an import or entry-point return");
     }
+    if (thread.eip == initializer_return) {
+        advance_initializers(thread, memory);
+        return {GuestStepKind::advance};
+    }
     if (thread.eip == diagnostic_exit_thunk) {
         exit_code_ = read32(memory.read(thread.esp, 8), 4);
         return {GuestStepKind::halt};
     }
     if (thread.eip == diagnostic_return) {
-        exit_code_ = thread.eax;
-        return {GuestStepKind::halt};
+        return return_from_entry();
     }
     return {GuestStepKind::import_call};
 }
@@ -353,6 +435,12 @@ Json DiagnosticCpu::Impl::snapshot() const {
         Register{"ss", UC_X86_REG_SS}, Register{"mxcsr", UC_X86_REG_MXCSR},
     };
     Json result = Json::object();
+    if (!initializers_.empty()) {
+        auto& callbacks = result["crt_initializers"] = Json::array();
+        for (const auto& frame : initializers_) {
+            callbacks.push_back({{"target", hex32(frame.active_target)}, {"caller_return", hex32(frame.return_address)}});
+        }
+    }
     auto& values = result["registers"] = Json::object();
     for (const auto& [name, id] : registers) {
         values[name] = hex32(reg(id));
@@ -400,6 +488,10 @@ Json DiagnosticCpu::snapshot() const { return impl_->snapshot(); }
 
 std::uint32_t DiagnosticCpu::control_fp(std::uint32_t value, std::uint32_t mask) {
     return impl_->control_fp(value, mask);
+}
+
+void DiagnosticCpu::begin_initializers(X86ThreadState& thread, const X86Memory& memory) {
+    impl_->begin_initializers(thread, memory);
 }
 
 GuestStep DiagnosticCpu::step(void* instance, X86ThreadState& thread, const X86Memory& memory) {

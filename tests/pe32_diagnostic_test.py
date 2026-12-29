@@ -288,6 +288,62 @@ def crt_app_type_fixture(path, *, invalid_control=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def initializer_fixture(path, failure=None):
+    image = single_module_fixture(path, ("_initterm", "FixtureStop"), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e583ec1889e6c745fc00000000"))  # ebp=entry esp / reserve table and counter
+    relocations = []
+    fixups = []
+    callbacks = {}
+
+    def set_slot(displacement, label=None):
+        code.extend(bytes((0xC7, 0x45, displacement & 0xFF)))  # mov [ebp+disp8],imm32
+        if label:
+            fixups.append((len(code), label))
+        code.extend(b"\0" * 4)
+
+    def run_table(begin, end):
+        for displacement in (end, begin):
+            code.extend(bytes((0x8D, 0x45, displacement & 0xFF, 0x50)))  # lea eax,[ebp+disp8] / push eax
+        code.extend(b"\xff\x15")
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+        code.extend(b"\x83\xc4\x08")  # caller cleans two arguments
+
+    def append_digit(digit):
+        code.extend(bytes.fromhex("6b45fc0a83c0") + bytes((digit,)) + bytes.fromhex("8945fc"))
+
+    set_slot(-0x18, "invalid" if failure == "target" else "first")
+    set_slot(-0x14)
+    set_slot(-0x10, "second")
+    set_slot(-0x0C, "nested")
+    set_slot(-0x08)
+    run_table(-0x0C, -0x0C)  # Empty range.
+    code.extend(bytes.fromhex("837dfc0074020f0b"))  # empty range did not run an initializer
+    run_table(-0x18, -0x1C if failure == "range" else -0x0C)
+    code.extend(bytes.fromhex("39f474020f0b837dfc7b74020f0b89ec31c0c3"))  # esp check, counter=123, return
+    callbacks["first"] = TEXT_RVA + len(code)
+    append_digit(1)
+    run_table(-0x0C, -0x04)
+    code.append(0xC3)
+    callbacks["nested"] = TEXT_RVA + len(code)
+    append_digit(2)
+    if failure == "import":
+        code.extend(b"\xff\x15")
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4))
+    if failure == "entry-return":
+        code.extend(bytes.fromhex("ff6500"))  # jmp to the saved entry return, bypassing callback continuation
+    code.append(0xC3)
+    callbacks["second"] = TEXT_RVA + len(code)
+    append_digit(3)
+    code.append(0xC3)
+    callbacks["invalid"] = IDATA_RVA + 0x180
+    for offset, label in fixups:
+        relocations.append(0x3000 | offset)
+        struct.pack_into("<I", code, offset, IMAGE_BASE + callbacks[label])
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -379,6 +435,28 @@ def main():
         crt_app_type_fixture(invalid_crt_target, invalid_control=True)
         result = invoke(exe, invalid_crt_target, crt_report, "--strict-stubs")
         assert result.returncode == 1 and "Unsupported diagnostic _controlfp mask or precision" in result.stderr, result.stderr
+
+        initializer_target = root / "crt-initializers.exe"
+        initializer_report = root / "initializer-stubs.hpp"
+        initializer_fixture(initializer_target)
+        result = invoke(exe, initializer_target, initializer_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(initializer_report) == [], result.stderr
+        for case, message in (("range", "Invalid diagnostic _initterm initializer table"),
+                              ("target", "Diagnostic _initterm callback is outside executable image memory"),
+                              ("entry-return", "Guest entry returned with pending diagnostic _initterm callbacks")):
+            initializer_fixture(initializer_target, failure=case)
+            result = invoke(exe, initializer_target, initializer_report, "--strict-stubs")
+            assert result.returncode == 1 and message in result.stderr, result.stderr
+        initializer_fixture(initializer_target, failure="import")
+        result = invoke(exe, initializer_target, initializer_report, "--strict-stubs")
+        assert result.returncode == 1, result.stderr
+        hits = import_records(result)
+        assert len(hits) == 1 and hits[0]["symbol"] == "FixtureStop", hits
+        chain = hits[0]["crt_initializers"]
+        assert len(chain) == 2 and int(chain[0]["target"], 16) < int(chain[1]["target"], 16), chain
+        assert all(int(frame["caller_return"], 16) < int(chain[1]["target"], 16) for frame in chain), chain
+        print("PASS: CRT initializer order, skipped nulls, nested callbacks, strict call chain and invalid ranges")
+
 
 
 if __name__ == "__main__":
