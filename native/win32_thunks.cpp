@@ -48,7 +48,8 @@ enum class Api : std::uint32_t {
     CreateWindow, PostMessage, PeekMessage, DispatchMessage,
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
     FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
-    ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage, DestroyWindow
+    ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage, DestroyWindow,
+    GetFileAttributes
 };
 
 struct Definition {
@@ -102,8 +103,9 @@ constexpr std::array definitions{
     Definition{"user32.dll", "ScreenToClient", 2, 0},
     Definition{"user32.dll", "GetMessageA", 4, 0xffffffffu},
     Definition{"user32.dll", "DestroyWindow", 1, 0},
+    Definition{"kernel32.dll", "GetFileAttributesA", 1, INVALID_FILE_ATTRIBUTES},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::DestroyWindow) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetFileAttributes) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -1209,6 +1211,22 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     switch (api) {
     case Api::CreateFile:
         return create_file(args, thread, memory);
+    case Api::GetFileAttributes: {
+        const auto name = widen(memory.string(args[0]));
+        const std::lock_guard paths_lock(paths_);
+        const auto target = virtual_path(root_, name);
+        const auto handle = checked_handle(CreateFileW(target.path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        FILE_ATTRIBUTE_TAG_INFO info{};
+        if (!GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &info, sizeof(info))) {
+            api_error(GetLastError());
+        }
+        if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            api_error(ERROR_ACCESS_DENIED);
+        }
+        return info.FileAttributes;
+    }
     case Api::ReadFile:
     case Api::SetFilePointer:
         return file_io(api, args, thread, memory);

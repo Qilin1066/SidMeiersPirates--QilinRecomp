@@ -150,6 +150,23 @@ void file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
     }
     Guest guest;
     guest.string(path, "D:\\mixed/DEMO.bin");
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    const auto attributes = guest.call(runtime, "GetFileAttributesA", {path});
+    check(attributes != INVALID_FILE_ATTRIBUTES &&
+          attributes == GetFileAttributesW((root / L"MiXeD" / L"Demo.BIN").c_str()) &&
+          guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "GetFileAttributesA did not report the case-insensitive match");
+    guest.string(path, "mixed");
+    const auto directory_attributes = guest.call(runtime, "GetFileAttributesA", {path});
+    check(directory_attributes != INVALID_FILE_ATTRIBUTES && (directory_attributes & FILE_ATTRIBUTE_DIRECTORY),
+          "GetFileAttributesA did not identify the directory");
+    guest.string(path, "mixed\\absent.bin");
+    check(guest.call(runtime, "GetFileAttributesA", {path}) == INVALID_FILE_ATTRIBUTES &&
+          guest.cpu.last_error == ERROR_FILE_NOT_FOUND, "GetFileAttributesA accepted an absent leaf");
+    guest.string(path, "..\\escape.bin");
+    check(guest.call(runtime, "GetFileAttributesA", {path}) == INVALID_FILE_ATTRIBUTES &&
+          guest.cpu.last_error == ERROR_INVALID_NAME, "GetFileAttributesA accepted a root escape");
+    guest.string(path, "D:\\mixed/DEMO.bin");
     guest.put(security, 12);
     guest.put(security + 4, 0);
     guest.put(security + 8, 0);
