@@ -1,10 +1,13 @@
 #include "vulkan_d3d9_surfaces.hpp"
 
+#include "vulkan_smoke.hpp"
+
 #include <d3d9.h>
 
 #include <array>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -103,6 +106,36 @@ void wait_for_transfer(const vk::raii::Device& device, const vk::raii::Queue& qu
         std::this_thread::yield();
     }
 }
+
+struct HeadlessD3d9Device {
+    explicit HeadlessD3d9Device(std::shared_ptr<VulkanValidationLog> log)
+        : validation(log ? std::move(log) : std::make_shared<VulkanValidationLog>()),
+          instance(loader.create_instance({}, nullptr, validation.get())), messenger(validation->watch(instance)) {
+        constexpr auto required = vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eTransferSrc |
+                                  vk::FormatFeatureFlagBits::eTransferDst | vk::FormatFeatureFlagBits::eBlitSrc |
+                                  vk::FormatFeatureFlagBits::eBlitDst;
+        auto adapters = instance.enumeratePhysicalDevices();
+        for (auto& candidate : adapters) {
+            const auto queue = find_graphics_queue(candidate);
+            const auto features = candidate.getFormatProperties(vk::Format::eB8G8R8A8Unorm).optimalTilingFeatures;
+            if (queue && (features & required) == required) {
+                physical = std::move(candidate);
+                device = create_device(physical, queue->queue_family);
+                surfaces.emplace(physical, device, queue->queue_family);
+                return;
+            }
+        }
+        throw std::runtime_error("No Vulkan 1.3 graphics device supports D3D9 color surface transfers");
+    }
+
+    VulkanLoader loader;
+    std::shared_ptr<VulkanValidationLog> validation;
+    vk::raii::Instance instance;
+    vk::raii::DebugUtilsMessengerEXT messenger;
+    vk::raii::PhysicalDevice physical{nullptr};
+    vk::raii::Device device{nullptr};
+    std::optional<VulkanD3d9Surfaces> surfaces;
+};
 
 } // namespace
 
@@ -225,6 +258,14 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
     } catch (const vk::OutOfHostMemoryError&) {
         return static_cast<std::uint32_t>(E_OUTOFMEMORY);
     }
+}
+
+std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, std::uint32_t arena_size,
+                                                  std::shared_ptr<VulkanValidationLog> validation) {
+    auto owner = std::make_shared<HeadlessD3d9Device>(std::move(validation));
+    auto* surfaces = &*owner->surfaces;
+    std::shared_ptr<Win32D3d9Backend> backend(std::move(owner), surfaces);
+    return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend));
 }
 
 } // namespace pirates::smoke

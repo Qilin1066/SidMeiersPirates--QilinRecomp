@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -32,7 +33,7 @@ void require(bool condition, const char* message) {
 }
 
 std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
-                                        std::optional<std::uint32_t> queue_family) {
+                                        const std::shared_ptr<VulkanValidationLog>& owning_bridge_validation = {}) {
     constexpr std::uint32_t base = 0x00700000;
     constexpr std::uint32_t parameters = base + 0x100;
     constexpr std::uint32_t device_out = base + 0x180;
@@ -63,10 +64,11 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
         queued.emplace(std::move(blit));
         return S_OK;
     };
-    auto backend = queue_family ? std::make_shared<VulkanD3d9Surfaces>(physical, device, *queue_family)
-                                : std::make_shared<VulkanD3d9Surfaces>(physical, device, capture);
-    auto bridge = std::make_shared<Win32D3d9>(base + arena_offset, arena_size, backend);
-    Win32Thunks thunks(std::filesystem::current_path(), {}, {}, {.d3d9 = bridge});
+    auto bridge = owning_bridge_validation
+        ? make_vulkan_d3d9_bridge(base + arena_offset, arena_size, owning_bridge_validation)
+        : std::make_shared<Win32D3d9>(base + arena_offset, arena_size,
+                                     std::make_shared<VulkanD3d9Surfaces>(physical, device, capture));
+    Win32Thunks thunks(std::filesystem::current_path(), {}, {}, {.d3d9 = std::move(bridge)});
 
     const auto put = [&](std::uint32_t address, std::uint32_t value) {
         x86_abi::write32(memory.write(address, 4), 0, value);
@@ -109,20 +111,21 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     const auto stretch = method(guest_device, 34);
     const auto first = call(stretch, {guest_device, source, 0, destination, rectangle, D3DTEXF_POINT});
     const auto second = call(stretch, {guest_device, source, 0, destination, rectangle, D3DTEXF_POINT});
-    if (queue_family) {
+    if (owning_bridge_validation) {
         put(alias_source + 8, 2);
         put(alias_source + 12, 2);
         require(first == S_OK && second == S_OK &&
                     call(stretch, {guest_device, destination, alias_source, destination, rectangle, D3DTEXF_POINT}) == S_OK &&
                     call(stretch, {guest_device, destination, 0, source, 0, D3DTEXF_POINT}) == S_OK,
                 "Guest StretchRect did not submit first-use, repeated, in-place, and reversed Vulkan transfers");
+        // The bridge must destroy the still-live guest surfaces before its device.
     } else {
         require(first == static_cast<std::uint32_t>(D3DERR_DEVICELOST) && second == S_OK &&
                     scheduled == 2 && queued.has_value(),
                 "Guest StretchRect did not preserve the scheduler result");
-    }
-    for (const auto object : {source, destination, guest_device, factory}) {
-        require(call(method(object, 2), {object}) == 0, "Guest COM surface was not released");
+        for (const auto object : {source, destination, guest_device, factory}) {
+            require(call(method(object, 2), {object}) == 0, "Guest COM surface was not released");
+        }
     }
     return queued;
 }
@@ -139,9 +142,10 @@ void image_barrier(const vk::raii::CommandBuffer& command, const VulkanSurface& 
     command.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
 }
 
-void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, std::uint32_t family) {
-    static_cast<void>(guest_blits(physical, device, family));
-    auto blit = *guest_blits(physical, device, std::nullopt);
+void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, std::uint32_t family,
+                const std::shared_ptr<VulkanValidationLog>& validation) {
+    static_cast<void>(guest_blits(physical, device, validation));
+    auto blit = *guest_blits(physical, device);
     // The bridge and backend have been destroyed; only scheduled work owns the images.
     vk::raii::DeviceMemory storage{nullptr};
     const auto readback = device.createBuffer({.size = sizeof(Pixels), .usage = vk::BufferUsageFlagBits::eTransferDst});
@@ -216,10 +220,10 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
     }
 }
 
-void run(VulkanValidationLog& validation) {
+void run(const std::shared_ptr<VulkanValidationLog>& validation) {
     const VulkanLoader loader;
-    const auto instance = loader.create_instance({}, nullptr, &validation);
-    const auto messenger = validation.watch(instance);
+    const auto instance = loader.create_instance({}, nullptr, validation.get());
+    const auto messenger = validation->watch(instance);
     constexpr auto required = vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eTransferSrc |
                               vk::FormatFeatureFlagBits::eTransferDst | vk::FormatFeatureFlagBits::eBlitSrc |
                               vk::FormatFeatureFlagBits::eBlitDst;
@@ -228,7 +232,7 @@ void run(VulkanValidationLog& validation) {
         const auto features = physical.getFormatProperties(vk::Format::eB8G8R8A8Unorm).optimalTilingFeatures;
         if (adapter && (features & required) == required) {
             const auto device = create_device(physical, adapter->queue_family);
-            verify_gpu(physical, device, adapter->queue_family);
+            verify_gpu(physical, device, adapter->queue_family, validation);
             return;
         }
     }
@@ -239,10 +243,10 @@ void run(VulkanValidationLog& validation) {
 
 int main() {
     try {
-        VulkanValidationLog validation;
+        const auto validation = std::make_shared<VulkanValidationLog>();
         run(validation);
-        validation.require_clean();
-        std::puts("PASS: guest D3D9 transfer queue handled repeated and in-place blits and copied all inset pixels");
+        validation->require_clean();
+        std::puts("PASS: owned D3D9 bridge submitted guest blits, cleaned up live surfaces, and matched Vulkan readback");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

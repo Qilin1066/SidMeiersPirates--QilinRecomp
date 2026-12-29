@@ -7,6 +7,8 @@
 
 namespace pirates::smoke {
 
+class VulkanValidationLog;
+
 struct VulkanD3d9Blit {
     VulkanSurfaceLease source;
     VulkanSurfaceLease destination;
@@ -52,5 +54,11 @@ private:
     Schedule schedule_;
     std::unique_ptr<VulkanD3d9TransferQueue> transfer_queue_;
 };
+
+// Owns a headless Vulkan 1.3 device and its transfer queue for the lifetime of
+// the guest bridge. The caller provides writable guest memory for the arena,
+// binds Win32D3d9::imports(), and installs the result in Win32ThunkOptions.
+[[nodiscard]] std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(
+    std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<VulkanValidationLog> validation = {});
 
 } // namespace pirates::smoke
