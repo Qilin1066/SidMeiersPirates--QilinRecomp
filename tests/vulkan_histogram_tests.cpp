@@ -44,20 +44,21 @@ Pixel reference_pixel(unsigned x, unsigned y, bool histogram, Pixel clear) {
     return color;
 }
 
-Pixel interpolate_source(unsigned quarter_x, unsigned quarter_y) {
-    const auto src_x = quarter_x / 4;
-    const auto src_y = quarter_y / 4;
-    const auto wx = quarter_x % 4;
-    const auto wy = quarter_y % 4;
+Pixel interpolate_source(unsigned subpixel_x, unsigned subpixel_y, unsigned precision = 4) {
+    const auto src_x = subpixel_x / precision;
+    const auto src_y = subpixel_y / precision;
+    const auto wx = subpixel_x % precision;
+    const auto wy = subpixel_y % precision;
     const auto tl = reference_pixel(src_x, src_y, true, translucent_background);
     const auto tr = reference_pixel(src_x + 1, src_y, true, translucent_background);
     const auto bl = reference_pixel(src_x, src_y + 1, true, translucent_background);
     const auto br = reference_pixel(src_x + 1, src_y + 1, true, translucent_background);
     Pixel output{};
     for (std::size_t channel = 0; channel < output.size(); ++channel) {
-        const auto left = (4 - wy) * tl[channel] + wy * bl[channel];
-        const auto right = (4 - wy) * tr[channel] + wy * br[channel];
-        output[channel] = static_cast<std::uint8_t>(((4 - wx) * left + wx * right + 8) / 16);
+        const auto left = (precision - wy) * tl[channel] + wy * bl[channel];
+        const auto right = (precision - wy) * tr[channel] + wy * br[channel];
+        const auto weight = precision * precision;
+        output[channel] = static_cast<std::uint8_t>(((precision - wx) * left + wx * right + weight / 2) / weight);
     }
     return output;
 }
@@ -96,6 +97,17 @@ Pixel fractional_reference_pixel(unsigned x, unsigned y) {
     }
     // The nominal destination starts at (-7,6). Cropping seven columns leaves the original 2x phase.
     return interpolate_source(29u + 2u * x, 15u + 2u * (y - 6));
+}
+
+Pixel padded_reference_pixel(unsigned x, unsigned y) {
+    // A center exactly on a leading edge is included. The last edge is exclusive.
+    if (x < 9 || x >= 429 || y < 7 || y >= 199) {
+        return destination_clear;
+    }
+    // Invert the requested 3:2 blit at each destination center, then clamp to the original edge texels.
+    const auto sx = std::clamp(4 * static_cast<int>(x) - 39, 0, 279 * 6);
+    const auto sy = std::clamp(4 * static_cast<int>(y) - 31, 0, 127 * 6);
+    return interpolate_source(static_cast<unsigned>(sx), static_cast<unsigned>(sy), 6);
 }
 
 void check_blit_geometry() {
@@ -170,7 +182,7 @@ void check_scratch_plan() {
 
     const auto plan = plan_color_blit({{0, 0}, {4, 4}}, {4, 4}, {{7, 8}, {-1, 0}}, {6, 6}, {8, 8});
     const auto* scratch = std::get_if<ColorBlitScratchPlan>(&plan);
-    if (!scratch || scratch->extent != vk::Extent2D{8, 8} ||
+    if (!scratch || scratch->source_padding || scratch->extent != vk::Extent2D{8, 8} ||
         scratch->blit.srcOffsets[0] != vk::Offset3D{0, 0, 0} ||
         scratch->blit.srcOffsets[1] != vk::Offset3D{4, 4, 1} ||
         scratch->blit.dstOffsets[0] != vk::Offset3D{8, 8, 0} ||
@@ -193,6 +205,41 @@ void check_scratch_plan() {
     }
     if (!limit_rejected || !source_rejected) {
         throw std::runtime_error("Scratch planning accepted an oversized image or unsupported clipped source");
+    }
+}
+
+void check_padded_plan() {
+    using pirates::smoke::ColorBlitScratchPlan;
+    using pirates::smoke::plan_color_blit;
+    const auto plan = plan_color_blit({{-1, -1}, {281, 129}}, {280, 128},
+                                      {{8, 6}, {431, 201}}, {560, 256}, {560, 256}, vk::Extent2D{282, 130});
+    const auto* scratch = std::get_if<ColorBlitScratchPlan>(&plan);
+    if (!scratch || !scratch->source_padding || scratch->blit.srcOffsets[0] != vk::Offset3D{0, 0, 0} ||
+        scratch->blit.srcOffsets[1] != vk::Offset3D{282, 130, 1} ||
+        scratch->copy.srcOffset != vk::Offset3D{1, 1, 0} || scratch->copy.dstOffset != vk::Offset3D{9, 7, 0} ||
+        scratch->copy.extent != vk::Extent3D{420, 192, 1}) {
+        throw std::runtime_error("Padded blit changed the full transform or the half-open pixel-center crop");
+    }
+    const auto& padding = *scratch->source_padding;
+    if (padding.extent != vk::Extent2D{282, 130} || padding.center.dstOffset != vk::Offset3D{1, 1, 0} ||
+        padding.center.extent != vk::Extent3D{280, 128, 1} || padding.border_count != 8 ||
+        padding.border[7].srcOffsets[0] != vk::Offset3D{279, 127, 0} ||
+        padding.border[7].dstOffsets[0] != vk::Offset3D{281, 129, 0}) {
+        throw std::runtime_error("Padded blit does not cover the image and replicate its edge texels");
+    }
+    const auto no_centers = plan_color_blit({{-100, 0}, {100, 1}}, {1, 1}, {{0, 0}, {2, 1}}, {2, 1}, {});
+    if (!std::holds_alternative<std::monostate>(no_centers)) {
+        throw std::runtime_error("A fractional source crop with no covered centers allocated scratch images");
+    }
+    bool rejected = false;
+    try {
+        static_cast<void>(plan_color_blit({{-1, -1}, {281, 129}}, {280, 128},
+                                          {{8, 6}, {431, 201}}, {560, 256}, {560, 256}, vk::Extent2D{281, 130}));
+    } catch (const std::length_error&) {
+        rejected = true;
+    }
+    if (!rejected) {
+        throw std::runtime_error("Padded source exceeded its independent extent limit");
     }
 }
 
@@ -230,6 +277,8 @@ int main() {
         std::puts("PASS: forward and flipped affine blit geometry, empty intersections and fractional rejection");
         check_scratch_plan();
         std::puts("PASS: scratch blit geometry preserves scale, reversal and integer crop");
+        check_padded_plan();
+        std::puts("PASS: padded blit geometry replicates source edges and covers the half-open center crop");
         const std::array<std::uint32_t, 16> bins{8, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2};
         check_pixels(pirates::smoke::capture_frame_histogram(bins), "colored", 280, 128,
                      [](unsigned x, unsigned y) { return reference_pixel(x, y, true, background); });
@@ -251,6 +300,9 @@ int main() {
         check_pixels(pirates::smoke::capture_fractional_histogram(bins), "fractional scratch blit", 560, 256,
                      fractional_reference_pixel, 2);
         std::puts("PASS: 143,360 RGBA pixels matched the phase-preserving fractional scratch blit reference");
+        check_pixels(pirates::smoke::capture_padded_histogram(bins), "fractional padded source blit", 560, 256,
+                     padded_reference_pixel, 2);
+        std::puts("PASS: 143,360 RGBA pixels matched the fractional padded source and half-open crop reference");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
