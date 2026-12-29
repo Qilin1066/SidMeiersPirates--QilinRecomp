@@ -4,6 +4,12 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- Final Windows x64 C++23 Release verification passed 28/28 CTests in 23.57 seconds with core and synchronization validation for 14 GPU tests, including five desktop tests. No owned compiler or linker warnings. The linked desktop guest received a 462-by-273 native WM_SIZE. Bring-up, replay and manifest/packaged SDK selective rebuild checks passed after serializing the concurrent SDK refresh.
+
+- H44 MSVC AddressSanitizer passed the headless and desktop Win32 window tests 2/2 in 2.06 seconds, the standalone instrumented StretchRect GPU fixture, and the PCM, media and WASAPI worker suites. The final WASAPI worker and media tests also passed diagnostic Clang UBSan. Silent live playback and underrun passed. After a 140 ms stall drained 960 queued frames of a 1,920-frame buffer, four callbacks resumed and retired 9,600 more bytes.
+
+- Verification matched all eight original D: edit hashes and 27 isolated build inputs. This checkpoint made no runtime source changes.
+
 - A08 serializes SDK refreshes from generated CMake builds. Concurrent linked fixtures had hit MSBuild error MSB3374 in their shared ZERO_CHECK output. With the origin lock, both generated builds ran together successfully, including live guest WM_SIZE and offscreen replay. The separate portable SDK fixture also passed selective rebuilds and deterministic emission across 18 generated files. The code diff records 2 files changed, 21 insertions(+), 5 deletions(-).
 
 - F31 added EXPP and LOGP with native-probed VS1 lane results and scalar VS2/VS3 results. The VS1 zero logarithm follows the finite Windows software reference. The tested native D3D9 hardware uses different zero lanes. Three SPIR-V fixtures passed and four negatives identified DWORD 1. All 128 new Vulkan reference pixels matched with synchronization validation. Strict MSVC and Clang passed. The code diff records 3 files changed, 114 insertions(+), 3 deletions(-).
@@ -249,7 +255,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | SPIR-V and Vulkan pixels pass for EXPP, LOGP, POW, shader model 3 SINCOS, PS3 component derivatives, DST, LIT, EXP, LOG, CRS, NRM, DP2ADD and the supported projected, biased, gradient and LOD sampling paths. Remaining shader models and opcodes are open. |
 | F32 | Green | Vulkan GPU tests verify hashed normalized pipeline and sampler keys, dynamic draw state, creation, reuse, eviction and retained handles. Replay uses the shared cache and preserves frame hashes. Guest render-state mapping remains integration work. |
-| F33 | Partial | The Vulkan StretchRect dispatcher validates surface metadata and replay uses its color routing. Tests cover clipped, converted and in-place color blits and full-surface depth/stencil copies. The guest COM surface registry and guest driver-capability checks remain open. |
+| F33 | Partial | The Vulkan StretchRect dispatcher validates surface metadata and replay uses its color routing. Tests cover clipped, converted and in-place color blits and full-surface depth/stencil copies. Guest Direct3DCreate9 is still unimplemented. The COM device and surface registry and guest driver-capability checks remain open. |
 | F34 | Green | Timeline-gated two-slot tests and 36 three-slot readbacks verify wrap, capacity growth, fence-gated reuse and exact vertices and indices with synchronization validation. A real translated shader fixture consumes the staged indexed geometry. |
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
 | F36 | Green | Desktop frame cap and shared overlay pixels passed. RenderDoc exports of an original live Win32 frame and staged indexed draw verify pass, resource, draw and guest labels. |
@@ -269,5 +275,5 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | Affects | Condition | Work that can continue |
 | --- | --- | --- |
 | H45 and Linux portions of H43/H44 | This Windows verification host has no installed WSL distro or local container runtime. A Linux runner is required for Linux execution proof. | Linux source and CI coverage can be developed here. Record the first actual Linux run separately. |
-| E27 hardware disconnect and overrun | The latest default endpoint lookup returned 0x80070490. Earlier silent live playback and underrun tests passed when an endpoint was available. Controlled physical disconnect, reconnect and hardware overrun remain unverified. | Exercise deterministic endpoint cancellation and reopen. The last confirmed old endpoint padding bounds known retirement. |
+| E27 hardware disconnect and overrun | The default endpoint was available for the latest silent playback and underrun runs. Physical disconnect, reconnect and forced hardware overrun remain unverified. | The endpoint fixtures cover failure, cancellation, replacement and confirmed retirement. |
 | Native game boot and gameplay parity | Current linked and graphics proofs use synthetic inputs. | Continue generic compatibility, tooling, and runtime regressions with synthetic fixtures. |
