@@ -14,6 +14,8 @@ class Win32Timing {
 public:
     explicit Win32Timing(std::shared_ptr<Win32Clock> clock = {});
     [[nodiscard]] std::uint64_t counter() const noexcept;
+    // An injected clock starts at 1970-01-01 00:00:00 UTC for FILETIME queries.
+    [[nodiscard]] std::uint64_t system_file_time() const noexcept;
     static constexpr std::uint64_t frequency = 1'000'000'000;
     void sleep(std::uint32_t milliseconds);
     static constexpr std::uint32_t token(WinmmTimer timer) noexcept {
@@ -24,6 +26,7 @@ public:
     bool invoke_winmm(X86ThreadState& thread, const X86Memory& memory, Win32Trace* trace = nullptr);
 
 private:
+    const bool custom_clock_;
     std::shared_ptr<Win32Clock> clock_;
     std::mutex mutex_;
     std::map<std::uint32_t, unsigned> periods_;

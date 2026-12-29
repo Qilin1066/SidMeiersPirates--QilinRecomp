@@ -1493,6 +1493,78 @@ public:
     bool corrupt_address{};
 };
 
+void file_time_calls(const std::filesystem::path& root) {
+    constexpr auto name = "GetSystemTimeAsFileTime";
+    constexpr auto output = Guest::data + 1;
+    constexpr std::array start{
+        std::byte{0x87}, std::byte{0x56}, std::byte{0x51}, std::byte{0xd5},
+        std::byte{0xde}, std::byte{0xb1}, std::byte{0x9d}, std::byte{0x01},
+    };
+    auto advanced = start;
+    advanced.front() = std::byte{0x88};
+    const auto imports = Win32Thunks::imports();
+    const auto previous = std::ranges::find_if(imports, [](const auto& entry) {
+        return std::get<std::string_view>(entry.symbol) == "ReleaseMutex";
+    });
+    check(previous != imports.end() && imports.back().guest_address == previous->guest_address + 16 &&
+          std::get<std::string_view>(imports.back().symbol) == name,
+          "FILETIME import did not append a new stable core token");
+
+    const auto query = [&](Win32Thunks& runtime, Guest& guest, const auto& expected) {
+        guest.memory.write(output - 1, 1).front() = std::byte{0xa5};
+        guest.memory.write(output + 8, 1).front() = std::byte{0x5a};
+        check(guest.call(runtime, name, {output}) == 0 && guest.cpu.last_error == ERROR_BUSY &&
+              std::ranges::equal(guest.memory.read(output, 8), expected) &&
+              guest.memory.read(output - 1, 1).front() == std::byte{0xa5} &&
+              guest.memory.read(output + 8, 1).front() == std::byte{0x5a},
+              "FILETIME output bytes, bounds or LastError differ");
+    };
+    const auto fault = [&](Win32Thunks& runtime, Guest& guest) {
+        guest.put(Guest::last_byte - 3, 0xdecafbad);
+        guest.call(runtime, name, {Guest::last_byte - 3});
+        check(guest.cpu.last_error == ERROR_NOACCESS && guest.get(Guest::last_byte - 3) == 0xdecafbad,
+              "FILETIME wrote part of an inaccessible output range");
+    };
+    InMemoryTrace trace;
+    const auto clock = std::make_shared<pirates::ManualWin32Clock>(123'456'789ns);
+    {
+        Win32Thunks record(root, {}, {}, {.clock = clock, .trace = &trace});
+        Guest guest;
+        guest.cpu.last_error = ERROR_BUSY;
+        query(record, guest, start);
+        query(record, guest, start);
+        clock->advance(13ns);
+        query(record, guest, advanced);
+        fault(record, guest);
+    }
+    check(trace.entries.size() == 4 && trace.entries.front().api == "kernel32.dll!GetSystemTimeAsFileTime" &&
+          trace.entries.front().result.writes.size() == 1 && trace.entries.front().result.writes.front().address == output &&
+          std::ranges::equal(trace.entries.front().result.writes.front().bytes, start) &&
+          trace.entries.back().result.writes.empty(), "FILETIME trace did not preserve the exact successful output");
+    trace.replay = true;
+    auto other_clock = std::make_shared<pirates::ManualWin32Clock>(42ms);
+    Win32Thunks playback(root, {}, {}, {.clock = other_clock, .trace = &trace});
+    Guest guest;
+    query(playback, guest, start);
+    query(playback, guest, start);
+    query(playback, guest, advanced);
+    fault(playback, guest);
+    check(trace.cursor == trace.entries.size() && other_clock->elapsed() == 42ms,
+          "FILETIME playback did not consume the trace or changed the injected clock");
+
+    const auto utc = [] {
+        FILETIME stamp{};
+        ::GetSystemTimeAsFileTime(&stamp);
+        return std::uint64_t{stamp.dwHighDateTime} << 32 | stamp.dwLowDateTime;
+    };
+    Win32Thunks live(root);
+    const auto before = utc();
+    guest.call(live, name, {output});
+    const auto after = utc();
+    const auto guest_stamp = std::uint64_t{guest.get(output + 4)} << 32 | guest.get(output);
+    check(guest_stamp >= before && guest_stamp <= after, "Live guest FILETIME did not match host UTC");
+}
+
 void replay_calls(const std::filesystem::path& root) {
     constexpr auto output = Guest::data + 1;
     constexpr auto message = Guest::data + 0x20;
@@ -1732,6 +1804,7 @@ int main(int argc, char** argv) {
         destroy_windows(data.path);
         registry_calls(data.path);
         timing_calls(data.path);
+        file_time_calls(data.path);
         replay_calls(data.path);
         std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");
         return 0;

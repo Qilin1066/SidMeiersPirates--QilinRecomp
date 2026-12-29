@@ -77,10 +77,22 @@ void ManualWin32Clock::sleep(std::uint32_t delay) {
 }
 
 Win32Timing::Win32Timing(std::shared_ptr<Win32Clock> clock)
-    : clock_(clock ? std::move(clock) : std::make_shared<SteadyWin32Clock>()) {}
+    : custom_clock_(static_cast<bool>(clock)),
+      clock_(clock ? std::move(clock) : std::make_shared<SteadyWin32Clock>()) {}
 
 std::uint64_t Win32Timing::counter() const noexcept {
     return static_cast<std::uint64_t>(clock_->elapsed().count());
+}
+
+std::uint64_t Win32Timing::system_file_time() const noexcept {
+    if (custom_clock_) {
+        using FileTimeTicks = duration<std::int64_t, std::ratio<1, 10'000'000>>;
+        constexpr std::int64_t unix_epoch = 116'444'736'000'000'000; // 100 ns ticks since 1601-01-01 UTC.
+        return static_cast<std::uint64_t>(unix_epoch + duration_cast<FileTimeTicks>(clock_->elapsed()).count());
+    }
+    FILETIME output{};
+    ::GetSystemTimeAsFileTime(&output);
+    return (std::uint64_t{output.dwHighDateTime} << 32) | output.dwLowDateTime;
 }
 
 void Win32Timing::sleep(std::uint32_t delay) {

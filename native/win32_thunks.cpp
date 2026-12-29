@@ -67,7 +67,7 @@ enum class Api : std::uint32_t {
     GetFileAttributes, FindFirst, FindNext, FindClose,
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
-    CreateMutex, ReleaseMutex
+    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime
 };
 
 struct Definition {
@@ -132,8 +132,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "WaitForMultipleObjects", 4, WAIT_FAILED},
     Definition{"kernel32.dll", "CreateMutexA", 3, 0},
     Definition{"kernel32.dll", "ReleaseMutex", 1, FALSE},
+    Definition{"kernel32.dll", "GetSystemTimeAsFileTime", 1, ERROR_NOACCESS},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::ReleaseMutex) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetSystemTimeAsFileTime) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -169,6 +170,7 @@ std::string_view trace_api(Api api) {
     case Api::ScreenToClient: return "user32.dll!ScreenToClient";
     case Api::QueryPerformanceCounter: return "kernel32.dll!QueryPerformanceCounter";
     case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
+    case Api::GetSystemTimeAsFileTime: return "kernel32.dll!GetSystemTimeAsFileTime";
     case Api::Sleep: return "kernel32.dll!Sleep";
     case Api::Rand: return "msvcrt.dll!rand";
     case Api::Srand: return "msvcrt.dll!srand";
@@ -180,6 +182,9 @@ std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::u
                                                  std::uint32_t eax) {
     if (api == Api::GetMessage && (eax == TRUE || eax == FALSE)) {
         return x86_abi::TraceOutput{args[0], guest_msg_size};
+    }
+    if (api == Api::GetSystemTimeAsFileTime && eax == 0) {
+        return x86_abi::TraceOutput{args[0], sizeof(std::uint64_t)};
     }
     if (eax == TRUE) {
         if (api == Api::PeekMessage) {
@@ -1752,6 +1757,13 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         write32(output, 4, static_cast<std::uint32_t>(value >> 32));
         return TRUE;
     }
+    case Api::GetSystemTimeAsFileTime: {
+        const auto output = memory.write(args[0], 8);
+        const auto value = timing_.system_file_time();
+        write32(output, 0, static_cast<std::uint32_t>(value));
+        write32(output, 4, static_cast<std::uint32_t>(value >> 32));
+        return 0;
+    }
     case Api::Sleep:
         timing_.sleep(args[0]);
         return 0;
@@ -1824,8 +1836,11 @@ void Win32Thunks::post_primary_host_window_message(const HostWindowMessage& mess
 std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {
     static const auto entries = [] {
         std::array<Pe32ImportThunk, import_table.size() + Win32Media::import_count> result{};
-        const auto next = std::ranges::copy(import_table, result.begin()).out;
-        std::ranges::copy(Win32Media::imports(), next);
+        // Keep the original public core/WinMM order and append newer core exports after it.
+        constexpr auto appended = import_table.begin() + static_cast<std::size_t>(Api::GetSystemTimeAsFileTime);
+        const auto media = std::copy(import_table.begin(), appended, result.begin());
+        const auto next = std::ranges::copy(Win32Media::imports(), media).out;
+        std::copy(appended, import_table.end(), next);
         return result;
     }();
     return entries;
