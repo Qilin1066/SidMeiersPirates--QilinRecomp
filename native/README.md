@@ -189,6 +189,21 @@ The reactive-mask fixture checks 128 output pixels against the maximum RGB
 difference. It exercises formatless R8 writes without the signed SDK DLL,
 FP16 or compute derivatives.
 
+### Source-built optical-flow luminance
+
+The pinned FSR 3.1.6 optical-flow preparation pass can also run independently.
+It converts synthetic color input to R8_UINT luminance and has no compute
+shader derivative requirement. This fixture covers luminance preparation.
+Frame interpolation still needs the other optical-flow and interpolation passes.
+
+```powershell
+$luma = "$out/prepare_luma.spv"
+python -B tools/fsr3_framegen_luma.py --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $luma
+cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_LUMA_SPIRV=$luma" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
+ctest --preset windows-x64 -R 'fsr3-source-framegen-luma' --output-on-failure
+```
+
 ### Source-built Vulkan upscaler
 
 The optional Windows x64 source host builds AMD's Vulkan backend against

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -17,8 +18,6 @@ using Access = vk::AccessFlagBits2;
 using Stage = vk::PipelineStageFlagBits2;
 using Layout = vk::ImageLayout;
 
-constexpr vk::Extent3D extent{16, 8, 1};
-constexpr vk::DeviceSize pixels = extent.width * extent.height;
 constexpr vk::ImageSubresourceRange color_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1,
 };
@@ -32,7 +31,7 @@ vk::raii::DeviceMemory allocate(const vk::raii::PhysicalDevice& physical, const 
             return device.allocateMemory({.allocationSize = requirements.size, .memoryTypeIndex = index});
         }
     }
-    throw std::runtime_error("No compatible memory for the FSR reactive-mask fixture");
+    throw std::runtime_error("No compatible memory for the FSR source-shader fixture");
 }
 
 struct Image {
@@ -42,7 +41,7 @@ struct Image {
 };
 
 Image make_image(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
-                 vk::Format format, vk::ImageUsageFlags usage) {
+                 vk::Extent3D extent, vk::Format format, vk::ImageUsageFlags usage) {
     auto image = device.createImage({
         .imageType = vk::ImageType::e2D, .format = format, .extent = extent,
         .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
@@ -92,18 +91,20 @@ std::vector<std::uint32_t> read_shader(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
     if (!input || size <= 0 || size > 1024 * 1024 || size % sizeof(std::uint32_t) != 0) {
-        throw std::runtime_error("Invalid FSR reactive-mask SPIR-V size");
+        throw std::runtime_error("Invalid FSR source-shader SPIR-V size");
     }
     std::vector<std::uint32_t> words(static_cast<std::size_t>(size) / sizeof(std::uint32_t));
     input.seekg(0);
     if (!input.read(reinterpret_cast<char*>(words.data()), size) || words.front() != 0x07230203) {
-        throw std::runtime_error("Could not read the FSR reactive-mask SPIR-V");
+        throw std::runtime_error("Could not read the FSR source-shader SPIR-V");
     }
     return words;
 }
 
 void check_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
-               std::uint32_t family) {
+               std::uint32_t family, bool luma) {
+    const vk::Extent3D extent = luma ? vk::Extent3D{32, 32, 1} : vk::Extent3D{16, 8, 1};
+    const auto pixels = extent.width * extent.height;
     const float priority = 1.f;
     const vk::DeviceQueueCreateInfo queue_info{
         .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority,
@@ -114,26 +115,34 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
                                                 .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
     const auto queue = device.getQueue(family, 0);
     constexpr auto sampled = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
-    const auto opaque = make_image(physical, device, vk::Format::eR8G8B8A8Unorm, sampled);
-    const auto composited = make_image(physical, device, vk::Format::eR8G8B8A8Unorm, sampled);
-    const auto mask = make_image(physical, device, vk::Format::eR8Unorm,
+    const auto opaque = make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled);
+    const auto composited = make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled);
+    const auto mask = make_image(physical, device, extent, luma ? vk::Format::eR8Uint : vk::Format::eR8Unorm,
                                 vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc);
     const auto readback = make_buffer(physical, device, pixels, vk::BufferUsageFlagBits::eTransferDst);
     const struct {
         float scale, threshold, binary;
         std::uint32_t flags;
     } reactive{1.f, 0.f, 0.f, 8}; // SDK USE_COMPONENTS_MAX.
-    const auto constants = make_buffer(physical, device, sizeof(reactive), vk::BufferUsageFlagBits::eUniformBuffer);
-    std::memcpy(constants.memory.mapMemory(0, sizeof(reactive)), &reactive, sizeof(reactive));
+    const struct {
+        std::int32_t width, height;
+        std::uint32_t pyramid_level, pyramid_levels, frame_index, transfer_function;
+        float min_luminance, max_luminance;
+    } optical_flow{32, 32, 0, 1, 0, 0, 0.f, 100.f}; // SDK sRGB transfer function.
+    const auto constants_size = luma ? sizeof(optical_flow) : sizeof(reactive);
+    const auto* constants_data = luma ? static_cast<const void*>(&optical_flow) : &reactive;
+    const auto constants = make_buffer(physical, device, constants_size, vk::BufferUsageFlagBits::eUniformBuffer);
+    std::memcpy(constants.memory.mapMemory(0, constants_size), constants_data, constants_size);
     constants.memory.unmapMemory();
 
     using Descriptor = vk::DescriptorType;
     constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
-    constexpr std::array bindings{
+    const auto constants_binding = luma ? 256u : 257u;
+    const std::array bindings{
         vk::DescriptorSetLayoutBinding{0, Descriptor::eSampledImage, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{1, Descriptor::eSampledImage, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{128, Descriptor::eStorageImage, 1, stage, nullptr},
-        vk::DescriptorSetLayoutBinding{257, Descriptor::eUniformBuffer, 1, stage, nullptr},
+        vk::DescriptorSetLayoutBinding{constants_binding, Descriptor::eUniformBuffer, 1, stage, nullptr},
     };
     const auto layout = device.createDescriptorSetLayout({.bindingCount = static_cast<std::uint32_t>(bindings.size()), .pBindings = bindings.data()});
     constexpr std::array sizes{
@@ -149,7 +158,7 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
     const vk::DescriptorImageInfo a{.imageView = *opaque.view, .imageLayout = Layout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo b{.imageView = *composited.view, .imageLayout = Layout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo c{.imageView = *mask.view, .imageLayout = Layout::eGeneral};
-    const vk::DescriptorBufferInfo d{.buffer = *constants.buffer, .range = sizeof(reactive)};
+    const vk::DescriptorBufferInfo d{.buffer = *constants.buffer, .range = constants_size};
     const std::array writes{
         vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 0, .descriptorCount = 1,
                                .descriptorType = Descriptor::eSampledImage, .pImageInfo = &a},
@@ -157,7 +166,7 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
                                .descriptorType = Descriptor::eSampledImage, .pImageInfo = &b},
         vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 128, .descriptorCount = 1,
                                .descriptorType = Descriptor::eStorageImage, .pImageInfo = &c},
-        vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 257, .descriptorCount = 1,
+        vk::WriteDescriptorSet{.dstSet = set, .dstBinding = constants_binding, .descriptorCount = 1,
                                .descriptorType = Descriptor::eUniformBuffer, .pBufferInfo = &d},
     };
     device.updateDescriptorSets(writes, {});
@@ -177,10 +186,11 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
                Stage::eNone, Access::eNone, Stage::eComputeShader, Access::eShaderStorageWrite);
     command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
     command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
-    command.dispatch(extent.width / 8, extent.height / 8, 1);
+    const auto pixels_per_group = luma ? 32u : 8u;
+    command.dispatch(extent.width / pixels_per_group, extent.height / pixels_per_group, 1);
     transition(command, *mask.image, Layout::eGeneral, Layout::eTransferSrcOptimal,
                Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
-    constexpr vk::BufferImageCopy2 region{
+    const vk::BufferImageCopy2 region{
         .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1}, .imageExtent = extent,
     };
     command.copyImageToBuffer2({.srcImage = *mask.image, .srcImageLayout = Layout::eTransferSrcOptimal,
@@ -194,21 +204,24 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
     queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
     if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
         device.waitIdle();
-        throw std::runtime_error("FSR reactive-mask readback timed out");
+        throw std::runtime_error("FSR source-shader readback timed out");
     }
 
-    std::array<std::uint8_t, pixels> output{};
+    std::vector<std::uint8_t> output(pixels);
     std::memcpy(output.data(), readback.memory.mapMemory(0, pixels), pixels);
     readback.memory.unmapMemory();
+    // Truncated Rec. 709 luma for RGB (32, 64, 0), or the maximum RGB delta for the reactive mask.
+    const auto expected = luma ? static_cast<unsigned>(32.f * 0.2126f + 64.f * 0.7152f) : 160u;
     for (const auto value : output) {
-        if (value != 160) {
-            std::fprintf(stderr, "FSR reactive mask got %u, expected 160\n", unsigned{value});
-            throw std::runtime_error("FSR reactive mask differs from the maximum RGB delta");
+        if (value != expected) {
+            std::fprintf(stderr, "FSR %s got %u, expected %u\n", luma ? "optical-flow luma" : "reactive mask",
+                         unsigned{value}, expected);
+            throw std::runtime_error("Unexpected FSR readback pixel");
         }
     }
 }
 
-bool run(const std::filesystem::path& shader, VulkanValidationLog& validation) {
+bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -218,12 +231,12 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation) {
                           vk::QueueFlagBits::eCompute) || !physical.getFeatures().shaderStorageImageWriteWithoutFormat) {
             continue;
         }
-        const auto formats = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(vk::Format::eR8Unorm);
+        const auto formats = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(luma ? vk::Format::eR8Uint : vk::Format::eR8Unorm);
         if (!(formats.get<vk::FormatProperties3>().optimalTilingFeatures &
               vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat)) {
             continue;
         }
-        check_gpu(shader, physical, adapter->queue_family);
+        check_gpu(shader, physical, adapter->queue_family, luma);
         return true;
     }
     return false;
@@ -233,17 +246,19 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 2) {
-            throw std::invalid_argument("Pass the validated FSR 3.1.6 autogen_reactive SPIR-V path");
+        const bool luma = argc == 3 && std::string_view(argv[2]) == "--framegen-luma";
+        if (argc != 2 && !luma) {
+            throw std::invalid_argument("Pass the validated FSR 3.1.6 SPIR-V path and --framegen-luma for optical flow");
         }
         VulkanValidationLog validation;
-        const auto ran = run(argv[1], validation);
+        const auto ran = run(argv[1], validation, luma);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with R8 formatless storage writes");
             return 77;
         }
-        std::puts("PASS: source-built FSR 3.1.6 reactive mask matched all 128 R8 pixels");
+        std::puts(luma ? "PASS: source-built FSR 3.1.6 optical-flow luma matched all 1024 R8_UINT pixels"
+                       : "PASS: source-built FSR 3.1.6 reactive mask matched all 128 R8 pixels");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
