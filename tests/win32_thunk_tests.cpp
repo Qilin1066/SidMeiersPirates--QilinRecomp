@@ -991,7 +991,7 @@ void presenter_input(const std::filesystem::path& root) {
 
     frame(0);
     const auto initial = presenter.stats();
-    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
+    auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
     const auto other = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
     check(window && other, "Guest input windows were not created");
     constexpr auto msg = Guest::data + 0x81;
@@ -1038,8 +1038,18 @@ void presenter_input(const std::filesystem::path& root) {
     presenter.restore();
     wait_for_size(SIZE_RESTORED, 337, 219);
     frame(2);
+
+    const auto previous_window = window;
+    check(guest.call(runtime, "DestroyWindow", {previous_window}) == TRUE,
+          "Guest could not destroy the window bound to the presenter");
+    window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
+    check(window && window != previous_window, "Replacement guest window creation failed");
+    wait_for_size(SIZE_RESTORED, 337, 219);
+    presenter.resize(349, 227);
+    wait_for_size(SIZE_RESTORED, 349, 227);
+    frame(3);
     presenter.finish();
-    std::puts("PASS: real HWND resize, minimize, clip release, restore and guest dispatch across threads");
+    std::puts("PASS: real HWND resize, minimize, clip release, restore and primary-window rebinding");
 }
 #endif
 

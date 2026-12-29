@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- D25 extended the real desktop regression to destroy the guest primary while keeping the presenter open. The replacement guest received the cached 337-by-219 extent, the subsequent 349-by-227 HWND resize, and another presented frame. The headless and desktop cases each passed five consecutive times in 5.45 seconds with Vulkan synchronization validation for desktop. The code diff records 1 file changed, 12 insertions(+), 2 deletions(-).
+
 - D25 added owner-checked DestroyWindow lifecycle. A three-level guest window tree verified parent-before-child WM_DESTROY, child-before-parent WM_NCDESTROY, valid handles during callbacks, rejection of foreign and reentrant destruction, stale-event removal, clip release and presenter rebinding. The Win32 thunk and Vulkan desktop tests passed 2/2 in 1.16 seconds including synchronization validation. The code diff records 3 files changed, 197 insertions(+), 30 deletions(-).
 
 - F31 added VS/PS 2?3 POW and VS/PS 3 SINCOS. Four authored shaders passed SPIR-V validation and six invalid forms reported DWORD 1. All 128 new Vulkan reference pixels matched across D32/S8 and D24/S8 under synchronization validation. Strict MSVC and Clang builds passed. The code diff records 3 files changed, 98 insertions(+), 3 deletions(-).
