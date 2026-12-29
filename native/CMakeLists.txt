@@ -134,7 +134,7 @@ endif()
 
 if(WIN32)
     add_library(PiratesPe32 STATIC
-        pe32_image.cpp win32_thunks.cpp win32_media.cpp wasapi_output.cpp
+        pe32_image.cpp win32_thunks.cpp win32_d3d9.cpp win32_media.cpp wasapi_output.cpp
         guest_harness.cpp virtual_registry.cpp win32_timing.cpp win32_resources.cpp)
     target_link_libraries(PiratesPe32 PRIVATE PiratesPcm ole32 uuid dxguid winmm user32 nlohmann_json::nlohmann_json)
     target_compile_features(PiratesPe32 PUBLIC cxx_std_23)
@@ -142,6 +142,11 @@ if(WIN32)
     target_compile_definitions(PiratesPe32 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)
     target_include_directories(PiratesPe32 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     pirates_strict_warnings(PiratesPe32)
+
+    if(TARGET PiratesVulkanStretchRectTests)
+        target_link_libraries(PiratesVulkanStretchRectTests PRIVATE PiratesPe32)
+        target_compile_definitions(PiratesVulkanStretchRectTests PRIVATE PIRATES_TEST_D3D9_GUEST)
+    endif()
 
     if(BUILD_TESTING)
         add_executable(PiratesPe32Tests ../tests/pe32_image_tests.cpp)
@@ -156,6 +161,13 @@ if(WIN32)
         pirates_strict_warnings(PiratesWin32ThunkTests)
         add_test(NAME pirates-win32-thunks COMMAND PiratesWin32ThunkTests)
         set_tests_properties(pirates-win32-thunks PROPERTIES TIMEOUT 30)
+
+        add_executable(PiratesWin32D3d9Tests ../tests/win32_d3d9_tests.cpp)
+        target_compile_definitions(PiratesWin32D3d9Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesWin32D3d9Tests PRIVATE PiratesPe32)
+        pirates_strict_warnings(PiratesWin32D3d9Tests)
+        add_test(NAME pirates-win32-d3d9 COMMAND PiratesWin32D3d9Tests)
+        set_tests_properties(pirates-win32-d3d9 PROPERTIES TIMEOUT 30)
 
         add_executable(PiratesWin32MediaTests ../tests/win32_media_tests.cpp)
         target_compile_definitions(PiratesWin32MediaTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)

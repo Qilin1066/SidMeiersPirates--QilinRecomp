@@ -1,0 +1,423 @@
+#include "win32_d3d9.hpp"
+#include "x86_abi.hpp"
+
+#define CINTERFACE
+#include <d3d9.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+#include <utility>
+
+namespace pirates {
+namespace {
+
+using Args = std::span<const std::uint32_t>;
+using x86_abi::read32;
+using x86_abi::write32;
+
+constexpr std::string_view module = "d3d9.dll";
+constexpr std::uint32_t token_base = 0xf2800000;
+constexpr std::uint32_t interface_stride = 0x1000;
+constexpr std::uint32_t slot_stride = 16;
+constexpr std::uint32_t invalid_call = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+constexpr std::uint32_t bad_pointer = static_cast<std::uint32_t>(E_POINTER);
+enum class Interface : std::uint32_t { exports, factory, device, surface };
+constexpr std::array interface_names{std::string_view{}, std::string_view{"IDirect3D9"},
+                                     std::string_view{"IDirect3DDevice9"}, std::string_view{"IDirect3DSurface9"}};
+constexpr std::array slot_counts{
+    std::size_t{1}, sizeof(IDirect3D9Vtbl) / sizeof(void*), sizeof(IDirect3DDevice9Vtbl) / sizeof(void*),
+    sizeof(IDirect3DSurface9Vtbl) / sizeof(void*),
+};
+static_assert(slot_counts[1] == 17 && slot_counts[2] == 119 && slot_counts[3] == 17);
+
+constexpr std::uint32_t token(Interface type, std::uint32_t slot) noexcept {
+    return token_base + static_cast<std::uint32_t>(type) * interface_stride + slot * slot_stride;
+}
+
+constexpr std::array imports_table{
+    Pe32ImportThunk{module, std::string_view{"Direct3DCreate9"}, token(Interface::exports, 0)},
+};
+
+// Slots are offsets in the SDK vtable. The guest stores four-byte thunk tokens.
+constexpr auto adapter_count = offsetof(IDirect3D9Vtbl, GetAdapterCount) / sizeof(void*);
+constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
+constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
+constexpr auto create_target = offsetof(IDirect3DDevice9Vtbl, CreateRenderTarget) / sizeof(void*);
+constexpr auto create_depth = offsetof(IDirect3DDevice9Vtbl, CreateDepthStencilSurface) / sizeof(void*);
+constexpr auto stretch = offsetof(IDirect3DDevice9Vtbl, StretchRect) / sizeof(void*);
+constexpr auto begin_scene = offsetof(IDirect3DDevice9Vtbl, BeginScene) / sizeof(void*);
+constexpr auto end_scene = offsetof(IDirect3DDevice9Vtbl, EndScene) / sizeof(void*);
+constexpr auto get_device = offsetof(IDirect3DSurface9Vtbl, GetDevice) / sizeof(void*);
+constexpr auto get_type = offsetof(IDirect3DSurface9Vtbl, GetType) / sizeof(void*);
+constexpr auto get_desc = offsetof(IDirect3DSurface9Vtbl, GetDesc) / sizeof(void*);
+
+struct Method {
+    std::uint32_t slot;
+    std::uint8_t args;
+    std::string_view name;
+};
+
+constexpr std::array common_methods{Method{0, 3, "QueryInterface"}, Method{1, 1, "AddRef"}, Method{2, 1, "Release"}};
+constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}, Method{create_device, 7, "CreateDevice"}};
+constexpr std::array device_methods{
+    Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
+    Method{create_depth, 9, "CreateDepthStencilSurface"}, Method{stretch, 6, "StretchRect"},
+    Method{begin_scene, 1, "BeginScene"}, Method{end_scene, 1, "EndScene"},
+};
+constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
+                                     Method{get_desc, 2, "GetDesc"}};
+constexpr Method create_factory{0, 1, "Direct3DCreate9"};
+
+struct Thunk {
+    Interface type;
+    std::uint32_t slot;
+};
+
+std::optional<Thunk> decode(std::uint32_t address) noexcept {
+    if (address < token_base || (address - token_base) % slot_stride) {
+        return std::nullopt;
+    }
+    const auto index = (address - token_base) / interface_stride;
+    const auto slot = (address - token_base) % interface_stride / slot_stride;
+    if (index >= slot_counts.size() || slot >= slot_counts[index]) {
+        return std::nullopt;
+    }
+    return Thunk{static_cast<Interface>(index), slot};
+}
+
+const Method* method(Thunk thunk) noexcept {
+    if (thunk.type == Interface::exports) {
+        return &create_factory;
+    }
+    if (thunk.slot < common_methods.size()) {
+        return &common_methods[thunk.slot];
+    }
+    std::span<const Method> methods = factory_methods;
+    if (thunk.type == Interface::device) {
+        methods = device_methods;
+    } else if (thunk.type == Interface::surface) {
+        methods = surface_methods;
+    }
+    const auto found = std::ranges::find(methods, thunk.slot, &Method::slot);
+    return found == methods.end() ? nullptr : &*found;
+}
+
+bool supports_iid(Interface type, const GUID& iid) noexcept {
+    return iid == IID_IUnknown || (type == Interface::factory && iid == IID_IDirect3D9) ||
+           (type == Interface::device && iid == IID_IDirect3DDevice9) ||
+           (type == Interface::surface && (iid == IID_IDirect3DSurface9 || iid == IID_IDirect3DResource9));
+}
+
+bool supports_format(std::uint32_t format, bool depth) noexcept {
+    return depth ? (format == D3DFMT_D16 || format == D3DFMT_D24S8 || format == D3DFMT_D32)
+                 : (format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8);
+}
+
+std::optional<Win32D3d9Rect> read_rect(const X86Memory& memory, std::uint32_t address) {
+    if (!address) {
+        return std::nullopt;
+    }
+    const auto bytes = memory.read(address, sizeof(std::uint32_t) * 4);
+    return Win32D3d9Rect{std::bit_cast<std::int32_t>(read32(bytes)), std::bit_cast<std::int32_t>(read32(bytes, 4)),
+                         std::bit_cast<std::int32_t>(read32(bytes, 8)), std::bit_cast<std::int32_t>(read32(bytes, 12))};
+}
+
+Win32D3d9Rect full_rect(const Win32D3d9SurfaceDesc& desc) noexcept {
+    return {0, 0, static_cast<std::int32_t>(desc.width), static_cast<std::int32_t>(desc.height)};
+}
+
+bool inside(const Win32D3d9Rect& rect, const Win32D3d9Rect& full) noexcept {
+    return rect.left >= 0 && rect.top >= 0 && rect.left < rect.right && rect.top < rect.bottom &&
+           rect.right <= full.right && rect.bottom <= full.bottom;
+}
+
+struct Object {
+    Interface type;
+    std::uint32_t parent{};
+    std::uint32_t refs{1};
+    std::uint32_t next_free{};
+    bool inside_scene{};
+    Win32D3d9SurfaceDesc description{};
+    std::unique_ptr<Win32D3d9Surface> surface{};
+};
+
+constexpr std::size_t footprint(Interface type) noexcept {
+    // Factory and surface interfaces have the same number of slots.
+    return type == Interface::device ? 1 : 0;
+}
+
+} // namespace
+
+class Win32D3d9::Impl {
+public:
+    Impl(std::uint32_t address, std::uint32_t size, std::shared_ptr<Win32D3d9Backend> backend)
+        : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)) {
+        if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
+            throw std::invalid_argument("D3D9 bridge requires a dedicated writable guest arena and a backend");
+        }
+    }
+
+    std::uint32_t dispatch(Thunk thunk, Args args, const X86Memory& memory);
+
+private:
+    std::span<std::byte> output(const X86Memory& memory, std::uint32_t address, std::size_t size) const;
+    std::uint32_t publish(Object object, const X86Memory& memory);
+    std::uint32_t add_ref(Object& object) noexcept;
+    std::uint32_t release(std::uint32_t address) noexcept;
+    std::uint32_t query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory);
+    std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
+    std::uint32_t stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory);
+    std::uint32_t get_parent(const Object& object, std::uint32_t destination, const X86Memory& memory);
+
+    std::uint32_t arena_begin_;
+    std::uint64_t arena_end_;
+    std::uint64_t next_;
+    std::array<std::uint32_t, 2> free_{};
+    std::shared_ptr<Win32D3d9Backend> backend_;
+    std::unordered_map<std::uint32_t, Object> objects_;
+};
+
+std::span<std::byte> Win32D3d9::Impl::output(const X86Memory& memory, std::uint32_t address, std::size_t size) const {
+    if (address < arena_end_ && std::uint64_t{address} + size > arena_begin_) {
+        throw X86MemoryFault("D3D9 output overlaps its object arena", {X86MemoryAccess::write, address, size});
+    }
+    return memory.write(address, size);
+}
+
+std::uint32_t Win32D3d9::Impl::publish(Object object, const X86Memory& memory) {
+    const auto slots = static_cast<std::uint32_t>(slot_counts[static_cast<std::size_t>(object.type)]);
+    const auto bytes = (slots + 1) * 4;
+    auto& free = free_[footprint(object.type)];
+    if (!free && bytes > arena_end_ - next_) {
+        throw std::bad_alloc();
+    }
+    const auto address = free ? free : static_cast<std::uint32_t>(next_);
+    auto storage = memory.write(address, bytes);
+    write32(storage, 0, address + 4);
+    for (std::uint32_t slot = 0; slot < slots; ++slot) {
+        write32(storage, 4 + slot * 4, token(object.type, slot));
+    }
+    const auto parent = object.parent;
+    if (free) {
+        auto& retired = objects_.find(address)->second;
+        free = retired.next_free;
+        retired = std::move(object);
+    } else {
+        objects_.emplace(address, std::move(object));
+        next_ += bytes;
+    }
+    if (parent) {
+        add_ref(objects_.at(parent));
+    }
+    return address;
+}
+
+std::uint32_t Win32D3d9::Impl::add_ref(Object& object) noexcept {
+    if (object.refs != std::numeric_limits<std::uint32_t>::max()) {
+        ++object.refs;
+    }
+    return object.refs;
+}
+
+std::uint32_t Win32D3d9::Impl::release(std::uint32_t address) noexcept {
+    auto& object = objects_.find(address)->second;
+    const auto refs = --object.refs;
+    if (!refs) {
+        const auto parent = std::exchange(object.parent, 0);
+        object.surface.reset();
+        auto& free = free_[footprint(object.type)];
+        object.next_free = std::exchange(free, address);
+        if (parent) {
+            release(parent);
+        }
+    }
+    return refs;
+}
+
+std::uint32_t Win32D3d9::Impl::query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory) {
+    GUID iid{};
+    const auto bytes = memory.read(args[1], sizeof(iid));
+    const auto result = output(memory, args[2], 4);
+    std::memcpy(&iid, bytes.data(), sizeof(iid));
+    if (!supports_iid(object.type, iid)) {
+        write32(result, 0, 0);
+        return static_cast<std::uint32_t>(E_NOINTERFACE);
+    }
+    add_ref(object);
+    write32(result, 0, address);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::get_parent(const Object& object, std::uint32_t destination, const X86Memory& memory) {
+    const auto result = output(memory, destination, 4);
+    add_ref(objects_.at(object.parent));
+    write32(result, 0, object.parent);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory) {
+    const auto result = output(memory, args[7], 4);
+    write32(result, 0, 0);
+    constexpr auto max_dimension = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+    if (!args[1] || !args[2] || args[1] > max_dimension || args[2] > max_dimension ||
+        !supports_format(args[3], depth) || args[4] != D3DMULTISAMPLE_NONE || args[5] || (!depth && args[6]) || args[8]) {
+        return invalid_call;
+    }
+    const Win32D3d9SurfaceDesc description{args[1], args[2], args[3], depth, depth && args[6] != 0};
+    auto surface = backend_->create_surface(description);
+    if (!surface) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    }
+    write32(result, 0, publish({.type = Interface::surface, .parent = device, .description = description,
+                               .surface = std::move(surface)}, memory));
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory) {
+    const auto source = objects_.find(args[1]);
+    const auto destination = objects_.find(args[3]);
+    if (source == objects_.end() || destination == objects_.end() || !source->second.surface ||
+        !destination->second.surface || source->second.parent != device || destination->second.parent != device) {
+        return invalid_call;
+    }
+    Win32D3d9Filter filter{};
+    switch (args[5]) {
+    case D3DTEXF_NONE: filter = Win32D3d9Filter::none; break;
+    case D3DTEXF_POINT: filter = Win32D3d9Filter::point; break;
+    case D3DTEXF_LINEAR: filter = Win32D3d9Filter::linear; break;
+    default: return invalid_call;
+    }
+    const auto& src = source->second.description;
+    const auto& dst = destination->second.description;
+    if (src.depth_stencil != dst.depth_stencil) {
+        return invalid_call;
+    }
+    const auto source_rect = read_rect(memory, args[2]);
+    const auto destination_rect = read_rect(memory, args[4]);
+    const auto src_full = full_rect(src);
+    const auto dst_full = full_rect(dst);
+    const auto from = source_rect.value_or(src_full);
+    const auto to = destination_rect.value_or(dst_full);
+    if (!inside(from, src_full) || !inside(to, dst_full)) {
+        return invalid_call;
+    }
+    const bool same_shape = from.right - from.left == to.right - to.left &&
+                            from.bottom - from.top == to.bottom - to.top;
+    if ((src.depth_stencil &&
+        (in_scene || src.discardable || dst.discardable || src.format != dst.format || args[1] == args[3] ||
+         !same_shape || from != src_full || to != dst_full || filter != Win32D3d9Filter::none)) ||
+        (args[1] == args[3] && !same_shape)) {
+        return invalid_call;
+    }
+    return backend_->stretch_rect(*source->second.surface, *destination->second.surface,
+                                  {source_rect, destination_rect, filter});
+}
+
+std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory& memory) {
+    if (thunk.type == Interface::exports) {
+        return (args[0] & 0x7fffffffu) == 32 ? publish({.type = Interface::factory}, memory) : 0;
+    }
+    const auto entry = objects_.find(args[0]);
+    if (entry == objects_.end() || !entry->second.refs || entry->second.type != thunk.type) {
+        return thunk.slot == 1 || thunk.slot == 2 ? 0 : invalid_call;
+    }
+    auto& object = entry->second;
+    switch (thunk.slot) {
+    case 0: return query_interface(args[0], object, args, memory);
+    case 1: return add_ref(object);
+    case 2: return release(args[0]);
+    default: break;
+    }
+    if (thunk.type == Interface::factory) {
+        if (thunk.slot == adapter_count) {
+            return 1;
+        }
+        const auto result = output(memory, args[6], 4);
+        write32(result, 0, 0);
+        const auto presentation = memory.read(args[5], 56);
+        // Windowed, non-multisampled x86 D3DPRESENT_PARAMETERS with no implicit depth surface.
+        if (args[1] != D3DADAPTER_DEFAULT || args[2] != D3DDEVTYPE_HAL || !read32(presentation, 32) ||
+            read32(presentation, 16) != D3DMULTISAMPLE_NONE || read32(presentation, 20) || read32(presentation, 36)) {
+            return invalid_call;
+        }
+        write32(result, 0, publish({.type = Interface::device, .parent = args[0]}, memory));
+        return S_OK;
+    }
+    if (thunk.type == Interface::device) {
+        switch (thunk.slot) {
+        case get_factory: return get_parent(object, args[1], memory);
+        case create_target: return create_surface(args[0], false, args, memory);
+        case create_depth: return create_surface(args[0], true, args, memory);
+        case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
+        case begin_scene:
+        case end_scene: {
+            const bool entering = thunk.slot == begin_scene;
+            if (object.inside_scene == entering) {
+                return invalid_call;
+            }
+            object.inside_scene = entering;
+            return S_OK;
+        }
+        default: return invalid_call;
+        }
+    }
+    if (thunk.slot == get_device) {
+        return get_parent(object, args[1], memory);
+    }
+    if (thunk.slot == get_type) {
+        return D3DRTYPE_SURFACE;
+    }
+    const auto& desc = object.description;
+    const std::array description{
+        desc.format, static_cast<std::uint32_t>(D3DRTYPE_SURFACE),
+        static_cast<std::uint32_t>(desc.depth_stencil ? D3DUSAGE_DEPTHSTENCIL : D3DUSAGE_RENDERTARGET),
+        static_cast<std::uint32_t>(D3DPOOL_DEFAULT), static_cast<std::uint32_t>(D3DMULTISAMPLE_NONE),
+        std::uint32_t{0}, desc.width, desc.height,
+    };
+    const auto result = output(memory, args[1], sizeof(description));
+    std::memcpy(result.data(), description.data(), sizeof(description));
+    return S_OK;
+}
+
+Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend)
+    : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend))) {}
+
+Win32D3d9::~Win32D3d9() = default;
+
+std::span<const Pe32ImportThunk> Win32D3d9::imports() noexcept { return imports_table; }
+
+std::optional<Win32ThunkDescription> Win32D3d9::describe(std::uint32_t address) noexcept {
+    const auto thunk = decode(address);
+    if (!thunk) {
+        return std::nullopt;
+    }
+    const auto* entry = method(*thunk);
+    const auto name = entry ? Pe32ImportSymbol{entry->name} : Pe32ImportSymbol{static_cast<std::uint16_t>(thunk->slot)};
+    return Win32ThunkDescription{module, name, interface_names[static_cast<std::size_t>(thunk->type)]};
+}
+
+bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
+    const auto thunk = decode(thread.eip);
+    const auto* entry = thunk ? method(*thunk) : nullptr;
+    if (!entry) {
+        return false;
+    }
+    x86_abi::stdcall(thread, memory, entry->args, [&](Args args) -> std::uint32_t {
+        try {
+            return impl_->dispatch(*thunk, args, memory);
+        } catch (const X86MemoryFault&) {
+            return thunk->type == Interface::exports ? 0 : bad_pointer;
+        } catch (const std::bad_alloc&) {
+            return thunk->type == Interface::exports ? 0 : static_cast<std::uint32_t>(E_OUTOFMEMORY);
+        } catch (const std::invalid_argument&) {
+            return thunk->type == Interface::exports ? 0 : invalid_call;
+        }
+    });
+    return true;
+}
+
+} // namespace pirates

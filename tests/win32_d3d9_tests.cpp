@@ -1,0 +1,287 @@
+#include "win32_d3d9.hpp"
+#include "x86_abi.hpp"
+
+#include <d3d9.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using namespace pirates;
+constexpr auto invalid_call = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+struct ProbeSurface final : Win32D3d9Surface {
+    ProbeSurface(Win32D3d9SurfaceDesc info, std::size_t& live) : description(info), live_count(live) { ++live_count; }
+    ~ProbeSurface() override { --live_count; }
+
+    Win32D3d9SurfaceDesc description;
+    std::array<std::uint32_t, 256> pixels{};
+    std::size_t& live_count;
+};
+
+struct ProbeBackend final : Win32D3d9Backend {
+    std::unique_ptr<Win32D3d9Surface> create_surface(const Win32D3d9SurfaceDesc& description) override {
+        if (description.width > 16 || description.height > 16) {
+            return {};
+        }
+        auto surface = std::make_unique<ProbeSurface>(description, live);
+        last_surface = surface.get();
+        return surface;
+    }
+
+    std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
+                               const Win32D3d9StretchRect& request) override {
+        ++calls;
+        last_request = request;
+        auto& from = static_cast<ProbeSurface&>(source);
+        auto& to = static_cast<ProbeSurface&>(destination);
+        const auto bounds = [](const ProbeSurface& surface) {
+            return Win32D3d9Rect{0, 0, static_cast<std::int32_t>(surface.description.width),
+                                 static_cast<std::int32_t>(surface.description.height)};
+        };
+        const auto src = request.source_rect.value_or(bounds(from));
+        const auto dst = request.destination_rect.value_or(bounds(to));
+        const auto before = from.pixels;
+        if (result == 0) {
+            for (auto y = dst.top; y < dst.bottom; ++y) {
+                for (auto x = dst.left; x < dst.right; ++x) {
+                    const auto sx = src.left + (x - dst.left) * (src.right - src.left) / (dst.right - dst.left);
+                    const auto sy = src.top + (y - dst.top) * (src.bottom - src.top) / (dst.bottom - dst.top);
+                    to.pixels[static_cast<std::uint32_t>(y) * to.description.width + static_cast<std::uint32_t>(x)] =
+                        before[static_cast<std::uint32_t>(sy) * from.description.width + static_cast<std::uint32_t>(sx)];
+                }
+            }
+        }
+        return result;
+    }
+
+    std::size_t live{};
+    std::size_t calls{};
+    ProbeSurface* last_surface{};
+    std::optional<Win32D3d9StretchRect> last_request{};
+    std::uint32_t result{};
+};
+
+class Fixture {
+public:
+    static constexpr std::uint32_t stack = 0x100020;
+    static constexpr std::uint32_t out = 0x100200;
+    static constexpr std::uint32_t parameters = 0x100300;
+    static constexpr std::uint32_t scratch = 0x100400;
+    static constexpr std::uint32_t arena = 0x200000;
+
+    explicit Fixture(std::uint32_t arena_capacity = 4096)
+        : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend)),
+          thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
+        put(parameters + 32, 1);
+    }
+
+    void put(std::uint32_t address, std::uint32_t value) { x86_abi::write32(memory.write(address, 4), 0, value); }
+    std::uint32_t get(std::uint32_t address) const { return x86_abi::read32(memory.read(address, 4)); }
+    void guid(std::uint32_t address, const GUID& value) { std::memcpy(memory.write(address, 16).data(), &value, 16); }
+
+    std::uint32_t factory() {
+        const auto object = invoke(Win32D3d9::imports().front().guest_address, {32});
+        check(object >= arena && object < arena + backing.size(), "Factory did not return a guest pointer");
+        return object;
+    }
+
+    std::uint32_t device(std::uint32_t factory) {
+        check(method(factory, 16, {0, D3DDEVTYPE_HAL, 0, 0, parameters, out}) == 0, "CreateDevice failed");
+        return get(out);
+    }
+
+    std::uint32_t make_surface(std::uint32_t device, std::uint32_t format, bool depth = false, bool discard = false) {
+        check(method(device, depth ? 29u : 28u, {4, 4, format, 0, 0, discard, out, 0}) == 0, "CreateSurface failed");
+        return get(out);
+    }
+
+    std::uint32_t method(std::uint32_t object, std::uint32_t slot, std::initializer_list<std::uint32_t> tail) {
+        std::vector<std::uint32_t> args{object};
+        args.insert(args.end(), tail.begin(), tail.end());
+        return invoke(entry(object, slot), args);
+    }
+
+    std::uint32_t entry(std::uint32_t object, std::uint32_t slot) const { return get(get(object) + slot * 4); }
+
+    bool refuses(std::uint32_t thunk) {
+        X86ThreadState state{0, stack, thunk, 0x4321};
+        return !thunks.invoke(state, memory) && state.eip == thunk && state.esp == stack;
+    }
+
+    std::uint32_t invoke(std::uint32_t thunk, std::initializer_list<std::uint32_t> args) {
+        return invoke(thunk, std::span(args.begin(), args.size()));
+    }
+
+    std::shared_ptr<ProbeBackend> backend = std::make_shared<ProbeBackend>();
+    std::shared_ptr<Win32D3d9> graphics;
+    Win32Thunks thunks;
+
+private:
+    std::uint32_t invoke(std::uint32_t thunk, std::span<const std::uint32_t> args) {
+        constexpr std::uint32_t continuation = 0x401000;
+        put(stack, continuation);
+        auto cursor = stack + 4;
+        for (const auto argument : args) {
+            put(cursor, argument);
+            cursor += 4;
+        }
+        X86ThreadState state{0, stack, thunk, 0x4321};
+        check(thunks.invoke(state, memory), "D3D9 thunk rejected a supported entry");
+        check(state.eip == continuation && state.esp == cursor && state.last_error == 0x4321,
+              "Incorrect x86 stdcall return, stack cleanup or LastError");
+        return state.eax;
+    }
+
+    std::array<std::byte, 0x500> heap{};
+    std::array<std::byte, 4096> backing{};
+    const std::array<X86MemoryRegion, 2> regions{{{0x100000, heap}, {arena, backing}}};
+    const X86Memory memory{regions};
+};
+
+void verify_color_and_ownership() {
+    Fixture guest;
+    const auto create = Win32D3d9::imports().front();
+    const Win32Thunks default_thunks(std::filesystem::temp_directory_path());
+    check(create.module == "d3d9.dll" && !default_thunks.describe(create.guest_address) &&
+              std::ranges::none_of(Win32Thunks::imports(), [](const auto& entry) { return entry.module == "d3d9.dll"; }),
+          "Unconfigured runtime registered guest D3D9");
+    check(guest.invoke(create.guest_address, {31}) == 0, "Factory accepted an unsupported SDK version");
+    const auto factory = guest.factory();
+    check(guest.method(factory, 4, {}) == 1, "Factory adapter count differs");
+    const auto device = guest.device(factory);
+    const auto other_device = guest.device(factory);
+    check(guest.refuses(guest.entry(device, 17)), "Unmodeled Present changed guest execution state");
+    check(guest.method(other_device, 2, {}) == 0, "Independent device did not release");
+
+    guest.guid(guest.scratch, IID_IDirect3DDevice9);
+    check(guest.method(device, 0, {guest.scratch, guest.out}) == 0 && guest.get(guest.out) == device,
+          "QueryInterface did not preserve device identity");
+    check(guest.method(device, 2, {}) == 1, "QueryInterface failed to retain its result");
+    guest.guid(guest.scratch, IID_IDirect3DSurface9);
+    check(guest.method(device, 0, {guest.scratch, guest.out}) == static_cast<std::uint32_t>(E_NOINTERFACE) &&
+              guest.get(guest.out) == 0, "Unsupported QueryInterface published an object");
+
+    const auto source = guest.make_surface(device, D3DFMT_A8R8G8B8);
+    auto* source_content = guest.backend->last_surface;
+    for (std::size_t index = 0; index < 16; ++index) {
+        source_content->pixels[index] = static_cast<std::uint32_t>(index + 1);
+    }
+    const auto destination = guest.make_surface(device, D3DFMT_A8R8G8B8);
+    auto* destination_content = guest.backend->last_surface;
+    check(guest.method(source, 12, {guest.scratch}) == 0 && guest.get(guest.scratch) == D3DFMT_A8R8G8B8 &&
+              guest.get(guest.scratch + 24) == 4 && guest.get(guest.scratch + 28) == 4, "Surface descriptor mismatch");
+    check(guest.method(source, 3, {guest.out}) == 0 && guest.get(guest.out) == device &&
+              guest.method(device, 2, {}) == 3, "Surface GetDevice did not retain its owning device");
+    check(guest.method(device, 6, {guest.out}) == 0 && guest.get(guest.out) == factory &&
+              guest.method(factory, 2, {}) == 2, "GetDirect3D did not retain its factory");
+    check(guest.method(device, 28, {4, 4, D3DFMT_A8R8G8B8, 0, 0, 1, guest.out, 0}) == invalid_call &&
+              guest.get(guest.out) == 0, "Lockable render target reached the subset backend");
+
+    const auto stretch = guest.thunks.describe(guest.entry(device, 34));
+    check(stretch && stretch->interface_name == "IDirect3DDevice9" &&
+              stretch->symbol == Pe32ImportSymbol{std::string_view{"StretchRect"}}, "Missing StretchRect trace identity");
+    guest.put(guest.scratch, 1);
+    guest.put(guest.scratch + 4, 1);
+    guest.put(guest.scratch + 8, 3);
+    guest.put(guest.scratch + 12, 3);
+    check(guest.method(device, 34, {source, guest.scratch, source, 0, D3DTEXF_POINT}) == invalid_call &&
+              guest.backend->calls == 0, "In-place scaling escaped guest validation");
+    check(guest.method(device, 34, {source, guest.scratch, destination, 0, D3DTEXF_POINT}) == 0 &&
+              guest.backend->calls == 1 && guest.backend->last_request->filter == Win32D3d9Filter::point &&
+              guest.backend->last_request->source_rect == Win32D3d9Rect{1, 1, 3, 3}, "StretchRect arguments changed");
+    constexpr std::array<std::uint32_t, 16> expected{6, 6, 7, 7, 6, 6, 7, 7, 10, 10, 11, 11, 10, 10, 11, 11};
+    check(std::ranges::equal(expected, std::span(destination_content->pixels).first(16)), "Injected blit pixel mismatch");
+    guest.backend->result = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    check(guest.method(device, 34, {source, 0, destination, 0, D3DTEXF_NONE}) == guest.backend->result,
+          "Backend HRESULT was not preserved");
+    check(guest.method(device, 2, {}) == 2 && guest.method(factory, 2, {}) == 1,
+          "Children did not keep the owning objects alive");
+    check(guest.method(source, 2, {}) == 0 && guest.method(device, 34, {source, 0, destination, 0, 0}) == invalid_call,
+          "Released surface remained accessible");
+    check(guest.method(destination, 2, {}) == 0 && guest.method(device, 1, {}) == 0 &&
+              guest.method(factory, 1, {}) == 0 && guest.backend->live == 0, "COM objects did not retire transitively");
+}
+
+void verify_depth_and_errors() {
+    Fixture guest;
+    const auto factory = guest.factory();
+    const auto device = guest.device(factory);
+    const auto other = guest.device(factory);
+    const auto src = guest.make_surface(device, D3DFMT_D24S8, true);
+    const auto dst = guest.make_surface(device, D3DFMT_D24S8, true);
+    const auto discard = guest.make_surface(device, D3DFMT_D24S8, true, true);
+    const auto color = guest.make_surface(other, D3DFMT_A8R8G8B8);
+    check(guest.method(device, 41, {}) == 0 && guest.method(device, 41, {}) == invalid_call &&
+              guest.method(device, 34, {src, 0, dst, 0, 0}) == invalid_call &&
+              guest.method(device, 42, {}) == 0 && guest.method(device, 42, {}) == invalid_call,
+          "Scene state failed to constrain depth/stencil copy");
+    check(guest.method(device, 34, {src, 0, discard, 0, 0}) == invalid_call &&
+              guest.method(device, 34, {src, 0, dst, 0, D3DTEXF_LINEAR}) == invalid_call &&
+              guest.method(other, 34, {src, 0, color, 0, 0}) == invalid_call && guest.backend->calls == 0,
+          "An invalid surface request reached the backend");
+    check(guest.method(device, 34, {src, 0xdeadbeef, dst, 0, 0}) == static_cast<std::uint32_t>(E_POINTER) &&
+              guest.method(device, 34, {src, 0, dst, 0, 0}) == 0 && guest.backend->calls == 1,
+          "Depth copy did not distinguish invalid guest memory from valid whole-surface dispatch");
+}
+
+void verify_arena_exhaustion() {
+    // Factory and device vtables fit, but the next surface cannot be published.
+    Fixture guest(552);
+    const auto factory = guest.factory();
+    const auto device = guest.device(factory);
+    guest.put(guest.out, 0xffffffffu);
+    check(guest.method(device, 28, {4, 4, D3DFMT_A8R8G8B8, 0, 0, 0, guest.out, 0}) ==
+              static_cast<std::uint32_t>(E_OUTOFMEMORY) && guest.get(guest.out) == 0 && guest.backend->live == 0,
+          "Failed surface publication leaked a backend allocation or guest pointer");
+    check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0,
+          "Failed publication retained its parent");
+}
+
+void verify_arena_reuse() {
+    Fixture guest(624);
+    auto factory = guest.factory();
+    auto device = guest.device(factory);
+    std::uint32_t first_surface = 0;
+    for (unsigned iteration = 0; iteration < 64; ++iteration) {
+        const auto surface = guest.make_surface(device, D3DFMT_A8R8G8B8);
+        if (!first_surface) {
+            first_surface = surface;
+        }
+        check(surface == first_surface && guest.method(surface, 2, {}) == 0 && guest.backend->live == 0 &&
+                  guest.method(surface, 12, {guest.scratch}) == invalid_call,
+              "Repeated surface allocation exhausted the arena or exposed stale identity");
+    }
+    check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0, "Fixture parents did not retire");
+    const auto restarted_factory = guest.factory();
+    const auto restarted_device = guest.device(restarted_factory);
+    check(restarted_device == device && guest.method(restarted_factory, 4, {}) == 1,
+          "Factory or device vtable storage was not reusable");
+}
+
+} // namespace
+
+int main() {
+    try {
+        verify_color_and_ownership();
+        verify_depth_and_errors();
+        verify_arena_exhaustion();
+        verify_arena_reuse();
+        std::puts("PASS: guest D3D9 stdcall factory, device and surface lifetime, color pixels and depth restrictions");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}

@@ -1,5 +1,6 @@
 #include "win32_thunks.hpp"
 #include "guest_harness.hpp"
+#include "win32_d3d9.hpp"
 #include "win32_media.hpp"
 #include "win32_resources.hpp"
 #include "virtual_registry.hpp"
@@ -482,6 +483,7 @@ public:
     Impl(const std::filesystem::path& data_directory, MessageHandler handler, std::shared_ptr<Win32Media> media,
           Win32ThunkOptions options)
         : root_(std::filesystem::canonical(data_directory)), handler_(std::move(handler)), media_(std::move(media)),
+          d3d9_(std::move(options.d3d9)),
           registry_(options.registry_file.empty() ? std::filesystem::path{} : root_ / options.registry_file),
           timing_(std::move(options.clock)), headless_diagnostics_(options.headless_diagnostics),
           resources_(std::move(options.resources)), trace_(options.trace) {
@@ -500,18 +502,19 @@ public:
 
     Win32Trace* trace() const noexcept { return trace_; }
 
-    std::optional<Win32ThunkDescription> describe_media(std::uint32_t address) const noexcept {
+    std::optional<Win32ThunkDescription> describe_extension(std::uint32_t address) const noexcept {
         const auto description = Win32Media::describe(address);
-        if (media_ || (address >= Win32Timing::token(WinmmTimer::get_time) &&
-                       address <= Win32Timing::token(WinmmTimer::capabilities))) {
+        if (description && (media_ || (address >= Win32Timing::token(WinmmTimer::get_time) &&
+                                       address <= Win32Timing::token(WinmmTimer::capabilities)))) {
             return description;
         }
-        return std::nullopt;
+        return d3d9_ ? d3d9_->describe(address) : std::nullopt;
     }
 
-    bool invoke_media(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
+    bool invoke_extension(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
         return timing_.invoke_winmm(thread, memory, trace_) ||
-            (media_ && media_->invoke(thread, memory, unimplemented, trace_));
+            (media_ && media_->invoke(thread, memory, unimplemented, trace_)) ||
+            (d3d9_ && d3d9_->invoke(thread, memory));
     }
 
 private:
@@ -546,6 +549,7 @@ private:
     std::filesystem::path root_;
     MessageHandler handler_;
     std::shared_ptr<Win32Media> media_;
+    std::shared_ptr<Win32D3d9> d3d9_;
     VirtualRegistry registry_;
     Win32Timing timing_;
     bool headless_diagnostics_;
@@ -1330,7 +1334,7 @@ std::optional<Win32ThunkDescription> Win32Thunks::describe(std::uint32_t guest_a
         const auto& entry = import_table[*index];
         return Win32ThunkDescription{entry.module, entry.symbol};
     }
-    return impl_->describe_media(guest_address);
+    return impl_->describe_extension(guest_address);
 }
 
 bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
@@ -1339,7 +1343,7 @@ bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* 
     }
     const auto index = api_index(thread.eip);
     if (!index) {
-        return impl_->invoke_media(thread, memory, unimplemented);
+        return impl_->invoke_extension(thread, memory, unimplemented);
     }
 
     const auto& definition = definitions[*index];

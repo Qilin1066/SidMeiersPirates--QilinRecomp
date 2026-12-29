@@ -1,0 +1,67 @@
+#pragma once
+
+#include "win32_thunks.hpp"
+
+namespace pirates {
+
+struct Win32D3d9Rect {
+    std::int32_t left;
+    std::int32_t top;
+    std::int32_t right;
+    std::int32_t bottom;
+
+    bool operator==(const Win32D3d9Rect&) const = default;
+};
+
+struct Win32D3d9SurfaceDesc {
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t format;
+    bool depth_stencil{};
+    bool discardable{};
+};
+
+enum class Win32D3d9Filter { none, point, linear };
+
+struct Win32D3d9StretchRect {
+    std::optional<Win32D3d9Rect> source_rect;
+    std::optional<Win32D3d9Rect> destination_rect;
+    Win32D3d9Filter filter;
+};
+
+class Win32D3d9Surface {
+public:
+    virtual ~Win32D3d9Surface() = default;
+};
+
+class Win32D3d9Backend {
+public:
+    virtual ~Win32D3d9Backend() = default;
+    // A null allocation reports an unavailable surface. The bridge owns successful results.
+    virtual std::unique_ptr<Win32D3d9Surface> create_surface(const Win32D3d9SurfaceDesc& description) = 0;
+    // Return the raw 32-bit HRESULT and retain resources for any submitted work internally.
+    virtual std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
+                                       const Win32D3d9StretchRect& request) = 0;
+};
+
+// A single guest dispatch thread owns one bridge and its dedicated writable x86 arena.
+// Its surface-only device has no implicit swapchain, textures, or rendering methods.
+class Win32D3d9 {
+public:
+    Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend);
+    ~Win32D3d9();
+    Win32D3d9(const Win32D3d9&) = delete;
+    Win32D3d9& operator=(const Win32D3d9&) = delete;
+
+    // An opted-in caller binds these exports and installs the bridge in Win32ThunkOptions.
+    // Win32Thunks::imports() remains the export table for default runs.
+    [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
+    [[nodiscard]] static std::optional<Win32ThunkDescription> describe(std::uint32_t address) noexcept;
+    bool invoke(X86ThreadState& thread, const X86Memory& memory);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace pirates

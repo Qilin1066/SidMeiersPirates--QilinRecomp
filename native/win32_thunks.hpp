@@ -72,6 +72,7 @@ struct X86WindowMessage {
 };
 
 class Win32Media;
+class Win32D3d9;
 class Win32Resources;
 class Win32Trace;
 
@@ -89,6 +90,8 @@ struct Win32ThunkOptions {
     std::shared_ptr<Win32Resources> resources{};
     // Optional per-run trace. The caller keeps it alive for this thunk table.
     Win32Trace* trace{};
+    // Opt-in D3D9 dispatch. The caller also binds Win32D3d9::imports() in its guest image.
+    std::shared_ptr<Win32D3d9> d3d9{};
 };
 
 class Win32Thunks {
