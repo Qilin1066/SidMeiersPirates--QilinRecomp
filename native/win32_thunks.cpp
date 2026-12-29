@@ -36,6 +36,9 @@ constexpr std::size_t guest_cs_size = 24;
 constexpr std::size_t guest_find_data_size = 320;
 constexpr std::uint32_t thunk_base = 0xf1000000;
 constexpr std::uint32_t thunk_stride = 16;
+constexpr std::array module_imports{
+    Pe32ImportThunk{"kernel32.dll", std::string_view{"GetModuleHandleA"}, 0xf2a00000u},
+};
 
 struct ApiError {
     DWORD code;
@@ -53,7 +56,8 @@ enum class Api : std::uint32_t {
     ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage, DestroyWindow,
     GetFileAttributes, FindFirst, FindNext, FindClose,
     CreateFileWide, WriteFile,
-    CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects
+    CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
+    CreateMutex, ReleaseMutex
 };
 
 struct Definition {
@@ -116,8 +120,10 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "CreateSemaphoreA", 4, 0},
     Definition{"kernel32.dll", "ReleaseSemaphore", 3, FALSE},
     Definition{"kernel32.dll", "WaitForMultipleObjects", 4, WAIT_FAILED},
+    Definition{"kernel32.dll", "CreateMutexA", 3, 0},
+    Definition{"kernel32.dll", "ReleaseMutex", 1, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::WaitForMultipleObjects) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::ReleaseMutex) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -436,7 +442,7 @@ void write_find_data(std::span<std::byte> output, const WIN32_FIND_DATAW& entry)
     std::ranges::copy(record, output.begin());
 }
 
-enum class HandleType { file, event, semaphore };
+enum class HandleType { file, event, semaphore, mutex };
 
 struct Object {
     HandleType type;
@@ -573,7 +579,22 @@ public:
         heap_ = std::make_unique<Win32ProcessHeap>(arena, guest_base);
     }
 
+    void configure_main_module(std::uint32_t guest_base, std::wstring basename) {
+        if (main_module_) {
+            throw std::logic_error("The main guest module has already been configured");
+        }
+        if (!guest_base || basename.empty() || basename.size() > max_ansi_string ||
+            basename.find_first_of(L"\\/:") != std::wstring::npos || basename.find(L'\0') != std::wstring::npos) {
+            throw std::invalid_argument("The main guest module requires a base and a basename");
+        }
+        main_module_ = MainModule{guest_base, std::move(basename)};
+    }
+
     std::optional<Win32ThunkDescription> describe_extension(std::uint32_t address) const noexcept {
+        const auto& module_import = module_imports.front();
+        if (main_module_ && address == module_import.guest_address) {
+            return Win32ThunkDescription{module_import.module, module_import.symbol};
+        }
         const auto description = Win32Media::describe(address);
         if (description && (media_ || (address >= Win32Timing::token(WinmmTimer::get_time) &&
                                        address <= Win32Timing::token(WinmmTimer::capabilities)))) {
@@ -588,6 +609,23 @@ public:
     }
 
     bool invoke_extension(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
+        if (main_module_ && thread.eip == module_imports.front().guest_address) {
+            x86_abi::stdcall(thread, memory, 1, [&](std::span<const std::uint32_t> args) -> std::uint32_t {
+                try {
+                    if (!args[0] || equal_ordinal(widen(memory.string(args[0])), main_module_->basename)) {
+                        return main_module_->base;
+                    }
+                    thread.last_error = ERROR_MOD_NOT_FOUND;
+                } catch (const X86MemoryFault& fault) {
+                    trace_guest_memory_fault(thread, fault);
+                    thread.last_error = ERROR_NOACCESS;
+                } catch (const ApiError& error) {
+                    thread.last_error = error.code;
+                }
+                return 0;
+            });
+            return true;
+        }
         return timing_.invoke_winmm(thread, memory, trace_) ||
             (media_ && media_->invoke(thread, memory, unimplemented, trace_)) ||
             (d3d9_ && d3d9_->invoke(thread, memory)) || (heap_ && heap_->invoke(thread, memory));
@@ -632,6 +670,11 @@ private:
     std::shared_ptr<Win32Media> media_;
     std::shared_ptr<Win32D3d9> d3d9_;
     std::unique_ptr<Win32ProcessHeap> heap_;
+    struct MainModule {
+        std::uint32_t base;
+        std::wstring basename;
+    };
+    std::optional<MainModule> main_module_;
     VirtualRegistry registry_;
     Win32Timing timing_;
     bool headless_diagnostics_;
@@ -837,8 +880,15 @@ std::uint32_t Win32Thunks::Impl::file_io(Api api, std::span<const std::uint32_t>
 std::uint32_t Win32Thunks::Impl::create_waitable(Api api, std::span<const std::uint32_t> args,
                                               X86ThreadState& thread, const X86Memory& memory) {
     auto attributes = read_security(memory, args[0]);
-    const auto name = args[3] ? widen(memory.string(args[3])) : std::wstring{};
-    const auto type = api == Api::CreateEvent ? HandleType::event : HandleType::semaphore;
+    const auto name_address = api == Api::CreateMutex ? args[2] : args[3];
+    const auto name = name_address ? widen(memory.string(name_address)) : std::wstring{};
+    HandleType type;
+    switch (api) {
+    case Api::CreateEvent: type = HandleType::event; break;
+    case Api::CreateSemaphore: type = HandleType::semaphore; break;
+    case Api::CreateMutex: type = HandleType::mutex; break;
+    default: throw std::logic_error("Unsupported waitable creation thunk");
+    }
     const std::lock_guard lock(mutex_);
     if (!name.empty()) {
         const auto found = named_waitables_.find(name);
@@ -856,10 +906,21 @@ std::uint32_t Win32Thunks::Impl::create_waitable(Api api, std::span<const std::u
     }
     // The guest namespace never opens a kernel object by its host name.
     auto* security = args[0] ? &attributes : nullptr;
-    auto native = checked_handle(type == HandleType::event
-        ? CreateEventW(security, args[1] != 0, args[2] != 0, nullptr)
-        : CreateSemaphoreW(security, std::bit_cast<LONG>(args[1]), std::bit_cast<LONG>(args[2]), nullptr));
-    auto waitable = std::make_shared<Object>(Object{type, std::move(native)});
+    HANDLE handle;
+    switch (type) {
+    case HandleType::event:
+        handle = CreateEventW(security, args[1] != 0, args[2] != 0, nullptr);
+        break;
+    case HandleType::semaphore:
+        handle = CreateSemaphoreW(security, std::bit_cast<LONG>(args[1]), std::bit_cast<LONG>(args[2]), nullptr);
+        break;
+    case HandleType::mutex:
+        handle = CreateMutexW(security, args[1] != 0, nullptr);
+        break;
+    default:
+        throw std::logic_error("Unsupported native waitable type");
+    }
+    auto waitable = std::make_shared<Object>(Object{type, checked_handle(handle)});
     if (!name.empty()) {
         named_waitables_.emplace(name, waitable);
     }
@@ -1442,7 +1503,15 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return thread.last_error;
     case Api::CreateEvent:
     case Api::CreateSemaphore:
+    case Api::CreateMutex:
         return create_waitable(api, args, thread, memory);
+    case Api::ReleaseMutex: {
+        const auto mutex = object(args[0], HandleType::mutex);
+        if (!ReleaseMutex(mutex->handle.get())) {
+            api_error(GetLastError());
+        }
+        return TRUE;
+    }
     case Api::ReleaseSemaphore: {
         const auto semaphore = object(args[0], HandleType::semaphore);
         const auto output = args[2] ? memory.write(args[2], sizeof(std::uint32_t)) : std::span<std::byte>{};
@@ -1547,6 +1616,14 @@ Win32Thunks::~Win32Thunks() = default;
 
 void Win32Thunks::configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena) {
     impl_->configure_process_heap(guest_base, arena);
+}
+
+std::span<const Pe32ImportThunk> Win32Thunks::main_module_imports() noexcept {
+    return module_imports;
+}
+
+void Win32Thunks::configure_main_module(std::uint32_t guest_base, std::wstring basename) {
+    impl_->configure_main_module(guest_base, std::move(basename));
 }
 
 bool Win32Thunks::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {

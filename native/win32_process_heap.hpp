@@ -3,9 +3,12 @@
 #include "guest_heap.hpp"
 #include "win32_thunks.hpp"
 
+#include <mutex>
+#include <unordered_map>
+
 namespace pirates {
 
-// One default process heap backed by a dedicated, writable guest mapping.
+// A default heap and bounded private heaps in one writable guest mapping.
 class Win32ProcessHeap {
 public:
     Win32ProcessHeap(std::span<std::byte> arena, std::uint32_t guest_base);
@@ -15,7 +18,30 @@ public:
     bool invoke(X86ThreadState& thread, const X86Memory& memory);
 
 private:
+    enum class Reservation { private_heap, global_fixed, local_fixed };
+
+    struct PrivateHeap {
+        PrivateHeap(std::span<std::byte> arena, std::uint32_t address)
+            : backing_address(address), heap(arena, address) {}
+
+        std::uint32_t backing_address;
+        GuestHeap heap;
+    };
+
+    [[nodiscard]] GuestHeap* select_heap(std::uint32_t handle, std::uint32_t address);
+    [[nodiscard]] GuestHeapResult reserve(std::uint32_t bytes, bool zero, Reservation kind);
+    std::uint32_t create_private(std::span<const std::uint32_t> args, X86ThreadState& thread);
+    std::uint32_t destroy_private(std::uint32_t handle, X86ThreadState& thread);
+    std::uint32_t alloc_fixed(std::span<const std::uint32_t> args, Reservation kind, X86ThreadState& thread);
+    std::uint32_t free_fixed(std::uint32_t address, Reservation kind, X86ThreadState& thread);
+
+    std::span<std::byte> arena_;
+    std::uint32_t guest_base_;
     GuestHeap heap_;
+    std::mutex mutex_;
+    std::uint32_t next_private_handle_ = 1;
+    std::unordered_map<std::uint32_t, PrivateHeap> private_heaps_;
+    std::unordered_map<std::uint32_t, Reservation> reservations_;
 };
 
 } // namespace pirates

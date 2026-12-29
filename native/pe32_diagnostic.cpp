@@ -331,6 +331,8 @@ int wmain(int argc, wchar_t** argv) {
         std::vector<Pe32ImportThunk> imports(runtime_imports.begin(), runtime_imports.end());
         const auto heap_imports = pirates::Win32ProcessHeap::imports();
         imports.insert(imports.end(), heap_imports.begin(), heap_imports.end());
+        const auto module_imports = Win32Thunks::main_module_imports();
+        imports.insert(imports.end(), module_imports.begin(), module_imports.end());
         constexpr Pe32ImportThunk exit{"kernel32.dll", std::string_view("ExitProcess"), pirates::diagnostic_exit_thunk};
         imports.push_back(exit);
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -343,6 +345,7 @@ int wmain(int argc, wchar_t** argv) {
         Win32Thunks thunks(options.data_directory.empty() ? target.parent_path() : options.data_directory,
                            {}, media, {.clock = clock, .headless_diagnostics = true});
         thunks.configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
+        thunks.configure_main_module(image.base(), target.filename().native());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         GuestHarness harness(thunks, std::cerr, GuestTraceOptions{
             .extra_symbols = std::span(&exit, 1),

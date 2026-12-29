@@ -542,6 +542,86 @@ void semaphore_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
           "Headless diagnostic WaitForMultipleObjects did not poll");
 }
 
+void mutex_calls(Win32Thunks& runtime) {
+    constexpr auto name = Guest::data;
+    constexpr auto handles = Guest::data + 0x80;
+    Guest guest;
+    guest.string(name, "synthetic-mutex");
+    const auto mutex = guest.call(runtime, "CreateMutexA", {0, TRUE, name});
+    check(mutex && guest.cpu.last_error == ERROR_SUCCESS, "Initial mutex creation failed");
+    check(guest.call(runtime, "WaitForSingleObject", {mutex, 0}) == WAIT_OBJECT_0,
+          "Mutex owner could not acquire recursively");
+    check(guest.call(runtime, "CreateEventA", {0, FALSE, FALSE, name}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "Event creation accepted an existing mutex name");
+    check(guest.call(runtime, "CreateSemaphoreA", {0, 0, 1, name}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "Semaphore creation accepted an existing mutex name");
+
+    const auto reopened = guest.call(runtime, "CreateMutexA", {0, TRUE, name});
+    check(reopened && reopened != mutex && guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "Named mutex reopening failed");
+    const auto verify_contended = [&] {
+        std::async(std::launch::async, [&] {
+            Guest other;
+            other.string(name, "synthetic-mutex");
+            const auto same_mutex = other.call(runtime, "CreateMutexA", {0, TRUE, name});
+            check(same_mutex && other.cpu.last_error == ERROR_ALREADY_EXISTS,
+                  "Other thread could not reopen the named mutex");
+            check(other.call(runtime, "ReleaseMutex", {same_mutex}) == FALSE &&
+                  other.cpu.last_error == ERROR_NOT_OWNER, "Non-owner released a mutex reopened with initial ownership");
+            check(other.call(runtime, "WaitForSingleObject", {same_mutex, 0}) == WAIT_TIMEOUT,
+                  "Mutex reopener acquired while another thread still owned it");
+            check(other.call(runtime, "CloseHandle", {same_mutex}) == TRUE,
+                  "Other thread could not close its mutex handle");
+        }).get();
+    };
+    verify_contended();
+    check(guest.call(runtime, "ReleaseMutex", {reopened}) == TRUE,
+          "Owning thread could not release the mutex through a reopened handle");
+    verify_contended();
+    check(guest.call(runtime, "ReleaseMutex", {mutex}) == TRUE, "Final recursive mutex release failed");
+
+    const auto event = guest.call(runtime, "CreateEventA", {0, TRUE, FALSE, 0});
+    check(event, "Could not create the event for the mutex wait fixture");
+    check(guest.call(runtime, "ReleaseMutex", {event}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "ReleaseMutex accepted an event token");
+
+    const auto acquire_and_exit = [&](std::uint32_t token) {
+        // Join before the next guest wait so the native mutex has actually been abandoned.
+        std::packaged_task<void()> acquire([&] {
+            Guest other;
+            check(other.call(runtime, "WaitForSingleObject", {token, 0}) == WAIT_OBJECT_0,
+                  "A mutex remained owned after its final release");
+        });
+        auto result = acquire.get_future();
+        std::thread owner(std::move(acquire));
+        owner.join();
+        result.get();
+    };
+    guest.put(handles, event);
+    guest.put(handles + 4, mutex);
+    acquire_and_exit(reopened);
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, FALSE, 0}) == WAIT_ABANDONED_0 + 1 &&
+          guest.call(runtime, "ReleaseMutex", {mutex}) == TRUE,
+          "Wait-any lost the abandoned mutex index or did not transfer ownership");
+    acquire_and_exit(mutex);
+    check(guest.call(runtime, "WaitForSingleObject", {reopened, 0}) == WAIT_ABANDONED &&
+          guest.call(runtime, "ReleaseMutex", {reopened}) == TRUE,
+          "Single wait did not transfer abandoned mutex ownership");
+
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 0}) == WAIT_TIMEOUT &&
+          guest.call(runtime, "ReleaseMutex", {mutex}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOT_OWNER, "Unsuccessful wait-all acquired a mutex");
+    check(guest.call(runtime, "SetEvent", {event}) == TRUE &&
+          guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 0}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "ReleaseMutex", {mutex}) == TRUE,
+          "Successful wait-all did not acquire a mutex alongside an event");
+    check(guest.call(runtime, "CloseHandle", {event}) == TRUE &&
+          guest.call(runtime, "CloseHandle", {reopened}) == TRUE &&
+          guest.call(runtime, "CloseHandle", {mutex}) == TRUE, "Mutex fixture handle cleanup failed");
+
+    std::puts("PASS: guest mutex ownership, recursive release, named reopening and abandoned waits");
+}
+
 void critical_calls(Win32Thunks& runtime) {
     constexpr auto address = Guest::data;
     Guest guest;
@@ -1400,6 +1480,7 @@ int main(int argc, char** argv) {
         wide_file_calls(runtime, data.path);
         event_calls(runtime);
         semaphore_calls(runtime, data.path);
+        mutex_calls(runtime);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         cursor_calls(runtime);

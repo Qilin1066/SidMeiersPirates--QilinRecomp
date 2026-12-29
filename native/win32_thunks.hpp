@@ -114,6 +114,9 @@ public:
     // Attach once before dispatch, with a dedicated, writable guest mapping that outlives the table.
     // Bind Win32ProcessHeap::imports() only when the caller supplies this arena.
     void configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena);
+    // Bind this optional import list only after choosing a main guest image to configure before dispatch.
+    [[nodiscard]] static std::span<const Pe32ImportThunk> main_module_imports() noexcept;
+    void configure_main_module(std::uint32_t guest_base, std::wstring basename);
     [[nodiscard]] std::optional<Win32ThunkDescription> describe(std::uint32_t guest_address) const noexcept;
 
     // ESP points at an x86 return address followed by 32-bit arguments.

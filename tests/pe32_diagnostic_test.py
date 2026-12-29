@@ -91,7 +91,7 @@ def fixture(path):
     return first_return_rva
 
 
-def process_heap_fixture(path):
+def kernel_fixture(path, names):
     fixture(path)
     image = bytearray(path.read_bytes())
     optional = 0x80 + 24
@@ -99,13 +99,32 @@ def process_heap_fixture(path):
     image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
     image[IDATA_RAW + 0xC0:IDATA_RAW + 0xCD] = b"kernel32.dll\0"
     struct.pack_into("<5I", image, IDATA_RAW, IDATA_RVA + 0x50, 0, 0, IDATA_RVA + 0xC0, KERNEL_IAT)
-    names = ("GetProcessHeap", "HeapAlloc", "HeapReAlloc", "HeapFree", "GetLastError")
     for index, name in enumerate(names):
         offset = 0xE0 + 0x18 * index
         entry = b"\0\0" + name.encode("ascii") + b"\0"
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(entry)] = entry
         for table in (0x50, 0xA0):
             struct.pack_into("<I", image, IDATA_RAW + table + 4 * index, IDATA_RVA + offset)
+    return image
+
+
+def write_kernel_fixture(path, image, code, relocations):
+    optional = 0x80 + 24
+    image[TEXT_RAW:IDATA_RAW] = bytes(IDATA_RAW - TEXT_RAW)
+    image[TEXT_RAW:TEXT_RAW + len(code)] = code
+    if len(relocations) % 2:
+        relocations.append(0)
+    image[RELOC_RAW:] = bytes(len(image) - RELOC_RAW)
+    block_size = 8 + 2 * len(relocations)
+    struct.pack_into("<II", image, optional + 136, RELOC_RVA, block_size)
+    struct.pack_into("<II", image, RELOC_RAW, TEXT_RVA, block_size)
+    struct.pack_into(f"<{len(relocations)}H", image, RELOC_RAW + 8, *relocations)
+    path.write_bytes(image)
+
+
+def process_heap_fixture(path):
+    names = ("GetProcessHeap", "HeapAlloc", "HeapReAlloc", "HeapFree", "GetLastError")
+    image = kernel_fixture(path, names)
 
     code = bytearray()
     relocations = []
@@ -162,16 +181,62 @@ def process_heap_fixture(path):
     expect(0x74)
     code.extend(b"\x31\xc0\xc3")
 
-    image[TEXT_RAW:IDATA_RAW] = bytes(IDATA_RAW - TEXT_RAW)
-    image[TEXT_RAW:TEXT_RAW + len(code)] = code
-    if len(relocations) % 2:
-        relocations.append(0)
-    image[RELOC_RAW:] = bytes(len(image) - RELOC_RAW)
-    block_size = 8 + 2 * len(relocations)
-    struct.pack_into("<II", image, optional + 136, RELOC_RVA, block_size)
-    struct.pack_into("<II", image, RELOC_RAW, TEXT_RVA, block_size)
-    struct.pack_into(f"<{len(relocations)}H", image, RELOC_RAW + 8, *relocations)
-    path.write_bytes(image)
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def main_module_fixture(path):
+    image = kernel_fixture(path, ("GetModuleHandleA", "GetLastError"))
+    relocations = []
+    code = bytearray(b"\x89\xe5\xe8\x00\x00\x00\x00")  # mov ebp,esp / call next
+    # Obtain the mapped base independently of GetModuleHandleA, even if relocated.
+    code.extend(b"\x5e\x81\xee" + struct.pack("<I", TEXT_RVA + len(code)))  # pop esi / sub esi,RVA
+    strings = {
+        "module-main": b"mOdUlE-MaIn.ExE\0",
+        "kernel32": b"kernel32.dll\0",
+        "path": b"subdir\\module-main.exe\0",
+    }
+    offsets = {}
+    cursor = 0x140
+    for name, value in strings.items():
+        offsets[name] = IDATA_RVA + cursor
+        image[IDATA_RAW + cursor:IDATA_RAW + cursor + len(value)] = value
+        cursor += len(value)
+
+    def absolute(encoding, rva):
+        relocations.append(0x3000 | (len(code) + len(encoding)))
+        code.extend(encoding + struct.pack("<I", IMAGE_BASE + rva))
+
+    def expect_equal():
+        code.extend(b"\x74\x02\x0f\x0b")  # je next / ud2
+
+    def check_lookup(name, error=None):
+        if name is None:
+            code.extend(b"\x6a\x00")
+        elif name == "invalid-address":
+            code.extend(b"\x6a\x01")
+        else:
+            absolute(b"\x68", offsets[name])  # push offset string
+        absolute(b"\xff\x15", KERNEL_IAT)
+        code.extend(b"\x39\xf0" if error is None else b"\x85\xc0")  # cmp eax,esi / test eax,eax
+        expect_equal()
+        if error is not None:
+            absolute(b"\xff\x15", KERNEL_IAT + 4)
+            code.extend(b"\x3d" + struct.pack("<I", error))
+            expect_equal()
+
+    check_lookup(None)
+    check_lookup("module-main")
+    check_lookup("kernel32", 126)  # ERROR_MOD_NOT_FOUND
+    check_lookup("path", 126)
+    check_lookup("invalid-address", 998)  # ERROR_NOACCESS
+    check_lookup("module-main")
+    absolute(b"\xff\x15", KERNEL_IAT + 4)
+    code.extend(b"\x3d" + struct.pack("<I", 998))  # Success leaves LastError alone.
+    expect_equal()
+    code.extend(b"\x39\xec")  # cmp esp,ebp
+    expect_equal()
+    code.extend(b"\x31\xc0\xc3")  # xor eax,eax / ret
+    write_kernel_fixture(path, image, code, relocations)
 
 
 def invoke(exe, target, report, *options):
@@ -241,6 +306,15 @@ def main():
         assert not import_records(result), result.stderr
         assert report_rows(heap_report) == []
         print("PASS: diagnostic guest process heap allocates, grows, preserves data and rejects double frees and guard corruption")
+
+        module_target = root / "module-main.exe"
+        main_module_fixture(module_target)
+        module_report = root / "module-stubs.hpp"
+        result = invoke(exe, module_target, module_report, "--strict-stubs")
+        assert result.returncode == 0, result.stderr
+        assert not import_records(result), result.stderr
+        assert report_rows(module_report) == []
+        print("PASS: diagnostic main module resolves NULL and mixed-case basename, rejects foreign names and bad pointers")
 
 
 if __name__ == "__main__":
