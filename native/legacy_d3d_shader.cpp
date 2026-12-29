@@ -15,7 +15,7 @@ namespace {
 // Shader model 1–3 token values from the D3D9 wire format. The translator is portable.
 enum class Opcode : std::uint16_t {
     nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
-    min = 10, max = 11, slt = 12, sge = 13, lrp = 18, frc = 19,
+    min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, crs = 33, abs = 35, nrm = 36,
     texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
@@ -52,6 +52,11 @@ Register reg_of(std::uint32_t token) {
 }
 
 unsigned write_mask(std::uint32_t token) { return (token >> 16) & 15u; }
+
+bool has_replicate_swizzle(std::uint32_t token) {
+    const auto swizzle = (token >> 16) & 0xffu;
+    return swizzle == (swizzle & 3u) * 0x55u;
+}
 
 std::string reg_name(Register reg) {
     return std::format("d3d_r{}_{}", static_cast<unsigned>(reg.file), reg.index);
@@ -109,6 +114,7 @@ private:
     unsigned runtime_constants_{};
     bool executable_ = false;
     bool uses_nrm_ = false;
+    bool uses_log_ = false;
     unsigned position_written_{};
     bool legacy_color_written_ = false;
     std::map<unsigned, std::array<std::uint32_t, 4>> constants_;
@@ -374,6 +380,10 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::frc: return "fract(" + a + ')';
         case Opcode::rcp: return "vec4(1.0 / (" + a + ").x)";
         case Opcode::rsq: return "vec4(inversesqrt(abs((" + a + ").x)))";
+        case Opcode::exp: return "vec4(exp2((" + a + ").x))";
+        case Opcode::log:
+            uses_log_ = true;
+            return "vec4(d3d_log2((" + a + ").x))";
         case Opcode::nrm:
             uses_nrm_ = true;
             return "d3d_normalize(" + a + ')';
@@ -390,8 +400,7 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::cmp: return std::format("mix({}, {}, greaterThanEqual({}, vec4(0.0)))", c, b, a);
         case Opcode::dp2add: {
             if (vertex() || model_ < 2) fail("DP2ADD requires pixel shader model 2 or 3");
-            const auto swizzle = (args[2] >> 16) & 0xffu;
-            if (swizzle != (swizzle & 3u) * 0x55u) fail("DP2ADD requires a third-source replicate swizzle");
+            if (!has_replicate_swizzle(args[2])) fail("DP2ADD requires a third-source replicate swizzle");
             return std::format("vec4(dot(({}).xy, ({}).xy) + ({}).x)", a, b, c);
         }
         default: fail("unsupported ternary arithmetic opcode");
@@ -418,7 +427,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::texcoord: return 1;
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
-    case Opcode::nrm:
+    case Opcode::nrm: case Opcode::exp: case Opcode::log:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
     case Opcode::crs:
@@ -456,6 +465,10 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
     }
     if (opcode == Opcode::cnd && (!legacy_pixel() || operands[1] != 0x80ff0000u)) {
         fail("CND requires r0.a in pixel shader model 1.1–1.3");
+    }
+    if (opcode == Opcode::exp || opcode == Opcode::log) {
+        if (legacy_pixel()) fail("EXP and LOG require a vertex shader or pixel shader model 2 or 3");
+        if (!has_replicate_swizzle(operands[1])) fail("EXP and LOG require a source replicate swizzle");
     }
     if (opcode >= Opcode::m4x4 && opcode <= Opcode::m3x2) {
         const auto maximum_mask = opcode == Opcode::m4x4 || opcode == Opcode::m3x4 ? 15u : opcode == Opcode::m3x2 ? 3u : 7u;
@@ -509,6 +522,12 @@ std::string Translator::glsl() const {
                 "    float squared_length = dot(value.xyz, value.xyz);\n"
                 "    float scale = squared_length == 0.0 ? uintBitsToFloat(0x7f7fffffu) : inversesqrt(squared_length);\n"
                 "    return value * scale;\n"
+                "}\n";
+    }
+    if (uses_log_) {
+        code += "float d3d_log2(float value) {\n"
+                "    float magnitude = abs(value);\n"
+                "    return magnitude == 0.0 ? uintBitsToFloat(0xff7fffffu) : log2(magnitude);\n"
                 "}\n";
     }
     code += "void main() {\n";

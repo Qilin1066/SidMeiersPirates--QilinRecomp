@@ -272,6 +272,43 @@ def check_vector_math(tool, root):
         assert not output.exists()
 
 
+def check_exp_log(tool, root):
+    source = root / "exp-log.bin"
+    output = source.with_suffix(".spv")
+    for version, stage, destination in (
+        (0xFFFE0101, 0, register(4)), (0xFFFE0200, 0, register(4)), (0xFFFE0300, 0, register(6)),
+        (0xFFFF0200, 4, register(8)), (0xFFFF0300, 4, register(8)),
+    ):
+        words = [version]
+        if version == 0xFFFE0300:
+            words.extend(instruction(31, 0x80000000, destination))  # POSITION0 o0.
+        for opcode, args in (
+            (14, (register(0), register(2, source=True, swizzle=0x55))),  # EXP r0, c0.y.
+            (15, (register(0, 1), register(0, source=True, swizzle=0xAA))),  # LOG r1, r0.z.
+            (1, (destination, register(0, 1, source=True))),
+        ):
+            words.extend((opcode, *args) if version == 0xFFFE0101 else instruction(opcode, *args))
+        binary(source, (*words, 0xFFFF))
+        run(tool, "d3d", source, output)
+        instructions = spirv(output)
+        check_stage(instructions, stage)
+        ext_ops = {args[3]: args[1] for opcode, args in instructions if opcode == 12}
+        assert {4, 29, 30} <= ext_ops.keys(), "Expected FAbs, Exp2 and Log2"
+        assert any(opcode == 80 and args[2:] == [ext_ops[29]] * 4 for opcode, args in instructions)
+        assert any(opcode == 43 and args[2] == 0xFF7FFFFF for opcode, args in instructions), "Expected -FLT_MAX"
+        output.unlink()
+
+    for words, diagnostic in (
+        ((0xFFFF0103, 14, register(0), register(2, source=True, swizzle=0), 0xFFFF), "pixel shader model 2 or 3"),
+        ((0xFFFF0200, *instruction(14, register(0), register(2, source=True)), 0xFFFF), "replicate swizzle"),
+        ((0xFFFE0300, *instruction(15, register(0), register(2, source=True)), 0xFFFF), "replicate swizzle"),
+    ):
+        binary(source, words)
+        result = run(tool, "d3d", source, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and diagnostic in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -307,6 +344,7 @@ def check(tool, root):
     check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
     check_vector_math(tool, root)
+    check_exp_log(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)
