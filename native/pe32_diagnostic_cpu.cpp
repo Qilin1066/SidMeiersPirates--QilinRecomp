@@ -162,7 +162,7 @@ void DiagnosticCpu::Impl::map_image(const Pe32Image& image) {
 }
 
 void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
-    constexpr std::uint32_t environment_size = 0x200000 + media_size;
+    constexpr std::uint32_t environment_size = 0x200000 + media_size + heap_size;
     constexpr std::array candidates{0x70000000u, 0x60000000u, 0x50000000u, 0x30000000u};
     const auto candidate = std::ranges::find_if(candidates, [&](auto base) {
         return base + environment_size <= image.base() || base >= std::uint64_t{image.base()} + image.size();
@@ -181,6 +181,7 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
     const auto peb_pages = map(peb, page_size, rw);
     const auto gdt_pages = map(gdt, page_size, UC_PROT_READ);
     map(media_address_, media_size, rw);
+    map(media_address_ + media_size, heap_size, rw);
 
     const auto frame = stack_size - (image.is_dll() ? 16 : 4);
     write32(stack, frame, diagnostic_return);

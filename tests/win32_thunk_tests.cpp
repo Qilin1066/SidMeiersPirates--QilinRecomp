@@ -454,6 +454,94 @@ void event_calls(Win32Thunks& runtime) {
     check(guest.call(runtime, "CloseHandle", {manual}) == TRUE, "Manual event closure failed");
 }
 
+void semaphore_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
+    constexpr auto name = Guest::data;
+    constexpr auto handles = Guest::data + 0x80;
+    constexpr auto previous = Guest::data + 0x90;
+    Guest guest;
+
+    check(guest.call(runtime, "CreateSemaphoreA", {0, 2, 1, 0}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER, "Semaphore accepted an initial count above its limit");
+    guest.string(name, "synthetic-semaphore");
+    const auto semaphore = guest.call(runtime, "CreateSemaphoreA", {0, 1, 2, name});
+    check(semaphore && guest.cpu.last_error == ERROR_SUCCESS, "Initial semaphore creation failed");
+    const auto reopened = guest.call(runtime, "CreateSemaphoreA", {0, 7, 8, name});
+    check(reopened && reopened != semaphore && guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "Named semaphore reopening failed");
+    check(guest.call(runtime, "CreateEventA", {0, 0, 0, name}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "Named semaphore and event used separate namespaces");
+
+    const auto event = guest.call(runtime, "CreateEventA", {0, 0, 0, 0});
+    check(event && guest.call(runtime, "ReleaseSemaphore", {event, 1, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "ReleaseSemaphore accepted an event");
+    check(guest.call(runtime, "SetEvent", {semaphore}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "SetEvent accepted a semaphore");
+
+    guest.put(handles, event);
+    guest.put(handles + 4, reopened);
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 0}) == WAIT_TIMEOUT &&
+          guest.call(runtime, "WaitForMultipleObjects", {2, handles, FALSE, 0}) == WAIT_OBJECT_0 + 1 &&
+          guest.call(runtime, "WaitForSingleObject", {semaphore, 0}) == WAIT_TIMEOUT,
+          "Wait-all consumed a permit on timeout or wait-any returned the wrong index");
+
+    guest.put(previous, 0x12345678);
+    guest.put(previous + 4, 0x99aabbcc);
+    check(guest.call(runtime, "ReleaseSemaphore", {semaphore, 2, Guest::read_only}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS &&
+          guest.call(runtime, "WaitForSingleObject", {reopened, 0}) == WAIT_TIMEOUT,
+          "A fault writing the previous count released semaphore permits");
+    check(guest.call(runtime, "ReleaseSemaphore", {semaphore, 2, previous}) == TRUE &&
+          guest.get(previous) == 0 && guest.get(previous + 4) == 0x99aabbcc,
+          "ReleaseSemaphore did not report the previous count in one guest DWORD");
+    guest.put(previous, 0x12345678);
+    check(guest.call(runtime, "ReleaseSemaphore", {reopened, 1, previous}) == FALSE &&
+          guest.cpu.last_error == ERROR_TOO_MANY_POSTS && guest.get(previous) == 0x12345678,
+          "Exceeding the semaphore limit changed the previous count");
+    check(guest.call(runtime, "SetEvent", {event}) == TRUE &&
+          guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 0}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "WaitForSingleObject", {event, 0}) == WAIT_TIMEOUT &&
+          guest.call(runtime, "WaitForSingleObject", {semaphore, 0}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "WaitForMultipleObjects", {2, handles, FALSE, 0}) == WAIT_TIMEOUT,
+          "Successful wait-all did not consume exactly one event signal and one semaphore permit");
+
+    check(guest.call(runtime, "WaitForMultipleObjects", {0, 0, FALSE, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          guest.call(runtime, "WaitForMultipleObjects", {MAXIMUM_WAIT_OBJECTS + 1, 0, TRUE, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER, "WaitForMultipleObjects accepted an invalid handle count");
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, Guest::last_byte - 3, FALSE, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_NOACCESS, "WaitForMultipleObjects accepted a truncated handle array");
+    guest.put(handles, semaphore);
+    guest.put(handles + 4, semaphore);
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER, "WaitForMultipleObjects accepted a duplicate guest handle");
+    guest.put(handles + 4, reopened);
+    check(guest.call(runtime, "ReleaseSemaphore", {reopened, 1, 0}) == TRUE &&
+          guest.call(runtime, "WaitForMultipleObjects", {2, handles, FALSE, 0}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "WaitForSingleObject", {semaphore, 0}) == WAIT_TIMEOUT,
+          "Distinct guest handles to one semaphore did not share its count");
+
+    guest.string(name, "mixed/Demo.BIN");
+    const auto file = guest.call(runtime, "CreateFileA", {name, GENERIC_READ, FILE_SHARE_READ, 0,
+                                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+    check(file != INVALID_FILE_ATTRIBUTES, "Could not open the synthetic file used for the wait type check");
+    guest.put(handles, file);
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, FALSE, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE &&
+          guest.call(runtime, "CloseHandle", {file}) == TRUE, "WaitForMultipleObjects accepted a file object");
+    check(guest.call(runtime, "CloseHandle", {reopened}) == TRUE &&
+          guest.call(runtime, "WaitForMultipleObjects", {1, handles + 4, FALSE, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE &&
+          guest.call(runtime, "CloseHandle", {semaphore}) == TRUE &&
+          guest.call(runtime, "CloseHandle", {event}) == TRUE, "Wait accepted a closed semaphore");
+
+    Win32Thunks diagnostics(root, {}, {}, {.headless_diagnostics = true});
+    const auto unsignaled = guest.call(diagnostics, "CreateSemaphoreA", {0, 0, 1, 0});
+    check(unsignaled != 0, "Could not create a diagnostic semaphore");
+    guest.put(handles, unsignaled);
+    check(guest.call(diagnostics, "WaitForMultipleObjects", {1, handles, FALSE, INFINITE}) == WAIT_TIMEOUT,
+          "Headless diagnostic WaitForMultipleObjects did not poll");
+}
+
 void critical_calls(Win32Thunks& runtime) {
     constexpr auto address = Guest::data;
     Guest guest;
@@ -1311,6 +1399,7 @@ int main(int argc, char** argv) {
         file_search_calls(runtime, data.path);
         wide_file_calls(runtime, data.path);
         event_calls(runtime);
+        semaphore_calls(runtime, data.path);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         cursor_calls(runtime);

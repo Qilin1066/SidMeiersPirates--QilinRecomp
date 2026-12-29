@@ -32,6 +32,12 @@ target_include_directories(PiratesX86LiftRuntime PUBLIC ${CMAKE_CURRENT_SOURCE_D
 set_target_properties(PiratesX86LiftRuntime PROPERTIES CXX_EXTENSIONS OFF)
 pirates_strict_warnings(PiratesX86LiftRuntime)
 
+add_library(PiratesGuestHeap OBJECT guest_heap.cpp)
+target_compile_features(PiratesGuestHeap PUBLIC cxx_std_23)
+target_include_directories(PiratesGuestHeap PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(PiratesGuestHeap PROPERTIES CXX_EXTENSIONS OFF)
+pirates_strict_warnings(PiratesGuestHeap)
+
 add_library(PiratesPcm OBJECT pcm_ring.cpp)
 target_compile_features(PiratesPcm PUBLIC cxx_std_23)
 target_include_directories(PiratesPcm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -103,6 +109,13 @@ if(BUILD_TESTING)
     add_test(NAME pirates-recomp-launcher COMMAND Python3::Interpreter -B
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/recomp_launcher_test.py" "${recomp_launcher}")
     set_tests_properties(pirates-recomp-launcher PROPERTIES TIMEOUT 30)
+
+    add_executable(PiratesGuestHeapTests ../tests/guest_heap_tests.cpp)
+    target_link_libraries(PiratesGuestHeapTests PRIVATE PiratesGuestHeap)
+    set_target_properties(PiratesGuestHeapTests PROPERTIES CXX_EXTENSIONS OFF)
+    pirates_strict_warnings(PiratesGuestHeapTests)
+    add_test(NAME pirates-guest-heap COMMAND PiratesGuestHeapTests)
+    set_tests_properties(pirates-guest-heap PROPERTIES TIMEOUT 30)
 
     add_executable(PiratesFsr3TemporalInputsTests ../tests/fsr3_temporal_inputs_tests.cpp)
     target_compile_features(PiratesFsr3TemporalInputsTests PRIVATE cxx_std_23)
@@ -218,9 +231,9 @@ endif()
 
 if(WIN32)
     add_library(PiratesPe32 STATIC
-        pe32_image.cpp win32_thunks.cpp win32_d3d9.cpp win32_media.cpp wasapi_output.cpp
+        pe32_image.cpp win32_thunks.cpp win32_process_heap.cpp win32_d3d9.cpp win32_media.cpp wasapi_output.cpp
         guest_harness.cpp virtual_registry.cpp win32_timing.cpp win32_resources.cpp)
-    target_link_libraries(PiratesPe32 PRIVATE PiratesPcm ole32 uuid dxguid winmm user32 nlohmann_json::nlohmann_json)
+    target_link_libraries(PiratesPe32 PRIVATE PiratesGuestHeap PiratesPcm ole32 uuid dxguid winmm user32 nlohmann_json::nlohmann_json)
     target_compile_features(PiratesPe32 PUBLIC cxx_std_23)
     set_target_properties(PiratesPe32 PROPERTIES CXX_EXTENSIONS OFF)
     target_compile_definitions(PiratesPe32 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)

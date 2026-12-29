@@ -1,0 +1,58 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <span>
+
+namespace pirates {
+
+enum class GuestHeapStatus {
+    ok,
+    out_of_memory,
+    invalid_pointer,
+    corrupted_guard,
+};
+
+struct GuestHeapResult {
+    GuestHeapStatus status = GuestHeapStatus::out_of_memory;
+    std::uint32_t address = 0;
+};
+
+// The caller owns the writable arena and keeps its guest mapping stable for
+// this object's lifetime. Metadata is host-only. Operations serialize metadata
+// and their arena writes; callers synchronize access to the payloads they use.
+class GuestHeap {
+public:
+    GuestHeap(std::span<std::byte> arena, std::uint32_t guest_base);
+    GuestHeap(const GuestHeap&) = delete;
+    GuestHeap& operator=(const GuestHeap&) = delete;
+
+    [[nodiscard]] GuestHeapResult allocate(std::uint32_t bytes, bool zero_memory = false);
+    [[nodiscard]] GuestHeapResult reallocate(std::uint32_t address, std::uint32_t bytes,
+                                             bool zero_memory = false, bool in_place_only = false);
+    [[nodiscard]] GuestHeapStatus free(std::uint32_t address);
+
+private:
+    struct Block {
+        std::uint32_t bytes;
+        bool guard_failed = false;
+    };
+
+    using Blocks = std::map<std::size_t, Block>;
+
+    Blocks::iterator reserve(std::uint32_t bytes);
+    Blocks::iterator find(std::uint32_t address);
+    bool guards_intact(Blocks::iterator block);
+    void write_guards(Blocks::const_iterator block);
+    void release(Blocks::iterator block);
+    [[nodiscard]] std::uint32_t address_of(Blocks::const_iterator block) const;
+
+    std::span<std::byte> arena_;
+    std::uint32_t guest_base_;
+    std::mutex mutex_;
+    Blocks blocks_;
+};
+
+} // namespace pirates

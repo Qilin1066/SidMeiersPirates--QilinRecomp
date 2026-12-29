@@ -2,6 +2,7 @@
 #include "guest_harness.hpp"
 #include "win32_d3d9.hpp"
 #include "win32_media.hpp"
+#include "win32_process_heap.hpp"
 #include "win32_resources.hpp"
 #include "virtual_registry.hpp"
 #include "win32_timing.hpp"
@@ -51,7 +52,8 @@ enum class Api : std::uint32_t {
     FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
     ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage, DestroyWindow,
     GetFileAttributes, FindFirst, FindNext, FindClose,
-    CreateFileWide, WriteFile
+    CreateFileWide, WriteFile,
+    CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects
 };
 
 struct Definition {
@@ -111,8 +113,11 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "FindClose", 1, FALSE},
     Definition{"kernel32.dll", "CreateFileW", 7, 0xffffffffu},
     Definition{"kernel32.dll", "WriteFile", 5, FALSE},
+    Definition{"kernel32.dll", "CreateSemaphoreA", 4, 0},
+    Definition{"kernel32.dll", "ReleaseSemaphore", 3, FALSE},
+    Definition{"kernel32.dll", "WaitForMultipleObjects", 4, WAIT_FAILED},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::WriteFile) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::WaitForMultipleObjects) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -431,7 +436,7 @@ void write_find_data(std::span<std::byte> output, const WIN32_FIND_DATAW& entry)
     std::ranges::copy(record, output.begin());
 }
 
-enum class HandleType { file, event };
+enum class HandleType { file, event, semaphore };
 
 struct Object {
     HandleType type;
@@ -561,11 +566,23 @@ public:
 
     Win32Trace* trace() const noexcept { return trace_; }
 
+    void configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena) {
+        if (heap_) {
+            throw std::logic_error("The guest process heap has already been configured");
+        }
+        heap_ = std::make_unique<Win32ProcessHeap>(arena, guest_base);
+    }
+
     std::optional<Win32ThunkDescription> describe_extension(std::uint32_t address) const noexcept {
         const auto description = Win32Media::describe(address);
         if (description && (media_ || (address >= Win32Timing::token(WinmmTimer::get_time) &&
                                        address <= Win32Timing::token(WinmmTimer::capabilities)))) {
             return description;
+        }
+        if (heap_) {
+            if (const auto heap_description = Win32ProcessHeap::describe(address)) {
+                return heap_description;
+            }
         }
         return d3d9_ ? d3d9_->describe(address) : std::nullopt;
     }
@@ -573,7 +590,7 @@ public:
     bool invoke_extension(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
         return timing_.invoke_winmm(thread, memory, trace_) ||
             (media_ && media_->invoke(thread, memory, unimplemented, trace_)) ||
-            (d3d9_ && d3d9_->invoke(thread, memory));
+            (d3d9_ && d3d9_->invoke(thread, memory)) || (heap_ && heap_->invoke(thread, memory));
     }
 
 private:
@@ -591,7 +608,9 @@ private:
                               const X86Memory& memory);
     std::uint32_t find_first(std::uint32_t pattern, std::uint32_t output, const X86Memory& memory);
     std::uint32_t find_next(std::uint32_t token, std::uint32_t output, const X86Memory& memory);
-    std::uint32_t create_event(std::span<const std::uint32_t> args, X86ThreadState& thread, const X86Memory& memory);
+    std::uint32_t create_waitable(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
+                                  const X86Memory& memory);
+    std::uint32_t wait_for_multiple(std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                           const X86Memory& memory);
     std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
@@ -612,6 +631,7 @@ private:
     MessageHandler handler_;
     std::shared_ptr<Win32Media> media_;
     std::shared_ptr<Win32D3d9> d3d9_;
+    std::unique_ptr<Win32ProcessHeap> heap_;
     VirtualRegistry registry_;
     Win32Timing timing_;
     bool headless_diagnostics_;
@@ -623,7 +643,7 @@ private:
     std::uint32_t next_token_ = 1;
     std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
     std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
-    std::unordered_map<std::wstring, std::weak_ptr<Object>> named_events_;
+    std::unordered_map<std::wstring, std::weak_ptr<Object>> named_waitables_;
     std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
     struct Window {
         std::thread::id owner;
@@ -814,30 +834,82 @@ std::uint32_t Win32Thunks::Impl::file_io(Api api, std::span<const std::uint32_t>
     return offset;
 }
 
-std::uint32_t Win32Thunks::Impl::create_event(std::span<const std::uint32_t> args, X86ThreadState& thread,
-                                            const X86Memory& memory) {
+std::uint32_t Win32Thunks::Impl::create_waitable(Api api, std::span<const std::uint32_t> args,
+                                              X86ThreadState& thread, const X86Memory& memory) {
     auto attributes = read_security(memory, args[0]);
     const auto name = args[3] ? widen(memory.string(args[3])) : std::wstring{};
+    const auto type = api == Api::CreateEvent ? HandleType::event : HandleType::semaphore;
     const std::lock_guard lock(mutex_);
     if (!name.empty()) {
-        const auto found = named_events_.find(name);
-        if (found != named_events_.end()) {
-            if (auto event = found->second.lock()) {
-                const auto token = insert(std::move(event));
+        const auto found = named_waitables_.find(name);
+        if (found != named_waitables_.end()) {
+            if (auto waitable = found->second.lock()) {
+                if (waitable->type != type) {
+                    api_error(ERROR_INVALID_HANDLE);
+                }
+                const auto token = insert(std::move(waitable));
                 thread.last_error = ERROR_ALREADY_EXISTS;
                 return token;
             }
-            named_events_.erase(found);
+            named_waitables_.erase(found);
         }
     }
-    auto native = checked_handle(CreateEventW(args[0] ? &attributes : nullptr, args[1] != 0, args[2] != 0, nullptr));
-    auto event = std::make_shared<Object>(Object{HandleType::event, std::move(native)});
+    // The guest namespace never opens a kernel object by its host name.
+    auto* security = args[0] ? &attributes : nullptr;
+    auto native = checked_handle(type == HandleType::event
+        ? CreateEventW(security, args[1] != 0, args[2] != 0, nullptr)
+        : CreateSemaphoreW(security, std::bit_cast<LONG>(args[1]), std::bit_cast<LONG>(args[2]), nullptr));
+    auto waitable = std::make_shared<Object>(Object{type, std::move(native)});
     if (!name.empty()) {
-        named_events_.emplace(name, event);
+        named_waitables_.emplace(name, waitable);
     }
-    const auto token = insert(std::move(event));
+    const auto token = insert(std::move(waitable));
     thread.last_error = ERROR_SUCCESS;
     return token;
+}
+
+std::uint32_t Win32Thunks::Impl::wait_for_multiple(std::span<const std::uint32_t> args, const X86Memory& memory) {
+    const auto count = args[0];
+    if (count == 0 || count > MAXIMUM_WAIT_OBJECTS) {
+        api_error(ERROR_INVALID_PARAMETER);
+    }
+    const auto input = memory.read(args[1], count * sizeof(std::uint32_t));
+    std::array<std::uint32_t, MAXIMUM_WAIT_OBJECTS> tokens{};
+    std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles{};
+    std::array<std::shared_ptr<Object>, MAXIMUM_WAIT_OBJECTS> objects;
+    std::array<NativeHandle, MAXIMUM_WAIT_OBJECTS> aliases;
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto token = read32(input, index * sizeof(std::uint32_t));
+        const auto previous_tokens = std::span(tokens).first(index);
+        if (std::ranges::find(previous_tokens, token) != previous_tokens.end()) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        tokens[index] = token;
+        objects[index] = object(token);
+        if (objects[index]->type == HandleType::file) {
+            api_error(ERROR_INVALID_HANDLE);
+        }
+        auto handle = objects[index]->handle.get();
+        const auto previous_handles = std::span(handles).first(index);
+        if (std::ranges::find(previous_handles, handle) != previous_handles.end()) {
+            // Distinct guest handles reopened by name may share one native handle.
+            // Windows requires distinct handles in the native wait array.
+            const auto process = GetCurrentProcess();
+            HANDLE duplicate{};
+            if (!DuplicateHandle(process, handle, process, &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                api_error(GetLastError());
+            }
+            aliases[index].reset(duplicate);
+            handle = duplicate;
+        }
+        handles[index] = handle;
+    }
+    const auto status = WaitForMultipleObjects(count, handles.data(), args[2] != 0,
+                                               headless_diagnostics_ ? 0 : args[3]);
+    if (status == WAIT_FAILED) {
+        api_error(GetLastError());
+    }
+    return status;
 }
 
 std::uint32_t Win32Thunks::Impl::critical_section(Api api, std::uint32_t address, const X86Memory& memory) {
@@ -1369,7 +1441,22 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::GetLastError:
         return thread.last_error;
     case Api::CreateEvent:
-        return create_event(args, thread, memory);
+    case Api::CreateSemaphore:
+        return create_waitable(api, args, thread, memory);
+    case Api::ReleaseSemaphore: {
+        const auto semaphore = object(args[0], HandleType::semaphore);
+        const auto output = args[2] ? memory.write(args[2], sizeof(std::uint32_t)) : std::span<std::byte>{};
+        LONG previous{};
+        if (!ReleaseSemaphore(semaphore->handle.get(), std::bit_cast<LONG>(args[1]), args[2] ? &previous : nullptr)) {
+            api_error(GetLastError());
+        }
+        if (args[2]) {
+            write32(output, 0, std::bit_cast<std::uint32_t>(previous));
+        }
+        return TRUE;
+    }
+    case Api::WaitForMultipleObjects:
+        return wait_for_multiple(args, memory);
     case Api::SetEvent:
     case Api::ResetEvent: {
         const auto event = object(args[0], HandleType::event);
@@ -1457,6 +1544,10 @@ Win32Thunks::Win32Thunks(const std::filesystem::path& data_directory, MessageHan
     : impl_(std::make_unique<Impl>(data_directory, std::move(handler), std::move(media), std::move(options))) {}
 
 Win32Thunks::~Win32Thunks() = default;
+
+void Win32Thunks::configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena) {
+    impl_->configure_process_heap(guest_base, arena);
+}
 
 bool Win32Thunks::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     return impl_->post_host_window_message(guest_window, message);

@@ -111,6 +111,9 @@ public:
     Win32Thunks& operator=(const Win32Thunks&) = delete;
 
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
+    // Attach once before dispatch, with a dedicated, writable guest mapping that outlives the table.
+    // Bind Win32ProcessHeap::imports() only when the caller supplies this arena.
+    void configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena);
     [[nodiscard]] std::optional<Win32ThunkDescription> describe(std::uint32_t guest_address) const noexcept;
 
     // ESP points at an x86 return address followed by 32-bit arguments.

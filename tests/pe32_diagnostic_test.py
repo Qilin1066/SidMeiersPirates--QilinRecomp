@@ -91,6 +91,89 @@ def fixture(path):
     return first_return_rva
 
 
+def process_heap_fixture(path):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    optional = 0x80 + 24
+    struct.pack_into("<I", image, optional + 108, 40)
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+    image[IDATA_RAW + 0xC0:IDATA_RAW + 0xCD] = b"kernel32.dll\0"
+    struct.pack_into("<5I", image, IDATA_RAW, IDATA_RVA + 0x50, 0, 0, IDATA_RVA + 0xC0, KERNEL_IAT)
+    names = ("GetProcessHeap", "HeapAlloc", "HeapReAlloc", "HeapFree", "GetLastError")
+    for index, name in enumerate(names):
+        offset = 0xE0 + 0x18 * index
+        entry = b"\0\0" + name.encode("ascii") + b"\0"
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(entry)] = entry
+        for table in (0x50, 0xA0):
+            struct.pack_into("<I", image, IDATA_RAW + table + 4 * index, IDATA_RVA + offset)
+
+    code = bytearray()
+    relocations = []
+
+    def call(index):
+        relocations.append(0x3000 | (len(code) + 2))
+        code.extend(b"\xff\x15" + struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+
+    def expect(condition):
+        code.extend(bytes((condition, 2, 0x0F, 0x0B)))  # conditional skip over UD2
+
+    call(0)                                # GetProcessHeap()
+    code.extend(b"\x85\xc0")                # test eax,eax
+    expect(0x75)
+    code.extend(b"\x89\xc6")                # mov esi,eax
+    code.extend(b"\x6a\x04\x6a\x08\x56")    # HeapAlloc(heap, HEAP_ZERO_MEMORY, 4)
+    call(1)
+    code.extend(b"\x85\xc0")
+    expect(0x75)
+    code.extend(b"\x89\xc3\x83\x3b\x00")    # mov ebx,eax / cmp dword [ebx],0
+    expect(0x74)
+    code.extend(b"\xc7\x03" + struct.pack("<I", REGISTER_MARKER))
+    code.extend(b"\x6a\x08\x53\x6a\x08\x56")  # HeapReAlloc(heap, HEAP_ZERO_MEMORY, block, 8)
+    call(2)
+    code.extend(b"\x85\xc0")
+    expect(0x75)
+    code.extend(b"\x89\xc3\x81\x3b" + struct.pack("<I", REGISTER_MARKER))
+    expect(0x74)
+    code.extend(b"\x83\x7b\x04\x00")        # cmp dword [ebx+4],0
+    expect(0x74)
+    code.extend(b"\x53\x6a\x00\x56")        # HeapFree(heap, 0, block)
+    call(3)
+    code.extend(b"\x85\xc0")
+    expect(0x75)
+    code.extend(b"\x53\x6a\x00\x56")        # The second free must fail.
+    call(3)
+    code.extend(b"\x85\xc0")
+    expect(0x74)
+    call(4)
+    code.extend(b"\x3d" + struct.pack("<I", 487))  # ERROR_INVALID_ADDRESS
+    expect(0x74)
+
+    code.extend(b"\x6a\x04\x6a\x00\x56")    # Allocate another four-byte block.
+    call(1)
+    code.extend(b"\x85\xc0")
+    expect(0x75)
+    code.extend(b"\xc6\x40\x04\x00")        # Overwrite the first trailing guard byte.
+    code.extend(b"\x50\x6a\x00\x56")        # HeapFree(heap, 0, block)
+    call(3)
+    code.extend(b"\x85\xc0")
+    expect(0x74)
+    call(4)
+    code.extend(b"\x3d" + struct.pack("<I", 13))  # ERROR_INVALID_DATA
+    expect(0x74)
+    code.extend(b"\x31\xc0\xc3")
+
+    image[TEXT_RAW:IDATA_RAW] = bytes(IDATA_RAW - TEXT_RAW)
+    image[TEXT_RAW:TEXT_RAW + len(code)] = code
+    if len(relocations) % 2:
+        relocations.append(0)
+    image[RELOC_RAW:] = bytes(len(image) - RELOC_RAW)
+    block_size = 8 + 2 * len(relocations)
+    struct.pack_into("<II", image, optional + 136, RELOC_RVA, block_size)
+    struct.pack_into("<II", image, RELOC_RAW, TEXT_RVA, block_size)
+    struct.pack_into(f"<{len(relocations)}H", image, RELOC_RAW + 8, *relocations)
+    path.write_bytes(image)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -149,6 +232,15 @@ def main():
         hits = import_records(result)
         assert [(hit["symbol"], hit["call_count"]) for hit in hits] == [("Other", 1)], result.stderr
         assert report_rows(missing_report) == [("fixture.dll", "Other", 1)], missing_report.read_text()
+
+        heap_target = root / "process-heap.exe"
+        process_heap_fixture(heap_target)
+        heap_report = root / "heap-stubs.hpp"
+        result = invoke(exe, heap_target, heap_report, "--strict-stubs")
+        assert result.returncode == 0, result.stderr
+        assert not import_records(result), result.stderr
+        assert report_rows(heap_report) == []
+        print("PASS: diagnostic guest process heap allocates, grows, preserves data and rejects double frees and guard corruption")
 
 
 if __name__ == "__main__":
