@@ -127,6 +127,31 @@ composite works independently of the AMD SDK.
 These components still need a linked scene frame source, per-draw motion
 and depth buffers, and a separate HUD render target. Frame generation remains open.
 
+### Source-built Vulkan shaders
+
+Use the same pinned FidelityFX SDK source directory with DXC and
+SPIRV-Tools. The tool verifies the input source closure, annotates only the
+two atomic image declarations in a staged copy, compiles 13 compute modules
+and validates each for Vulkan 1.3. The output directory contains a manifest
+with content hashes, workgroup sizes and descriptor bindings. Keep the
+generated artifacts outside Git.
+
+```powershell
+$out = 'C:/Local Builds/fsr316'
+python -B tools/fsr3_compile.py --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output-dir $out
+$reactive = (Get-Content "$out/manifest.json" -Raw | ConvertFrom-Json).shaders | Where-Object name -eq 'autogen_reactive'
+cmake --preset windows-x64 "-DPIRATES_FSR_REACTIVE_SPIRV=$out/$($reactive.file)" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
+ctest --preset windows-x64 -R 'fsr3-source-reactive|fsr3-spirv-tools' --output-on-failure
+```
+
+The source-built fixture dispatches AMD's reactive-mask shader and checks
+128 output pixels against the maximum RGB difference. It exercises
+formatless R8 writes without the signed SDK DLL, FP16 or compute derivatives.
+It does not exercise the complete upscaler. That path still needs AMD's
+Vulkan host, shader tables and caller-owned dilated-motion, dilated-depth and
+reconstructed-depth images.
+
 ## Windows x64 PE32 loader
 
 The `PiratesPe32` library maps an x86 PE32 image into the current process. `Pe32Image::load` accepts the file bytes and a span of `Pe32ImportThunk` entries. Each entry identifies a module and an import name or ordinal, and supplies a 32-bit guest thunk address for the IAT. The returned image owns the mapping and exposes its base, size and entry RVA for use by the runtime. Mapping does not invoke the guest entry point.

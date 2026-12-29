@@ -2,7 +2,30 @@
 
 The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update the ticket row and the dated checkpoint when work lands. A green row covers the ticket's verification criteria. Partial means some behavior has evidence. Queued means the required implementation or verification still needs work.
 
+## Numbered implementation plan
+
+These ten items track the later project brief alongside the 46-ticket backlog.
+
+| # | Work | State and next verification |
+| --- | --- | --- |
+| 1 | Clear the Win32ThunkOptions SDK ABI regression | Verified. Clean Windows x64 SDK rebuild, four archive hashes and linked Vulkan desktop replay. |
+| 2 | Measure local PC startup blockers (G39) | First stop verified. Strict diagnostics stopped at GetModuleHandleA. The report ranks static import and CFG candidates. Later dynamic frequencies remain open. |
+| 3 | Close guest heap, threading and file enumeration gaps (C20, D24, D21) | Partial. Confined GetFileAttributesA and file enumeration are tested with a real NTFS junction. Heap and missing synchronization APIs remain. |
+| 4 | Close observed CPU and SEH gaps (B09, B12, B13, B14, A07) | Open. The PC trace did not reach an unsupported opcode. Target individual confirmed CPU gaps with the independent synthetic x86 oracle. |
+| 5 | Connect persistent Vulkan surfaces and D3D9 imports (F33) | Partial. Standalone guest-to-Vulkan StretchRect is verified. A persistent scene surface owner and graphics arena in the linked runner remain open. |
+| 6 | Expand D3D9 state and shader coverage (F31, F32) | Partial. Synthetic shader and GPU readback fixtures pass. Title screen and gameplay rendering have no verification. |
+| 7 | Add native FSR 3.1.6 and display controls | In progress. Verified portable motion, overlay, 13 source-built shader modules and an on-device reactive-mask dispatch. The full source Vulkan host and display integration remain. |
+| 8 | Validate optional console-dump inputs (H46) | Open. Local path and hash validation can be tested with synthetic data. No optional console dump is needed by the current work. |
+| 9 | Recreate console mini-games through overrides (G40) | Outside scope. Generic override infrastructure remains independently testable with original fixtures. |
+| 10 | Add iPadOS ARM64 support (H45) | Open. No UIKit, CoreAudio or MoltenVK build or device test has been verified. |
+
 ## Checkpoint, 2026-12-29
+
+- Plan item 3 / D21 added confined FindFirstFileA, FindNextFileA and FindClose in 207b304. The strict Windows x64 thunk fixture verified mixed-case wildcard matching, 320-byte guest records, output validation before cursor advance, distinct search handles, exhaustion and a real NTFS junction escape case. The isolated thunk test passed and the original PC diagnostic still stops on the first GetModuleHandleA call. The file enumeration code and test diff records 2 files changed, 209 insertions(+), 4 deletions(-).
+
+- Plan item 7 added a reproducible Vulkan source compiler and SPIR-V inspector for the pinned FSR 3.1.6 source closure. DXC 1.10.2611 and Vulkan 1.3 spirv-val verified 13 modules. Two clean outputs had identical module hashes and manifests. Altered source was rejected, and a validation failure preserved the previous manifest. Seven SPIR-V contract tests passed. The GTX 1080 Ti dispatched the source-built reactive-mask pass with core and synchronization validation and all 128 R8 pixels matched. Full Windows x64 Release CTest passed 34 tests with one hardware skip in 25.49 seconds. The linked desktop replay passed, including 462-by-273 WM_SIZE and a matching offscreen frame. All eight original D: hashes matched. The FSR code, test and documentation diff before this status update records 6 files changed, 898 insertions(+). Logs are fsr316-source-focused.log, fsr316-source-full-ctest.log and fsr316-source-linked-replay.log in C:/Users/Thomas/pirates-runtime-verification.
+
+- The direct AMD source host still requires a Vulkan backend build, a shader table adapter for the compiled manifest, a stable per-device VkDeviceContext, and caller-owned shared depth, motion and previous-depth images. The reactive-mask fixture verifies one dispatch. Temporal reconstruction, linked scene integration and frame generation remain open.
 
 - FSR 3.1.6 follow-up added a CPU reference for centered Halton jitter and unjittered current-to-previous motion in Vulkan pixel coordinates, including both viewport Y conventions and the invalid-history boundary. Added a premultiplied linear RGBA8 display-size Vulkan composite. The synthetic GPU fixture checked all 130 pixels after blending two ordered layers and preserved the transparent border. The signed AMD adapter now rejects either missing enabled feature before loading the DLLs. Full Windows x64 Release CTest passed 32 tests with one hardware skip in 27.24 seconds. Core and synchronization validation passed for the overlay and feature gate in 0.24 and 0.23 seconds, respectively. Linked desktop replay passed again with 462-by-273 WM_SIZE and an identical offscreen Vulkan frame. All eight original D: hashes matched. The diff before this status update records 10 files changed, 671 insertions(+), 21 deletions(-). Logs are fsr-overlay-full-ctest.log and fsr-overlay-linked-replay.log in C:/Users/Thomas/pirates-runtime-verification.
 
@@ -265,7 +288,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | C18 | Green | Linked bring-up verifies ANSI and UTF-16 resource names, numeric identifiers, neutral language selection, resource handles, ANSI string truncation, and missing and malformed resource errors. |
 | C19 | Partial | Linked bring-up verifies static TLS and process attach. Dynamic per-thread callbacks and DLL detach/error paths remain. |
 | C20 | Queued | Audit allocation coverage and implement the guard-byte and guest-heap ownership cases. |
-| D21 | Partial | File tests verify case-insensitive open and GetFileAttributesA, missing-file errors and traversal rejection. Wildcard enumeration and live junction escape tests remain. |
+| D21 | Partial | Tests verify confined case-insensitive file open, attributes and wildcard enumeration with guest find records, search lifetime and real junction escape rejection. CreateFileW and WriteFile coverage remain. |
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
