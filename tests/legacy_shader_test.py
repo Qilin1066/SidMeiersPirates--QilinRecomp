@@ -309,6 +309,45 @@ def check_exp_log(tool, root):
         assert not output.exists()
 
 
+def check_distance_lighting(tool, root):
+    source = root / "distance-lighting.bin"
+    output = source.with_suffix(".spv")
+    lit, dst = 16, 17
+    distance = (register(0), register(2, source=True), register(0, 2, source=True))
+    lighting = (register(0, 1), register(0, source=True))
+    for version in (0xFFFE0101, 0xFFFE0200, 0xFFFE0300):
+        words = [version]
+        position = register(6) if version == 0xFFFE0300 else register(4)
+        if version == 0xFFFE0300:
+            words.extend(instruction(31, 0x80000000, position))  # POSITION0 o0.
+        for opcode, args in (
+            (1, (register(0, 2), register(2, 1, source=True))),
+            (dst, distance), (lit, lighting), (1, (position, register(0, 1, source=True))),
+        ):
+            words.extend((opcode, *args) if version == 0xFFFE0101 else instruction(opcode, *args))
+        binary(source, (*words, 0xFFFF))
+        run(tool, "d3d", source, output)
+        instructions = spirv(output)
+        check_stage(instructions, 0)
+        products = {args[1] for opcode, args in instructions if opcode == 133}  # OpFMul
+        assert any(opcode == 80 and args[3] in products for opcode, args in instructions), "DST must put the product in y"
+        ext_ops = {args[3] for opcode, args in instructions if opcode == 12}  # GLSL.std.450
+        assert {26, 43} <= ext_ops, "LIT must use Pow and clamp its exponent"
+        constants = {args[2] for opcode, args in instructions if opcode == 43}
+        assert {0x42FFFE00, 0xC2FFFE00} <= constants, "Expected the signed 8.8 exponent limits"
+        output.unlink()
+
+    for words in (
+        (0xFFFF0200, *instruction(dst, *distance), 0xFFFF),
+        (0xFFFF0300, *instruction(lit, *lighting), 0xFFFF),
+        (0xFFFF0103, lit, *lighting, 0xFFFF),
+    ):
+        binary(source, words)
+        result = run(tool, "d3d", source, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and "vertex shader" in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -345,6 +384,7 @@ def check(tool, root):
     check_dp2add(tool, root)
     check_vector_math(tool, root)
     check_exp_log(tool, root)
+    check_distance_lighting(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)

@@ -136,7 +136,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
     }, 2);
 }
 
-enum class DrawShader { fixed_function, vector_math, exp_log };
+enum class DrawShader { fixed_function, vector_math, exp_log, distance_lighting };
 
 struct DrawTest {
     DrawShader shader;
@@ -164,6 +164,41 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
     };
     using namespace pirates::shader;
     constexpr std::uint32_t def = 0x05000051u;
+    if (shader == DrawShader::distance_lighting) {
+        constexpr std::uint32_t lit = 0x02000010u;
+        constexpr std::uint32_t dst = 0x03000011u;
+        constexpr std::uint32_t mul = 0x03000005u;
+        constexpr std::uint32_t add = 0x03000002u;
+        constexpr std::array lighting_vertex{
+            0xFFFE0300u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
+            dcl, position, 0xE00F0000u, dcl, color, 0xE00F0001u,
+            def, 0xA00F0000u, 0u, 0x3F000000u, 0x3F600000u, 0x3E800000u, // DST second input.
+            def, 0xA00F0001u, 0x3F800000u, 0x3F7E8000u, 0u, 0x44000000u, // Positive exponent clamp.
+            def, 0xA00F0002u, 0x3F800000u, 0x3F7E8000u, 0u, 0xC4000000u, // Negative exponent clamp.
+            def, 0xA00F0003u, 0xBF000000u, 0x3F000000u, 0u, 0u, // Negative diffuse masks both terms.
+            def, 0xA00F0004u, 0x3F000000u, 0u, 0u, 0u, // Zero specular base masks pow(0, 0).
+            mov, 0xE00F0000u, 0x90E40000u, // MOV o0, v0.
+            dst, 0x800F0000u, 0x90E40001u, 0xA0E40000u, // DST r0, v1, c0.
+            lit, 0x800F0001u, 0x90E40001u, // LIT r1, v1.
+            lit, 0x800F0002u, 0xA0E40001u, // LIT r2, c1.
+            lit, 0x800F0003u, 0xA0E40002u, // LIT r3, c2.
+            lit, 0x800F0004u, 0xA0E40003u, // LIT r4, c3.
+            lit, 0x800F0005u, 0xA0E40004u, // LIT r5, c4.
+            mul, 0x800F0000u, 0x80E40000u, 0x80E40001u, // MUL r0, r0, r1.
+            mul, 0x80010000u, 0x80E40000u, 0x80AA0002u, // MUL r0.x, r0, r2.z.
+            mul, 0x80080000u, 0x80E40000u, 0x80AA0003u, // MUL r0.w, r0, r3.z.
+            add, 0x80060000u, 0x80E40000u, 0x80E40004u, // ADD r0.yz, r0, r4.
+            add, 0x80040000u, 0x80E40000u, 0x80E40005u, // ADD r0.z, r0, r5.
+            mov, 0xE00F0001u, 0x80E40000u, // MOV o1, r0.
+            0x0000FFFFu,
+        };
+        constexpr std::array passthrough_pixel{
+            0xFFFF0300u, dcl, color, 0x900F0000u, mov, 0x800F0800u, 0x90E40000u, 0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, lighting_vertex, debug, "Synthetic D3D9 DST and LIT VS"),
+            create_d3d_shader(device, passthrough_pixel, debug, "Synthetic D3D9 color passthrough PS"));
+    }
     auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
     if (shader == DrawShader::vector_math) {
         constexpr std::array pixel_code{
@@ -680,6 +715,8 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::vector_math, "CRS/NRM", {128, 64, 204, 255}, {64, 255, 111, 223}},
         // Red and blue are 2^-x. Green is -log2(z). Alpha verifies the negative-zero sentinel.
         DrawTest{DrawShader::exp_log, "EXP/LOG", {214, 106, 214, 255}, {128, 255, 128, 255}},
+        // Red and alpha include the clamped exponent results; green and blue combine DST and lit lanes.
+        DrawTest{DrawShader::distance_lighting, "DST/LIT", {120, 16, 96, 135}, {120, 32, 32, 135}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;
