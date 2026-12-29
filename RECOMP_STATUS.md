@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- F33 added a validated StretchRect surface dispatcher and routed Vulkan replay color blits through it. The GPU fixture rejected unsupported metadata and matched all 32 independently authored D24/S8 and D32/S8 depth and stencil texels. The four affected CTests passed in 4.57 seconds under synchronization validation. Strict Clang syntax passed. The code diff records 4 files changed, 508 insertions(+), 35 deletions(-).
+
 - D25 extended the real desktop regression to destroy the guest primary while keeping the presenter open. The replacement guest received the cached 337-by-219 extent, the subsequent 349-by-227 HWND resize, and another presented frame. The headless and desktop cases each passed five consecutive times in 5.45 seconds with Vulkan synchronization validation for desktop. The code diff records 1 file changed, 12 insertions(+), 2 deletions(-).
 
 - D25 added owner-checked DestroyWindow lifecycle. A three-level guest window tree verified parent-before-child WM_DESTROY, child-before-parent WM_NCDESTROY, valid handles during callbacks, rejection of foreign and reentrant destruction, stale-event removal, clip release and presenter rebinding. The Win32 thunk and Vulkan desktop tests passed 2/2 in 1.16 seconds including synchronization validation. The code diff records 3 files changed, 197 insertions(+), 30 deletions(-).
@@ -241,7 +243,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
 | F31 | Partial | SPIR-V and Vulkan pixels pass for POW, shader model 3 SINCOS, PS3 component derivatives, DST, LIT, EXP, LOG, CRS, NRM, DP2ADD and the supported projected, biased, gradient and LOD sampling paths. Remaining shader models and opcodes are open. |
 | F32 | Green | Vulkan GPU tests verify hashed normalized pipeline and sampler keys, dynamic draw state, creation, reuse, eviction and retained handles. Replay uses the shared cache and preserves frame hashes. Guest render-state mapping remains integration work. |
-| F33 | Partial | Color blits pass nearest and linear conversion, paired clipping, flips, fractional source and destination clipping and same-image overlap. Full-surface matched-format depth/stencil copies pass independent readback for D24/S8 and D32/S8. Guest surface state and StretchRect entry wiring remain. |
+| F33 | Partial | The Vulkan StretchRect dispatcher validates surface metadata and replay uses its color routing. Tests cover clipped, converted and in-place color blits and full-surface depth/stencil copies. The guest COM surface registry and guest driver-capability checks remain open. |
 | F34 | Green | Timeline-gated two-slot tests and 36 three-slot readbacks verify wrap, capacity growth, fence-gated reuse and exact vertices and indices with synchronization validation. A real translated shader fixture consumes the staged indexed geometry. |
 | F35 | Green | Desktop resize, minimize and restore passed with two and three slots. Eight injected acquire/present outcomes recovered with exactly one rebuild and complete slot rotation under synchronization validation. |
 | F36 | Green | Desktop frame cap and shared overlay pixels passed. RenderDoc exports of an original live Win32 frame and staged indexed draw verify pass, resource, draw and guest labels. |

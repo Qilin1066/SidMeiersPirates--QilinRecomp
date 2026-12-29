@@ -1,9 +1,9 @@
 #include "vulkan_replay_capture.hpp"
 
-#include "vulkan_color_blit.hpp"
 #include "vulkan_graphics_pipeline_cache.hpp"
 #include "vulkan_histogram.hpp"
 #include "vulkan_smoke.hpp"
+#include "vulkan_stretch_rect.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +34,7 @@ struct Blit {
     vk::Extent2D extent;
     ColorBlitRect source;
     ColorBlitRect destination;
-    vk::Filter filter;
+    StretchRectFilter filter;
     std::optional<vk::ClearColorValue> clear;
     bool in_place{};
 };
@@ -252,10 +252,13 @@ TransferImage create_transfer_image(const vk::raii::PhysicalDevice& physical, co
     return {std::move(memory), std::move(image)};
 }
 
-void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source, vk::Image destination, vk::Image scratch,
-                       vk::Image padded_source, const Blit& blit, const ColorBlitPlan& plan) {
+void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source, vk::Image destination, const Blit& blit,
+                       const StretchRectPlan& plan, const StretchRectTemporaryImages& temporary) {
     using Stage = vk::PipelineStageFlagBits2;
-    const auto write_stage = scratch ? Stage::eCopy : Stage::eBlit;
+    const auto write_stage = stretch_rect_destination_stage(plan);
+    if (!write_stage && !blit.clear) {
+        throw std::invalid_argument("An empty Vulkan capture blit requires a clear color");
+    }
     vk::ImageMemoryBarrier2 barrier{
         .dstStageMask = blit.clear ? Stage::eClear : write_stage,
         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -269,17 +272,16 @@ void blit_for_readback(const vk::raii::CommandBuffer& command, vk::Image source,
     command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     if (blit.clear) {
         command.clearColorImage(destination, vk::ImageLayout::eTransferDstOptimal, *blit.clear, color_range);
-        barrier.srcStageMask = Stage::eClear;
-        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-        barrier.dstStageMask = write_stage;
-        barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-        command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        if (write_stage) {
+            barrier.srcStageMask = Stage::eClear;
+            barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+            barrier.dstStageMask = write_stage;
+            barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+            command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        }
     }
-    const bool blitted = record_color_blit(command, source, destination, scratch, plan, blit.filter, padded_source);
-    if (!blitted && !blit.clear) {
-        throw std::invalid_argument("An empty Vulkan capture blit requires a clear color");
-    }
-    barrier.srcStageMask = blitted ? write_stage : Stage::eClear;
+    static_cast<void>(record_stretch_rect(command, plan, source, destination, temporary));
+    barrier.srcStageMask = write_stage;
     if (blit.clear) {
         barrier.srcStageMask |= Stage::eClear;
     }
@@ -370,27 +372,34 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
     std::optional<TransferImage> scratch_target;
     std::optional<TransferImage> padded_source;
     std::optional<TransferImage> snapshot;
-    ColorBlitPlan blit_plan;
+    StretchRectPlan blit_plan{};
     if (capture.blit) {
         const auto limits = physical.getImageFormatProperties(
             rgba_unorm, vk::ImageType::e2D, vk::ImageTiling::eOptimal, transfer_image_usage, {}).maxExtent;
         std::optional<vk::Extent2D> padding_limit;
         constexpr auto padding_features = vk::FormatFeatureFlagBits::eBlitDst | vk::FormatFeatureFlagBits::eTransferDst;
-        if ((physical.getFormatProperties(format).optimalTilingFeatures & padding_features) == padding_features) {
+        const auto source_features = physical.getFormatProperties(format).optimalTilingFeatures;
+        const auto destination_features =
+            in_place ? source_features : physical.getFormatProperties(rgba_unorm).optimalTilingFeatures;
+        if ((source_features & padding_features) == padding_features) {
             const auto bounds = physical.getImageFormatProperties(
                 format, vk::ImageType::e2D, vk::ImageTiling::eOptimal, transfer_image_usage, {}).maxExtent;
             padding_limit = vk::Extent2D{bounds.width, bounds.height};
         }
-        blit_plan = plan_color_blit(capture.blit->source, extent, capture.blit->destination, output_extent,
-                                    {limits.width, limits.height}, padding_limit);
+        blit_plan = plan_stretch_rect(
+            {format, extent, image_usage, source_features},
+            {rgba_unorm, output_extent, in_place ? image_usage : transfer_image_usage, destination_features},
+            {.source = capture.blit->source, .destination = capture.blit->destination,
+             .filter = capture.blit->filter, .same_image = in_place},
+            {.output_scratch = {limits.width, limits.height}, .padded_source = padding_limit});
         if (!in_place) {
             blit_target.emplace(create_transfer_image(physical, device, output_extent, rgba_unorm));
             debug.name(device, *blit_target->image, label + " RGBA blit target", guest);
-        } else if (!std::holds_alternative<std::monostate>(blit_plan)) {
+        } else if (stretch_rect_destination_stage(blit_plan)) {
             snapshot.emplace(create_transfer_image(physical, device, extent, format));
             debug.name(device, *snapshot->image, label + " in-place blit snapshot", guest);
         }
-        if (const auto* scratch = std::get_if<ColorBlitScratchPlan>(&blit_plan)) {
+        if (const auto* scratch = std::get_if<ColorBlitScratchPlan>(&blit_plan.color)) {
             scratch_target.emplace(create_transfer_image(physical, device, scratch->extent, rgba_unorm));
             debug.name(device, *scratch_target->image, label + " RGBA scratch blit target", guest);
             if (scratch->source_padding) {
@@ -430,16 +439,17 @@ ReplayFrame render(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
         command.endRenderPass();
     }
     if (capture.blit) {
-        const auto scratch = scratch_target ? *scratch_target->image : vk::Image{};
-        const auto padding = padded_source ? *padded_source->image : vk::Image{};
+        const StretchRectTemporaryImages temporary{
+            .scratch = scratch_target ? *scratch_target->image : vk::Image{},
+            .padded_source = padded_source ? *padded_source->image : vk::Image{},
+            .snapshot = snapshot ? *snapshot->image : vk::Image{},
+        };
         if (in_place) {
             const DebugUtils::ScopedLabel blit_label(debug, command, "Blit in place from snapshot");
-            const auto saved = snapshot ? *snapshot->image : vk::Image{};
-            static_cast<void>(record_in_place_color_blit(
-                command, *image, extent, saved, blit_plan, capture.blit->filter, scratch, padding));
+            static_cast<void>(record_stretch_rect(command, blit_plan, *image, *image, temporary));
         } else {
             const DebugUtils::ScopedLabel blit_label(debug, command, "Scale BGRA to RGBA");
-            blit_for_readback(command, *image, *blit_target->image, scratch, padding, *capture.blit, blit_plan);
+            blit_for_readback(command, *image, *blit_target->image, *capture.blit, blit_plan, temporary);
         }
     }
     {
@@ -486,7 +496,7 @@ auto with_capture_device(const Capture& settings, VulkanValidationLog& validatio
         auto required = Feature::eColorAttachment | Feature::eTransferSrc;
         if (settings.blit) {
             required |= Feature::eBlitSrc;
-            if (settings.blit->filter == vk::Filter::eLinear) {
+            if (settings.blit->filter == StretchRectFilter::linear) {
                 required |= Feature::eSampledImageFilterLinear;
             }
             constexpr auto output = Feature::eBlitDst | Feature::eTransferDst | Feature::eTransferSrc;
@@ -573,7 +583,7 @@ ReplayFrame capture_scaled_histogram(std::span<const std::uint32_t> bins) {
         .extent = scaled_histogram_extent,
         .source = {{0, 0}, {280, 128}},
         .destination = {{0, 0}, {560, 256}},
-        .filter = vk::Filter::eNearest,
+        .filter = StretchRectFilter::point,
         .clear = std::nullopt,
     });
 }
@@ -583,7 +593,7 @@ ReplayFrame capture_linear_histogram(std::span<const std::uint32_t> bins) {
         .extent = scaled_histogram_extent,
         .source = {{4, 4}, {276, 124}},
         .destination = {{12, 6}, {556, 246}},
-        .filter = vk::Filter::eLinear,
+        .filter = StretchRectFilter::linear,
         .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
     });
 }
@@ -593,7 +603,7 @@ ReplayFrame capture_clipped_histogram(std::span<const std::uint32_t> bins) {
         .extent = scaled_histogram_extent,
         .source = {{-6, -4}, {266, 132}},
         .destination = {{-10, 8}, {534, 280}},
-        .filter = vk::Filter::eLinear,
+        .filter = StretchRectFilter::linear,
         .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
     });
 }
@@ -603,7 +613,7 @@ ReplayFrame capture_flipped_histogram(std::span<const std::uint32_t> bins) {
         .extent = scaled_histogram_extent,
         .source = {{266, -4}, {-6, 132}},
         .destination = {{-10, 284}, {534, 12}},
-        .filter = vk::Filter::eLinear,
+        .filter = StretchRectFilter::linear,
         .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
     });
 }
@@ -613,7 +623,7 @@ ReplayFrame capture_fractional_histogram(std::span<const std::uint32_t> bins) {
         .extent = scaled_histogram_extent,
         .source = {{4, 4}, {276, 124}},
         .destination = {{-7, 6}, {537, 246}},
-        .filter = vk::Filter::eLinear,
+        .filter = StretchRectFilter::linear,
         .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
     });
 }
@@ -623,7 +633,7 @@ ReplayFrame capture_padded_histogram(std::span<const std::uint32_t> bins) {
         .extent = scaled_histogram_extent,
         .source = {{-1, -1}, {281, 129}},
         .destination = {{8, 6}, {431, 201}},
-        .filter = vk::Filter::eLinear,
+        .filter = StretchRectFilter::linear,
         .clear = vk::ClearColorValue{.float32 = std::array{0.75f, 0.25f, 0.5f, 0.25f}},
     });
 }
@@ -635,7 +645,7 @@ ReplayFrame capture_in_place_histogram(std::span<const std::uint32_t> bins, bool
         .extent = histogram_extent,
         .source = {{4, 4}, {140, 60}},
         .destination = fully_clipped ? ColorBlitRect{{280, 128}, {552, 240}} : ColorBlitRect{{70, 16}, {342, 128}},
-        .filter = vk::Filter::eLinear,
+        .filter = StretchRectFilter::linear,
         .clear = std::nullopt,
         .in_place = true,
     };

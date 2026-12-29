@@ -97,15 +97,21 @@ if(BUILD_TESTING)
         target_link_libraries(PiratesVulkanSamplerCacheTests PRIVATE PiratesVulkanHost)
         set_target_properties(PiratesVulkanSamplerCacheTests PROPERTIES CXX_EXTENSIONS OFF)
         pirates_strict_warnings(PiratesVulkanSamplerCacheTests)
+        add_executable(PiratesVulkanStretchRectTests ../tests/vulkan_stretch_rect_tests.cpp)
+        target_link_libraries(PiratesVulkanStretchRectTests PRIVATE PiratesVulkanHost)
+        set_target_properties(PiratesVulkanStretchRectTests PROPERTIES CXX_EXTENSIONS OFF)
+        pirates_strict_warnings(PiratesVulkanStretchRectTests)
         add_test(NAME pirates-vulkan-smoke COMMAND PiratesVulkanSmoke)
         add_test(NAME pirates-vulkan-replay-frame COMMAND PiratesVulkanReplayCaptureTests)
         add_test(NAME pirates-vulkan-histogram COMMAND PiratesVulkanHistogramTests)
         add_test(NAME pirates-vulkan-geometry-staging COMMAND PiratesVulkanGeometryStagingTests)
         add_test(NAME pirates-vulkan-sampler-cache COMMAND PiratesVulkanSamplerCacheTests)
+        add_test(NAME pirates-vulkan-stretch-rect COMMAND PiratesVulkanStretchRectTests)
         add_test(NAME pirates-vulkan-capture-pixels COMMAND Python3::Interpreter -B
             "${vulkan_capture_cli_test}" $<TARGET_FILE:PiratesVulkanSmoke> --gpu)
         set_tests_properties(pirates-vulkan-smoke pirates-vulkan-replay-frame pirates-vulkan-histogram
             pirates-vulkan-capture-pixels pirates-vulkan-geometry-staging pirates-vulkan-sampler-cache
+            pirates-vulkan-stretch-rect
             PROPERTIES LABELS gpu TIMEOUT 30)
     endif()
 endif()
