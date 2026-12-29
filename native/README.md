@@ -110,12 +110,22 @@ cmake --build --preset windows-x64 --target PiratesVulkanFsr3Tests
 ctest --preset windows-x64 -R '^pirates-vulkan-fsr3$' --output-on-failure
 ```
 
-The test checks output from three synthetic frames, including a reset after
-a color cut. It skips if the device lacks
-VK_KHR_compute_shader_derivatives with computeDerivativeGroupLinear, or
-shaderStorageImageWriteWithoutFormat. Validation diagnostics on eligible
-devices fail the test. The linked renderer has no FSR scene input or
-native-resolution HUD composition yet. Frame generation is still open.
+The SDK test checks output from three synthetic frames, including a reset
+after a color cut. It skips if the device lacks VK_KHR_compute_shader_derivatives
+with computeDerivativeGroupLinear or shaderStorageImageWriteWithoutFormat.
+Callers pass the features enabled on the logical device to the adapter.
+A separate feature-gate test verifies rejection before loading the SDK.
+Validation diagnostics on eligible devices fail the dispatch test.
+
+The portable temporal-input test checks the centered Halton jitter sequence
+and current-to-previous motion in render pixels using unjittered clip
+positions. It covers both Vulkan viewport height signs and invalid history.
+The display-overlay GPU test blends two premultiplied linear RGBA8 layers
+over an existing display-size scene image and reads back the result. This
+composite works independently of the AMD SDK.
+
+These components still need a linked scene frame source, per-draw motion
+and depth buffers, and a separate HUD render target. Frame generation remains open.
 
 ## Windows x64 PE32 loader
 

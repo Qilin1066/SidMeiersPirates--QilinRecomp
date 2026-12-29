@@ -113,10 +113,6 @@ struct VulkanFsr3::Impl {
           destroy(sdk_function<PfnFfxDestroyContext>(module.get(), "ffxDestroyContext")),
           dispatch(sdk_function<PfnFfxDispatch>(module.get(), "ffxDispatch")),
           render_size(render), display_size(display) {
-        if (!physical || !device || !get_device_proc || !render.width || !render.height ||
-            display.width < render.width || display.height < render.height) {
-            throw std::invalid_argument("Invalid Vulkan FSR 3.1.6 device or extent");
-        }
         const auto create = sdk_function<PfnFfxCreateContext>(module.get(), "ffxCreateContext");
         const auto query = sdk_function<PfnFfxQuery>(module.get(), "ffxQuery");
         ffxCreateBackendVKDesc backend{
@@ -142,8 +138,17 @@ struct VulkanFsr3::Impl {
 };
 
 VulkanFsr3::VulkanFsr3(const std::filesystem::path& dll, VkPhysicalDevice physical, VkDevice device,
-                       PFN_vkGetDeviceProcAddr get_device_proc, VkExtent2D render, VkExtent2D display)
-    : impl_(std::make_unique<Impl>(dll, physical, device, get_device_proc, render, display)) {}
+                       PFN_vkGetDeviceProcAddr get_device_proc, Fsr3EnabledFeatures enabled,
+                       VkExtent2D render, VkExtent2D display) {
+    if (!physical || !device || !get_device_proc || !render.width || !render.height ||
+        display.width < render.width || display.height < render.height) {
+        throw std::invalid_argument("Invalid Vulkan FSR 3.1.6 device or extent");
+    }
+    if (!enabled.compute_derivative_group_linear || !enabled.storage_write_without_format) {
+        throw std::invalid_argument("Vulkan FSR 3.1.6 device must enable compute derivatives and formatless storage writes");
+    }
+    impl_ = std::make_unique<Impl>(dll, physical, device, get_device_proc, render, display);
+}
 
 VulkanFsr3::~VulkanFsr3() = default;
 

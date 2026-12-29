@@ -19,13 +19,20 @@ struct Fsr3Frame {
     bool reset{};
 };
 
+struct Fsr3EnabledFeatures {
+    // True only when VK_KHR_compute_shader_derivatives and computeDerivativeGroupLinear
+    // were both enabled when creating the logical device.
+    bool compute_derivative_group_linear{};
+    bool storage_write_without_format{};
+};
+
 // Optional Windows Vulkan adapter. One context retains history at a fixed render and output size.
 // The AMD SDK's Vulkan shaders require computeDerivativeGroupLinear
 // (VK_KHR_compute_shader_derivatives) and shaderStorageImageWriteWithoutFormat.
 class VulkanFsr3 {
 public:
     VulkanFsr3(const std::filesystem::path& loader_dll, VkPhysicalDevice, VkDevice,
-               PFN_vkGetDeviceProcAddr, VkExtent2D render_size, VkExtent2D display_size);
+               PFN_vkGetDeviceProcAddr, Fsr3EnabledFeatures, VkExtent2D render_size, VkExtent2D display_size);
     ~VulkanFsr3();
     VulkanFsr3(const VulkanFsr3&) = delete;
     VulkanFsr3& operator=(const VulkanFsr3&) = delete;

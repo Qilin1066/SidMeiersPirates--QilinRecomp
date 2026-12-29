@@ -1,3 +1,4 @@
+#include "fsr3_temporal_inputs.hpp"
 #include "vulkan_fsr3.hpp"
 #include "vulkan_smoke.hpp"
 
@@ -148,9 +149,13 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     const auto depth = create_image(physical, device, render_size, vk::Format::eR32Sfloat, input_usage);
     const auto motion = create_image(physical, device, render_size, vk::Format::eR16G16Sfloat, input_usage);
     const auto output = create_image(physical, device, display_size, rgba, output_usage);
+    constexpr Fsr3EnabledFeatures enabled{
+        .compute_derivative_group_linear = true,
+        .storage_write_without_format = true,
+    };
     VulkanFsr3 fsr(dll, static_cast<VkPhysicalDevice>(*physical), static_cast<VkDevice>(*device),
-                   device.getDispatcher()->vkGetDeviceProcAddr, static_cast<const VkExtent2D&>(render_size),
-                   static_cast<const VkExtent2D&>(display_size));
+                   device.getDispatcher()->vkGetDeviceProcAddr, enabled,
+                   static_cast<const VkExtent2D&>(render_size), static_cast<const VkExtent2D&>(display_size));
 
     for (unsigned frame = 0; frame < 3; ++frame) {
         const bool first = frame == 0;
@@ -176,9 +181,10 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
         image_barrier(command, output, Layout::eTransferDstOptimal, Layout::eGeneral,
                       Stage::eClear, Access::eTransferWrite, Stage::eComputeShader,
                       Access::eShaderStorageRead | Access::eShaderStorageWrite);
+        const auto jitter = fsr3_jitter(cut ? 0 : frame, render_size.width, display_size.width).value();
         fsr.record(static_cast<VkCommandBuffer>(*command),
                    {.color = color.description, .depth = depth.description, .motion = motion.description,
-                    .output = output.description, .jitter_x = frame == 1 ? 0.25f : -0.25f, .reset = first || cut});
+                    .output = output.description, .jitter_x = jitter.x, .jitter_y = jitter.y, .reset = cut});
         image_barrier(command, output, Layout::eGeneral, Layout::eTransferSrcOptimal,
                       Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
         constexpr vk::BufferImageCopy2 copy{
@@ -217,14 +223,39 @@ bool supports_sdk(const vk::raii::PhysicalDevice& physical) {
            features.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>().computeDerivativeGroupLinear;
 }
 
-bool run(const std::filesystem::path& dll, VulkanValidationLog& validation) {
+void check_feature_gate(const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
+    const auto device = create_device(physical, family);
+    for (const Fsr3EnabledFeatures enabled : {Fsr3EnabledFeatures{false, true}, Fsr3EnabledFeatures{true, false}}) {
+        try {
+            const VulkanFsr3 fsr({}, static_cast<VkPhysicalDevice>(*physical), static_cast<VkDevice>(*device),
+                                 device.getDispatcher()->vkGetDeviceProcAddr, enabled,
+                                 static_cast<const VkExtent2D&>(render_size),
+                                 static_cast<const VkExtent2D&>(display_size));
+        } catch (const std::invalid_argument& error) {
+            if (std::string_view(error.what()).find("device must enable compute derivatives") != std::string_view::npos) {
+                continue;
+            }
+            throw;
+        }
+        throw std::runtime_error("FSR SDK constructor accepted a device without every required enabled feature");
+    }
+}
+
+bool run(const std::filesystem::path& dll, VulkanValidationLog& validation, bool feature_gate) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
     for (const auto& physical : instance.enumeratePhysicalDevices()) {
         const auto adapter = find_graphics_queue(physical);
-        if (adapter && (physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags &
-                        vk::QueueFlagBits::eCompute) && supports_sdk(physical)) {
+        if (!adapter || !(physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags &
+                          vk::QueueFlagBits::eCompute)) {
+            continue;
+        }
+        if (feature_gate) {
+            check_feature_gate(physical, adapter->queue_family);
+            return true;
+        }
+        if (supports_sdk(physical)) {
             check_upscaling(dll, physical, adapter->queue_family);
             return true;
         }
@@ -240,8 +271,16 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Pass the absolute path to the AMD Vulkan FSR loader DLL");
         }
         VulkanValidationLog validation;
-        const bool supported = run(std::filesystem::path(argv[1]), validation);
+        const bool feature_gate = std::string_view(argv[1]) == "--check-feature-gate";
+        const bool supported = run(std::filesystem::path(argv[1]), validation, feature_gate);
         validation.require_clean();
+        if (feature_gate) {
+            if (!supported) {
+                throw std::runtime_error("No Vulkan 1.3 graphics/compute device for the FSR 3 feature-gate test");
+            }
+            std::puts("PASS: FSR 3.1.6 rejects individually missing enabled features before loading the SDK");
+            return 0;
+        }
         if (!supported) {
             std::puts("SKIP: no Vulkan 1.3 device with computeDerivativeGroupLinear and formatless storage writes");
             return 77;
