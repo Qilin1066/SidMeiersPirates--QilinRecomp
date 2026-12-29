@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- D25 retains the latest native focus and activation state during startup. The primary-window regression checked that a focus loss and deactivation replace earlier activation, with the newest geometry and close order preserved. The headless thunk test passed in 0.17 seconds and the real HWND-to-guest test passed in 0.76 seconds under Vulkan synchronization validation. The code diff records 2 files changed, 24 insertions(+), 6 deletions(-).
+
 - E27 tracks endpoint generations so an empty replacement queue cannot retire old unconfirmed audio. The mixer re-renders that suffix from current PCM, preserves confirmed positions and completed headers, and honors edited, stopped and reset buffers. A scratch build that ignored generation failed the regression. Strict MSVC and diagnostic UBSan passed PCM, recovery and media tests. The live endpoint lookup returned 0x80070490. The code diff records 9 files changed, 215 insertions(+), 23 deletions(-).
 
 - F31 added PS3 DSX and DSY. Authored SPIR-V verified derivative directions, masks and source modifiers. Four unsupported forms failed at DWORD 1, and the old translator rejected the first derivative at DWORD 4. Both Vulkan depth/stencil formats matched 128 derivative pixels using signed ramps and two viewport scales. Strict MSVC and Clang checks passed.

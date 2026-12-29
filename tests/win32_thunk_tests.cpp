@@ -406,15 +406,24 @@ void blocking_message(const std::filesystem::path& root) {
 void primary_host_close(const std::filesystem::path& root) {
     Win32Thunks runtime(root);
     runtime.post_primary_host_window_message({WM_SIZE, SIZE_RESTORED, 0x02580320, 1, 0, 0});
-    runtime.post_primary_host_window_message({WM_KEYDOWN, 'A', 1, 2, 0, 0});
-    runtime.post_primary_host_window_message({WM_SIZE, SIZE_RESTORED, 0x00c8012c, 3, 0, 0});
-    runtime.post_primary_host_window_message({WM_CLOSE, 0, 0, 4, 0, 0});
+    runtime.post_primary_host_window_message({WM_SETFOCUS, 0, 0, 2, 0, 0});
+    runtime.post_primary_host_window_message({WM_KEYDOWN, 'A', 1, 3, 0, 0});
+    runtime.post_primary_host_window_message({WM_SIZE, SIZE_RESTORED, 0x00c8012c, 4, 0, 0});
+    runtime.post_primary_host_window_message({WM_ACTIVATEAPP, TRUE, 0, 5, 0, 0});
+    runtime.post_primary_host_window_message({WM_KILLFOCUS, 0, 0, 6, 0, 0});
+    runtime.post_primary_host_window_message({WM_ACTIVATEAPP, FALSE, 0, 7, 0, 0});
+    runtime.post_primary_host_window_message({WM_CLOSE, 0, 0, 8, 0, 0});
     Guest guest;
     const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
     constexpr auto msg = Guest::data + 0x81;
     check(window && guest.call(runtime, "GetMessageA", {msg, window, 0, 0}) == TRUE &&
           guest.get(msg) == window && guest.get(msg + 4) == WM_SIZE && guest.get(msg + 12) == 0x00c8012c &&
-          guest.get(msg + 16) == 3, "Primary window did not receive the latest startup geometry");
+          guest.get(msg + 16) == 4, "Primary window did not receive the latest startup geometry");
+    check(guest.call(runtime, "GetMessageA", {msg, window, 0, 0}) == TRUE &&
+          guest.get(msg + 4) == WM_KILLFOCUS && guest.get(msg + 16) == 6 &&
+          guest.call(runtime, "GetMessageA", {msg, window, 0, 0}) == TRUE &&
+          guest.get(msg + 4) == WM_ACTIVATEAPP && guest.get(msg + 8) == FALSE && guest.get(msg + 16) == 7,
+          "Primary window did not receive only the latest focus and activation state");
     check(guest.call(runtime, "GetMessageA", {msg, window, 0, 0}) == TRUE &&
           guest.get(msg) == window && guest.get(msg + 4) == WM_CLOSE,
           "Host close did not follow startup geometry");

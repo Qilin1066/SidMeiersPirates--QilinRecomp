@@ -817,11 +817,20 @@ bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, con
 void Win32Thunks::Impl::post_primary_host_window_message(const HostWindowMessage& message) {
     const std::lock_guard lock(mutex_);
     if (!primary_window_) {
-        if (message.message == WM_MOVE || message.message == WM_SIZE || message.message == WM_CLOSE) {
+        // Cache the latest state in each category. Pointer and keyboard input require a guest owner.
+        const auto category = [](std::uint32_t kind) { return kind == WM_KILLFOCUS ? WM_SETFOCUS : kind; };
+        switch (const auto kind = category(message.message); kind) {
+        case WM_MOVE:
+        case WM_SIZE:
+        case WM_SETFOCUS:
+        case WM_ACTIVATE:
+        case WM_ACTIVATEAPP:
+        case WM_CLOSE:
             std::erase_if(startup_window_events_, [&](const auto& previous) {
-                return previous.message == message.message;
+                return category(previous.message) == kind;
             });
             startup_window_events_.push_back(message);
+            break;
         }
         return;
     }
