@@ -87,6 +87,36 @@ The command renders offscreen, writes a 64×64 RGB image, and prints the hash of
 
 Configure with `-DPIRATES_ENABLE_VALIDATION_TEST=ON` on a host with the Khronos validation layer installed. The GPU CTest entries enable synchronization validation and fail on warning or error diagnostics. The dedicated validation test submits synthetic messages to verify the reporting path.
 
+## Experimental FSR 3.1.6 upscaling
+
+The optional Windows x64 PiratesVulkanFsr3 library records the AMD FSR 3.1.6
+temporal upscaler on a caller-owned Vulkan device and command buffer. It
+queries SDK providers, requests 3.1.6 explicitly, and checks the selected
+provider after context creation. It accepts linear scene color, forward
+depth and unjittered current-to-previous motion in render pixels. Give it
+the projection jitter separately. Keep the context across frames, reset it
+on camera cuts and wait for outstanding work before destroying it or
+changing render sizes.
+
+Use the headers and signed Vulkan loader and upscaler DLLs from
+[FidelityFX SDK v2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX).
+Keep the DLLs together outside the repo and pass the loader's absolute path.
+The configuration below expects the SDK at the example path.
+
+```powershell
+$sdk = 'C:/Local SDKs/FidelityFX-SDK-2.4.0/Kits/FidelityFX'
+cmake --preset windows-x64 "-DPIRATES_FSR_SDK_ROOT=$sdk" "-DPIRATES_FSR_LOADER_DLL=$sdk/signedbin/amd_fidelityfx_loader_vk.dll" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+cmake --build --preset windows-x64 --target PiratesVulkanFsr3Tests
+ctest --preset windows-x64 -R '^pirates-vulkan-fsr3$' --output-on-failure
+```
+
+The test checks output from three synthetic frames, including a reset after
+a color cut. It skips if the device lacks
+VK_KHR_compute_shader_derivatives with computeDerivativeGroupLinear, or
+shaderStorageImageWriteWithoutFormat. Validation diagnostics on eligible
+devices fail the test. The linked renderer has no FSR scene input or
+native-resolution HUD composition yet. Frame generation is still open.
+
 ## Windows x64 PE32 loader
 
 The `PiratesPe32` library maps an x86 PE32 image into the current process. `Pe32Image::load` accepts the file bytes and a span of `Pe32ImportThunk` entries. Each entry identifies a module and an import name or ordinal, and supplies a 32-bit guest thunk address for the IAT. The returned image owns the mapping and exposes its base, size and entry RVA for use by the runtime. Mapping does not invoke the guest entry point.
