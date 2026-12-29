@@ -18,6 +18,8 @@ public:
     [[nodiscard]] X86ThreadState initial_state() const noexcept;
     [[nodiscard]] std::uint32_t media_address() const noexcept;
     [[nodiscard]] std::uint32_t exit_code() const noexcept;
+    [[nodiscard]] std::uint32_t crt_data_address() const noexcept;
+    [[nodiscard]] std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
     [[nodiscard]] nlohmann::json snapshot() const;
     static GuestStep step(void* instance, X86ThreadState& thread, const X86Memory& memory);
     static constexpr std::uint32_t media_size = 8 * 1024 * 1024;

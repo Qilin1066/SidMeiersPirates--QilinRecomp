@@ -91,13 +91,13 @@ def fixture(path):
     return first_return_rva
 
 
-def kernel_fixture(path, names):
+def single_module_fixture(path, names, module=b"kernel32.dll"):
     fixture(path)
     image = bytearray(path.read_bytes())
     optional = 0x80 + 24
     struct.pack_into("<I", image, optional + 108, 40)
     image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
-    image[IDATA_RAW + 0xC0:IDATA_RAW + 0xCD] = b"kernel32.dll\0"
+    image[IDATA_RAW + 0xC0:IDATA_RAW + 0xC1 + len(module)] = module + b"\0"
     struct.pack_into("<5I", image, IDATA_RAW, IDATA_RVA + 0x50, 0, 0, IDATA_RVA + 0xC0, KERNEL_IAT)
     for index, name in enumerate(names):
         offset = 0xE0 + 0x18 * index
@@ -124,7 +124,7 @@ def write_kernel_fixture(path, image, code, relocations):
 
 def process_heap_fixture(path):
     names = ("GetProcessHeap", "HeapAlloc", "HeapReAlloc", "HeapFree", "GetLastError")
-    image = kernel_fixture(path, names)
+    image = single_module_fixture(path, names)
 
     code = bytearray()
     relocations = []
@@ -185,7 +185,7 @@ def process_heap_fixture(path):
 
 
 def main_module_fixture(path):
-    image = kernel_fixture(path, ("GetModuleHandleA", "GetLastError"))
+    image = single_module_fixture(path, ("GetModuleHandleA", "GetLastError"))
     relocations = []
     code = bytearray(b"\x89\xe5\xe8\x00\x00\x00\x00")  # mov ebp,esp / call next
     # Obtain the mapped base independently of GetModuleHandleA, even if relocated.
@@ -236,6 +236,55 @@ def main_module_fixture(path):
     code.extend(b"\x39\xec")  # cmp esp,ebp
     expect_equal()
     code.extend(b"\x31\xc0\xc3")  # xor eax,eax / ret
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def crt_app_type_fixture(path, *, invalid_control=False):
+    names = ("__set_app_type", "__p__fmode", "__p__commode", "_controlfp")
+    image = single_module_fixture(path, names, b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e583ec04"))  # mov ebp,esp / sub esp,4
+    code.extend(bytes.fromhex("d93c2466813c247f0374020f0b"))  # fnstcw [esp] / expect 0x037f
+    code.extend(bytes.fromhex("0fae1c24813c24801f000074020f0b"))  # stmxcsr [esp] / expect 0x1f80
+    code.extend(bytes.fromhex("83c404"))  # add esp,4
+    relocations = []
+    def call(index):
+        code.extend(bytes.fromhex("ff15"))  # call dword ptr [IAT]
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+
+    for mode in (1, 2):
+        code.extend(bytes.fromhex("b8") + struct.pack("<I", REGISTER_MARKER))
+        code.extend(bytes((0x6A, mode)))  # push mode
+        call(0)
+        code.extend(bytes.fromhex("833c24") + bytes((mode,)))  # cmp dword ptr [esp],mode
+        code.extend(bytes.fromhex("74020f0b"))  # je next / ud2
+        code.extend(bytes.fromhex("83c40439ec74020f0b"))  # add esp,4 / cmp esp,ebp / je next / ud2
+        code.extend(bytes.fromhex("3d") + struct.pack("<I", REGISTER_MARKER))
+        code.extend(bytes.fromhex("74020f0b"))  # je next / ud2
+    call(1)
+    code.extend(bytes.fromhex("81380040000074020f0b"))  # cmp [eax],_O_TEXT / je next / ud2
+    code.extend(bytes.fromhex("89c6c70000800000"))  # mov esi,eax / mov [eax],_O_BINARY
+    call(2)
+    code.extend(bytes.fromhex("39f075020f0b"))  # cmp eax,esi / jne next / ud2
+    code.extend(bytes.fromhex("83380074020f0b"))  # cmp [eax],0 / je next / ud2
+    code.extend(bytes.fromhex("89c7c70001000000"))  # mov edi,eax / mov [eax],1
+    call(1)
+    code.extend(bytes.fromhex("39f074020f0b81380080000074020f0b"))  # unchanged address and written mode
+    call(2)
+    code.extend(bytes.fromhex("39f874020f0b83380174020f0b"))  # unchanged address and written commit mode
+    def control_fp(value, mask, expected):
+        code.extend(b"\x68" + struct.pack("<I", mask))
+        code.extend(b"\x68" + struct.pack("<I", value))
+        call(3)
+        code.extend(bytes.fromhex("83c4083d") + struct.pack("<I", expected))  # add esp,8 / cmp eax,expected
+        code.extend(bytes.fromhex("74020f0b"))
+
+    control_fp(0, 0, 0x0008001F)
+    control_fp(0x00010000, 0x00030000 if not invalid_control else 0x0300, 0x0009001F)
+    control_fp(0, 0, 0x0009001F)
+    code.extend(bytes.fromhex("83ec04d93c2466813c247f0274020f0b"))  # sub esp,4 / fnstcw / expect 0x027f
+    code.extend(bytes.fromhex("0fae1c24813c24801f000074020f0b"))  # stmxcsr [esp] / expect 0x1f80
+    code.extend(bytes.fromhex("83c40439ec74020f0b31c0c3"))  # restore and check esp / xor eax,eax / ret
     write_kernel_fixture(path, image, code, relocations)
 
 
@@ -315,6 +364,21 @@ def main():
         assert not import_records(result), result.stderr
         assert report_rows(module_report) == []
         print("PASS: diagnostic main module resolves NULL and mixed-case basename, rejects foreign names and bad pointers")
+
+        crt_target = root / "crt-app-type.exe"
+        crt_app_type_fixture(crt_target)
+        crt_report = root / "crt-stubs.hpp"
+        result = invoke(exe, crt_target, crt_report, "--strict-stubs")
+        assert result.returncode == 0, result.stderr
+        assert not import_records(result) and report_rows(crt_report) == [], result.stderr
+        events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+        assert [event["value"] for event in events if event["event"] == "crt_app_type"] == [1, 2], events
+        print("PASS: CRT startup modes, cdecl frames, writable file modes and x87 precision control")
+
+        invalid_crt_target = root / "crt-invalid-control.exe"
+        crt_app_type_fixture(invalid_crt_target, invalid_control=True)
+        result = invoke(exe, invalid_crt_target, crt_report, "--strict-stubs")
+        assert result.returncode == 1 and "Unsupported diagnostic _controlfp mask or precision" in result.stderr, result.stderr
 
 
 if __name__ == "__main__":

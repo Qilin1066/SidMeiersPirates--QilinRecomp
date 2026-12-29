@@ -1,5 +1,6 @@
 #include "pe32_diagnostic_cpu.hpp"
 #include "x86_abi.hpp"
+#include "x86_lift_runtime.hpp"
 
 #include <windows.h>
 
@@ -84,6 +85,8 @@ public:
     X86ThreadState initial_state() const noexcept { return initial_; }
     std::uint32_t media_address() const noexcept { return media_address_; }
     std::uint32_t exit_code() const noexcept { return exit_code_; }
+    std::uint32_t crt_data_address() const noexcept { return teb_address_ + 3 * page_size; }
+    std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
     Json snapshot() const;
     GuestStep step(X86ThreadState& thread, const X86Memory& memory);
 
@@ -180,6 +183,7 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
     const auto teb = map(teb_address_, page_size, rw);
     const auto peb_pages = map(peb, page_size, rw);
     const auto gdt_pages = map(gdt, page_size, UC_PROT_READ);
+    map(crt_data_address(), page_size, rw);
     map(media_address_, media_size, rw);
     map(media_address_ + media_size, heap_size, rw);
 
@@ -208,6 +212,8 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
     reg(UC_X86_REG_SS, 16);
     reg(UC_X86_REG_FS, 24);
     reg(UC_X86_REG_EFLAGS, 0x202);
+    reg(UC_X86_REG_FPCW, x86::X87State{}.control);
+    reg(UC_X86_REG_MXCSR, x86::SseState{}.mxcsr);
 
     initial_.esp = stack_base_ + static_cast<std::uint32_t>(frame);
     initial_.eip = image.base() + image.entry_rva();
@@ -265,6 +271,32 @@ std::uint32_t DiagnosticCpu::Impl::reg(int id) const {
 
 void DiagnosticCpu::Impl::reg(int id, std::uint32_t value) {
     checked(uc_reg_write(engine_.get(), id, &value), "Write x86 register");
+}
+
+std::uint32_t DiagnosticCpu::Impl::control_fp(std::uint32_t value, std::uint32_t mask) {
+    constexpr auto default_x87 = x86::X87State{}.control;
+    constexpr std::uint32_t x87_precision_mask = 0x0300;
+    constexpr std::uint32_t x87_precision_53 = 0x0200;
+    constexpr std::uint32_t crt_precision_mask = 0x00030000;
+    constexpr std::uint32_t crt_precision_53 = 0x00010000;
+    constexpr std::uint32_t crt_all_exceptions_masked = 0x0008001f;
+    constexpr std::uint32_t mxcsr_status_mask = 0x3f;
+    const auto control = reg(UC_X86_REG_FPCW);
+    const auto precision = control & x87_precision_mask;
+    const auto mxcsr_controls = reg(UC_X86_REG_MXCSR) & ~mxcsr_status_mask;
+    if ((control & ~x87_precision_mask) != (default_x87 & ~x87_precision_mask) ||
+        (precision != x87_precision_mask && precision != x87_precision_53) ||
+        mxcsr_controls != x86::SseState{}.mxcsr) {
+        throw std::runtime_error("Diagnostic _controlfp supports the default exception and rounding controls");
+    }
+    if (mask == crt_precision_mask && value == crt_precision_53) {
+        reg(UC_X86_REG_FPCW, (control & ~x87_precision_mask) | x87_precision_53);
+        return crt_all_exceptions_masked | crt_precision_53;
+    }
+    if (mask == 0) {
+        return crt_all_exceptions_masked | (precision == x87_precision_53 ? crt_precision_53 : 0);
+    }
+    throw std::runtime_error("Unsupported diagnostic _controlfp mask or precision");
 }
 
 GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& memory) {
@@ -363,7 +395,12 @@ X86Memory DiagnosticCpu::memory() const { return impl_->memory(); }
 X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->initial_state(); }
 std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
 std::uint32_t DiagnosticCpu::exit_code() const noexcept { return impl_->exit_code(); }
+std::uint32_t DiagnosticCpu::crt_data_address() const noexcept { return impl_->crt_data_address(); }
 Json DiagnosticCpu::snapshot() const { return impl_->snapshot(); }
+
+std::uint32_t DiagnosticCpu::control_fp(std::uint32_t value, std::uint32_t mask) {
+    return impl_->control_fp(value, mask);
+}
 
 GuestStep DiagnosticCpu::step(void* instance, X86ThreadState& thread, const X86Memory& memory) {
     return static_cast<DiagnosticCpu*>(instance)->impl_->step(thread, memory);

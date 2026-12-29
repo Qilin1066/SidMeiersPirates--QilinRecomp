@@ -8,7 +8,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <fcntl.h>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -193,6 +195,13 @@ std::string cpp_string(std::string_view value) {
     return result;
 }
 
+constexpr Pe32ImportThunk set_crt_app_type{"msvcr71.dll", std::string_view("__set_app_type"), 0xf1100020};
+constexpr Pe32ImportThunk get_crt_fmode{"msvcr71.dll", std::string_view("__p__fmode"), 0xf1100030};
+constexpr Pe32ImportThunk get_crt_commode{"msvcr71.dll", std::string_view("__p__commode"), 0xf1100040};
+constexpr Pe32ImportThunk set_crt_control_fp{"msvcr71.dll", std::string_view("_controlfp"), 0xf1100050};
+constexpr std::uint32_t crt_fmode_offset = 0;
+constexpr std::uint32_t crt_commode_offset = 4;
+
 struct Observation {
     std::uint64_t count{};
     std::optional<StubAbi> abi;
@@ -333,12 +342,20 @@ int wmain(int argc, wchar_t** argv) {
         imports.insert(imports.end(), heap_imports.begin(), heap_imports.end());
         const auto module_imports = Win32Thunks::main_module_imports();
         imports.insert(imports.end(), module_imports.begin(), module_imports.end());
-        constexpr Pe32ImportThunk exit{"kernel32.dll", std::string_view("ExitProcess"), pirates::diagnostic_exit_thunk};
-        imports.push_back(exit);
+        constexpr std::array diagnostic_imports{
+            Pe32ImportThunk{"kernel32.dll", std::string_view("ExitProcess"), pirates::diagnostic_exit_thunk},
+            set_crt_app_type,
+            get_crt_fmode,
+            get_crt_commode,
+            set_crt_control_fp,
+        };
+        imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
         DiagnosticCpu cpu(image, imports, options.instruction_limit);
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
+        const auto crt_data = cpu.crt_data_address();
+        pirates::x86_abi::write32(memory.write(crt_data + crt_fmode_offset, 4), 0, _O_TEXT);
         const auto media = std::make_shared<Win32Media>(Win32MediaConfig{cpu.media_address(),
                                                                        DiagnosticCpu::media_size, true});
         const auto clock = std::make_shared<pirates::ManualWin32Clock>();
@@ -348,9 +365,31 @@ int wmain(int argc, wchar_t** argv) {
         thunks.configure_main_module(image.base(), target.filename().native());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         GuestHarness harness(thunks, std::cerr, GuestTraceOptions{
-            .extra_symbols = std::span(&exit, 1),
+            .extra_symbols = diagnostic_imports,
             .unimplemented_imports = image.unimplemented_imports(),
             .handle_unimplemented_import = [&](X86ThreadState& current, const X86Memory& guest) {
+                if (current.eip == set_crt_app_type.guest_address) {
+                    // This void cdecl setter records guest startup mode without changing the host CRT.
+                    const auto saved_eax = current.eax;
+                    pirates::x86_abi::cdecl_call(current, guest, 1, [saved_eax](auto args) {
+                        print_trace(Json{{"event", "crt_app_type"}, {"value", args[0]}});
+                        return saved_eax;
+                    });
+                    return true;
+                }
+                if (current.eip == get_crt_fmode.guest_address || current.eip == get_crt_commode.guest_address) {
+                    const auto offset = current.eip == get_crt_fmode.guest_address ? crt_fmode_offset : crt_commode_offset;
+                    pirates::x86_abi::cdecl_call(current, guest, 0, [address = crt_data + offset](auto) {
+                        return address;
+                    });
+                    return true;
+                }
+                if (current.eip == set_crt_control_fp.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
+                        return cpu.control_fp(args[0], args[1]);
+                    });
+                    return true;
+                }
                 return trace.missing_call(current, guest);
             },
         });
