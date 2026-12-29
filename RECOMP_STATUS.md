@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- D25 added blocking GetMessageA. Tests covered filtered wakeup, leaving unmatched posts queued, error returns, and deterministic replay of WM_QUIT with its zero return and retrieval time. The headless and desktop HWND-to-guest CTests each passed five consecutive runs in 4.75 seconds, with synchronization validation for the desktop test. The code diff records 2 files changed, 118 insertions(+), 27 deletions(-).
+
 - E27 added stop checks around endpoint open, release and retry boundaries. Nine deterministic cancellation cases passed, and disabling the stop token failed the new test. Strict MSVC worker and media passed, as did diagnostic UBSan worker checks. A live retry found no default endpoint and the read-only probe returned 0x80070490 twice. The code diff records 4 files changed, 83 insertions(+), 8 deletions(-).
 
 - F33 records overlapping same-image blits through a distinct source snapshot. Empty clips allocate and record nothing, and incompatible aliases are rejected. Both GPU cases matched all 71,680 reference pixels in total. Three targeted Vulkan CTests passed with synchronization validation. The replay hash stayed bcab5869f672b325. The code diff records 4 files changed, 164 insertions(+), 20 deletions(-).

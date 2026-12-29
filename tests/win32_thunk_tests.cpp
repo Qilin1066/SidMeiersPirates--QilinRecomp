@@ -368,6 +368,41 @@ void quit_message(const std::filesystem::path& root) {
 }
 
 
+void blocking_message(const std::filesystem::path& root) {
+    Win32Thunks runtime(root);
+    Guest sender;
+    constexpr auto msg = Guest::data + 0x81;
+    check(sender.call(runtime, "GetMessageA", {msg, 0x12345678u, 0, 0}) == 0xffffffffu &&
+          sender.cpu.last_error == ERROR_INVALID_WINDOW_HANDLE, "GetMessage did not report an invalid HWND");
+    check(sender.call(runtime, "GetMessageA", {Guest::read_only, 0, 0, 0}) == 0xffffffffu &&
+          sender.cpu.last_error == ERROR_NOACCESS, "GetMessage accepted read-only output");
+
+    std::promise<std::uint32_t> receiver_window;
+    auto token = receiver_window.get_future();
+    auto receiver = std::async(std::launch::async, [&] {
+        Guest guest;
+        const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
+        receiver_window.set_value(window);
+        check(guest.call(runtime, "GetMessageA", {msg, window, WM_KEYFIRST, WM_KEYLAST}) == TRUE &&
+              guest.get(msg) == window && guest.get(msg + 4) == WM_KEYDOWN && guest.get(msg + 8) == 'T',
+              "GetMessage woke with an incorrect filtered input event");
+        check(guest.call(runtime, "PeekMessageA", {msg, window, 0, 0, PM_REMOVE}) == TRUE &&
+              guest.get(msg + 4) == WM_APP + 5u, "GetMessage consumed an unmatched message");
+        guest.call(runtime, "PostQuitMessage", {42});
+        check(guest.call(runtime, "GetMessageA", {msg, window, WM_KEYFIRST, WM_KEYLAST}) == FALSE &&
+              guest.get(msg) == 0 && guest.get(msg + 4) == WM_QUIT && guest.get(msg + 8) == 42,
+              "GetMessage did not serialize WM_QUIT with a zero return");
+    });
+    const auto window = token.get();
+    const auto posted = sender.call(runtime, "PostMessageA", {window, WM_APP + 5u, 11, 0});
+    const bool still_waiting = receiver.wait_for(25ms) == std::future_status::timeout;
+    const auto delivered = runtime.post_host_window_message(window, {WM_KEYDOWN, 'T', 1, 0, 0, 0});
+    receiver.get();
+    check(posted == TRUE && delivered && still_waiting, "GetMessage did not wait for a matching event");
+    std::puts("PASS: blocking GetMessage filter, host wake, quit return and error result");
+}
+
+
 void cursor_calls(Win32Thunks& runtime) {
     Guest guest;
     const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
@@ -778,6 +813,17 @@ void replay_calls(const std::filesystem::path& root) {
           trace.entries.back().api == "user32.dll!ClientToScreen" &&
           trace.entries.back().args == std::vector<std::uint32_t>{window, output, 20, 20},
           "Trace omitted the original point data or misidentified a thunk call");
+    const auto drain_and_quit = [&](Win32Thunks& runtime, Guest& guest) {
+        check(guest.call(runtime, "PeekMessageA", {message, 0, 0, 0, PM_REMOVE}) == TRUE &&
+              guest.get(message + 4) == WM_MOUSEMOVE &&
+              guest.call(runtime, "PeekMessageA", {message, 0, 0, 0, PM_REMOVE}) == TRUE &&
+              guest.get(message + 4) == WM_MOVE, "Replay omitted host geometry or pointer input");
+        guest.call(runtime, "PostQuitMessage", {27});
+        check(guest.call(runtime, "GetMessageA", {message, 0, 0, 0}) == FALSE &&
+              guest.get(message + 4) == WM_QUIT && guest.get(message + 8) == 27 &&
+              guest.get(message + 16) == 12, "Replay lost the quit message or its retrieval time");
+    };
+    drain_and_quit(record, recording_guest);
 
     trace.replay = true;
     const auto playback_clock = std::make_shared<pirates::ManualWin32Clock>(22ms);
@@ -786,6 +832,7 @@ void replay_calls(const std::filesystem::path& root) {
     play(playback, playback_guest);
     cursor_queries(playback, playback_guest);
     convert(playback, playback_guest);
+    drain_and_quit(playback, playback_guest);
     check(playback_clock->elapsed() == 22ms && trace.cursor == trace.entries.size() &&
           playback_guest.cpu.last_error == ERROR_BUSY, "Replay called the live clock or lost LastError");
 
@@ -907,6 +954,7 @@ int main(int argc, char** argv) {
         window_calls(runtime, dispatched);
         cursor_calls(runtime);
         quit_message(data.path);
+        blocking_message(data.path);
         registry_calls(data.path);
         timing_calls(data.path);
         replay_calls(data.path);
