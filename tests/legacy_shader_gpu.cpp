@@ -144,7 +144,9 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
     }, 2);
 }
 
-enum class DrawShader { fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry };
+enum class DrawShader {
+    fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log,
+};
 
 struct DrawTest {
     DrawShader shader;
@@ -172,6 +174,37 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
     };
     using namespace pirates::shader;
     constexpr std::uint32_t def = 0x05000051u;
+    if (shader == DrawShader::partial_exp_log) {
+        constexpr std::array partial_vertex{
+            0xFFFE0101u,
+            31u, position, 0x900F0000u, 31u, color, 0x900F0001u,
+            81u, 0xA00F0000u, 0x3F000000u, 0x3E000000u, 0x80000000u, 0u, // 0.5, 0.125, -0, 0.
+            81u, 0xA00F0001u, 0xFF7FFFFFu, 0u, 0xFF7FFFFFu, 0u, // Lower bound for LOGP(-0).xz.
+            81u, 0xA00F0002u, 0xFF7FFFFEu, 0u, 0xFF7FFFFEu, 0u, // Next greater float.
+            1u, 0xC00F0000u, 0x90E40000u, // MOV oPos, v0.
+            78u, 0x800F0000u, 0x91000001u, // EXPP r0, -v1.x.
+            79u, 0x800F0001u, 0x91AA0001u, // LOGP r1, -v1.z.
+            79u, 0x800F0002u, 0xA0AA0000u, // LOGP r2, c0.z.
+            5u, 0x80010000u, 0x80E40000u, 0x81000001u, // MUL r0.x, r0, -r1.x.
+            4u, 0x80020000u, 0x81AA0001u, 0xA0550000u, 0x80E40000u, // MAD r0.y, -r1.z, c0.y, r0.
+            5u, 0x80080000u, 0x80E40000u, 0x80550001u, // MUL r0.w, r0, r1.y.
+            5u, 0x80080000u, 0x80E40000u, 0x80FF0001u, // MUL r0.w, r0, r1.w.
+            5u, 0x80080000u, 0x80E40000u, 0xA0000000u, // MUL r0.w, r0, c0.x.
+            13u, 0x80050003u, 0x80E40002u, 0xA0E40001u, // SGE r3.xz, r2, c1.
+            12u, 0x80050004u, 0x80E40002u, 0xA0E40002u, // SLT r4.xz, r2, c2.
+            5u, 0x80050003u, 0x80E40003u, 0x80E40004u, // MUL r3.xz, r3, r4.
+            5u, 0x80080000u, 0x80E40000u, 0x80000003u, // MUL r0.w, r0, r3.x.
+            5u, 0x80080000u, 0x80E40000u, 0x80AA0003u, // MUL r0.w, r0, r3.z.
+            1u, 0xE00F0000u, 0x80E40000u, // MOV oT0, r0.
+            0x0000FFFFu,
+        };
+        constexpr std::array passthrough_pixel{
+            0xFFFF0200u, dcl, 0x80000000u, 0xB00F0000u, mov, 0x800F0800u, 0xB0E40000u, 0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, partial_vertex, debug, "Synthetic D3D9 VS1 EXPP and LOGP VS"),
+            create_d3d_shader(device, passthrough_pixel, debug, "Synthetic D3D9 texture coordinate passthrough PS"));
+    }
     if (shader == DrawShader::distance_lighting) {
         constexpr std::uint32_t lit = 0x02000010u;
         constexpr std::uint32_t dst = 0x03000011u;
@@ -833,6 +866,7 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::derivatives, "DSX/DSY", {32, 64, 16, 32}, {64, 128, 32, 64}},
         // Separately masked cosine and sine writes leave the replicated power in blue and alpha.
         DrawTest{DrawShader::power_trigonometry, "POW/SINCOS", {224, 174, 143, 143}, {247, 122, 64, 64}},
+        DrawTest{DrawShader::partial_exp_log, "VS1 EXPP/LOGP", {128, 204, 214, 191}, {128, 32, 128, 128}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;

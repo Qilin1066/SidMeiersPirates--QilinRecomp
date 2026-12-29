@@ -18,7 +18,7 @@ enum class Opcode : std::uint16_t {
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
     crs = 33, abs = 35, nrm = 36, sincos = 37,
-    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, dsx = 91, dsy = 92,
+    texcoord = 64, texld = 66, expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88, dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
 };
@@ -117,6 +117,8 @@ private:
     bool executable_ = false;
     bool uses_nrm_ = false;
     bool uses_log_ = false;
+    bool uses_legacy_expp_ = false;
+    bool uses_legacy_logp_ = false;
     bool uses_lit_ = false;
     bool uses_sincos_ = false;
     unsigned position_written_{};
@@ -384,9 +386,21 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::frc: return "fract(" + a + ')';
         case Opcode::rcp: return "vec4(1.0 / (" + a + ").x)";
         case Opcode::rsq: return "vec4(inversesqrt(abs((" + a + ").x)))";
+        case Opcode::expp:
+            if (model_ == 1) {
+                uses_legacy_expp_ = true;
+                return "d3d_expp_legacy((" + a + ").x)";
+            }
+            [[fallthrough]];
         case Opcode::exp: return "vec4(exp2((" + a + ").x))";
         case Opcode::dsx: return "dFdx(" + a + ')';
         case Opcode::dsy: return "dFdy(" + a + ')';
+        case Opcode::logp:
+            if (model_ == 1) {
+                uses_log_ = uses_legacy_logp_ = true;
+                return "d3d_logp_legacy((" + a + ").x)";
+            }
+            [[fallthrough]];
         case Opcode::log:
             uses_log_ = true;
             return "vec4(d3d_log2((" + a + ").x))";
@@ -442,7 +456,8 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::texcoord: return 1;
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
-    case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::lit: case Opcode::dsx: case Opcode::dsy:
+    case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::expp: case Opcode::logp:
+    case Opcode::lit: case Opcode::dsx: case Opcode::dsy:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
     case Opcode::crs: case Opcode::dst: case Opcode::pow:
@@ -484,6 +499,10 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
     if (opcode == Opcode::exp || opcode == Opcode::log) {
         if (legacy_pixel()) fail("EXP and LOG require a vertex shader or pixel shader model 2 or 3");
         if (!has_replicate_swizzle(operands[1])) fail("EXP and LOG require a source replicate swizzle");
+    }
+    if (opcode == Opcode::expp || opcode == Opcode::logp) {
+        if (!vertex()) fail("EXPP and LOGP require a vertex shader");
+        if (!has_replicate_swizzle(operands[1])) fail("EXPP and LOGP require a source replicate swizzle");
     }
     if ((opcode == Opcode::dst || opcode == Opcode::lit) && !vertex()) {
         fail("DST and LIT require a vertex shader");
@@ -565,6 +584,21 @@ std::string Translator::glsl() const {
         code += "float d3d_log2(float value) {\n"
                 "    float magnitude = abs(value);\n"
                 "    return magnitude == 0.0 ? uintBitsToFloat(0xff7fffffu) : log2(magnitude);\n"
+                "}\n";
+    }
+    if (uses_legacy_expp_) {
+        code += "vec4 d3d_expp_legacy(float value) {\n"
+                "    return vec4(exp2(floor(value)), fract(value), exp2(value), 1.0);\n"
+                "}\n";
+    }
+    if (uses_legacy_logp_) {
+        // Match the finite zero sentinel from D3D9 software vertex processing.
+        code += "vec4 d3d_logp_legacy(float value) {\n"
+                "    uint magnitude = floatBitsToUint(value) & 0x7fffffffu;\n"
+                "    float logarithm = d3d_log2(value);\n"
+                "    float exponent = magnitude == 0u ? logarithm : float(int(magnitude >> 23u) - 127);\n"
+                "    float significand = uintBitsToFloat((magnitude & 0x007fffffu) | 0x3f800000u);\n"
+                "    return vec4(exponent, significand, logarithm, 1.0);\n"
                 "}\n";
     }
     if (uses_lit_) {

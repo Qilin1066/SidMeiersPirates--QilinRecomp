@@ -430,6 +430,48 @@ def check_power_trigonometry(tool, root):
         assert not output.exists()
 
 
+def check_partial_exponent_logarithm(tool, root):
+    source = root / "partial-exponent-logarithm.bin"
+    output = source.with_suffix(".spv")
+    expp, logp = 78, 79
+    for version, position in ((0xFFFE0101, register(4)), (0xFFFE0200, register(4)), (0xFFFE0300, register(6))):
+        words = [version]
+        legacy = version == 0xFFFE0101
+        if version == 0xFFFE0300:
+            words.extend(instruction(31, 0x80000000, position))  # POSITION0 o0.
+        for opcode, args in (
+            (expp, (register(0), register(2, source=True, swizzle=0xAA))),
+            (logp, (register(0, 1), register(0, source=True, swizzle=0))),
+            (2, (position, register(0, source=True), register(0, 1, source=True))),
+        ):
+            words.extend((opcode, *args) if legacy else instruction(opcode, *args))
+        binary(source, (*words, 0xFFFF))
+        run(tool, "d3d", source, output)
+        instructions = spirv(output)
+        check_stage(instructions, 0)
+        ext_ops = {args[3] for opcode, args in instructions if opcode == 12}
+        constants = {args[2] for opcode, args in instructions if opcode == 43}
+        assert {29, 30} <= ext_ops and 0xFF7FFFFF in constants, "Expected Exp2, Log2 and the finite zero sentinel"
+        if legacy:
+            assert {8, 10} <= ext_ops, "Expected Floor and Fract in VS1 EXPP"
+            assert {0x7FFFFF, 0x3F800000} <= constants, "Expected VS1 LOGP significand extraction"
+        else:
+            assert not {8, 10} & ext_ops and 0x7FFFFF not in constants, "Expected scalar VS2/VS3 results"
+        output.unlink()
+
+    for words, diagnostic in (
+        ((0xFFFF0103, expp, register(0), register(2, source=True, swizzle=0), 0xFFFF), "require a vertex shader"),
+        ((0xFFFF0300, *instruction(logp, register(0), register(2, source=True, swizzle=0)), 0xFFFF),
+         "require a vertex shader"),
+        ((0xFFFE0200, *instruction(expp, register(0), register(2, source=True)), 0xFFFF), "replicate swizzle"),
+        ((0xFFFE0101, logp, register(0), register(2, source=True), 0xFFFF), "replicate swizzle"),
+    ):
+        binary(source, words)
+        result = run(tool, "d3d", source, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and diagnostic in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -469,6 +511,7 @@ def check(tool, root):
     check_distance_lighting(tool, root)
     check_derivatives(tool, root)
     check_power_trigonometry(tool, root)
+    check_partial_exponent_logarithm(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)
