@@ -695,16 +695,20 @@ void guest_thread_calls(const std::filesystem::path& root) {
     const auto process_id = guest.call(runtime, process_api, {});
     const auto main_thread_id = guest.call(runtime, thread_api, {});
     const auto imports = Win32Thunks::imports();
-    const auto& file_time = imports[imports.size() - 3];
-    const auto& process_import = imports[imports.size() - 2];
+    const auto file_time = std::ranges::find_if(imports, [](const auto& entry) {
+        return std::get<std::string_view>(entry.symbol) == "GetSystemTimeAsFileTime";
+    });
+    check(imports.end() - file_time >= 3, "Appended identity imports are missing");
+    const auto& process_import = file_time[1];
+    const auto& thread_import = file_time[2];
     check(process_id != 0 && guest.call(runtime, process_api, {}) == process_id &&
           guest.cpu.last_error == ERROR_BUSY &&
           std::get<std::string_view>(process_import.symbol) == process_api &&
-          process_import.guest_address == file_time.guest_address + 16,
+          process_import.guest_address == file_time->guest_address + 16,
           "Virtual process ID or appended thunk token was unstable");
     check(main_thread_id != 0 && main_thread_id != process_id && guest.call(runtime, thread_api, {}) == main_thread_id &&
-          guest.cpu.last_error == ERROR_BUSY && std::get<std::string_view>(imports.back().symbol) == thread_api &&
-          imports.back().guest_address == process_import.guest_address + 16,
+          guest.cpu.last_error == ERROR_BUSY && std::get<std::string_view>(thread_import.symbol) == thread_api &&
+          thread_import.guest_address == process_import.guest_address + 16,
           "Main thread ID or appended thunk token was unstable");
     for (const auto& import : thread_imports) {
         guest.cpu.eip = import.guest_address;
@@ -1427,8 +1431,10 @@ void timing_calls(const std::filesystem::path& root) {
           "Guest performance frequency mismatch");
     check(guest.call(runtime, "QueryPerformanceCounter", {counter_out}) == TRUE && output() == initial.count(),
           "Initial mock performance counter mismatch");
-    check(guest.call(runtime, "timeGetTime", {}) == 0xfffffffeu, "WinMM time was not derived from the mock counter");
-    check(guest.call(runtime, "Sleep", {5}) == 0 && guest.call(runtime, "timeGetTime", {}) == 3,
+    check(guest.call(runtime, "timeGetTime", {}) == 0xfffffffeu && guest.call(runtime, "GetTickCount", {}) == 0xfffffffeu,
+          "WinMM and GetTickCount did not share the injected clock");
+    check(guest.call(runtime, "Sleep", {5}) == 0 && guest.call(runtime, "timeGetTime", {}) == 3 &&
+          guest.call(runtime, "GetTickCount", {}) == 3,
           "Mock Sleep did not advance the shared clock or DWORD rollover failed");
     clock->advance(37ns);
     guest.call(runtime, "Sleep", {0});
@@ -1516,6 +1522,46 @@ public:
     bool replay{};
     bool corrupt_address{};
 };
+
+void tick_count_calls(const std::filesystem::path& root) {
+    constexpr auto name = "GetTickCount";
+    constexpr auto final_tick = std::chrono::milliseconds{0xffffffffu} + 999'999ns;
+    const auto imports = Win32Thunks::imports();
+    const auto& previous = imports[imports.size() - 2];
+    check(std::get<std::string_view>(previous.symbol) == "GetCurrentThreadId" &&
+          std::get<std::string_view>(imports.back().symbol) == name &&
+          imports.back().guest_address == previous.guest_address + 16, "GetTickCount did not append a stable token");
+
+    InMemoryTrace trace;
+    const auto clock = std::make_shared<pirates::ManualWin32Clock>(final_tick);
+    Win32Thunks record(root, {}, {}, {.clock = clock, .trace = &trace});
+    Guest guest;
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call(record, name, {}) == 0xffffffffu, "GetTickCount did not return the last pre-wrap millisecond");
+    clock->advance(1ns);
+    check(guest.call(record, name, {}) == 0, "GetTickCount did not wrap to zero at the 32-bit boundary");
+    clock->advance(1ms);
+    check(guest.call(record, name, {}) == 1 && guest.cpu.last_error == ERROR_BUSY,
+          "GetTickCount did not advance after wrap or changed LastError");
+    check(trace.entries.size() == 3 && trace.entries[1].api == "kernel32.dll!GetTickCount" &&
+          trace.entries[1].args.empty() && trace.entries[1].result.writes.empty(),
+          "GetTickCount trace recorded the wrong call shape");
+
+    trace.replay = true;
+    const auto other_clock = std::make_shared<pirates::ManualWin32Clock>(37ms);
+    Win32Thunks playback(root, {}, {}, {.clock = other_clock, .trace = &trace});
+    Guest replayed;
+    check(replayed.call(playback, name, {}) == 0xffffffffu && replayed.call(playback, name, {}) == 0 &&
+          replayed.call(playback, name, {}) == 1 && replayed.cpu.last_error == ERROR_BUSY &&
+          other_clock->elapsed() == 37ms && trace.cursor == trace.entries.size(),
+          "GetTickCount replay did not reproduce the recorded wrap and LastError");
+
+    Win32Thunks live(root);
+    const auto before = static_cast<std::uint32_t>(::GetTickCount());
+    const auto tick = guest.call(live, name, {});
+    const auto after = static_cast<std::uint32_t>(::GetTickCount());
+    check(tick - before <= after - before, "Live guest GetTickCount did not match the host uptime counter");
+}
 
 void file_time_calls(const std::filesystem::path& root) {
     constexpr auto name = "GetSystemTimeAsFileTime";
@@ -1830,6 +1876,7 @@ int main(int argc, char** argv) {
         destroy_windows(data.path);
         registry_calls(data.path);
         timing_calls(data.path);
+        tick_count_calls(data.path);
         file_time_calls(data.path);
         replay_calls(data.path);
         std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");

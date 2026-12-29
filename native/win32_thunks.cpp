@@ -70,7 +70,7 @@ enum class Api : std::uint32_t {
     GetFileAttributes, FindFirst, FindNext, FindClose,
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
-    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId
+    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount
 };
 
 struct Definition {
@@ -138,8 +138,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetSystemTimeAsFileTime", 1, ERROR_NOACCESS},
     Definition{"kernel32.dll", "GetCurrentProcessId", 0, 0},
     Definition{"kernel32.dll", "GetCurrentThreadId", 0, 0},
+    Definition{"kernel32.dll", "GetTickCount", 0, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCurrentThreadId) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetTickCount) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -176,6 +177,7 @@ std::string_view trace_api(Api api) {
     case Api::QueryPerformanceCounter: return "kernel32.dll!QueryPerformanceCounter";
     case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
     case Api::GetSystemTimeAsFileTime: return "kernel32.dll!GetSystemTimeAsFileTime";
+    case Api::GetTickCount: return "kernel32.dll!GetTickCount";
     case Api::Sleep: return "kernel32.dll!Sleep";
     case Api::Rand: return "msvcrt.dll!rand";
     case Api::Srand: return "msvcrt.dll!srand";
@@ -1779,6 +1781,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return guest_process_id;
     case Api::GetCurrentThreadId:
         return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
+    case Api::GetTickCount:
+        return timing_.tick_count();
     case Api::Sleep:
         timing_.sleep(args[0]);
         return 0;

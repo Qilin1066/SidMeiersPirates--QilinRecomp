@@ -84,6 +84,14 @@ std::uint64_t Win32Timing::counter() const noexcept {
     return static_cast<std::uint64_t>(clock_->elapsed().count());
 }
 
+std::uint32_t Win32Timing::elapsed_milliseconds() const noexcept {
+    return static_cast<std::uint32_t>(duration_cast<milliseconds>(clock_->elapsed()).count());
+}
+
+std::uint32_t Win32Timing::tick_count() const noexcept {
+    return custom_clock_ ? elapsed_milliseconds() : ::GetTickCount();
+}
+
 std::uint64_t Win32Timing::system_file_time() const noexcept {
     if (custom_clock_) {
         using FileTimeTicks = duration<std::int64_t, std::ratio<1, 10'000'000>>;
@@ -102,10 +110,8 @@ void Win32Timing::sleep(std::uint32_t delay) {
 std::uint32_t Win32Timing::timer_call(WinmmTimer timer, std::span<const std::uint32_t> args,
                                       const X86Memory& memory) {
     switch (timer) {
-    case WinmmTimer::get_time: {
-        const auto elapsed_ms = duration_cast<milliseconds>(clock_->elapsed()).count();
-        return static_cast<std::uint32_t>(elapsed_ms);
-    }
+    case WinmmTimer::get_time:
+        return elapsed_milliseconds();
     case WinmmTimer::capabilities: {
         if (args[1] < 8) {
             return TIMERR_STRUCT;
