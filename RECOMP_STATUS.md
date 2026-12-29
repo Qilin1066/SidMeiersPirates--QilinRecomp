@@ -4,6 +4,12 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- Final Windows x64 C++23 Release configure and build passed. The build log contained zero compiler and linker warnings. All 27 CTests passed in 26.96 seconds with synchronization validation for 13 GPU tests, including five desktop tests. Win32 thunks passed in 0.16 seconds, the guest presentation bridge in 0.90 seconds, the WASAPI worker in 0.01 seconds, the Vulkan histogram in 0.97 seconds, and the Vulkan shader fixture in 0.94 seconds. Standalone bring-up and linked Vulkan replay passed.
+
+- H44 MSVC x64 AddressSanitizer passed the new Win32 thunk and guest presentation tests 2/2 in 1.92 seconds and the in-place blit regression group 3/3 in 8.50 seconds. Khronos synchronization validation was enabled for both GPU runs. Diagnostic Windows Clang 23.1.5 UBSan passed the updated portable Win32 thunk and WASAPI recovery tests.
+
+- The final live silent WASAPI smoke could not open the default render endpoint. The read-only endpoint probe returned 0x80070490 twice. Verification preserved all eight original D: file hashes and matched 21 isolated build inputs to committed sources. These verification runs made no runtime source changes.
+
 - F31 added DST and LIT for VS1.1/2.0/3.0. Strict MSVC and Clang builds passed, all three authored vertex versions validated as SPIR-V, and three unsupported pixel forms reported DWORD 1. The baseline rejected DST at DWORD 1. The indexed VS3-to-PS3 Vulkan fixture matched 128 new reference pixels across D32/S8 and D24/S8 with synchronization validation, covering lane placement, lighting gates and both exponent clamps. The code diff records 3 files changed, 97 insertions(+), 4 deletions(-).
 
 - D25 added blocking GetMessageA. Tests covered filtered wakeup, leaving unmatched posts queued, error returns, and deterministic replay of WM_QUIT with its zero return and retrieval time. The headless and desktop HWND-to-guest CTests each passed five consecutive runs in 4.75 seconds, with synchronization validation for the desktop test. The code diff records 2 files changed, 118 insertions(+), 27 deletions(-).
@@ -203,7 +209,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
-| D25 | Partial | The real HWND-to-guest integration test verifies presentation, resize, minimize clip release, restore and guest dispatch. Other tests pass for focus, DPI, signed coordinates, clipping, replay and quit. Production guest startup still needs to attach its presenter sink. Physical Alt-Tab and desktop confinement remain. |
+| D25 | Partial | The real HWND-to-guest test verifies presentation, resize, minimize clip release, restore and dispatch. Thunk tests cover blocking filtered retrieval, focus, DPI, signed geometry, clip release, replay and quit. Production guest startup still needs to attach a presenter sink. Physical Alt-Tab and desktop confinement remain. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Simulated full buffers, rejected acquisition/release, cancellation and endpoint invalidation pass. Earlier silent live playback and underrun checks passed. The replacement endpoint cannot confirm playback beyond the former endpoint's last known padding. The mixer currently retires that old pending remainder on replacement. Hardware disconnect and forced overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |
@@ -231,5 +237,5 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | Affects | Condition | Work that can continue |
 | --- | --- | --- |
 | H45 and Linux portions of H43/H44 | This Windows verification host has no installed WSL distro or local container runtime. A Linux runner is required for Linux execution proof. | Linux source and CI coverage can be developed here. Record the first actual Linux run separately. |
-| E27 hardware disconnect and overrun | The default endpoint returned 0x80070490 during an earlier probe. The endpoint later returned and the final silent underrun run passed. A controlled disconnection, reconnect and hardware overrun are unavailable on this verification setup. | Keep exercising cancellation and reopen against the simulated endpoint and repeat physical verification on a dedicated endpoint. |
+| E27 hardware disconnect and overrun | The latest default endpoint lookup returned 0x80070490. Earlier silent live playback and underrun tests passed when an endpoint was available. Controlled physical disconnect, reconnect and hardware overrun remain unverified. | Exercise deterministic endpoint cancellation and reopen. The last confirmed old endpoint padding bounds known retirement. |
 | Native game boot and gameplay parity | Current linked and graphics proofs use synthetic inputs. | Continue generic compatibility, tooling, and runtime regressions with synthetic fixtures. |
