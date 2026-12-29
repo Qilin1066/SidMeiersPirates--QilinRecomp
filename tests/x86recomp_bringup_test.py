@@ -203,8 +203,9 @@ def check_tls_seh_return(tool, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
+    parser.add_argument("--work-dir", type=Path, help="Parent directory for generated builds")
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="pirates-bringup-") as folder:
+    with tempfile.TemporaryDirectory(prefix="pirates-bringup-", dir=options.work_dir) as folder:
         root = Path(folder)
         target, manifest = root / "startup.exe", root / "symbols.json"
         fixture(target)

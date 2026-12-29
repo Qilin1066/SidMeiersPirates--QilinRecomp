@@ -230,9 +230,10 @@ def main():
     parser.add_argument("tool", type=Path)
     parser.add_argument("--gpu", action="store_true", help="Render and compare a Vulkan offscreen frame")
     parser.add_argument("--desktop", action="store_true", help="Verify linked guest delivery from a real HWND")
+    parser.add_argument("--work-dir", type=Path, help="Parent directory for generated builds")
     options = parser.parse_args()
     tool = options.tool.resolve()
-    with tempfile.TemporaryDirectory(prefix="pirates-replay-") as folder:
+    with tempfile.TemporaryDirectory(prefix="pirates-replay-", dir=options.work_dir) as folder:
         root = Path(folder)
         if options.desktop:
             # Separate generated builds share the tool's development SDK.
