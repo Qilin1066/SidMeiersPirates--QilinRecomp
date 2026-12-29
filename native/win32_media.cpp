@@ -1385,6 +1385,9 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         throw std::invalid_argument("Invalid multimedia render sink or frame size");
     }
     const std::lock_guard lock(mutex_);
+    // On invalidation, only frames retired through the last padding snapshot used by this mixer are confirmed.
+    // A replacement's empty queue cannot reveal whether the old endpoint read its remaining frames.
+    // This mixer currently retires that old queue on the replacement's first render.
     const auto played = submitted_frames_ - std::min<std::uint64_t>(submitted_frames_, padding);
     for (auto& [address, object] : objects_) {
         if (object.buffer) { object.buffer->pcm.retire(played); }

@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <type_traits>
 #include <vector>
 
@@ -80,6 +81,61 @@ void exercise(std::initializer_list<OpenStatus> opens, std::initializer_list<Pum
     check(stream.attempts == opens.size() && stream.packets == pumps.size() &&
           stream.closes == opens.size() && !stream.has_interfaces, "Unexpected endpoint lifetime");
     check(renders == expected_renders, "Unexpected number of renders across reconnection");
+}
+
+enum class CancelWhen { before_open, opening, running, pumping, poll_wait, recovering, retry_wait };
+
+void cancel_worker(CancelWhen when, OpenStatus opened, PumpStatus pumped,
+                   unsigned expected_opens, unsigned expected_pumps,
+                   std::initializer_list<StreamState> expected_states,
+                   std::initializer_list<std::chrono::milliseconds> expected_waits) {
+    struct Endpoint {
+        CancelWhen when;
+        OpenStatus opened;
+        PumpStatus pumped;
+        std::stop_source stop{};
+        unsigned opens{};
+        unsigned pumps{};
+        unsigned closes{};
+
+        void reach(CancelWhen event) {
+            if (when == event) { stop.request_stop(); }
+        }
+        OpenStatus open() {
+            check(!opens, "Cancelled worker opened another endpoint");
+            ++opens;
+            reach(CancelWhen::opening);
+            return opened;
+        }
+        PumpStatus pump(const void*) {
+            check(opens == 1 && !closes && !pumps, "Cancelled worker pumped another packet");
+            ++pumps;
+            reach(CancelWhen::pumping);
+            return pumped;
+        }
+        void close() {
+            check(opens == 1 && !closes, "Cancelled worker closed more than one endpoint");
+            ++closes;
+        }
+    } endpoint{when, opened, pumped};
+    std::vector<StreamState> states;
+    std::vector<std::chrono::milliseconds> waits;
+    endpoint.reach(CancelWhen::before_open);
+    run_stream_worker(endpoint, nullptr,
+        [&](StreamState state) {
+            states.push_back(state);
+            if (state == StreamState::running) { endpoint.reach(CancelWhen::running); }
+            if (state == StreamState::recovering) { endpoint.reach(CancelWhen::recovering); }
+        },
+        [&](std::chrono::milliseconds delay) {
+            waits.push_back(delay);
+            endpoint.reach(delay == 4ms ? CancelWhen::poll_wait : CancelWhen::retry_wait);
+            return true; // The wait may complete just as a different thread requests stop.
+        }, endpoint.stop.get_token());
+    check(endpoint.stop.stop_requested() && endpoint.opens == expected_opens && endpoint.pumps == expected_pumps &&
+          endpoint.closes == expected_opens && states == std::vector<StreamState>(expected_states) &&
+          waits == std::vector<std::chrono::milliseconds>(expected_waits),
+          "Cancellation did not stop at the expected worker boundary");
 }
 
 void packet_transactions() {
@@ -205,8 +261,17 @@ int main() {
                  {active, reopen, active, reopen, active, failed},
                  {running, recovering, running, recovering, running, stopped},
                  {4ms, 250ms, 250ms, 250ms, 4ms, 250ms, 4ms}, 3);
+        cancel_worker(CancelWhen::before_open, Open::opened, active, 0, 0, {stopped}, {});
+        cancel_worker(CancelWhen::opening, Open::opened, active, 1, 0, {stopped}, {});
+        cancel_worker(CancelWhen::opening, Open::retry, active, 1, 0, {stopped}, {});
+        cancel_worker(CancelWhen::running, Open::opened, active, 1, 0, {running, stopped}, {});
+        cancel_worker(CancelWhen::pumping, Open::opened, active, 1, 1, {running, stopped}, {});
+        cancel_worker(CancelWhen::pumping, Open::opened, reopen, 1, 1, {running, stopped}, {});
+        cancel_worker(CancelWhen::poll_wait, Open::opened, active, 1, 1, {running, stopped}, {4ms});
+        cancel_worker(CancelWhen::recovering, Open::retry, active, 1, 0, {recovering, stopped}, {});
+        cancel_worker(CancelWhen::retry_wait, Open::opened, reopen, 1, 1, {running, recovering, stopped}, {250ms});
         packet_transactions();
-        std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and cancellation");
+        std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and nine stop-token boundaries");
         std::puts("PASS: WASAPI packet backpressure, bounded acquisition retry and release ordering");
         return 0;
     } catch (const std::exception& error) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <stop_token>
 
 namespace pirates::wasapi {
 
@@ -10,20 +11,25 @@ enum class PumpStatus { active, reopen, failed };
 
 // The endpoint and its COM interfaces are owned by the worker for its entire lifetime.
 template<class Stream, class Render, class Publish, class Wait>
-void run_stream_worker(Stream& stream, const Render& render, Publish publish, Wait wait) {
+void run_stream_worker(Stream& stream, const Render& render, Publish publish, Wait wait, std::stop_token stop = {}) {
     using namespace std::chrono_literals;
     bool recovering = false;
     bool has_opened = false;
-    for (;;) {
+    while (!stop.stop_requested()) {
         const auto open_status = stream.open();
+        if (stop.stop_requested()) {
+            stream.close();
+            break;
+        }
         if (open_status == OpenStatus::opened) {
             has_opened = true;
             recovering = false;
             publish(StreamState::running);
-            PumpStatus status;
-            do {
+            auto status = PumpStatus::active;
+            while (!stop.stop_requested()) {
                 status = stream.pump(render);
-            } while (status == PumpStatus::active && wait(4ms));
+                if (status != PumpStatus::active || stop.stop_requested() || !wait(4ms)) { break; }
+            }
             stream.close();
             if (status != PumpStatus::reopen) {
                 break;
@@ -35,11 +41,12 @@ void run_stream_worker(Stream& stream, const Render& render, Publish publish, Wa
                 break;
             }
         }
+        if (stop.stop_requested()) { break; }
         if (!recovering) {
             recovering = true;
             publish(StreamState::recovering);
         }
-        if (!wait(250ms)) {
+        if (stop.stop_requested() || !wait(250ms)) {
             break;
         }
     }

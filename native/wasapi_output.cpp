@@ -177,7 +177,7 @@ public:
                 wake.wait_for(lock, stop, delay, [] { return false; });
                 return !stop.stop_requested();
             };
-            wasapi::run_stream_worker(stream, render_, publish, wait);
+            wasapi::run_stream_worker(stream, render_, publish, wait, stop);
         });
         return result.get();
     }
