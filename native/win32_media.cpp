@@ -1,5 +1,6 @@
 #include "win32_media.hpp"
 #include "guest_harness.hpp"
+#include "pcm_output.hpp"
 #include "pcm_ring.hpp"
 #include "wasapi_output.hpp"
 #include "win32_timing.hpp"
@@ -601,17 +602,20 @@ struct InputState {
 } // namespace
 
 class Win32Media::Impl {
-    enum class Sink { wasapi, headless, headless_packet };
+    enum class Sink { endpoint, headless, headless_packet };
 
 public:
     explicit Impl(Win32MediaConfig config)
         : arena_(config), headless_(config.headless),
           poll_gamepad_(std::move(config.poll_gamepad)), physical_gamepad_(!headless_ && !poll_gamepad_),
-          output_(WasapiOutput::with_submit(
-              [this](auto samples, auto padding, const WasapiOutput::Submit& submit) {
-                  render(samples, padding, Sink::wasapi, submit.stream_generation(), submit);
+          output_(WasapiOutput::create_backend({
+              .render = [this](const PcmOutputPacket& packet) {
+                  render(packet.samples, packet.padding_frames, Sink::endpoint, packet.generation, packet);
               },
-              [this](std::uint32_t padding, std::uint64_t generation) { observe_padding(padding, generation); })) {}
+              .observe_padding = [this](std::uint32_t padding, std::uint64_t generation) {
+                  observe_padding(padding, generation);
+              },
+          })) {}
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
     void message(const X86WindowMessage& message) {
@@ -710,7 +714,7 @@ private:
     std::uint64_t endpoint_generation_{};
     std::vector<float> mixed_;
     std::vector<std::pair<PcmRing*, PcmRing::RenderCheckpoint>> render_checkpoints_;
-    WasapiOutput output_;
+    std::unique_ptr<PcmOutput> output_;
 };
 
 bool Win32Media::Impl::has_foreground(const Device& device) const {
@@ -857,7 +861,7 @@ std::uint32_t Win32Media::Impl::wave(std::uint32_t slot, Args args, const X86Mem
         const auto result = memory.write(args[0], 4);
         write32(result, 0, 0);
         if (next_wave_handle_ == first_token) { return MMSYSERR_NOMEM; }
-        if (!headless_ && !output_.start()) { return MMSYSERR_NODRIVER; }
+        if (!headless_ && !output_->start()) { return MMSYSERR_NODRIVER; }
         const auto handle = next_wave_handle_++;
         waves_.emplace(handle, WaveDevice{.format = format});
         write32(result, 0, handle);
@@ -1083,7 +1087,7 @@ std::uint32_t Win32Media::Impl::buffer(Buffer& value, std::uint32_t slot, Args a
     }
     case 12: // Play
         if (args[1] || (args[3] & ~DSBPLAY_LOOPING)) { reject(DSERR_INVALIDPARAM); }
-        if (!headless_ && !output_.start()) { reject(DSERR_NODRIVER); }
+        if (!headless_ && !output_->start()) { reject(DSERR_NODRIVER); }
         pcm.play((args[3] & DSBPLAY_LOOPING) != 0);
         return S_OK;
     case 13:
@@ -1423,7 +1427,7 @@ void Win32Media::Impl::retire_audio(std::uint32_t padding, std::uint64_t generat
 template<class Submit>
 void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, std::uint64_t generation,
                              const Submit& submit) {
-    if ((sink != Sink::wasapi) != headless_ || samples.size() % WasapiOutput::channels ||
+    if ((sink != Sink::endpoint) != headless_ || samples.size() % PcmOutput::channels ||
         (sink != Sink::headless && !generation)) {
         throw std::invalid_argument("Invalid multimedia render sink or frame size");
     }
@@ -1432,7 +1436,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
     mixed_.assign(samples.size(), 0.0f);
     const auto mix = [&](PcmRing& pcm, std::size_t offset) {
         render_checkpoints_.emplace_back(&pcm, pcm.checkpoint_render());
-        return pcm.mix(std::span(mixed_).subspan(WasapiOutput::channels * offset), submitted_frames_ + offset);
+        return pcm.mix(std::span(mixed_).subspan(PcmOutput::channels * offset), submitted_frames_ + offset);
     };
     const auto discard = [&] {
         for (const auto& [pcm, checkpoint] : render_checkpoints_) { pcm->restore_render(checkpoint); }
@@ -1448,7 +1452,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
             std::size_t offset = 0;
             for (auto& job : wave.jobs) {
                 offset += mix(job.pcm, offset);
-                if (offset == mixed_.size() / WasapiOutput::channels) { break; }
+                if (offset == mixed_.size() / PcmOutput::channels) { break; }
             }
         }
         std::ranges::transform(mixed_, samples.begin(), [](float sample) {
@@ -1463,7 +1467,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         throw;
     }
     render_checkpoints_.clear();
-    submitted_frames_ += samples.size() / WasapiOutput::channels;
+    submitted_frames_ += samples.size() / PcmOutput::channels;
     if (sink == Sink::headless) {
         for (auto& [handle, wave] : waves_) { retire_wave(wave, submitted_frames_); }
         for (auto& [address, object] : objects_) {

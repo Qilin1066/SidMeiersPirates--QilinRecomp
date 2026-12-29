@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
@@ -28,7 +29,18 @@ def check_arguments(executable, output):
         invoke(executable, ["--capture-replay", state, str(output)], 2, "unsigned 32-bit integer")
     if output.exists():
         raise AssertionError("Invalid capture arguments created an output file")
-    return 1 + 3 + 1 + len(invalid_states)
+    count = 1 + 3 + 1 + len(invalid_states)
+    if sys.platform == "win32":
+        cases = (
+            (["--width", "709"], "must be specified together"),
+            (["--height", "363"], "must be specified together"),
+            (["--width", "0", "--height", "363"], "dimensions must be between 1 and 65535"),
+            (["--width", "709", "--height", "65536"], "dimensions must be between 1 and 65535"),
+        )
+        for arguments, error in cases:
+            invoke(executable, ["--present", *arguments], 2, error)
+        count += len(cases)
+    return count
 
 
 def capture(executable, output, state, left, right):

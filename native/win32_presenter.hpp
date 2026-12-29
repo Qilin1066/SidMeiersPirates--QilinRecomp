@@ -19,6 +19,11 @@ struct PresentationOptions {
     std::function<void(const HostWindowMessage&)> input_sink{};
 };
 
+struct PresentationExtent {
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
 struct PresentationFrame {
     std::array<float, 4> clear{0.0f, 0.22f, 0.38f, 1.0f};
     GuestDrawLabel guest{};
@@ -41,6 +46,8 @@ struct PresenterStats {
 class Win32Presenter {
 public:
     explicit Win32Presenter(PresentationOptions options);
+    // Sets the initial client size in physical pixels before showing the window.
+    Win32Presenter(PresentationOptions options, PresentationExtent initial_client);
     ~Win32Presenter();
 
     Win32Presenter(const Win32Presenter&) = delete;

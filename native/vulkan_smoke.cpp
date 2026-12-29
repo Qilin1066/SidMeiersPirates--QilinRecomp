@@ -112,7 +112,8 @@ static std::string verify_adapter(VulkanValidationLog& validation) {
 #ifdef _WIN32
 namespace pirates::smoke {
 
-void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize);
+void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize,
+                      std::optional<PresentationExtent> initial_client);
 void run_swapchain_recovery_diagnostic();
 
 } // namespace pirates::smoke
@@ -164,13 +165,16 @@ void run_presentation_cli(int argc, wchar_t* argv[]) {
     pirates::smoke::PresentationOptions options;
     std::uint32_t frames = 1;
     bool exercise_resize = false;
+    std::optional<std::uint32_t> width;
+    std::optional<std::uint32_t> height;
     for (int index = 2; index < argc; ++index) {
         const std::wstring_view flag(argv[index]);
         if (flag == L"--histogram") {
             options.histogram = true;
         } else if (flag == L"--exercise-resize") {
             exercise_resize = true;
-        } else if (flag == L"--frames" || flag == L"--fps" || flag == L"--frames-in-flight") {
+        } else if (flag == L"--frames" || flag == L"--fps" || flag == L"--frames-in-flight" ||
+                   flag == L"--width" || flag == L"--height") {
             if (++index == argc) {
                 throw std::invalid_argument("Missing value for a presentation option");
             }
@@ -182,6 +186,10 @@ void run_presentation_cli(int argc, wchar_t* argv[]) {
                     throw std::invalid_argument("--fps must be between 0 and 1000");
                 }
                 options.max_fps = number;
+            } else if (flag == L"--width") {
+                width = number;
+            } else if (flag == L"--height") {
+                height = number;
             } else {
                 if (number != 2 && number != 3) {
                     throw std::invalid_argument("--frames-in-flight must be 2 or 3");
@@ -192,7 +200,14 @@ void run_presentation_cli(int argc, wchar_t* argv[]) {
             throw std::invalid_argument("Unknown presentation option");
         }
     }
-    pirates::smoke::run_presentation(options, frames, exercise_resize);
+    if (width.has_value() != height.has_value()) {
+        throw std::invalid_argument("--width and --height must be specified together");
+    }
+    std::optional<pirates::smoke::PresentationExtent> initial_client;
+    if (width) {
+        initial_client = pirates::smoke::PresentationExtent{*width, *height};
+    }
+    pirates::smoke::run_presentation(options, frames, exercise_resize, initial_client);
 }
 #endif
 
@@ -208,6 +223,7 @@ int main(int argc, char* argv[]) {
         "       PiratesVulkanSmoke --capture-replay UINT32 OUTPUT.ppm\n"
 #ifdef _WIN32
         "       PiratesVulkanSmoke --present [--frames N] [--fps N]\n"
+        "                          [--width PIXELS --height PIXELS]\n"
         "                          [--frames-in-flight 2|3] [--histogram] [--exercise-resize]\n"
         "       PiratesVulkanSmoke --exercise-wsi-recovery\n"
 #endif

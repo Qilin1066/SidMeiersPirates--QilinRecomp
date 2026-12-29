@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -99,9 +100,25 @@ void exercise_window_transitions(Win32Presenter& presenter, Clock::time_point st
 
 } // namespace
 
-void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize) {
+void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize,
+                      std::optional<PresentationExtent> initial_client) {
     const auto start = Clock::now();
-    Win32Presenter presenter(options);
+    std::optional<Win32Presenter> active;
+    if (initial_client) {
+        active.emplace(options, *initial_client);
+    } else {
+        active.emplace(options);
+    }
+    auto& presenter = *active;
+    if (initial_client) {
+        const auto initial = wait_for_state(presenter, start + 15s, [](const PresenterStats& stats) {
+            return stats.drawable;
+        }, "The requested initial client size did not become drawable");
+        if (initial.width != initial_client->width || initial.height != initial_client->height) {
+            throw std::runtime_error("The Win32 client did not start at the requested dimensions");
+        }
+        std::printf("PASS: Initial Win32 client size %ux%u pixels\n", initial.width, initial.height);
+    }
     if (exercise_resize) {
         exercise_window_transitions(presenter, start, options.frames_in_flight);
     }
@@ -137,6 +154,13 @@ void run_presentation(const PresentationOptions& options, std::uint64_t frames, 
     if (options.max_fps && stats.min_frame_interval_us &&
         stats.min_frame_interval_us + 100 < 1'000'000 / options.max_fps) {
         throw std::runtime_error("The presenter exceeded the configured frame-rate cap");
+    }
+    if (initial_client && options.max_fps && frames > 1) {
+        if (!stats.min_frame_interval_us) {
+            throw std::runtime_error("No consecutive presents measured the configured frame-rate cap");
+        }
+        std::printf("PASS: %u FPS cap over consecutive presents (minimum interval %llu us)\n",
+                    options.max_fps, static_cast<unsigned long long>(stats.min_frame_interval_us));
     }
     if (options.histogram && frames > 1 && !stats.histogram_samples) {
         throw std::runtime_error("The requested frame-time histogram did not record any samples");

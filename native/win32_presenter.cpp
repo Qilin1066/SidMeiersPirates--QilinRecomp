@@ -50,6 +50,15 @@ struct WindowRequest {
     std::uint32_t height{};
 };
 
+PresentationExtent checked_initial_extent(PresentationExtent extent) {
+    // The guest WM_SIZE payload carries two unsigned 16-bit client dimensions.
+    constexpr auto maximum = std::numeric_limits<std::uint16_t>::max();
+    if (!extent.width || !extent.height || extent.width > maximum || extent.height > maximum) {
+        throw std::invalid_argument("Initial Win32 client dimensions must be between 1 and 65535");
+    }
+    return extent;
+}
+
 class WindowDpiAwareness {
 public:
     WindowDpiAwareness() noexcept
@@ -68,7 +77,8 @@ private:
 
 class PresentationWindow {
 public:
-    explicit PresentationWindow(std::function<void(const HostWindowMessage&)> input_sink = {})
+    explicit PresentationWindow(std::function<void(const HostWindowMessage&)> input_sink = {},
+                                std::optional<PresentationExtent> initial_client = {})
         : input_sink_(std::move(input_sink)), ex_style_(input_sink_ ? 0 : WS_EX_NOACTIVATE) {
         const auto module = GetModuleHandleW(nullptr);
         static const auto registered_class = register_class(module);
@@ -77,6 +87,15 @@ public:
                                   nullptr, nullptr, module, this);
         if (!window_) {
             win32_error("CreateWindowExW");
+        }
+        if (initial_client) {
+            try {
+                // The hidden HWND supplies its actual monitor DPI before it is shown.
+                apply({WindowAction::resize, initial_client->width, initial_client->height});
+            } catch (...) {
+                DestroyWindow(window_);
+                throw;
+            }
         }
         ShowWindow(window_, SW_SHOWNOACTIVATE);
     }
@@ -489,8 +508,8 @@ void run_swapchain_recovery_diagnostic() {
 
 class Win32Presenter::Impl {
 public:
-    explicit Impl(PresentationOptions options)
-        : options_(checked_options(options)), wake_(make_wake_event()),
+    explicit Impl(PresentationOptions options, std::optional<PresentationExtent> initial_client = {})
+        : options_(checked_options(std::move(options))), initial_client_(initial_client), wake_(make_wake_event()),
           owner_([this](std::stop_token stop) { worker(stop); }) {}
 
     ~Impl() { request_stop(); }
@@ -577,7 +596,7 @@ private:
     }
 
     void run(std::stop_token stop, VulkanValidationLog& validation) {
-        PresentationWindow window(options_.input_sink);
+        PresentationWindow window(options_.input_sink, initial_client_);
         WindowSwapchain renderer(window.handle(), options_.frames_in_flight, validation);
         {
             const std::lock_guard lock(mutex_);
@@ -662,6 +681,7 @@ private:
     }
 
     const PresentationOptions options_;
+    const std::optional<PresentationExtent> initial_client_;
     std::unique_ptr<void, CloseEvent> wake_;
     mutable std::mutex mutex_;
     std::optional<PresentationFrame> pending_;
@@ -671,7 +691,9 @@ private:
     std::jthread owner_;
 };
 
-Win32Presenter::Win32Presenter(PresentationOptions options) : impl_(std::make_unique<Impl>(options)) {}
+Win32Presenter::Win32Presenter(PresentationOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
+Win32Presenter::Win32Presenter(PresentationOptions options, PresentationExtent initial_client)
+    : impl_(std::make_unique<Impl>(std::move(options), checked_initial_extent(initial_client))) {}
 Win32Presenter::~Win32Presenter() = default;
 
 bool Win32Presenter::present(PresentationFrame frame) { return impl_->present(std::move(frame)); }

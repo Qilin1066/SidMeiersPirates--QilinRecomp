@@ -86,9 +86,10 @@ The Win32 tests require a desktop session and a Vulkan 1.3 GPU with dynamic rend
 ```powershell
 .\out\native-x64\native\Release\PiratesVulkanSmoke.exe --present --frames 0 --frames-in-flight 3 --fps 60 --histogram
 .\out\native-x64\native\Release\PiratesVulkanSmoke.exe --present --frames 12 --frames-in-flight 2 --fps 120 --histogram --exercise-resize
+.\out\native-x64\native\Release\PiratesVulkanSmoke.exe --present --width 709 --height 363 --fps 24 --frames 4
 ```
 
-`--frames 0` runs until the window closes. Choose two or three frames in flight with `--frames-in-flight 2` or `--frames-in-flight 3` (the default). `--fps N` limits host presentations, with `0` leaving presentation paced by the swapchain. The `PiratesVulkanHost` library exposes `Win32Presenter::present()` as a frame handoff. It publishes the newest frame to a mailbox and returns without waiting for the GPU. The current frame payload supplies the diagnostic clear color. A newer frame replaces any pending frame that the render thread has yet to submit. When the window is minimized, the presenter stops acquiring images and continues to accept new frames.
+`--frames 0` runs until the window closes. Choose two or three frames in flight with `--frames-in-flight 2` or `--frames-in-flight 3` (the default). `--fps N` limits host presentations, with `0` leaving presentation paced by the swapchain. The `PiratesVulkanHost` library exposes `Win32Presenter::present()` as a frame handoff. It publishes the newest frame to a mailbox and returns without waiting for the GPU. For the smoke test, pass --width and --height together to select the initial client size in pixels. The finite-frame diagnostic reports the resulting client size and measures the requested frame cap. The current frame payload supplies the diagnostic clear color. A newer frame replaces any pending frame that the render thread has yet to submit. When the window is minimized, the presenter stops acquiring images and continues to accept new frames.
 
 Each frame slot has an image-acquire semaphore and a submission fence. A render-ready semaphore belongs to each swapchain image and is reused after the image is reacquired and the submission waits on the new acquire semaphore. The presenter uses `VK_EXT_swapchain_maintenance1` presentation fences when available. The baseline path waits for queue idle during swapchain recreation and shutdown. [Khronos swapchain synchronization guide](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html).
 
@@ -204,6 +205,14 @@ StretchRect scheduling to the caller. The scheduler owns image layout
 transitions and retains work through GPU completion. The synthetic COM
 fixture exercises allocation, deferred recording after guest Release, and
 readback. The standard linked runner does not instantiate this adapter yet.
+
+### PCM output backends
+
+Win32 media owns the native audio backend through the portable PcmOutput
+contract. Backends provide interleaved PCM packets, report the queued frame
+count and identify replacement streams with a new generation. Rendering
+commits only after packet submission succeeds. Windows uses the WASAPI
+implementation. CoreAudio remains a separate implementation and validation task.
 
 ## Guest process heap
 

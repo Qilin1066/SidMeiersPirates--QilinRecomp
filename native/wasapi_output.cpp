@@ -219,11 +219,11 @@ private:
 
 } // namespace
 
-class WasapiOutput::Impl {
+class WasapiOutput::Impl final : public PcmOutput {
 public:
     Impl(RenderAndSubmit render, ObservePadding observe) : render_(std::move(render)), observe_(std::move(observe)) {}
 
-    bool start() {
+    bool start() override {
         const std::lock_guard lock(start_mutex_);
         if (const auto state = state_.load(); state != StreamState::stopped) {
             return wasapi::accepts_playback(state);
@@ -276,6 +276,16 @@ WasapiOutput::WasapiOutput(Render render)
 
 WasapiOutput WasapiOutput::with_submit(RenderAndSubmit render, ObservePadding observe) {
     return WasapiOutput(TransactionalTag{}, std::move(render), std::move(observe));
+}
+
+std::unique_ptr<PcmOutput> WasapiOutput::create_backend(PcmOutputCallbacks callbacks) {
+    return std::make_unique<Impl>(
+        [render = std::move(callbacks.render)](std::span<std::int16_t> samples, std::uint32_t padding, const Submit& submit) {
+            const PcmOutputPacket packet(samples, padding, submit.stream_generation(), &submit,
+                [](const void* pending) { return (*static_cast<const Submit*>(pending))(); });
+            render(packet);
+        },
+        std::move(callbacks.observe_padding));
 }
 
 WasapiOutput::WasapiOutput(TransactionalTag, RenderAndSubmit render, ObservePadding observe)
