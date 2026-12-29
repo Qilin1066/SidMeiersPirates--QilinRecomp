@@ -130,7 +130,7 @@ if(WIN32)
     add_library(PiratesPe32 STATIC
         pe32_image.cpp win32_thunks.cpp win32_media.cpp wasapi_output.cpp
         guest_harness.cpp virtual_registry.cpp win32_timing.cpp win32_resources.cpp)
-    target_link_libraries(PiratesPe32 PRIVATE PiratesPcm ole32 uuid dxguid winmm nlohmann_json::nlohmann_json)
+    target_link_libraries(PiratesPe32 PRIVATE PiratesPcm ole32 uuid dxguid winmm user32 nlohmann_json::nlohmann_json)
     target_compile_features(PiratesPe32 PUBLIC cxx_std_23)
     set_target_properties(PiratesPe32 PROPERTIES CXX_EXTENSIONS OFF)
     target_compile_definitions(PiratesPe32 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)

@@ -327,6 +327,77 @@ void window_calls(Win32Thunks& runtime, const std::optional<X86WindowMessage>& d
 }
 
 
+void cursor_calls(Win32Thunks& runtime) {
+    Guest guest;
+    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
+    constexpr auto msg = Guest::data + 0x81;
+    constexpr auto rect = Guest::data + 1;
+    constexpr auto result = rect + 16;
+    constexpr auto value = [](int n) { return static_cast<std::uint32_t>(n); };
+    check(window && guest.call(runtime, "GetClipCursor", {result}) == TRUE,
+          "Cursor did not report the unconfined desktop rectangle");
+    const auto default_left = guest.get(result);
+    const auto default_right = guest.get(result + 8);
+    const auto other = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
+    check(runtime.post_host_window_message(window, {WM_SETFOCUS, 0, 0, 0, 0, 0}) &&
+          runtime.post_host_window_message(other, {WM_MOUSEMOVE, 0, 0, 0, -100, -33}),
+          "Host focus and hover did not reach the two windows");
+    guest.put(rect + 0, value(-110));
+    guest.put(rect + 4, value(-50));
+    guest.put(rect + 8, value(-90));
+    guest.put(rect + 12, value(-30));
+    check(guest.call(runtime, "ClipCursor", {rect}) == TRUE, "Cursor clip rejected a signed rectangle");
+    guest.put(rect + 8, value(-110));
+    check(guest.call(runtime, "ClipCursor", {rect}) == FALSE && guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          guest.call(runtime, "ClipCursor", {0xffffffffu}) == FALSE && guest.cpu.last_error == ERROR_NOACCESS,
+          "Invalid cursor rectangles were accepted");
+    check(guest.call(runtime, "GetClipCursor", {Guest::read_only}) == FALSE && guest.cpu.last_error == ERROR_NOACCESS,
+          "Cursor query accepted read-only output");
+    check(guest.call(runtime, "GetClipCursor", {result}) == TRUE && guest.get(result) == value(-110) &&
+          guest.get(result + 4) == value(-50) && guest.get(result + 8) == value(-90) &&
+          guest.get(result + 12) == value(-30), "Invalid requests changed the clip");
+    const auto read_mouse = [&](std::uint32_t packed, int x, int y, std::uint32_t event) {
+        check(guest.call(runtime, "PeekMessageA", {msg, window, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE}) == TRUE &&
+              guest.get(msg + 4) == event && guest.get(msg + 12) == packed &&
+              guest.get(msg + 20) == value(x) && guest.get(msg + 24) == value(y),
+              "Clipping lost the guest mouse payload or signed screen coordinates");
+    };
+    constexpr auto client = 0xfffa0007u;
+    constexpr pirates::HostWindowMessage move{WM_MOUSEMOVE, MK_LBUTTON, std::bit_cast<std::int32_t>(client),
+                                               12345, -125, -10};
+    check(runtime.post_host_window_message(other, {WM_KILLFOCUS, 0, 0, 0, 0, 0}) &&
+          runtime.post_host_window_message(window, move), "Host cursor event failed");
+    read_mouse(0xffe50016u, -110, -31, WM_MOUSEMOVE);
+    check(guest.call(runtime, "GetCursorPos", {result}) == TRUE && guest.get(result) == value(-110) &&
+          guest.get(result + 4) == value(-31), "Position query did not observe the confined cursor");
+
+    check(guest.call(runtime, "PostMessageA", {window, WM_MOUSEMOVE, 0, client}) == TRUE,
+          "Synthetic guest post failed");
+    read_mouse(client, 0, 0, WM_MOUSEMOVE);
+    check(guest.call(runtime, "GetCursorPos", {result}) == TRUE && guest.get(result) == value(-110),
+          "Synthetic guest post moved the virtual cursor");
+    constexpr std::uint32_t wheel = 0xfff6ff83u;
+    check(runtime.post_host_window_message(window, {WM_MOUSEWHEEL, 0, std::bit_cast<std::int32_t>(wheel),
+                                                     12346, -125, -10}), "Host wheel event failed");
+    read_mouse(0xffe1ff92u, -110, -31, WM_MOUSEWHEEL);
+
+    check(runtime.post_host_window_message(window, {WM_SIZE, SIZE_MINIMIZED, 0, 0, 0, 0}) &&
+          runtime.post_host_window_message(window, move), "Minimize did not reach the cursor owner");
+    read_mouse(client, -125, -10, WM_MOUSEMOVE);
+    check(guest.call(runtime, "GetClipCursor", {result}) == TRUE && guest.get(result) == default_left &&
+          guest.get(result + 8) == default_right, "Minimize did not release the clip");
+    guest.put(rect + 8, value(-90));
+    check(guest.call(runtime, "ClipCursor", {rect}) == TRUE && guest.call(runtime, "ClipCursor", {0}) == TRUE &&
+          runtime.post_host_window_message(window, move), "Explicit cursor release failed");
+    read_mouse(client, -125, -10, WM_MOUSEMOVE);
+    check(guest.call(runtime, "ClipCursor", {rect}) == TRUE &&
+          runtime.post_host_window_message(other, {WM_ACTIVATEAPP, FALSE, 0, 0, 0, 0}) &&
+          runtime.post_host_window_message(window, move), "App deactivation did not reach the cursor owner");
+    read_mouse(client, -125, -10, WM_MOUSEMOVE);
+    std::puts("PASS: signed virtual cursor clipping, native-event translation and release");
+}
+
+
 void registry_calls(const std::filesystem::path& root) {
     constexpr auto hkcu = 0x80000001u;
     constexpr auto hklm = 0x80000002u;
@@ -617,14 +688,31 @@ void replay_calls(const std::filesystem::path& root) {
     Guest recording_guest;
     recording_guest.cpu.last_error = ERROR_BUSY;
     play(record, recording_guest);
-    check(trace.entries.size() == 7 && trace.entries.front().api == "kernel32.dll!QueryPerformanceCounter" &&
-          trace.entries.back().api == "user32.dll!PeekMessageA", "Trace omitted or misidentified a thunk call");
+    const auto window = recording_guest.call(record, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
+    check(record.post_host_window_message(window, {WM_MOUSEMOVE, 0, 0, 0, -77, 24}),
+          "Recording did not receive its host cursor sample");
+    recording_guest.put(output, 0xffffff9cu);
+    recording_guest.put(output + 4, 0);
+    recording_guest.put(output + 8, 0);
+    recording_guest.put(output + 12, 10);
+    check(recording_guest.call(record, "ClipCursor", {output}) == TRUE, "Recording cursor clip failed");
+    const auto cursor_queries = [&](Win32Thunks& runtime, Guest& guest) {
+        check(guest.call(runtime, "GetCursorPos", {output}) == TRUE && guest.get(output) == 0xffffffb3u &&
+              guest.get(output + 4) == 9, "Replay lost the host cursor position");
+        check(guest.call(runtime, "GetClipCursor", {output}) == TRUE && guest.get(output) == 0xffffff9cu &&
+              guest.get(output + 4) == 0 && guest.get(output + 8) == 0 && guest.get(output + 12) == 10,
+              "Replay lost the cursor confinement rectangle");
+    };
+    cursor_queries(record, recording_guest);
+    check(trace.entries.size() == 9 && trace.entries.front().api == "kernel32.dll!QueryPerformanceCounter" &&
+          trace.entries.back().api == "user32.dll!GetClipCursor", "Trace omitted or misidentified a thunk call");
 
     trace.replay = true;
     const auto playback_clock = std::make_shared<pirates::ManualWin32Clock>(22ms);
     Win32Thunks playback(root, {}, {}, {.clock = playback_clock, .trace = &trace});
     Guest playback_guest;
     play(playback, playback_guest);
+    cursor_queries(playback, playback_guest);
     check(playback_clock->elapsed() == 22ms && trace.cursor == trace.entries.size() &&
           playback_guest.cpu.last_error == ERROR_BUSY, "Replay called the live clock or lost LastError");
 
@@ -659,6 +747,7 @@ int main() {
         event_calls(runtime);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
+        cursor_calls(runtime);
         registry_calls(data.path);
         timing_calls(data.path);
         replay_calls(data.path);

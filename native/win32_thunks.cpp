@@ -7,6 +7,7 @@
 #include "x86_abi.hpp"
 
 #include <windows.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
@@ -44,7 +45,8 @@ enum class Api : std::uint32_t {
     InitializeCriticalSection, EnterCriticalSection, LeaveCriticalSection, DeleteCriticalSection,
     CreateWindow, PostMessage, PeekMessage, DispatchMessage,
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
-    FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi
+    FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
+    ClipCursor, GetClipCursor, GetCursorPos
 };
 
 struct Definition {
@@ -89,8 +91,11 @@ constexpr std::array definitions{
     Definition{"advapi32.dll", "RegEnumKeyExA", 8, ERROR_NOACCESS},
     Definition{"kernel32.dll", "FindResourceW", 3, 0},
     Definition{"user32.dll", "LoadStringA", 4, 0},
+    Definition{"user32.dll", "ClipCursor", 1, 0},
+    Definition{"user32.dll", "GetClipCursor", 1, 0},
+    Definition{"user32.dll", "GetCursorPos", 1, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::LoadStringAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCursorPos) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -117,6 +122,8 @@ std::string_view trace_api(Api api) {
     switch (api) {
     case Api::PostMessage: return "user32.dll!PostMessageA";
     case Api::PeekMessage: return "user32.dll!PeekMessageA";
+    case Api::GetClipCursor: return "user32.dll!GetClipCursor";
+    case Api::GetCursorPos: return "user32.dll!GetCursorPos";
     case Api::QueryPerformanceCounter: return "kernel32.dll!QueryPerformanceCounter";
     case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
     case Api::Sleep: return "kernel32.dll!Sleep";
@@ -134,6 +141,9 @@ std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::u
         }
         if (api == Api::QueryPerformanceCounter || api == Api::QueryPerformanceFrequency) {
             return x86_abi::TraceOutput{args[0], sizeof(std::uint64_t)};
+        }
+        if (api == Api::GetClipCursor || api == Api::GetCursorPos) {
+            return x86_abi::TraceOutput{args[0], api == Api::GetClipCursor ? 16u : 8u};
         }
     }
     return std::nullopt;
@@ -503,6 +513,8 @@ private:
     std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
     std::uint32_t window_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t resource_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
+    std::uint32_t cursor_call(Api api, std::uint32_t address, const X86Memory& memory);
+    void confine_cursor() noexcept;
 
     std::filesystem::path root_;
     MessageHandler handler_;
@@ -521,6 +533,11 @@ private:
     std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
     std::unordered_map<std::uint32_t, std::thread::id> windows_;
     std::deque<QueuedMessage> messages_;
+    POINT cursor_{};
+    std::optional<RECT> cursor_clip_;
+    std::uint32_t focused_cursor_window_{};
+    std::uint32_t pointer_window_{};
+    std::uint32_t clip_window_{};
 };
 
 std::uint32_t Win32Thunks::Impl::new_token() {
@@ -708,14 +725,104 @@ std::uint32_t Win32Thunks::Impl::critical_section(Api api, std::uint32_t address
     return 0;
 }
 
+void Win32Thunks::Impl::confine_cursor() noexcept {
+    if (cursor_clip_) {
+        cursor_.x = std::clamp(cursor_.x, cursor_clip_->left, cursor_clip_->right - 1);
+        cursor_.y = std::clamp(cursor_.y, cursor_clip_->top, cursor_clip_->bottom - 1);
+    }
+}
+
+std::uint32_t Win32Thunks::Impl::cursor_call(Api api, std::uint32_t address, const X86Memory& memory) {
+    const std::lock_guard lock(mutex_);
+    if (api == Api::ClipCursor) {
+        if (!address) {
+            cursor_clip_.reset();
+            return TRUE;
+        }
+        const auto rectangle = memory.read(address, 16);
+        const RECT requested{std::bit_cast<std::int32_t>(read32(rectangle, 0)),
+                             std::bit_cast<std::int32_t>(read32(rectangle, 4)),
+                             std::bit_cast<std::int32_t>(read32(rectangle, 8)),
+                             std::bit_cast<std::int32_t>(read32(rectangle, 12))};
+        if (requested.left >= requested.right || requested.top >= requested.bottom) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        cursor_clip_ = requested;
+        clip_window_ = focused_cursor_window_ ? focused_cursor_window_ : pointer_window_;
+        confine_cursor();
+        return TRUE;
+    }
+    if (api == Api::GetCursorPos) {
+        const auto result = memory.write(address, 8);
+        write32(result, 0, static_cast<std::uint32_t>(cursor_.x));
+        write32(result, 4, static_cast<std::uint32_t>(cursor_.y));
+        return TRUE;
+    }
+
+    const auto result = memory.write(address, 16);
+    RECT rectangle{};
+    if (cursor_clip_) {
+        rectangle = *cursor_clip_;
+    } else {
+        rectangle.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        rectangle.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        rectangle.right = rectangle.left + std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        rectangle.bottom = rectangle.top + std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    }
+    write32(result, 0, static_cast<std::uint32_t>(rectangle.left));
+    write32(result, 4, static_cast<std::uint32_t>(rectangle.top));
+    write32(result, 8, static_cast<std::uint32_t>(rectangle.right));
+    write32(result, 12, static_cast<std::uint32_t>(rectangle.bottom));
+    return TRUE;
+}
+
 bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     const std::lock_guard lock(mutex_);
     const auto window = windows_.find(guest_window);
-    if (window == windows_.end() || messages_.size() >= message_limit) {
+    if (window == windows_.end()) {
         return false;
     }
-    messages_.push_back({window->second, {guest_window, message.message, message.wparam, message.lparam,
-                                         message.time, message.screen_x, message.screen_y}});
+
+    X86WindowMessage queued{guest_window, message.message, message.wparam, message.lparam,
+                            message.time, message.screen_x, message.screen_y};
+    const auto kind = message.message;
+    const bool app_deactivated = kind == WM_ACTIVATEAPP && !message.wparam;
+    const bool window_deactivated = kind == WM_KILLFOCUS || kind == WM_CLOSE ||
+        (kind == WM_SIZE && message.wparam == SIZE_MINIMIZED) ||
+        (kind == WM_ACTIVATE && (LOWORD(message.wparam) == WA_INACTIVE || HIWORD(message.wparam)));
+    if (app_deactivated || (window_deactivated && (!clip_window_ || clip_window_ == guest_window))) {
+        cursor_clip_.reset();
+    }
+    if (app_deactivated || (window_deactivated && focused_cursor_window_ == guest_window)) {
+        focused_cursor_window_ = 0;
+    }
+    if (app_deactivated || (window_deactivated && pointer_window_ == guest_window)) {
+        pointer_window_ = 0;
+    }
+    if (kind == WM_SETFOCUS) {
+        focused_cursor_window_ = guest_window;
+        if (cursor_clip_ && !clip_window_) {
+            clip_window_ = guest_window;
+        }
+    }
+    if (kind >= WM_MOUSEFIRST && kind <= WM_MOUSELAST) {
+        pointer_window_ = guest_window;
+        cursor_ = {message.screen_x, message.screen_y};
+        confine_cursor();
+        queued.x = cursor_.x;
+        queued.y = cursor_.y;
+        // Preserve the client-to-screen origin for client coordinates in the packed payload.
+        // Wheel messages already carry screen coordinates.
+        const auto offset_x = std::int64_t{cursor_.x} - message.screen_x;
+        const auto offset_y = std::int64_t{cursor_.y} - message.screen_y;
+        const auto x = static_cast<std::uint16_t>(GET_X_LPARAM(message.lparam) + offset_x);
+        const auto y = static_cast<std::uint16_t>(GET_Y_LPARAM(message.lparam) + offset_y);
+        queued.lparam = std::bit_cast<std::int32_t>(std::uint32_t{x} | (std::uint32_t{y} << 16));
+    }
+    if (messages_.size() >= message_limit) {
+        return false;
+    }
+    messages_.push_back({window->second, queued});
     return true;
 }
 
@@ -885,6 +992,10 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::PeekMessage:
     case Api::DispatchMessage:
         return window_call(api, args, memory);
+    case Api::ClipCursor:
+    case Api::GetClipCursor:
+    case Api::GetCursorPos:
+        return cursor_call(api, args[0], memory);
     case Api::RegOpenKey:
     case Api::RegQueryValue:
     case Api::RegSetValue:
