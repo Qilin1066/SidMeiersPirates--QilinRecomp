@@ -136,8 +136,10 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
     }, 2);
 }
 
-GraphicsPipelineCache create_combiner_cache(const vk::raii::Device& device, const DebugUtils& debug,
-                                            vk::RenderPass pass, vk::PipelineLayout layout) {
+enum class DrawShader { fixed_function, vector_math };
+
+GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const DebugUtils& debug,
+                                           vk::RenderPass pass, vk::PipelineLayout layout, DrawShader shader) {
     // Original synthetic VS 3.0: DCL POSITION0/COLOR0 for each interface, then MOV each input.
     constexpr std::uint32_t dcl = 0x0200001F;
     constexpr std::uint32_t mov = 0x02000001;
@@ -154,6 +156,31 @@ GraphicsPipelineCache create_combiner_cache(const vk::raii::Device& device, cons
         0x0000FFFFu,
     };
     using namespace pirates::shader;
+    auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
+    if (shader == DrawShader::vector_math) {
+        constexpr std::uint32_t def = 0x05000051u;
+        constexpr std::array pixel_code{
+            0xFFFF0300u, dcl, color, 0x900F0000u,
+            def, 0xA00F0000u, 0u, 0u, 0x3F800000u, 0u, // c0 = (0, 0, 1, 0).
+            def, 0xA00F0001u, 0u, 0u, 0u, 0x00800000u, // c1.w = FLT_MIN.
+            def, 0xA00F0002u, 0u, 0u, 0u, 0x41000000u, // c2.w = 8.
+            def, 0xA00F0003u, 0u, 0u, 0u, 0x40000000u, // c3.w = 2.
+            0x03000021u, 0x80070001u, 0xA0E40000u, 0x90E40000u, // CRS r1.xyz, c0, v0.
+            0x02000024u, 0x800F0002u, 0x90E40000u, // NRM r2, v0.
+            0x02000024u, 0x800F0003u, 0xA0E40001u, // NRM r3, c1.
+            // With a zero xyz length, FLT_MAX * FLT_MIN must land in [2, 8).
+            0x0300000Cu, 0x80080004u, 0x80E40003u, 0xA0E40002u, // SLT r4.w, r3, c2.
+            0x0300000Du, 0x80080003u, 0x80E40003u, 0xA0E40003u, // SGE r3.w, r3, c3.
+            0x03000005u, 0x80080002u, 0x80E40002u, 0x80E40004u, // MUL r2.w, r2, r4.
+            0x03000005u, 0x80080002u, 0x80E40002u, 0x80E40003u, // MUL r2.w, r2, r3.
+            mov, 0x80010002u, 0x81000001u, // MOV r2.x, -r1.x.
+            mov, 0x80020002u, 0x80550001u, // MOV r2.y, r1.y.
+            mov, 0x800F0800u, 0x80E40002u, // MOV oC0, r2.
+            0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout, std::move(vertex),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 CRS and NRM PS"));
+    }
     FixedFunctionState pixel_state;
     pixel_state.texture_factor = {0.5f, 1.0f, 1.0f, 1.0f};
     TextureStage stage;
@@ -161,21 +188,21 @@ GraphicsPipelineCache create_combiner_cache(const vk::raii::Device& device, cons
     stage.alpha = {TextureOp::select1, {TextureArgument{TextureSource::diffuse}}};
     stage.texture_bound = false;
     pixel_state.stages.push_back(stage);
-    return create_cache(device, pass, layout,
-        create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS"),
+    return create_cache(device, pass, layout, std::move(vertex),
         create_fixed_function_shader(device, pixel_state, debug, "Synthetic D3D9 diffuse combiner PS"));
 }
 
+constexpr vk::StencilOpState increment_stencil{
+    .failOp = vk::StencilOp::eKeep, .passOp = vk::StencilOp::eIncrementAndClamp,
+    .depthFailOp = vk::StencilOp::eKeep, .compareOp = vk::CompareOp::eEqual,
+    .compareMask = 0xff, .writeMask = 0xff,
+};
+constexpr GraphicsPipelineState draw_state{
+    .depth_test = true, .depth_write = true, .depth_compare = vk::CompareOp::eLess,
+    .stencil_test = true, .front = increment_stencil, .back = increment_stencil,
+};
+
 GraphicsPipelineCache::Lease check_cache(GraphicsPipelineCache& cache) {
-    constexpr vk::StencilOpState stencil{
-        .failOp = vk::StencilOp::eKeep, .passOp = vk::StencilOp::eIncrementAndClamp,
-        .depthFailOp = vk::StencilOp::eKeep, .compareOp = vk::CompareOp::eEqual,
-        .compareMask = 0xff, .writeMask = 0xff,
-    };
-    constexpr GraphicsPipelineState draw_state{
-        .depth_test = true, .depth_write = true, .depth_compare = vk::CompareOp::eLess,
-        .stencil_test = true, .front = stencil, .back = stencil,
-    };
     const auto require = [](bool condition, const char* message) {
         if (!condition) {
             throw std::runtime_error(message);
@@ -279,13 +306,14 @@ Attachment create_attachment(const vk::raii::PhysicalDevice& physical, const vk:
     return {std::move(memory), std::move(image), std::move(view)};
 }
 
-void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format) {
+void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format, DrawShader shader) {
     std::array<std::uint8_t, readback_size> pixels{};
     std::memcpy(pixels.data(), readback.memory.mapMemory(0, readback_size), pixels.size());
     readback.memory.unmapMemory();
 
-    constexpr std::array<int, 4> seed_color{32, 128, 191, 255};
-    constexpr std::array<int, 4> near_color{128, 64, 128, 255};
+    // CRS puts (-y, x, 0) in the temporary; NRM scales z and w by 1 / length(xyz).
+    const auto seed_color = shader == DrawShader::vector_math ? std::array{128, 64, 204, 255} : std::array{32, 128, 191, 255};
+    const auto near_color = shader == DrawShader::vector_math ? std::array{64, 255, 111, 223} : std::array{128, 64, 128, 255};
     constexpr std::array<int, 4> clear_color{};
     for (std::uint32_t y = 0; y < target_size.height; ++y) {
         for (std::uint32_t x = 0; x < target_size.width; ++x) {
@@ -509,7 +537,7 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
 }
 
 void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
-                 vk::Format depth_stencil_format) {
+                 vk::Format depth_stencil_format, DrawShader shader) {
     const auto device = create_device(physical, family);
     const auto queue = device.getQueue(family, 0);
     const auto color = create_attachment(physical, device, target_format, vk::ImageUsageFlagBits::eColorAttachment,
@@ -525,8 +553,8 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         .width = target_size.width, .height = target_size.height, .layers = 1,
     });
     const auto layout = device.createPipelineLayout({});
-    auto pipeline_cache = create_combiner_cache(device, debug, *pass, *layout);
-    const auto pipeline = check_cache(pipeline_cache);
+    auto pipeline_cache = create_indexed_cache(device, debug, *pass, *layout, shader);
+    const auto pipeline = shader == DrawShader::fixed_function ? check_cache(pipeline_cache) : pipeline_cache.acquire(draw_state);
     debug.name(device, **pipeline, "D3D9 triangle pipeline", guest);
     const auto readback = host_buffer(physical, device, readback_size, vk::BufferUsageFlagBits::eTransferDst);
     debug.name(device, *readback.buffer, "D3D9 triangle color, depth and stencil readback", guest);
@@ -605,7 +633,8 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         throw std::runtime_error("Translated draw timed out");
     }
 
-    check_pixels(readback, depth_stencil_format);
+    check_pixels(readback, depth_stencil_format, shader);
+    if (shader == DrawShader::vector_math) return;
     constexpr std::array implicit_samples{
         TextureSample{SampleOpcode::projected, false, "TEXLDP"}, TextureSample{SampleOpcode::biased, false, "TEXLDB"},
         TextureSample{SampleOpcode::projected, true, "TEXLDP"}, TextureSample{SampleOpcode::biased, true, "TEXLDB"},
@@ -633,9 +662,10 @@ std::string verify_adapter(VulkanValidationLog& validation) {
             bool verified = false;
             for (const auto format : formats) {
                 if ((physical.getFormatProperties(format).optimalTilingFeatures & required) == required) {
-                    verify_draw(physical, adapter->queue_family, debug, format);
+                    verify_draw(physical, adapter->queue_family, debug, format, DrawShader::fixed_function);
+                    verify_draw(physical, adapter->queue_family, debug, format, DrawShader::vector_math);
                     verified = true;
-                    std::printf("PASS: all 64 color, depth and stencil pixels matched for %s\n",
+                    std::printf("PASS: all 64 color, depth and stencil pixels matched for fixed-function and CRS/NRM on %s\n",
                                 vk::to_string(format).c_str());
                 }
             }
