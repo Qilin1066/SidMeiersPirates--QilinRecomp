@@ -33,9 +33,9 @@ constexpr std::uint32_t page_size = 4096;
 constexpr std::uint32_t stack_size = 256 * 1024;
 constexpr std::uint32_t first_thunk_page = 0xf1000000;
 constexpr std::uint32_t media_thunk_base = 0xf2000000;
-constexpr std::uint32_t initializer_return = 0xf1100070;
-constexpr std::size_t max_initializer_depth = 64;
-constexpr std::size_t max_initializers = 65536;
+constexpr std::uint32_t callback_return = 0xf1100070;
+constexpr std::size_t max_callback_depth = 64;
+constexpr std::size_t max_callback_entries = 65536;
 
 struct FreePages {
     void operator()(std::byte* address) const noexcept { VirtualFree(address, 0, MEM_RELEASE); }
@@ -92,6 +92,8 @@ public:
     std::uint32_t crt_data_address() const noexcept { return teb_address_ + 3 * page_size; }
     std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
+    std::uint32_t register_exit_callback(std::uint32_t target);
+    void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory);
     Json snapshot() const;
     GuestStep step(X86ThreadState& thread, const X86Memory& memory);
 
@@ -103,7 +105,8 @@ private:
     void map_image(const Pe32Image& image);
     void map_environment(const Pe32Image& image);
     void map_traps(std::span<const Pe32ImportThunk> imports, std::span<const Pe32UnimplementedImport> unresolved);
-    void advance_initializers(X86ThreadState& thread, const X86Memory& memory);
+    void advance_callbacks(X86ThreadState& thread, const X86Memory& memory);
+    void require_executable_callback(std::uint32_t target) const;
     std::uint32_t reg(int id) const;
     void reg(int id, std::uint32_t value);
 
@@ -125,15 +128,18 @@ private:
     bool hit_trap_{};
     bool exhausted_{};
     std::optional<X86FaultAccess> memory_fault_;
-    struct InitializerFrame {
+    struct CallbackFrame {
         std::uint32_t cursor;
         std::uint32_t end;
         std::uint32_t return_address;
         std::uint32_t entry_esp;
         std::uint32_t entry_eax;
         std::uint32_t active_target{};
+        bool exit_callbacks{};
     };
-    std::vector<InitializerFrame> initializers_;
+    std::vector<CallbackFrame> callback_frames_;
+    std::vector<std::uint32_t> exit_callbacks_;
+    bool exit_callbacks_drained_{};
 };
 
 DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
@@ -328,54 +334,94 @@ void DiagnosticCpu::Impl::begin_initializers(X86ThreadState& thread, const X86Me
     const auto begin = read32(frame, 4);
     const auto end = read32(frame, 8);
     if (end < begin || ((begin | end) % sizeof(std::uint32_t)) != 0 ||
-        (end - begin) / sizeof(std::uint32_t) > max_initializers) {
+        (end - begin) / sizeof(std::uint32_t) > max_callback_entries) {
         throw std::runtime_error("Invalid diagnostic _initterm initializer table");
     }
-    if (initializers_.size() == max_initializer_depth) {
+    if (callback_frames_.size() == max_callback_depth) {
         throw std::runtime_error("Diagnostic _initterm nesting limit exceeded");
     }
-    initializers_.push_back({begin, end, read32(frame), thread.esp, thread.eax});
-    advance_initializers(thread, memory);
+    callback_frames_.push_back({begin, end, read32(frame), thread.esp, thread.eax});
+    advance_callbacks(thread, memory);
 }
 
-void DiagnosticCpu::Impl::advance_initializers(X86ThreadState& thread, const X86Memory& memory) {
-    if (initializers_.empty() || initializers_.back().entry_esp != thread.esp) {
-        throw std::runtime_error("Invalid diagnostic _initterm callback stack");
+std::uint32_t DiagnosticCpu::Impl::register_exit_callback(std::uint32_t target) {
+    if (!target || exit_callbacks_.size() == max_callback_entries) {
+        return 0;
     }
-    auto& frame = initializers_.back();
-    while (frame.cursor < frame.end) {
-        const auto target = read32(memory.read(frame.cursor, 4));
-        frame.cursor += 4;
-        if (!target) {
-            continue;
-        }
-        if (std::ranges::none_of(executable_image_, [target](const auto& range) {
-                return target >= range.base && target - range.base < range.size;
-            })) {
-            throw X86MemoryFault("Diagnostic _initterm callback is outside executable image memory",
-                                 {X86MemoryAccess::execute, target, 1});
+    require_executable_callback(target);
+    if (!exit_callbacks_drained_) {
+        exit_callbacks_.push_back(target);
+    }
+    return target;
+}
+
+void DiagnosticCpu::Impl::begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory) {
+    if (callback_frames_.size() == max_callback_depth ||
+        std::ranges::any_of(callback_frames_, &CallbackFrame::exit_callbacks)) {
+        throw std::runtime_error("Unsupported recursive diagnostic CRT exit callback traversal");
+    }
+    const auto return_address = read32(memory.read(thread.esp, 4));
+    if (exit_callbacks_drained_) {
+        thread.esp += 4;
+        thread.eip = return_address;
+        return;
+    }
+    callback_frames_.push_back({.return_address = return_address, .entry_esp = thread.esp, .entry_eax = thread.eax,
+                                .exit_callbacks = true});
+    advance_callbacks(thread, memory);
+}
+
+void DiagnosticCpu::Impl::require_executable_callback(std::uint32_t target) const {
+    if (std::ranges::none_of(executable_image_, [target](const auto& range) {
+            return target >= range.base && target - range.base < range.size;
+        })) {
+        throw X86MemoryFault("Diagnostic CRT callback is outside executable image memory",
+                             {X86MemoryAccess::execute, target, 1});
+    }
+}
+
+void DiagnosticCpu::Impl::advance_callbacks(X86ThreadState& thread, const X86Memory& memory) {
+    if (callback_frames_.empty() || callback_frames_.back().entry_esp != thread.esp) {
+        throw std::runtime_error("Invalid diagnostic CRT callback stack");
+    }
+    auto& frame = callback_frames_.back();
+    while (frame.exit_callbacks ? !exit_callbacks_.empty() : frame.cursor < frame.end) {
+        std::uint32_t target{};
+        if (frame.exit_callbacks) {
+            target = exit_callbacks_.back();
+            exit_callbacks_.pop_back();
+        } else {
+            target = read32(memory.read(frame.cursor, 4));
+            frame.cursor += 4;
+            if (!target) {
+                continue;
+            }
+            require_executable_callback(target);
         }
         if (thread.esp < sizeof(std::uint32_t)) {
-            throw X86MemoryFault("Guest _initterm callback push wraps the address space",
+            throw X86MemoryFault("Guest CRT callback push wraps the address space",
                                  {X86MemoryAccess::write, thread.esp, sizeof(std::uint32_t)});
         }
         const auto callback_esp = thread.esp - static_cast<std::uint32_t>(sizeof(std::uint32_t));
-        write32(memory.write(callback_esp, 4), 0, initializer_return);
+        write32(memory.write(callback_esp, 4), 0, callback_return);
         frame.active_target = target;
         thread.esp = callback_esp;
         thread.eip = target;
         return;
     }
+    if (frame.exit_callbacks) {
+        exit_callbacks_drained_ = true;
+    }
     thread.esp += 4;
     thread.eip = frame.return_address;
     thread.eax = frame.entry_eax;
-    initializers_.pop_back();
+    callback_frames_.pop_back();
 }
 
 GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& memory) {
     const auto return_from_entry = [&] {
-        if (!initializers_.empty()) {
-            throw std::runtime_error("Guest entry returned with pending diagnostic _initterm callbacks");
+        if (!callback_frames_.empty()) {
+            throw std::runtime_error("Guest entry returned with pending diagnostic CRT callbacks");
         }
         exit_code_ = thread.eax;
         return GuestStep{GuestStepKind::halt};
@@ -410,8 +456,8 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
         throw std::runtime_error(timed_out ? "Guest execution timed out" :
                                  "Guest execution stopped before an import or entry-point return");
     }
-    if (thread.eip == initializer_return) {
-        advance_initializers(thread, memory);
+    if (thread.eip == callback_return) {
+        advance_callbacks(thread, memory);
         return {GuestStepKind::advance};
     }
     if (thread.eip == diagnostic_exit_thunk) {
@@ -435,11 +481,9 @@ Json DiagnosticCpu::Impl::snapshot() const {
         Register{"ss", UC_X86_REG_SS}, Register{"mxcsr", UC_X86_REG_MXCSR},
     };
     Json result = Json::object();
-    if (!initializers_.empty()) {
-        auto& callbacks = result["crt_initializers"] = Json::array();
-        for (const auto& frame : initializers_) {
-            callbacks.push_back({{"target", hex32(frame.active_target)}, {"caller_return", hex32(frame.return_address)}});
-        }
+    for (const auto& frame : callback_frames_) {
+        auto& callbacks = result[frame.exit_callbacks ? "crt_exit_callbacks" : "crt_initializers"];
+        callbacks.push_back({{"target", hex32(frame.active_target)}, {"caller_return", hex32(frame.return_address)}});
     }
     auto& values = result["registers"] = Json::object();
     for (const auto& [name, id] : registers) {
@@ -492,6 +536,14 @@ std::uint32_t DiagnosticCpu::control_fp(std::uint32_t value, std::uint32_t mask)
 
 void DiagnosticCpu::begin_initializers(X86ThreadState& thread, const X86Memory& memory) {
     impl_->begin_initializers(thread, memory);
+}
+
+std::uint32_t DiagnosticCpu::register_exit_callback(std::uint32_t target) {
+    return impl_->register_exit_callback(target);
+}
+
+void DiagnosticCpu::begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory) {
+    impl_->begin_exit_callbacks(thread, memory);
 }
 
 GuestStep DiagnosticCpu::step(void* instance, X86ThreadState& thread, const X86Memory& memory) {

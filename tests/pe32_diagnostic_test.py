@@ -344,6 +344,55 @@ def initializer_fixture(path, failure=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def exit_callbacks_fixture(path):
+    image = single_module_fixture(path, ("_onexit", "_cexit"), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e583ec0489e6c745fc00000000"))  # reserve and zero the callback counter
+    relocations = []
+    fixups = []
+    callbacks = {}
+
+    def call(index):
+        code.extend(b"\xff\x15")
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+
+    def register(label):
+        code.append(0xB8)  # mov eax,callback
+        fixups.append((len(code), label))
+        code.extend(b"\0" * 4)
+        code.append(0x50)  # push eax
+        call(0)
+        code.extend(bytes.fromhex("39042474020f0b83c404"))  # returned pointer matches argument, then caller cleanup
+
+    def append_digit(digit):
+        code.extend(bytes.fromhex("6b45fc0a83c0") + bytes((digit,)) + bytes.fromhex("8945fc"))
+
+    register("a")
+    register("a")
+    register("b")
+    call(1)
+    code.extend(bytes.fromhex("39f474020f0b817dfc0709000074020f0b"))  # same esp, counter=2311
+    call(1)
+    code.extend(bytes.fromhex("817dfc0709000074020f0b"))  # second drain leaves counter unchanged
+    register("a")
+    call(1)
+    code.extend(bytes.fromhex("817dfc0709000074020f0b89ec31c0c3"))  # registration succeeds after the one drain
+    callbacks["a"] = TEXT_RVA + len(code)
+    append_digit(1)
+    code.append(0xC3)
+    callbacks["b"] = TEXT_RVA + len(code)
+    append_digit(2)
+    register("c")
+    code.append(0xC3)
+    callbacks["c"] = TEXT_RVA + len(code)
+    append_digit(3)
+    code.append(0xC3)
+    for offset, label in fixups:
+        relocations.append(0x3000 | offset)
+        struct.pack_into("<I", code, offset, IMAGE_BASE + callbacks[label])
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -442,8 +491,8 @@ def main():
         result = invoke(exe, initializer_target, initializer_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(initializer_report) == [], result.stderr
         for case, message in (("range", "Invalid diagnostic _initterm initializer table"),
-                              ("target", "Diagnostic _initterm callback is outside executable image memory"),
-                              ("entry-return", "Guest entry returned with pending diagnostic _initterm callbacks")):
+                              ("target", "Diagnostic CRT callback is outside executable image memory"),
+                              ("entry-return", "Guest entry returned with pending diagnostic CRT callbacks")):
             initializer_fixture(initializer_target, failure=case)
             result = invoke(exe, initializer_target, initializer_report, "--strict-stubs")
             assert result.returncode == 1 and message in result.stderr, result.stderr
@@ -456,6 +505,13 @@ def main():
         assert len(chain) == 2 and int(chain[0]["target"], 16) < int(chain[1]["target"], 16), chain
         assert all(int(frame["caller_return"], 16) < int(chain[1]["target"], 16) for frame in chain), chain
         print("PASS: CRT initializer order, skipped nulls, nested callbacks, strict call chain and invalid ranges")
+
+        exit_target = root / "crt-exit-callbacks.exe"
+        exit_callbacks_fixture(exit_target)
+        result = invoke(exe, exit_target, initializer_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(initializer_report) == [], result.stderr
+        print("PASS: CRT exit callbacks preserve duplicate and nested registrations and run in reverse order")
+
 
 
 
