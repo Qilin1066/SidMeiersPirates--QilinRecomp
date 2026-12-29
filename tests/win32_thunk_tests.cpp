@@ -676,8 +676,9 @@ void guest_thread_calls(const std::filesystem::path& root) {
     constexpr auto completed_code = 0xdeadbeefu;
     constexpr auto sentinel = 0x1f2e3d4cu;
     constexpr auto process_api = "GetCurrentProcessId";
+    constexpr auto thread_api = "GetCurrentThreadId";
     struct Probe {
-        std::promise<std::array<std::uint32_t, 4>> started;
+        std::promise<std::array<std::uint32_t, 6>> started;
         std::promise<bool> finished;
         std::mutex mutex;
         std::condition_variable_any changed;
@@ -686,18 +687,25 @@ void guest_thread_calls(const std::filesystem::path& root) {
     std::array<Probe, 2> probes;
     std::atomic<bool> check_table_on_shutdown{false};
     std::atomic<std::uint32_t> shutdown_wait{WAIT_FAILED};
+    Win32Thunks unrelated(root);
     Win32Thunks runtime(root);
     const auto thread_imports = Win32Thunks::guest_thread_imports();
     Guest guest;
     guest.cpu.last_error = ERROR_BUSY;
     const auto process_id = guest.call(runtime, process_api, {});
+    const auto main_thread_id = guest.call(runtime, thread_api, {});
     const auto imports = Win32Thunks::imports();
-    const auto& file_time = imports[imports.size() - 2];
+    const auto& file_time = imports[imports.size() - 3];
+    const auto& process_import = imports[imports.size() - 2];
     check(process_id != 0 && guest.call(runtime, process_api, {}) == process_id &&
           guest.cpu.last_error == ERROR_BUSY &&
-          std::get<std::string_view>(imports.back().symbol) == process_api &&
-          imports.back().guest_address == file_time.guest_address + 16,
+          std::get<std::string_view>(process_import.symbol) == process_api &&
+          process_import.guest_address == file_time.guest_address + 16,
           "Virtual process ID or appended thunk token was unstable");
+    check(main_thread_id != 0 && main_thread_id != process_id && guest.call(runtime, thread_api, {}) == main_thread_id &&
+          guest.cpu.last_error == ERROR_BUSY && std::get<std::string_view>(imports.back().symbol) == thread_api &&
+          imports.back().guest_address == process_import.guest_address + 16,
+          "Main thread ID or appended thunk token was unstable");
     for (const auto& import : thread_imports) {
         guest.cpu.eip = import.guest_address;
         check(!runtime.describe(import.guest_address) && !runtime.invoke(guest.cpu, guest.memory) &&
@@ -716,7 +724,8 @@ void guest_thread_calls(const std::filesystem::path& root) {
                                                  std::uint32_t parameter, std::uint32_t id) {
         auto& probe = probes.at(parameter);
         Guest worker;
-        probe.started.set_value({address, parameter, id, worker.call(runtime, process_api, {})});
+        probe.started.set_value({address, parameter, id, worker.call(runtime, process_api, {}),
+                                 worker.call(runtime, thread_api, {}), worker.call(unrelated, thread_api, {})});
         {
             std::unique_lock lock(probe.mutex);
             probe.changed.wait(lock, stop, [&] { return probe.released; });
@@ -762,8 +771,9 @@ void guest_thread_calls(const std::filesystem::path& root) {
           "GetExitCodeThread did not write only STILL_ACTIVE or changed last error on success");
 
     const auto first_args = first_started.get();
-    check(first_args == std::array<std::uint32_t, 4>{entry, 0, guest.get(id_address), process_id} &&
-          first_args[2] != 0 && first_args[2] != process_id && guest.get(id_address + 4) == sentinel,
+    check(first_args == std::array<std::uint32_t, 6>{entry, 0, 1, process_id, guest.get(id_address), main_thread_id} &&
+          first_args[2] == first_args[4] && first_args[2] != main_thread_id && first_args[2] != process_id &&
+          guest.get(id_address + 4) == sentinel,
           "Guest worker arguments or process/thread IDs were incorrect");
     check(guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_TIMEOUT,
           "A running guest worker handle was signaled");
@@ -787,8 +797,8 @@ void guest_thread_calls(const std::filesystem::path& root) {
     check(second != 0 && second_started.wait_for(5s) == std::future_status::ready,
           "Completed worker was not reaped from the limit or null ID output was rejected");
     const auto second_args = second_started.get();
-    check(second_args[0] == entry && second_args[1] == 1 && second_args[2] != 0 && second_args[2] != first_args[2] &&
-          second_args[2] != process_id && second_args[3] == process_id,
+    check(second_args == std::array<std::uint32_t, 6>{entry, 1, 2, process_id, 2, main_thread_id} &&
+          second_args[2] != main_thread_id && second_args[2] != process_id,
           "Second worker received an incorrect or reused process/thread ID");
     check(guest.call(runtime, "CloseHandle", {second}) == TRUE &&
           guest.call(runtime, "WaitForSingleObject", {second, 0}) == WAIT_FAILED &&
@@ -814,7 +824,8 @@ void guest_thread_calls(const std::filesystem::path& root) {
 
     std::atomic<unsigned> diagnostic_calls{};
     Win32Thunks diagnostics(root, {}, {}, {.headless_diagnostics = true});
-    check(guest.call(diagnostics, process_api, {}) == process_id, "Diagnostics used a different guest process identity");
+    check(guest.call(diagnostics, process_api, {}) == process_id && guest.call(diagnostics, thread_api, {}) == main_thread_id,
+          "Diagnostics used a different guest process or main thread identity");
     diagnostics.configure_guest_thread_executor([&](std::stop_token, std::uint32_t, std::uint32_t, std::uint32_t) {
         ++diagnostic_calls;
         return 0u;

@@ -41,6 +41,7 @@ constexpr std::uint32_t thunk_base = 0xf1000000;
 constexpr std::uint32_t thunk_stride = 16;
 // Each isolated runtime models one process. Worker IDs occupy the range below it.
 constexpr std::uint32_t guest_process_id = 0x7fffffffu;
+constexpr std::uint32_t guest_main_thread_id = 0x80000000u;
 constexpr std::array module_imports{
     Pe32ImportThunk{"kernel32.dll", std::string_view{"GetModuleHandleA"}, 0xf2a00000u},
 };
@@ -69,7 +70,7 @@ enum class Api : std::uint32_t {
     GetFileAttributes, FindFirst, FindNext, FindClose,
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
-    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId
+    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId
 };
 
 struct Definition {
@@ -136,8 +137,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "ReleaseMutex", 1, FALSE},
     Definition{"kernel32.dll", "GetSystemTimeAsFileTime", 1, ERROR_NOACCESS},
     Definition{"kernel32.dll", "GetCurrentProcessId", 0, 0},
+    Definition{"kernel32.dll", "GetCurrentThreadId", 0, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCurrentProcessId) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCurrentThreadId) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -468,6 +470,7 @@ struct Object {
 };
 
 struct GuestThreadStart {
+    const void* owner;
     std::shared_ptr<const Win32Thunks::GuestThreadExecutor> executor;
     std::stop_token stop;
     std::uint32_t entry;
@@ -475,14 +478,19 @@ struct GuestThreadStart {
     std::uint32_t id;
 };
 
+thread_local const GuestThreadStart* active_guest_thread = nullptr;
+
 unsigned __stdcall run_guest_thread(void* context) noexcept {
     const std::unique_ptr<GuestThreadStart> start(static_cast<GuestThreadStart*>(context));
+    active_guest_thread = start.get();
+    // A failing executor ends this worker and still signals its waitable handle.
+    std::uint32_t exit_code = ERROR_UNHANDLED_EXCEPTION;
     try {
-        return (*start->executor)(start->stop, start->entry, start->parameter, start->id);
+        exit_code = (*start->executor)(start->stop, start->entry, start->parameter, start->id);
     } catch (...) {
-        // A failing executor ends this worker and still signals its waitable handle.
-        return ERROR_UNHANDLED_EXCEPTION;
     }
+    active_guest_thread = nullptr;
+    return exit_code;
 }
 
 struct CriticalSection {
@@ -841,7 +849,7 @@ std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32
     }
     const auto guest_id = next_thread_id_++;
     auto start = std::make_unique<GuestThreadStart>(
-        GuestThreadStart{thread_executor_, thread_stop_.get_token(), args[2], args[3], guest_id});
+        GuestThreadStart{this, thread_executor_, thread_stop_.get_token(), args[2], args[3], guest_id});
     auto worker = std::make_shared<Object>(Object{HandleType::thread, {}});
     // Publish the token only after the OS handle is valid. No allocations follow a successful start.
     const auto token = insert(worker);
@@ -1769,6 +1777,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     }
     case Api::GetCurrentProcessId:
         return guest_process_id;
+    case Api::GetCurrentThreadId:
+        return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
     case Api::Sleep:
         timing_.sleep(args[0]);
         return 0;
