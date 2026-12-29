@@ -47,7 +47,7 @@ enum class Api : std::uint32_t {
     CreateWindow, PostMessage, PeekMessage, DispatchMessage,
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
     FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
-    ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage
+    ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage, DestroyWindow
 };
 
 struct Definition {
@@ -100,8 +100,9 @@ constexpr std::array definitions{
     Definition{"user32.dll", "ClientToScreen", 2, 0},
     Definition{"user32.dll", "ScreenToClient", 2, 0},
     Definition{"user32.dll", "GetMessageA", 4, 0xffffffffu},
+    Definition{"user32.dll", "DestroyWindow", 1, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetMessage) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::DestroyWindow) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -533,6 +534,9 @@ private:
     std::uint32_t resource_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t cursor_call(Api api, std::uint32_t address, const X86Memory& memory);
     void confine_cursor() noexcept;
+    void destroy_window(std::uint32_t token, std::thread::id caller);
+    void unlink_window(std::uint32_t token);
+    std::int32_t send_window_message(const X86WindowMessage& message);
     bool enqueue_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
     void enqueue_primary_host_window_message(const HostWindowMessage& message);
     std::optional<X86WindowMessage> poll_message(std::thread::id caller, std::span<const std::uint32_t> args,
@@ -559,10 +563,13 @@ private:
         POINT client_origin;
         std::uint32_t width;
         std::uint32_t height;
+        std::uint32_t parent;
+        std::vector<std::uint32_t> children{};
+        bool destroying = false;
     };
     std::unordered_map<std::uint32_t, Window> windows_;
     std::uint32_t primary_window_{};
-    std::deque<HostWindowMessage> startup_window_events_;
+    std::deque<HostWindowMessage> primary_host_state_;
     std::condition_variable message_changed_;
     std::deque<QueuedMessage> messages_;
     std::unordered_map<std::thread::id, std::uint32_t> pending_quits_;
@@ -816,24 +823,22 @@ bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, con
 
 void Win32Thunks::Impl::post_primary_host_window_message(const HostWindowMessage& message) {
     const std::lock_guard lock(mutex_);
-    if (!primary_window_) {
-        // Cache the latest state in each category. Pointer and keyboard input require a guest owner.
-        const auto category = [](std::uint32_t kind) { return kind == WM_KILLFOCUS ? WM_SETFOCUS : kind; };
-        switch (const auto kind = category(message.message); kind) {
-        case WM_MOVE:
-        case WM_SIZE:
-        case WM_SETFOCUS:
-        case WM_ACTIVATE:
-        case WM_ACTIVATEAPP:
-        case WM_CLOSE:
-            std::erase_if(startup_window_events_, [&](const auto& previous) {
-                return category(previous.message) == kind;
-            });
-            startup_window_events_.push_back(message);
-            break;
-        }
-        return;
+    // Keep the latest host geometry and focus for startup or rebinding.
+    const auto category = [](std::uint32_t kind) { return kind == WM_KILLFOCUS ? WM_SETFOCUS : kind; };
+    switch (const auto kind = category(message.message); kind) {
+    case WM_MOVE:
+    case WM_SIZE:
+    case WM_SETFOCUS:
+    case WM_ACTIVATE:
+    case WM_ACTIVATEAPP:
+    case WM_CLOSE:
+        std::erase_if(primary_host_state_, [&](const auto& previous) {
+            return category(previous.message) == kind;
+        });
+        primary_host_state_.push_back(message);
+        break;
     }
+    if (!primary_window_) { return; }
     enqueue_primary_host_window_message(message);
 }
 
@@ -847,7 +852,7 @@ void Win32Thunks::Impl::enqueue_primary_host_window_message(const HostWindowMess
 
 bool Win32Thunks::Impl::enqueue_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     const auto window = windows_.find(guest_window);
-    if (window == windows_.end()) {
+    if (window == windows_.end() || window->second.destroying) {
         return false;
     }
 
@@ -903,6 +908,76 @@ bool Win32Thunks::Impl::enqueue_host_window_message(std::uint32_t guest_window, 
     return true;
 }
 
+std::int32_t Win32Thunks::Impl::send_window_message(const X86WindowMessage& message) {
+    if (media_) { media_->on_message(message); }
+    return handler_ ? handler_(message) : 0;
+}
+
+void Win32Thunks::Impl::unlink_window(std::uint32_t token) {
+    // Destruction visits children before unlinking their parent.
+    const auto window = windows_.find(token);
+    if (window == windows_.end()) { return; }
+    if (window->second.parent) {
+        std::erase(windows_.at(window->second.parent).children, token);
+    }
+    windows_.erase(window);
+    std::erase_if(messages_, [token](const auto& entry) { return entry.message.window == token; });
+    if (clip_window_ == token || (!clip_window_ && primary_window_ == token)) {
+        cursor_clip_.reset();
+        clip_window_ = 0;
+    }
+    if (focused_cursor_window_ == token) { focused_cursor_window_ = 0; }
+    if (pointer_window_ == token) { pointer_window_ = 0; }
+    if (primary_window_ == token) { primary_window_ = 0; }
+}
+
+void Win32Thunks::Impl::destroy_window(std::uint32_t token, std::thread::id caller) {
+    struct Notification { std::uint32_t window; std::uint32_t message; };
+    std::vector<Notification> notifications;
+    {
+        const std::lock_guard lock(mutex_);
+        if (!windows_.contains(token)) {
+            api_error(ERROR_INVALID_WINDOW_HANDLE);
+        }
+        std::vector<Notification> pending{{token, WM_DESTROY}};
+        while (!pending.empty()) {
+            const auto next = pending.back();
+            pending.pop_back();
+            notifications.push_back(next);
+            if (next.message == WM_DESTROY) {
+                const auto& window = windows_.at(next.window);
+                if (window.owner != caller || window.destroying) { api_error(ERROR_ACCESS_DENIED); }
+                pending.push_back({next.window, WM_NCDESTROY});
+                for (const auto child : window.children) {
+                    pending.push_back({child, WM_DESTROY});
+                }
+            }
+        }
+        for (const auto& event : notifications) {
+            windows_.at(event.window).destroying = true;
+        }
+    }
+    try {
+        for (const auto& event : notifications) {
+            const auto time = static_cast<std::uint32_t>(timing_.counter() / 1'000'000);
+            if (event.message == WM_DESTROY && media_) {
+                media_->on_message({event.window, WM_ACTIVATE, WA_INACTIVE, 0, time, 0, 0});
+            }
+            send_window_message({event.window, event.message, 0, 0, time, 0, 0});
+            if (event.message == WM_NCDESTROY) {
+                const std::lock_guard lock(mutex_);
+                unlink_window(event.window);
+            }
+        }
+    } catch (...) {
+        const std::lock_guard lock(mutex_);
+        for (const auto& event : notifications) {
+            if (event.message == WM_NCDESTROY) { unlink_window(event.window); }
+        }
+        throw;
+    }
+}
+
 std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint32_t> args,
                                             const X86Memory& memory) {
     const auto caller = std::this_thread::get_id();
@@ -914,7 +989,8 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
             static_cast<void>(memory.string(args[2]));
         }
         const std::lock_guard lock(mutex_);
-        if (args[8] && !windows_.contains(args[8])) {
+        const auto parent = args[8];
+        if (parent && (!windows_.contains(parent) || windows_.at(parent).destroying)) {
             api_error(ERROR_INVALID_WINDOW_HANDLE);
         }
         const auto token = new_token();
@@ -926,15 +1002,26 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
             return static_cast<std::uint32_t>(std::max(0, std::bit_cast<std::int32_t>(value)));
         };
         windows_.emplace(token, Window{caller, {initial_position(args[4]), initial_position(args[5])},
-                                       initial_size(args[6]), initial_size(args[7])});
-        if (!args[8] && !primary_window_) {
+                                       initial_size(args[6]), initial_size(args[7]), parent});
+        if (parent) {
+            try {
+                windows_.at(parent).children.push_back(token);
+            } catch (...) {
+                windows_.erase(token);
+                throw;
+            }
+        }
+        if (!parent && !primary_window_) {
             primary_window_ = token;
-            for (const auto& event : startup_window_events_) {
+            for (const auto& event : primary_host_state_) {
                 enqueue_primary_host_window_message(event);
             }
-            startup_window_events_.clear();
         }
         return token;
+    }
+    if (api == Api::DestroyWindow) {
+        destroy_window(args[0], caller);
+        return TRUE;
     }
     if (api == Api::GetClientRect || api == Api::ClientToScreen || api == Api::ScreenToClient) {
         const std::lock_guard lock(mutex_);
@@ -997,8 +1084,7 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
                 api_error(ERROR_INVALID_WINDOW_HANDLE);
             }
         }
-        if (media_) { media_->on_message(message); }
-        return handler_ ? static_cast<std::uint32_t>(handler_(message)) : 0;
+        return static_cast<std::uint32_t>(send_window_message(message));
     }
 
     return retrieve_message(api, args, memory);
@@ -1155,6 +1241,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::DeleteCriticalSection:
         return critical_section(api, args[0], memory);
     case Api::CreateWindow:
+    case Api::DestroyWindow:
     case Api::PostMessage:
     case Api::PostQuitMessage:
     case Api::PeekMessage:

@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- D25 added owner-checked DestroyWindow lifecycle. A three-level guest window tree verified parent-before-child WM_DESTROY, child-before-parent WM_NCDESTROY, valid handles during callbacks, rejection of foreign and reentrant destruction, stale-event removal, clip release and presenter rebinding. The Win32 thunk and Vulkan desktop tests passed 2/2 in 1.16 seconds including synchronization validation. The code diff records 3 files changed, 197 insertions(+), 30 deletions(-).
+
 - F31 added VS/PS 2?3 POW and VS/PS 3 SINCOS. Four authored shaders passed SPIR-V validation and six invalid forms reported DWORD 1. All 128 new Vulkan reference pixels matched across D32/S8 and D24/S8 under synchronization validation. Strict MSVC and Clang builds passed. The code diff records 3 files changed, 98 insertions(+), 3 deletions(-).
 
 - E27 distinguishes first startup from reconnection of an established endpoint. The worker accepts new playback only after establishment and renders queued work after reconnect. The old running-only behavior failed the new fixture. Strict MSVC media and worker and diagnostic UBSan worker passed. Silent live playback and underrun passed after a 140 ms stall. Four callbacks resumed and retired 9,600 bytes. The code diff records 4 files changed, 57 insertions(+), 16 deletions(-).
@@ -229,7 +231,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
-| D25 | Partial | The linked Vulkan guest receives native messages and the CTests verify startup geometry, resize, minimize clip release, restore, dispatch and close ordering. The presenter targets the first top-level guest window. Physical Alt-Tab and real desktop confinement remain unverified. |
+| D25 | Partial | The linked Vulkan guest receives native messages. Tests cover startup geometry, resize, minimize clip release, restore, dispatch, close and destroy ordering, and rebinding a new primary window. Physical Alt-Tab and real desktop confinement remain unverified. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Simulated full buffers, rejected acquisition/release, cancellation and endpoint replacement pass. Generation-aware remix preserves confirmed retirement and restores unconfirmed audio from current PCM. Frames the old endpoint played after its final observed padding may repeat. Earlier silent live playback and underrun passed. Hardware disconnect and forced overrun remain unverified. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |

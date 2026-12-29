@@ -403,6 +403,85 @@ void blocking_message(const std::filesystem::path& root) {
 }
 
 
+void destroy_windows(const std::filesystem::path& root) {
+    Guest guest, callback_guest;
+    Win32Thunks* thunks{};
+    std::uint32_t parent{}, child{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> order;
+    constexpr auto fields = Guest::data + 1;
+    Win32Thunks runtime(root, [&](const X86WindowMessage& event) {
+        order.emplace_back(event.window, event.message);
+        check(callback_guest.call(*thunks, "GetClientRect", {event.window, fields}) == TRUE,
+              "The window handle expired before its destruction handler returned");
+        if (event.window == parent && event.message == WM_DESTROY) {
+            check(callback_guest.call(*thunks, "GetClientRect", {child, fields}) == TRUE,
+                  "The child expired before its parent's WM_DESTROY");
+            check(callback_guest.call(*thunks, "DestroyWindow", {child}) == FALSE,
+                  "Reentrant destruction duplicated a pending child callback");
+        }
+        if (event.window == parent && event.message == WM_NCDESTROY) {
+            check(callback_guest.call(*thunks, "GetClientRect", {child, fields}) == FALSE,
+                  "The child survived its parent's WM_NCDESTROY");
+        }
+        return 0;
+    });
+    thunks = &runtime;
+    const auto create = [&](std::uint32_t owner) {
+        return guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, owner, 0, 0, 0});
+    };
+    runtime.post_primary_host_window_message({WM_SIZE, SIZE_RESTORED, 0x00c8012c, 1, 0, 0});
+    parent = create(0);
+    child = create(parent);
+    const auto grandchild = create(child);
+    const auto other = create(0);
+    check(parent && child && grandchild && other, "DestroyWindow fixture creation failed");
+
+    std::uint32_t result = TRUE, error = 0;
+    std::jthread nonowner([&] {
+        Guest unrelated;
+        result = unrelated.call(runtime, "DestroyWindow", {parent});
+        error = unrelated.cpu.last_error;
+    });
+    nonowner.join();
+    check(result == FALSE && error == ERROR_ACCESS_DENIED && order.empty(), "Wrong thread destroyed a window");
+
+    check(guest.call(runtime, "GetClipCursor", {fields}) == TRUE, "Guest desktop bounds were unavailable");
+    const auto desktop_left = guest.get(fields);
+    const auto desktop_right = guest.get(fields + 8);
+    guest.put(fields, 0xffffff9cu);
+    guest.put(fields + 4, 0);
+    guest.put(fields + 8, 0);
+    guest.put(fields + 12, 10);
+    check(runtime.post_host_window_message(parent, {WM_SETFOCUS, 0, 0, 2, 0, 0}) &&
+          guest.call(runtime, "ClipCursor", {fields}) == TRUE &&
+          guest.call(runtime, "PostMessageA", {grandchild, WM_APP, 0, 0}) == TRUE &&
+          guest.call(runtime, "PostMessageA", {other, WM_APP + 1u, 0, 0}) == TRUE,
+          "Could not prepare window queue and cursor state");
+    check(guest.call(runtime, "DestroyWindow", {parent}) == TRUE, "Owning thread could not destroy its window tree");
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> expected{
+        {parent, WM_DESTROY}, {child, WM_DESTROY}, {grandchild, WM_DESTROY},
+        {grandchild, WM_NCDESTROY}, {child, WM_NCDESTROY}, {parent, WM_NCDESTROY}};
+    check(order == expected, "Destruction notifications were duplicated or out of order");
+    check(guest.call(runtime, "GetClientRect", {grandchild, fields}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_WINDOW_HANDLE &&
+          guest.call(runtime, "PostMessageA", {parent, WM_APP, 0, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_WINDOW_HANDLE, "Destroyed windows accepted guest calls");
+    check(guest.call(runtime, "GetClipCursor", {fields}) == TRUE && guest.get(fields) == desktop_left &&
+          guest.get(fields + 8) == desktop_right, "Destroying the primary window left its cursor clipped");
+    constexpr auto message = Guest::data + 0x81;
+    check(guest.call(runtime, "PeekMessageA", {message, 0, 0, 0, PM_REMOVE}) == TRUE &&
+          guest.get(message) == other && guest.get(message + 4) == WM_APP + 1u &&
+          guest.call(runtime, "PeekMessageA", {message, 0, 0, 0, PM_REMOVE}) == FALSE,
+          "DestroyWindow removed unrelated messages or left stale events in the queue");
+    const auto replacement = create(0);
+    check(replacement && guest.call(runtime, "GetClientRect", {replacement, fields}) == TRUE &&
+          guest.get(fields + 8) == 300 && guest.get(fields + 12) == 200 &&
+          guest.call(runtime, "PeekMessageA", {message, replacement, WM_SIZE, WM_SIZE, PM_REMOVE}) == TRUE,
+          "New primary window did not acquire the presenter's cached geometry");
+    std::puts("PASS: owner-checked destruction, child notifications, queue cleanup and primary rebinding");
+}
+
+
 void primary_host_close(const std::filesystem::path& root) {
     Win32Thunks runtime(root);
     runtime.post_primary_host_window_message({WM_SIZE, SIZE_RESTORED, 0x02580320, 1, 0, 0});
@@ -992,6 +1071,7 @@ int main(int argc, char** argv) {
         quit_message(data.path);
         blocking_message(data.path);
         primary_host_close(data.path);
+        destroy_windows(data.path);
         registry_calls(data.path);
         timing_calls(data.path);
         replay_calls(data.path);
