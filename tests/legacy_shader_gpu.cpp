@@ -146,7 +146,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
 
 enum class DrawShader {
     fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log, sm2_sincos,
-    legacy_texkill, texkill, masked_texkill,
+    legacy_texkill, texkill, masked_texkill, depth_output,
 };
 
 struct DrawTest {
@@ -293,6 +293,15 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
             create_d3d_shader(device, passthrough_pixel, debug, "Synthetic D3D9 color passthrough PS"));
     }
     auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
+    if (shader == DrawShader::depth_output) {
+        constexpr std::array pixel_code{
+            0xFFFF0200u, dcl, color, 0x900F0000u,
+            mov, 0x900F0800u, 0x90550000u, // MOV oDepth, v0.y.
+            mov, 0x800F0800u, 0x90E40000u, 0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout, std::move(vertex),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 PS2 oDepth"));
+    }
     if (shader == DrawShader::texkill || shader == DrawShader::masked_texkill) {
         const std::array pixel_code{
             0xFFFF0300u, dcl, color, 0x900F0000u,
@@ -829,11 +838,16 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
     const auto index_bytes = std::as_bytes(std::span(indices));
     constexpr auto derivative_seed = derivative_triangle(0.5f);
     constexpr auto derivative_near = derivative_triangle(0.25f);
+    constexpr auto depth_seed = make_triangle(0.875f, seed_vertices.back().color);
+    constexpr auto depth_far = make_triangle(0.875f, far_vertices.back().color);
+    constexpr auto depth_near = make_triangle(0.875f, near_vertices.back().color);
     const bool derivatives = test.shader == DrawShader::derivatives;
-    const auto& seed_input = derivatives ? derivative_seed : seed_vertices;
-    const auto& near_input = derivatives ? derivative_near : near_vertices;
+    const bool depth_output = test.shader == DrawShader::depth_output;
+    const auto& seed_input = derivatives ? derivative_seed : depth_output ? depth_seed : seed_vertices;
+    const auto& near_input = derivatives ? derivative_near : depth_output ? depth_near : near_vertices;
+    const auto& far_input = depth_output ? depth_far : far_vertices;
     const auto seed = staging.upload(std::as_bytes(std::span(seed_input)), index_bytes);
-    const auto far_geometry = staging.upload(std::as_bytes(std::span(far_vertices)), index_bytes);
+    const auto far_geometry = staging.upload(std::as_bytes(std::span(far_input)), index_bytes);
     const auto near_geometry = staging.upload(std::as_bytes(std::span(near_input)), index_bytes);
     debug.name(device, seed.buffer, "D3D9 triangle vertices and indices", guest);
     {
@@ -936,6 +950,7 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::legacy_texkill, "PS1 TEXKILL", {64, 128, 191, 255}, {255, 64, 128, 255}},
         DrawTest{DrawShader::texkill, "PS3 TEXKILL", {64, 128, 191, 255}, {255, 64, 128, 255}, true},
         DrawTest{DrawShader::masked_texkill, "PS3 TEXKILL.xyz", {64, 128, 191, 255}, {255, 64, 128, 255}},
+        DrawTest{DrawShader::depth_output, "PS2 oDepth", {64, 128, 191, 255}, {255, 64, 128, 255}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;

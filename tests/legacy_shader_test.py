@@ -46,6 +46,38 @@ def check_stage(instructions, model):
     assert [operands[0] for opcode, operands in instructions if opcode == 15] == [model]
 
 
+def check_depth_output(tool, root):
+    shader = root / "depth-output.bin"
+    output = shader.with_suffix(".spv")
+    depth = register(9)
+    color = register(8)
+    scalar = register(2, source=True, swizzle=0x55)
+    vector = register(2, source=True)
+    mov_depth = instruction(1, depth, scalar)
+    mov_color = instruction(1, color, vector)
+    for model, writes in ((2, mov_depth), (3, mov_depth + instruction(2, depth, scalar, scalar))):
+        binary(shader, (0xFFFF0000 | (model << 8), *writes, *mov_color, 0xFFFF))
+        run(tool, "d3d", shader, output)
+        module = spirv(output)
+        check_stage(module, 4)
+        assert any(opcode == 16 and args[1] == 12 for opcode, args in module), "Missing DepthReplacing mode"
+        assert any(opcode == 71 and args[1:] == [11, 22] for opcode, args in module), "Missing FragDepth built-in"
+        output.unlink()
+
+    for model, writes, offset, reason in (
+        (2, instruction(2, depth, scalar, scalar), 1, "single unmodified MOV"),
+        (2, instruction(1, depth | (1 << 20), scalar), 1, "single unmodified MOV"),
+        (2, instruction(1, depth, scalar | (1 << 24)), 1, "single unmodified MOV"),
+        (2, mov_depth + mov_depth, 4, "single unmodified MOV"),
+        (2, instruction(1, register(9, mask=1), scalar), 1, "default write mask"),
+        (3, instruction(1, depth, vector), 1, "source replicate swizzle"),
+    ):
+        binary(shader, (0xFFFF0000 | (model << 8), *writes, *mov_color, 0xFFFF))
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert f"D3D9 DWORD {offset}:" in result.stderr and reason in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def locations(instructions, storage_class):
     variables = {args[1] for opcode, args in instructions if opcode == 59 and args[2] == storage_class}
     return {args[2] for opcode, args in instructions if opcode == 71 and args[1] == 30 and args[0] in variables}
@@ -594,6 +626,7 @@ def check(tool, root):
     check_partial_exponent_logarithm(tool, root)
     check_shader_model_two_sincos(tool, root)
     check_texkill(tool, root)
+    check_depth_output(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)

@@ -126,6 +126,7 @@ private:
     bool uses_sincos_ = false;
     bool uses_sincos_sm2_ = false;
     unsigned position_written_{};
+    bool depth_written_ = false;
     bool legacy_color_written_ = false;
     std::map<unsigned, std::array<std::uint32_t, 4>> constants_;
     std::set<Register> locals_;
@@ -563,6 +564,16 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
         if ((mask & ~maximum_mask) != 0) fail("invalid matrix destination mask");
     }
     const auto reg = reg_of(token);
+    if (!vertex() && model_ >= 2 && reg == Register{File::depth, 0}) {
+        if (mask != 15 || !has_replicate_swizzle(operands[1])) {
+            fail("oDepth requires a default write mask and a source replicate swizzle");
+        }
+        if (model_ == 2 && (opcode != Opcode::mov || modifier != 0 ||
+                            ((operands[1] >> 24) & 15u) != 0 || depth_written_)) {
+            fail("PS2 oDepth requires a single unmodified MOV");
+        }
+        depth_written_ = true;
+    }
     if (opcode == Opcode::pow) {
         if (model_ < 2) fail("POW requires shader model 2 or 3");
         if (!has_replicate_swizzle(operands[1]) || !has_replicate_swizzle(operands[2])) {
