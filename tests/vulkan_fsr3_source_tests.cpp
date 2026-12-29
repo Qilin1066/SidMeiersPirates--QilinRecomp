@@ -102,24 +102,39 @@ std::vector<std::uint32_t> read_shader(const std::filesystem::path& path) {
 }
 
 void check_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
-               std::uint32_t family, bool luma) {
-    const vk::Extent3D extent = luma ? vk::Extent3D{32, 32, 1} : vk::Extent3D{16, 8, 1};
-    const auto pixels = extent.width * extent.height;
+               std::uint32_t family, bool luma, bool histogram) {
+    constexpr std::uint32_t strata_per_axis = 3;
+    constexpr std::uint32_t strata = strata_per_axis * strata_per_axis;
+    constexpr std::uint32_t stratum_edge = 32;
+    constexpr std::uint32_t bins = 256;
+    constexpr std::uint32_t histogram_edge = stratum_edge * strata_per_axis;
+    constexpr auto stratum_bin = [](std::uint32_t x, std::uint32_t y) {
+        return static_cast<std::uint8_t>(17 + 19 * (y * strata_per_axis + x));
+    };
+    const vk::Extent3D extent = histogram ? vk::Extent3D{histogram_edge, histogram_edge, 1}
+                                         : (luma ? vk::Extent3D{32, 32, 1} : vk::Extent3D{16, 8, 1});
+    const auto output_extent = histogram ? vk::Extent3D{bins * strata, 1, 1} : extent;
+    const auto pixels = output_extent.width * output_extent.height;
+    const auto readback_size = histogram ? pixels * sizeof(std::uint32_t) : pixels;
     const float priority = 1.f;
     const vk::DeviceQueueCreateInfo queue_info{
         .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority,
     };
     const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
-    const vk::PhysicalDeviceFeatures features{.shaderStorageImageWriteWithoutFormat = VK_TRUE};
+    const vk::PhysicalDeviceFeatures features{.shaderStorageImageWriteWithoutFormat = histogram ? VK_FALSE : VK_TRUE};
     const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
                                                 .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
     const auto queue = device.getQueue(family, 0);
     constexpr auto sampled = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
-    const auto opaque = make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled);
+    const auto opaque = make_image(physical, device, extent, histogram ? vk::Format::eR8Uint : vk::Format::eR8G8B8A8Unorm, sampled);
     const auto composited = make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled);
-    const auto mask = make_image(physical, device, extent, luma ? vk::Format::eR8Uint : vk::Format::eR8Unorm,
-                                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc);
-    const auto readback = make_buffer(physical, device, pixels, vk::BufferUsageFlagBits::eTransferDst);
+    const auto output_format = histogram ? vk::Format::eR32Uint : (luma ? vk::Format::eR8Uint : vk::Format::eR8Unorm);
+    const auto mask = make_image(physical, device, output_extent, output_format, vk::ImageUsageFlagBits::eStorage |
+                                 vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst);
+    const auto readback = make_buffer(physical, device, readback_size, vk::BufferUsageFlagBits::eTransferDst);
+    const auto upload = histogram ? make_buffer(physical, device, histogram_edge * histogram_edge,
+                                                 vk::BufferUsageFlagBits::eTransferSrc)
+                                  : Buffer{nullptr, nullptr};
     const struct {
         float scale, threshold, binary;
         std::uint32_t flags;
@@ -128,16 +143,17 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
         std::int32_t width, height;
         std::uint32_t pyramid_level, pyramid_levels, frame_index, transfer_function;
         float min_luminance, max_luminance;
-    } optical_flow{32, 32, 0, 1, 0, 0, 0.f, 100.f}; // SDK sRGB transfer function.
-    const auto constants_size = luma ? sizeof(optical_flow) : sizeof(reactive);
-    const auto* constants_data = luma ? static_cast<const void*>(&optical_flow) : &reactive;
+    } optical_flow{static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height),
+                   0, 1, 0, 0, 0.f, 100.f}; // SDK sRGB transfer function.
+    const auto constants_size = luma || histogram ? sizeof(optical_flow) : sizeof(reactive);
+    const auto* constants_data = luma || histogram ? static_cast<const void*>(&optical_flow) : &reactive;
     const auto constants = make_buffer(physical, device, constants_size, vk::BufferUsageFlagBits::eUniformBuffer);
     std::memcpy(constants.memory.mapMemory(0, constants_size), constants_data, constants_size);
     constants.memory.unmapMemory();
 
     using Descriptor = vk::DescriptorType;
     constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
-    const auto constants_binding = luma ? 256u : 257u;
+    const auto constants_binding = luma || histogram ? 256u : 257u;
     const std::array bindings{
         vk::DescriptorSetLayoutBinding{0, Descriptor::eSampledImage, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{1, Descriptor::eSampledImage, 1, stage, nullptr},
@@ -180,18 +196,46 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
     const auto& command = commands.front();
 
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    clear_input(command, *opaque.image, {32.f / 255.f, 64.f / 255.f, 0.f, 1.f});
-    clear_input(command, *composited.image, {192.f / 255.f, 96.f / 255.f, 64.f / 255.f, 1.f});
-    transition(command, *mask.image, Layout::eUndefined, Layout::eGeneral,
-               Stage::eNone, Access::eNone, Stage::eComputeShader, Access::eShaderStorageWrite);
+    if (histogram) {
+        auto* const data = static_cast<std::uint8_t*>(upload.memory.mapMemory(0, histogram_edge * histogram_edge));
+        for (std::uint32_t y = 0; y < histogram_edge; ++y) {
+            for (std::uint32_t x = 0; x < histogram_edge; ++x) {
+                data[y * histogram_edge + x] = stratum_bin(x / stratum_edge, y / stratum_edge);
+            }
+        }
+        upload.memory.unmapMemory();
+        transition(command, *opaque.image, Layout::eUndefined, Layout::eTransferDstOptimal,
+                   Stage::eNone, Access::eNone, Stage::eCopy, Access::eTransferWrite);
+        const vk::BufferImageCopy2 region{
+            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1}, .imageExtent = extent,
+        };
+        command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = *opaque.image,
+            .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
+        transition(command, *opaque.image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
+                   Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
+        transition(command, *mask.image, Layout::eUndefined, Layout::eTransferDstOptimal,
+                   Stage::eNone, Access::eNone, Stage::eClear, Access::eTransferWrite);
+        command.clearColorImage(*mask.image, Layout::eTransferDstOptimal, vk::ClearColorValue{.uint32 = {}}, color_range);
+        transition(command, *mask.image, Layout::eTransferDstOptimal, Layout::eGeneral, Stage::eClear,
+                   Access::eTransferWrite, Stage::eComputeShader, Access::eShaderStorageRead | Access::eShaderStorageWrite);
+    } else {
+        clear_input(command, *opaque.image, {32.f / 255.f, 64.f / 255.f, 0.f, 1.f});
+        clear_input(command, *composited.image, {192.f / 255.f, 96.f / 255.f, 64.f / 255.f, 1.f});
+        transition(command, *mask.image, Layout::eUndefined, Layout::eGeneral,
+                   Stage::eNone, Access::eNone, Stage::eComputeShader, Access::eShaderStorageWrite);
+    }
     command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
     command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
     const auto pixels_per_group = luma ? 32u : 8u;
-    command.dispatch(extent.width / pixels_per_group, extent.height / pixels_per_group, 1);
+    if (histogram) {
+        command.dispatch(1, 16, strata); // SDK dispatch coverage for 96-by-96 input.
+    } else {
+        command.dispatch(extent.width / pixels_per_group, extent.height / pixels_per_group, 1);
+    }
     transition(command, *mask.image, Layout::eGeneral, Layout::eTransferSrcOptimal,
                Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
     const vk::BufferImageCopy2 region{
-        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1}, .imageExtent = extent,
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1}, .imageExtent = output_extent,
     };
     command.copyImageToBuffer2({.srcImage = *mask.image, .srcImageLayout = Layout::eTransferSrcOptimal,
                                .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &region});
@@ -207,6 +251,21 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
         throw std::runtime_error("FSR source-shader readback timed out");
     }
 
+    if (histogram) {
+        std::array<std::uint32_t, strata * bins> counts{};
+        std::memcpy(counts.data(), readback.memory.mapMemory(0, readback_size), readback_size);
+        readback.memory.unmapMemory();
+        for (std::uint32_t stratum = 0; stratum < strata; ++stratum) {
+            const auto active_bin = stratum_bin(stratum % strata_per_axis, stratum / strata_per_axis);
+            for (std::uint32_t bin = 0; bin < bins; ++bin) {
+                const auto expected = bin == active_bin ? stratum_edge * stratum_edge : 0;
+                if (counts[stratum * bins + bin] != expected) {
+                    throw std::runtime_error("FSR scene-change histogram differs from the exact per-stratum counts");
+                }
+            }
+        }
+        return;
+    }
     std::vector<std::uint8_t> output(pixels);
     std::memcpy(output.data(), readback.memory.mapMemory(0, pixels), pixels);
     readback.memory.unmapMemory();
@@ -343,14 +402,27 @@ void check_pyramid_gpu(const std::filesystem::path& shader_path, const vk::raii:
     }
 }
 
-bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid) {
+bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid, bool histogram) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
     for (const auto& physical : instance.enumeratePhysicalDevices()) {
         const auto adapter = find_graphics_queue(physical);
         if (!adapter || !(physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags &
-                          vk::QueueFlagBits::eCompute) || !physical.getFeatures().shaderStorageImageWriteWithoutFormat) {
+                          vk::QueueFlagBits::eCompute)) {
+            continue;
+        }
+        if (histogram) {
+            const auto input = physical.getFormatProperties(vk::Format::eR8Uint).optimalTilingFeatures;
+            const auto output = physical.getFormatProperties(vk::Format::eR32Uint).optimalTilingFeatures;
+            if (!(input & vk::FormatFeatureFlagBits::eSampledImage) ||
+                !(output & vk::FormatFeatureFlagBits::eStorageImageAtomic)) {
+                continue;
+            }
+            check_gpu(shader, physical, adapter->queue_family, false, true);
+            return true;
+        }
+        if (!physical.getFeatures().shaderStorageImageWriteWithoutFormat) {
             continue;
         }
         const auto format = luma || pyramid ? vk::Format::eR8Uint : vk::Format::eR8Unorm;
@@ -367,7 +439,7 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
             }
             check_pyramid_gpu(shader, physical, adapter->queue_family);
         } else {
-            check_gpu(shader, physical, adapter->queue_family, luma);
+            check_gpu(shader, physical, adapter->queue_family, luma, false);
         }
         return true;
     }
@@ -380,15 +452,20 @@ int main(int argc, char** argv) {
     try {
         const bool luma = argc == 3 && std::string_view(argv[2]) == "--framegen-luma";
         const bool pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-pyramid";
-        if (argc != 2 && !luma && !pyramid) {
-            throw std::invalid_argument("Pass the validated FSR 3.1.6 SPIR-V path and the optional --framegen-luma or --framegen-pyramid");
+        const bool histogram = argc == 3 && std::string_view(argv[2]) == "--framegen-histogram";
+        if (argc != 2 && !luma && !pyramid && !histogram) {
+            throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
-        const auto ran = run(argv[1], validation, luma, pyramid);
+        const auto ran = run(argv[1], validation, luma, pyramid, histogram);
         validation.require_clean();
         if (!ran) {
-            std::puts("SKIP: no Vulkan device with the required R8 formatless storage access");
+            std::puts("SKIP: no Vulkan device with the required features for this shader mode");
             return 77;
+        }
+        if (histogram) {
+            std::puts("PASS: source-built FSR 3.1.6 scene-change histogram matched all 2304 R32_UINT bins");
+            return 0;
         }
         if (pyramid) {
             std::puts("PASS: source-built FSR 3.1.6 optical-flow pyramid matched all 1365 R8_UINT pixels across six levels");

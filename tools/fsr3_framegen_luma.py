@@ -1,4 +1,4 @@
-"""Compile AMD FSR 3.1.6 optical-flow luminance shaders for Vulkan 1.3."""
+"""Compile AMD FSR 3.1.6 optical-flow shaders for Vulkan 1.3."""
 
 import argparse
 import hashlib
@@ -21,19 +21,30 @@ LUMA_BINDINGS = {("sampled_image", 0, 0, 1), ("storage_image", 0, 128, 1), ("uni
 PYRAMID_BINDINGS = {("storage_image", 0, binding, 1) for binding in range(128, 135)}
 
 
-def compile_luma(sdk, dxc, validator, output, pyramid=False):
-    name = "compute_luminance_pyramid" if pyramid else "prepare_luma"
+def compile_luma(sdk, dxc, validator, output, pyramid=False, histogram=False):
+    name = "prepare_luma"
+    digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
+    expected_workgroup = (16, 16, 1)
+    expected_bindings = LUMA_BINDINGS
+    flags = DXC_FLAGS
+    defines = ["-DFFX_GPU=1", "-DFFX_HLSL=1", "-DFFX_HALF=0"]
+    extra_sources = ()
+    if pyramid:
+        name = "compute_luminance_pyramid"
+        digest = "b4e60d41681bc7ea1d5b2b2e365b49375b6aa142aec47ba8fae24fc939b7787e"
+        expected_workgroup = (256, 1, 1)
+        expected_bindings = PYRAMID_BINDINGS
+        extra_sources = (GPU_ROOT / "spd/ffx_spd.h",)
+        defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
+    if histogram:
+        name = "generate_scd_histogram"
+        digest = "7fb1a950bce6940533e248528df09e68855110d0ef02f207e0ffdb7db339eff9"
+        expected_workgroup = (32, 8, 1)
+        # Vulkan image atomics require a concrete format. The stock host uses R32_UINT here.
+        flags = tuple(flag for flag in DXC_FLAGS if flag != "-fspv-use-unknown-image-format")
     shader_path = SHADER_ROOT / f"ffx_opticalflow_{name}_pass.hlsl"
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
-    source_paths = (*SHARED_SOURCES, shader_path, shader_header)
-    digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
-    defines = ["-DFFX_GPU=1", "-DFFX_HLSL=1", "-DFFX_HALF=0"]
-    if pyramid:
-        source_paths += (GPU_ROOT / "spd/ffx_spd.h",)
-        digest = "b4e60d41681bc7ea1d5b2b2e365b49375b6aa142aec47ba8fae24fc939b7787e"
-        defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
-    expected_workgroup = (256, 1, 1) if pyramid else (16, 16, 1)
-    expected_bindings = PYRAMID_BINDINGS if pyramid else LUMA_BINDINGS
+    source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
     sources = {path: (sdk / path).read_bytes() for path in source_paths}
     closure = hashlib.sha256()
     for path, data in sorted(sources.items(), key=lambda item: item[0].as_posix()):
@@ -50,14 +61,14 @@ def compile_luma(sdk, dxc, validator, output, pyramid=False):
             target.write_bytes(data)
         shader = staging / f"{name}.spv"
         subprocess.run([
-            str(dxc), *DXC_FLAGS, *defines,
+            str(dxc), *flags, *defines,
             "-I", str(staging / GPU_ROOT), "-Fo", str(shader), str(staging / shader_path),
         ], check=True)
         data = shader.read_bytes()
         info = inspect_portable_spirv(data)
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
-            raise ValueError("Unexpected optical-flow luma shader interface")
+            raise ValueError("Unexpected optical-flow shader interface")
         subprocess.run([str(validator), "--target-env", "vulkan1.3", str(shader)], check=True)
         shader.replace(output)
     return hashlib.sha256(data).hexdigest()
@@ -69,15 +80,19 @@ def main():
     parser.add_argument("--dxc", type=Path, required=True)
     parser.add_argument("--spirv-val", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="Destination for the validated SPIR-V")
-    parser.add_argument("--pyramid", action="store_true", help="Build the six-level luminance pyramid pass")
+    pass_options = parser.add_mutually_exclusive_group()
+    pass_options.add_argument("--pyramid", action="store_true", help="Build the six-level luminance pyramid pass")
+    pass_options.add_argument("--histogram", action="store_true", help="Build the scene-change histogram pass")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
-                              args.spirv_val.resolve(strict=True), args.output.resolve(), pyramid=args.pyramid)
+                              args.spirv_val.resolve(strict=True), args.output.resolve(), pyramid=args.pyramid, histogram=args.histogram)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
     name = "luminance pyramid" if args.pyramid else "luma preparation"
+    if args.histogram:
+        name = "scene-change histogram"
     print(f"PASS: validated FSR 3.1.6 optical-flow {name} shader (SHA-256 {digest})")
     return 0
 

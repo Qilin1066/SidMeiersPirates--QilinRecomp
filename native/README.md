@@ -195,6 +195,8 @@ The pinned FSR 3.1.6 optical-flow preparation pass can also run independently.
 It converts synthetic color input to R8_UINT luminance and has no compute
 shader derivative requirement. This fixture covers luminance preparation.
 The opt-in luminance pyramid fixture checks the next six levels independently.
+The scene-change histogram fixture checks 256 bins in each of nine regions
+using typed R32_UINT image atomics.
 Frame interpolation still needs the remaining optical-flow and interpolation passes.
 
 ```powershell
@@ -208,6 +210,11 @@ $pyramid = "$out/luminance_pyramid.spv"
 python -B tools/fsr3_framegen_luma.py --pyramid --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $pyramid
 cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV=$pyramid" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
 ctest --preset windows-x64 -R 'fsr3-source-framegen-pyramid' --output-on-failure
+
+$histogram = "$out/scd_histogram.spv"
+python -B tools/fsr3_framegen_luma.py --histogram --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $histogram
+cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV=$histogram" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+ctest --preset windows-x64 -R 'fsr3-source-framegen-histogram' --output-on-failure
 ```
 
 ### Source-built Vulkan upscaler
