@@ -929,7 +929,9 @@ std::uint32_t Win32Media::Impl::wave(std::uint32_t slot, Args args, const X86Mem
         write32(header, 16, WHDR_PREPARED);
         return MMSYSERR_NOERROR;
     }
-    if (entry == wave.headers.end()) { return WAVERR_UNPREPARED; }
+    if (entry == wave.headers.end()) {
+        return slot == wave_unprepare ? MMSYSERR_NOERROR : WAVERR_UNPREPARED;
+    }
     if (entry->second.state == WaveState::queued) { return WAVERR_STILLPLAYING; }
     if (slot == wave_unprepare) {
         write32(header, 16, flags & ~WHDR_PREPARED);

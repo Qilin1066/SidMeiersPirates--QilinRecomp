@@ -208,6 +208,13 @@ void wave_playback(Fixture& guest) {
     guest.put(header2, audio2);
     guest.put(header1 + 4, 8);
     guest.put(header2 + 4, 8);
+    guest.put(header1 + 16, WHDR_DONE);
+    check(guest.call("waveOutUnprepareHeader", {wave, header1, 32}) == MMSYSERR_NOERROR &&
+          guest.get(header1) == audio1 && guest.get(header1 + 4) == 8 && guest.get(header1 + 16) == WHDR_DONE,
+          "Unpreparing a fresh waveform header was not a no-op");
+    check(guest.call("waveOutUnprepareHeader", {wave, header1, 31}) == MMSYSERR_INVALPARAM &&
+          guest.call("waveOutUnprepareHeader", {wave, 0, 32}) == MMSYSERR_INVALPARAM &&
+          guest.get(header1 + 16) == WHDR_DONE, "Unprepare skipped header size or pointer validation");
     check(guest.call("waveOutWrite", {wave, header1, 32}) == WAVERR_UNPREPARED,
           "WinMM accepted an unprepared x86 WAVEHDR");
     for (auto header : {header1, header2}) {
@@ -218,6 +225,8 @@ void wave_playback(Fixture& guest) {
               guest.get(header + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "WinMM prepare or queue failed");
     }
     check(guest.call("waveOutClose", {wave}) == WAVERR_STILLPLAYING, "WinMM closed a queued waveform");
+    check(guest.call("waveOutUnprepareHeader", {wave, header1, 32}) == WAVERR_STILLPLAYING &&
+          guest.get(header1 + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "WinMM unprepared a queued waveform header");
 
     std::array<std::int16_t, 6> mixed{};
     guest.media->render_headless(mixed);
@@ -261,6 +270,8 @@ void wave_playback(Fixture& guest) {
     for (auto header : {header1, header2}) {
         check(guest.call("waveOutUnprepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
               guest.get(header + 16) == WHDR_DONE, "WinMM unprepare did not clear PREPARED");
+        check(guest.call("waveOutUnprepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.get(header + 16) == WHDR_DONE, "Repeating waveform unprepare was not a no-op");
     }
     check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Completed waveform could not close");
 }

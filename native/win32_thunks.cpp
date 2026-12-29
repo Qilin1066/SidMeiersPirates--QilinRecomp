@@ -10,15 +10,18 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <process.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -39,6 +42,10 @@ constexpr std::uint32_t thunk_stride = 16;
 constexpr std::array module_imports{
     Pe32ImportThunk{"kernel32.dll", std::string_view{"GetModuleHandleA"}, 0xf2a00000u},
 };
+constexpr std::array thread_imports{
+    Pe32ImportThunk{"kernel32.dll", std::string_view{"CreateThread"}, 0xf2a10000u},
+};
+constexpr std::size_t guest_worker_limit = 64;
 
 struct ApiError {
     DWORD code;
@@ -442,12 +449,30 @@ void write_find_data(std::span<std::byte> output, const WIN32_FIND_DATAW& entry)
     std::ranges::copy(record, output.begin());
 }
 
-enum class HandleType { file, event, semaphore, mutex };
+enum class HandleType { file, event, semaphore, mutex, thread };
 
 struct Object {
     HandleType type;
     NativeHandle handle;
 };
+
+struct GuestThreadStart {
+    std::shared_ptr<const Win32Thunks::GuestThreadExecutor> executor;
+    std::stop_token stop;
+    std::uint32_t entry;
+    std::uint32_t parameter;
+    std::uint32_t id;
+};
+
+unsigned __stdcall run_guest_thread(void* context) noexcept {
+    const std::unique_ptr<GuestThreadStart> start(static_cast<GuestThreadStart*>(context));
+    try {
+        return (*start->executor)(start->stop, start->entry, start->parameter, start->id);
+    } catch (...) {
+        // A failing executor ends this worker and still signals its waitable handle.
+        return ERROR_UNHANDLED_EXCEPTION;
+    }
+}
 
 struct CriticalSection {
     std::condition_variable available;
@@ -590,7 +615,17 @@ public:
         main_module_ = MainModule{guest_base, std::move(basename)};
     }
 
+    void configure_wait_timeout_reporter(WaitTimeoutReporter reporter) {
+        wait_timeout_reporter_ = std::move(reporter);
+    }
+    void configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers);
+    void shutdown_guest_threads() noexcept;
+
     std::optional<Win32ThunkDescription> describe_extension(std::uint32_t address) const noexcept {
+        const auto& thread_import = thread_imports.front();
+        if (thread_executor_ && address == thread_import.guest_address) {
+            return Win32ThunkDescription{thread_import.module, thread_import.symbol};
+        }
         const auto& module_import = module_imports.front();
         if (main_module_ && address == module_import.guest_address) {
             return Win32ThunkDescription{module_import.module, module_import.symbol};
@@ -609,6 +644,22 @@ public:
     }
 
     bool invoke_extension(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
+        if (thread_executor_ && thread.eip == thread_imports.front().guest_address) {
+            x86_abi::stdcall(thread, memory, 6, [&](std::span<const std::uint32_t> args) -> std::uint32_t {
+                try {
+                    return create_guest_thread(args, memory);
+                } catch (const X86MemoryFault& fault) {
+                    trace_guest_memory_fault(thread, fault);
+                    thread.last_error = ERROR_NOACCESS;
+                } catch (const ApiError& error) {
+                    thread.last_error = error.code;
+                } catch (const std::bad_alloc&) {
+                    thread.last_error = ERROR_NOT_ENOUGH_MEMORY;
+                }
+                return 0;
+            });
+            return true;
+        }
         if (main_module_ && thread.eip == module_imports.front().guest_address) {
             x86_abi::stdcall(thread, memory, 1, [&](std::span<const std::uint32_t> args) -> std::uint32_t {
                 try {
@@ -648,7 +699,9 @@ private:
     std::uint32_t find_next(std::uint32_t token, std::uint32_t output, const X86Memory& memory);
     std::uint32_t create_waitable(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                                   const X86Memory& memory);
+    void report_wait_timeout(DWORD status, const WaitTimeout& timeout) const noexcept;
     std::uint32_t wait_for_multiple(std::span<const std::uint32_t> args, const X86Memory& memory);
+    std::uint32_t create_guest_thread(std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                           const X86Memory& memory);
     std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
@@ -675,9 +728,16 @@ private:
         std::wstring basename;
     };
     std::optional<MainModule> main_module_;
+    std::shared_ptr<const GuestThreadExecutor> thread_executor_;
+    std::stop_source thread_stop_{std::nostopstate};
+    std::vector<std::shared_ptr<Object>> active_threads_;
+    std::size_t max_threads_{};
+    std::uint32_t next_thread_id_ = 1;
+    bool threads_stopping_{};
     VirtualRegistry registry_;
     Win32Timing timing_;
     bool headless_diagnostics_;
+    WaitTimeoutReporter wait_timeout_reporter_;
     std::shared_ptr<Win32Resources> resources_;
     Win32Trace* trace_;
     std::uint32_t random_state_ = 1;
@@ -709,6 +769,78 @@ private:
     std::uint32_t pointer_window_{};
     std::uint32_t clip_window_{};
 };
+
+void Win32Thunks::Impl::configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers) {
+    if (!executor || !max_workers || max_workers > guest_worker_limit) {
+        throw std::invalid_argument("The guest thread executor requires a worker limit from 1 to 64");
+    }
+    const std::lock_guard lock(mutex_);
+    if (thread_executor_ || threads_stopping_) {
+        throw std::logic_error("The guest thread executor cannot be reconfigured");
+    }
+    auto shared_executor = std::make_shared<const GuestThreadExecutor>(std::move(executor));
+    std::stop_source stop;
+    active_threads_.reserve(max_workers);
+    thread_executor_ = std::move(shared_executor);
+    thread_stop_ = std::move(stop);
+    max_threads_ = max_workers;
+}
+
+void Win32Thunks::Impl::shutdown_guest_threads() noexcept {
+    std::vector<std::shared_ptr<Object>> workers;
+    {
+        const std::lock_guard lock(mutex_);
+        threads_stopping_ = true;
+        workers.swap(active_threads_);
+    }
+    // Stop callbacks and thread exits may need the table lock to complete.
+    thread_stop_.request_stop();
+    for (const auto& worker : workers) {
+        WaitForSingleObject(worker->handle.get(), INFINITE);
+    }
+}
+
+std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32_t> args,
+                                                     const X86Memory& memory) {
+    if (headless_diagnostics_ || args[0] || args[1] || args[4]) {
+        api_error(ERROR_NOT_SUPPORTED);
+    }
+    if (!args[2]) {
+        api_error(ERROR_INVALID_PARAMETER);
+    }
+    const auto id_output = args[5] ? memory.write(args[5], sizeof(std::uint32_t)) : std::span<std::byte>{};
+
+    const std::lock_guard lock(mutex_);
+    if (threads_stopping_) {
+        api_error(ERROR_SHUTDOWN_IN_PROGRESS);
+    }
+    std::erase_if(active_threads_, [](const auto& worker) {
+        return WaitForSingleObject(worker->handle.get(), 0) == WAIT_OBJECT_0;
+    });
+    if (active_threads_.size() == max_threads_ || next_thread_id_ == UINT32_MAX) {
+        api_error(ERROR_MAX_THRDS_REACHED);
+    }
+    const auto guest_id = next_thread_id_++;
+    auto start = std::make_unique<GuestThreadStart>(
+        GuestThreadStart{thread_executor_, thread_stop_.get_token(), args[2], args[3], guest_id});
+    auto worker = std::make_shared<Object>(Object{HandleType::thread, {}});
+    // Publish the token only after the OS handle is valid. No allocations follow a successful start.
+    const auto token = insert(worker);
+    auto* context = start.release();
+    const auto native = _beginthreadex(nullptr, 0, run_guest_thread, context, 0, nullptr);
+    if (!native) {
+        const auto error = errno == EAGAIN ? ERROR_MAX_THRDS_REACHED : ERROR_NOT_ENOUGH_MEMORY;
+        delete context;
+        handles_.erase(token);
+        api_error(error);
+    }
+    worker->handle.reset(reinterpret_cast<HANDLE>(native));
+    active_threads_.push_back(std::move(worker));
+    if (!id_output.empty()) {
+        write32(id_output, 0, guest_id);
+    }
+    return token;
+}
 
 std::uint32_t Win32Thunks::Impl::new_token() {
     if (next_token_ == thunk_base) {
@@ -929,6 +1061,18 @@ std::uint32_t Win32Thunks::Impl::create_waitable(Api api, std::span<const std::u
     return token;
 }
 
+void Win32Thunks::Impl::report_wait_timeout(DWORD status, const WaitTimeout& timeout) const noexcept {
+    if (status != WAIT_TIMEOUT || headless_diagnostics_ || timeout.milliseconds == 0 ||
+        !wait_timeout_reporter_) {
+        return;
+    }
+    try {
+        wait_timeout_reporter_(timeout);
+    } catch (...) {
+        // A diagnostics consumer must not change the guest wait result.
+    }
+}
+
 std::uint32_t Win32Thunks::Impl::wait_for_multiple(std::span<const std::uint32_t> args, const X86Memory& memory) {
     const auto count = args[0];
     if (count == 0 || count > MAXIMUM_WAIT_OBJECTS) {
@@ -967,6 +1111,7 @@ std::uint32_t Win32Thunks::Impl::wait_for_multiple(std::span<const std::uint32_t
     }
     const auto status = WaitForMultipleObjects(count, handles.data(), args[2] != 0,
                                                headless_diagnostics_ ? 0 : args[3]);
+    report_wait_timeout(status, {std::span(tokens).first(count), args[3], args[2] != 0});
     if (status == WAIT_FAILED) {
         api_error(GetLastError());
     }
@@ -1537,6 +1682,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::WaitForSingleObject: {
         const auto target = object(args[0]);
         const auto status = WaitForSingleObject(target->handle.get(), headless_diagnostics_ ? 0 : args[1]);
+        report_wait_timeout(status, {args.first(1), args[1], false});
         if (status == WAIT_FAILED) {
             api_error(GetLastError());
         }
@@ -1612,7 +1758,9 @@ Win32Thunks::Win32Thunks(const std::filesystem::path& data_directory, MessageHan
                          std::shared_ptr<Win32Media> media, Win32ThunkOptions options)
     : impl_(std::make_unique<Impl>(data_directory, std::move(handler), std::move(media), std::move(options))) {}
 
-Win32Thunks::~Win32Thunks() = default;
+Win32Thunks::~Win32Thunks() {
+    impl_->shutdown_guest_threads();
+}
 
 void Win32Thunks::configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena) {
     impl_->configure_process_heap(guest_base, arena);
@@ -1624,6 +1772,22 @@ std::span<const Pe32ImportThunk> Win32Thunks::main_module_imports() noexcept {
 
 void Win32Thunks::configure_main_module(std::uint32_t guest_base, std::wstring basename) {
     impl_->configure_main_module(guest_base, std::move(basename));
+}
+
+std::span<const Pe32ImportThunk> Win32Thunks::guest_thread_imports() noexcept {
+    return thread_imports;
+}
+
+void Win32Thunks::configure_wait_timeout_reporter(WaitTimeoutReporter reporter) {
+    impl_->configure_wait_timeout_reporter(std::move(reporter));
+}
+
+void Win32Thunks::configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers) {
+    impl_->configure_guest_thread_executor(std::move(executor), max_workers);
+}
+
+void Win32Thunks::shutdown_guest_threads() noexcept {
+    impl_->shutdown_guest_threads();
 }
 
 bool Win32Thunks::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {

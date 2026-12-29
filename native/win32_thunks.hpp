@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -117,6 +118,31 @@ public:
     // Bind this optional import list only after choosing a main guest image to configure before dispatch.
     [[nodiscard]] static std::span<const Pe32ImportThunk> main_module_imports() noexcept;
     void configure_main_module(std::uint32_t guest_base, std::wstring basename);
+    struct WaitTimeout {
+        std::span<const std::uint32_t> handles;
+        std::uint32_t milliseconds;
+        bool wait_all;
+    };
+    using WaitTimeoutReporter = std::function<void(const WaitTimeout&)>;
+
+    // Configure before dispatch. The reporter may run concurrently and the handles span
+    // is valid only during the callback. Nonblocking polls do not invoke the reporter.
+    void configure_wait_timeout_reporter(WaitTimeoutReporter reporter);
+
+    using GuestThreadExecutor = std::function<std::uint32_t(
+        std::stop_token stop, std::uint32_t entry, std::uint32_t parameter, std::uint32_t guest_thread_id)>;
+
+    // Bind only when an executor is configured before dispatch. The executor owns guest
+    // stack/CPU setup, is safe to invoke concurrently and must return on shutdown.
+    // Workers keep their executor alive. Any borrowed state must outlive worker shutdown.
+    [[nodiscard]] static std::span<const Pe32ImportThunk> guest_thread_imports() noexcept;
+    void configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers = 64);
+
+    // The controlling thread calls this before destroying any borrowed worker state.
+    // Shutdown is cooperative, joins workers without holding the table lock, and is final.
+    // Serialize calls to shutdown and destruction. A worker must call neither.
+    void shutdown_guest_threads() noexcept;
+
     [[nodiscard]] std::optional<Win32ThunkDescription> describe(std::uint32_t guest_address) const noexcept;
 
     // ESP points at an x86 return address followed by 32-bit arguments.

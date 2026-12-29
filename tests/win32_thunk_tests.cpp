@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -109,7 +111,12 @@ struct Guest {
 
     std::uint32_t call(Win32Thunks& runtime, std::string_view name, std::initializer_list<std::uint32_t> args,
                        bool callee_cleanup = true) {
-        const auto imports = Win32Thunks::imports();
+        return call_import(runtime, Win32Thunks::imports(), name, args, callee_cleanup);
+    }
+
+    std::uint32_t call_import(Win32Thunks& runtime, std::span<const pirates::Pe32ImportThunk> imports,
+                              std::string_view name, std::initializer_list<std::uint32_t> args,
+                              bool callee_cleanup = true) {
         const auto entry = std::ranges::find_if(imports, [&](const auto& thunk) {
             return std::get<std::string_view>(thunk.symbol) == name;
         });
@@ -542,6 +549,45 @@ void semaphore_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
           "Headless diagnostic WaitForMultipleObjects did not poll");
 }
 
+void wait_timeout_reports(const std::filesystem::path& root) {
+    Guest guest;
+    Win32Thunks runtime(root);
+    const auto first = guest.call(runtime, "CreateEventA", {0, TRUE, FALSE, 0});
+    const auto second = guest.call(runtime, "CreateEventA", {0, TRUE, TRUE, 0});
+    constexpr auto handles = Guest::data;
+    guest.put(handles, first);
+    guest.put(handles + 4, second);
+    struct Report {
+        std::vector<std::uint32_t> handles;
+        std::uint32_t milliseconds;
+        bool wait_all;
+    };
+    std::vector<Report> reports;
+    runtime.configure_wait_timeout_reporter([&](const Win32Thunks::WaitTimeout& timeout) {
+        reports.push_back({{timeout.handles.begin(), timeout.handles.end()},
+                           timeout.milliseconds, timeout.wait_all});
+        throw std::runtime_error("Synthetic diagnostics consumer failure");
+    });
+    check(guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_TIMEOUT &&
+          guest.call(runtime, "WaitForMultipleObjects", {2, handles, FALSE, 2}) == WAIT_OBJECT_0 + 1 &&
+          reports.empty(), "Polling or a successful wait produced a timeout report");
+    check(guest.call(runtime, "WaitForSingleObject", {first, 1}) == WAIT_TIMEOUT &&
+          guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 2}) == WAIT_TIMEOUT &&
+          reports.size() == 2, "A timed wait did not preserve its result or report once");
+    check(reports[0].handles == std::vector{first} && reports[0].milliseconds == 1 &&
+          !reports[0].wait_all && reports[1].handles == std::vector{first, second} &&
+          reports[1].milliseconds == 2 && reports[1].wait_all,
+          "Wait timeout report lost guest handles, timeout or wait mode");
+
+    Win32Thunks diagnostics(root, {}, {}, {.headless_diagnostics = true});
+    diagnostics.configure_wait_timeout_reporter([&](const Win32Thunks::WaitTimeout&) {
+        reports.push_back({});
+    });
+    const auto headless_event = guest.call(diagnostics, "CreateEventA", {0, TRUE, FALSE, 0});
+    check(guest.call(diagnostics, "WaitForSingleObject", {headless_event, INFINITE}) == WAIT_TIMEOUT &&
+          reports.size() == 2, "A headless diagnostic poll produced a timeout report");
+}
+
 void mutex_calls(Win32Thunks& runtime) {
     constexpr auto name = Guest::data;
     constexpr auto handles = Guest::data + 0x80;
@@ -620,6 +666,167 @@ void mutex_calls(Win32Thunks& runtime) {
           guest.call(runtime, "CloseHandle", {mutex}) == TRUE, "Mutex fixture handle cleanup failed");
 
     std::puts("PASS: guest mutex ownership, recursive release, named reopening and abandoned waits");
+}
+
+void guest_thread_calls(const std::filesystem::path& root) {
+    constexpr auto entry = 0x401200u;
+    constexpr auto id_address = Guest::data;
+    constexpr auto handles = Guest::data + 0x20;
+    constexpr auto sentinel = 0x1f2e3d4cu;
+    struct Probe {
+        std::promise<std::array<std::uint32_t, 3>> started;
+        std::promise<bool> finished;
+        std::mutex mutex;
+        std::condition_variable_any changed;
+        bool released{};
+    };
+    std::array<Probe, 2> probes;
+    std::atomic<bool> check_table_on_shutdown{false};
+    std::atomic<std::uint32_t> shutdown_wait{WAIT_FAILED};
+    Win32Thunks runtime(root);
+    const auto thread_imports = Win32Thunks::guest_thread_imports();
+    const auto thunk = thread_imports.front().guest_address;
+    Guest guest;
+    guest.cpu.eip = thunk;
+    check(!runtime.describe(thunk) && !runtime.invoke(guest.cpu, guest.memory) &&
+          std::ranges::none_of(Win32Thunks::imports(), [&](const auto& item) { return item.guest_address == thunk; }),
+          "Unconfigured CreateThread was exposed in the default import table");
+    const auto event = guest.call(runtime, "CreateEventA", {0, TRUE, TRUE, 0});
+    check(event != 0, "Could not create the guest thread wait fixture event");
+
+    auto first_started = probes[0].started.get_future();
+    auto first_finished = probes[0].finished.get_future();
+    auto second_started = probes[1].started.get_future();
+    auto second_finished = probes[1].finished.get_future();
+    runtime.configure_guest_thread_executor([&](std::stop_token stop, std::uint32_t address,
+                                                 std::uint32_t parameter, std::uint32_t id) {
+        auto& probe = probes.at(parameter);
+        probe.started.set_value({address, parameter, id});
+        {
+            std::unique_lock lock(probe.mutex);
+            probe.changed.wait(lock, stop, [&] { return probe.released; });
+        }
+        if (check_table_on_shutdown.load()) {
+            Guest worker;
+            shutdown_wait.store(worker.call(runtime, "WaitForSingleObject", {event, 0}));
+        }
+        probe.finished.set_value(stop.stop_requested());
+        return 0u;
+    }, 1);
+    check(runtime.describe(thunk).has_value(), "Configured CreateThread has no thunk description");
+
+    guest.put(id_address, sentinel);
+    check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, CREATE_SUSPENDED, id_address}) == 0 &&
+          guest.cpu.last_error == ERROR_NOT_SUPPORTED && guest.get(id_address) == sentinel,
+          "Unsupported flags launched a thread or changed its optional ID");
+    check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, 0, 0, 0, id_address}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER && guest.get(id_address) == sentinel,
+          "Null start address was accepted");
+    check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, 0, Guest::read_only}) == 0 &&
+          guest.cpu.last_error == ERROR_NOACCESS && first_started.wait_for(0ms) == std::future_status::timeout,
+          "CreateThread did not validate its optional ID output before launch");
+
+    guest.put(id_address + 4, sentinel);
+    const auto first = guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, 0, id_address});
+    check(first != 0 && first_started.wait_for(5s) == std::future_status::ready, "First guest worker did not start");
+    const auto first_args = first_started.get();
+    check(first_args == std::array<std::uint32_t, 3>{entry, 0, guest.get(id_address)} &&
+          first_args[2] != 0 && guest.get(id_address + 4) == sentinel, "Guest worker arguments or ID output were incorrect");
+    check(guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_TIMEOUT,
+          "A running guest worker handle was signaled");
+    guest.put(handles, event);
+    guest.put(handles + 4, first);
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 0}) == WAIT_TIMEOUT,
+          "Wait-all ignored a running guest worker");
+    {
+        const std::lock_guard lock(probes[0].mutex);
+        probes[0].released = true;
+    }
+    probes[0].changed.notify_all();
+    check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 5000}) == WAIT_OBJECT_0 &&
+          guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_OBJECT_0 && !first_finished.get(),
+          "Completed worker did not signal wait-all and single wait");
+
+    const auto second = guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 1, 0, 0});
+    check(second != 0 && second_started.wait_for(5s) == std::future_status::ready,
+          "Completed worker was not reaped from the limit or null ID output was rejected");
+    const auto second_args = second_started.get();
+    check(second_args[0] == entry && second_args[1] == 1 && second_args[2] != 0 && second_args[2] != first_args[2],
+          "Second worker received an incorrect or reused guest ID");
+    check(guest.call(runtime, "CloseHandle", {second}) == TRUE &&
+          guest.call(runtime, "WaitForSingleObject", {second, 0}) == WAIT_FAILED &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE && second_finished.wait_for(0ms) == std::future_status::timeout,
+          "Closing a guest thread handle either kept it waitable or canceled its worker");
+    guest.put(id_address, sentinel);
+    check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, 0, id_address}) == 0 &&
+          guest.cpu.last_error == ERROR_MAX_THRDS_REACHED && guest.get(id_address) == sentinel,
+          "Closing a running worker allowed the table to exceed its active worker limit");
+    check_table_on_shutdown.store(true);
+    runtime.shutdown_guest_threads();
+    check(second_finished.wait_for(0ms) == std::future_status::ready && second_finished.get() &&
+          shutdown_wait.load() == WAIT_OBJECT_0, "Shutdown failed to stop and join the closed-handle worker");
+    check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 1, 0, id_address}) == 0 &&
+          guest.cpu.last_error == ERROR_SHUTDOWN_IN_PROGRESS && guest.get(id_address) == sentinel,
+          "Guest thread shutdown allowed another worker");
+    check(guest.call(runtime, "CloseHandle", {first}) == TRUE && guest.call(runtime, "CloseHandle", {event}) == TRUE,
+          "Guest thread fixture handle cleanup failed");
+
+    std::atomic<unsigned> diagnostic_calls{};
+    Win32Thunks diagnostics(root, {}, {}, {.headless_diagnostics = true});
+    diagnostics.configure_guest_thread_executor([&](std::stop_token, std::uint32_t, std::uint32_t, std::uint32_t) {
+        ++diagnostic_calls;
+        return 0u;
+    });
+    check(guest.call_import(diagnostics, thread_imports, "CreateThread", {0, 0, entry, 0, 0, id_address}) == 0 &&
+          guest.cpu.last_error == ERROR_NOT_SUPPORTED && diagnostic_calls.load() == 0 &&
+          guest.get(id_address) == sentinel, "Headless diagnostics launched an asynchronous guest worker");
+
+    std::promise<void> destructor_worker_started;
+    std::promise<std::uint32_t> destructor_worker_result;
+    auto destructor_started = destructor_worker_started.get_future();
+    auto destructor_result = destructor_worker_result.get_future();
+    auto borrowed = std::make_shared<const std::uint32_t>(sentinel);
+    const std::weak_ptr<const std::uint32_t> capture_lifetime = borrowed;
+    {
+        Win32Thunks teardown(root);
+        teardown.configure_guest_thread_executor(
+            [&, lifetime = borrowed](std::stop_token stop, std::uint32_t, std::uint32_t, std::uint32_t) {
+                std::mutex mutex;
+                std::condition_variable_any changed;
+                destructor_worker_started.set_value();
+                std::unique_lock lock(mutex);
+                changed.wait(lock, stop, [] { return false; });
+                destructor_worker_result.set_value(*lifetime);
+                return 0u;
+            });
+        const auto token = guest.call_import(teardown, thread_imports, "CreateThread", {0, 0, entry, 0, 0, 0});
+        check(token && destructor_started.wait_for(5s) == std::future_status::ready, "Destructor fixture worker did not start");
+        check(guest.call(teardown, "CloseHandle", {token}) == TRUE, "Destructor fixture handle close failed");
+        borrowed.reset();
+        check(!capture_lifetime.expired(), "Closing a guest thread handle destroyed its executor resources");
+    }
+    check(destructor_result.wait_for(0ms) == std::future_status::ready && destructor_result.get() == sentinel &&
+          capture_lifetime.expired(), "Thunk table destruction did not join its worker before releasing the executor");
+    std::atomic<unsigned> normal_returns{};
+    Win32Thunks faults(root);
+    faults.configure_guest_thread_executor([&](std::stop_token, std::uint32_t, std::uint32_t parameter, std::uint32_t) {
+        if (parameter == 0) {
+            throw std::runtime_error("Synthetic guest executor failure");
+        }
+        ++normal_returns;
+        return 0u;
+    }, 1);
+    const auto failed = guest.call_import(faults, thread_imports, "CreateThread", {0, 0, entry, 0, 0, 0});
+    check(failed && guest.call(faults, "WaitForSingleObject", {failed, 5000}) == WAIT_OBJECT_0,
+          "Throwing executor did not terminate its worker and signal the handle");
+    const auto next = guest.call_import(faults, thread_imports, "CreateThread", {0, 0, entry, 1, 0, 0});
+    check(next && guest.call(faults, "WaitForSingleObject", {next, 5000}) == WAIT_OBJECT_0 &&
+          normal_returns.load() == 1,
+          "A failed worker prevented a later executor from running at the same active worker limit");
+    check(guest.call(faults, "CloseHandle", {failed}) == TRUE &&
+          guest.call(faults, "CloseHandle", {next}) == TRUE, "Executor fault fixture handle cleanup failed");
+    std::puts("PASS: guest executor exception signals its handle and permits a replacement worker");
+    std::puts("PASS: opt-in guest thread ID, bounded workers, wait, handle close and cooperative shutdown");
 }
 
 void critical_calls(Win32Thunks& runtime) {
@@ -1480,7 +1687,9 @@ int main(int argc, char** argv) {
         wide_file_calls(runtime, data.path);
         event_calls(runtime);
         semaphore_calls(runtime, data.path);
+        wait_timeout_reports(data.path);
         mutex_calls(runtime);
+        guest_thread_calls(data.path);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         cursor_calls(runtime);
