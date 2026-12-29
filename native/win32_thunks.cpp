@@ -42,8 +42,11 @@ constexpr std::uint32_t thunk_stride = 16;
 constexpr std::array module_imports{
     Pe32ImportThunk{"kernel32.dll", std::string_view{"GetModuleHandleA"}, 0xf2a00000u},
 };
+constexpr std::uint32_t create_thread_address = 0xf2a10000u;
+constexpr std::uint32_t thread_exit_code_address = 0xf2a10010u;
 constexpr std::array thread_imports{
-    Pe32ImportThunk{"kernel32.dll", std::string_view{"CreateThread"}, 0xf2a10000u},
+    Pe32ImportThunk{"kernel32.dll", std::string_view{"CreateThread"}, create_thread_address},
+    Pe32ImportThunk{"kernel32.dll", std::string_view{"GetExitCodeThread"}, thread_exit_code_address},
 };
 constexpr std::size_t guest_worker_limit = 64;
 
@@ -622,9 +625,12 @@ public:
     void shutdown_guest_threads() noexcept;
 
     std::optional<Win32ThunkDescription> describe_extension(std::uint32_t address) const noexcept {
-        const auto& thread_import = thread_imports.front();
-        if (thread_executor_ && address == thread_import.guest_address) {
-            return Win32ThunkDescription{thread_import.module, thread_import.symbol};
+        if (thread_executor_) {
+            for (const auto& entry : thread_imports) {
+                if (entry.guest_address == address) {
+                    return Win32ThunkDescription{entry.module, entry.symbol};
+                }
+            }
         }
         const auto& module_import = module_imports.front();
         if (main_module_ && address == module_import.guest_address) {
@@ -644,10 +650,14 @@ public:
     }
 
     bool invoke_extension(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
-        if (thread_executor_ && thread.eip == thread_imports.front().guest_address) {
-            x86_abi::stdcall(thread, memory, 6, [&](std::span<const std::uint32_t> args) -> std::uint32_t {
+        const bool creating_thread = thread.eip == create_thread_address;
+        if (thread_executor_ && (creating_thread || thread.eip == thread_exit_code_address)) {
+            x86_abi::stdcall(thread, memory, creating_thread ? 6 : 2, [&](std::span<const std::uint32_t> args) -> std::uint32_t {
                 try {
-                    return create_guest_thread(args, memory);
+                    if (creating_thread) {
+                        return create_guest_thread(args, memory);
+                    }
+                    return thread_exit_code(args[0], args[1], memory);
                 } catch (const X86MemoryFault& fault) {
                     trace_guest_memory_fault(thread, fault);
                     thread.last_error = ERROR_NOACCESS;
@@ -702,6 +712,7 @@ private:
     void report_wait_timeout(DWORD status, const WaitTimeout& timeout) const noexcept;
     std::uint32_t wait_for_multiple(std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t create_guest_thread(std::span<const std::uint32_t> args, const X86Memory& memory);
+    std::uint32_t thread_exit_code(std::uint32_t token, std::uint32_t address, const X86Memory& memory);
     std::uint32_t file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                           const X86Memory& memory);
     std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
@@ -840,6 +851,18 @@ std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32
         write32(id_output, 0, guest_id);
     }
     return token;
+}
+
+std::uint32_t Win32Thunks::Impl::thread_exit_code(std::uint32_t token, std::uint32_t address,
+                                                  const X86Memory& memory) {
+    const auto worker = object(token, HandleType::thread);
+    const auto output = memory.write(address, sizeof(std::uint32_t));
+    DWORD code{};
+    if (!GetExitCodeThread(worker->handle.get(), &code)) {
+        api_error(GetLastError());
+    }
+    write32(output, 0, code);
+    return TRUE;
 }
 
 std::uint32_t Win32Thunks::Impl::new_token() {

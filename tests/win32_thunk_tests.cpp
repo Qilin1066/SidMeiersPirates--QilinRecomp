@@ -672,6 +672,8 @@ void guest_thread_calls(const std::filesystem::path& root) {
     constexpr auto entry = 0x401200u;
     constexpr auto id_address = Guest::data;
     constexpr auto handles = Guest::data + 0x20;
+    constexpr auto exit_address = Guest::data + 0x40;
+    constexpr auto completed_code = 0xdeadbeefu;
     constexpr auto sentinel = 0x1f2e3d4cu;
     struct Probe {
         std::promise<std::array<std::uint32_t, 3>> started;
@@ -685,12 +687,14 @@ void guest_thread_calls(const std::filesystem::path& root) {
     std::atomic<std::uint32_t> shutdown_wait{WAIT_FAILED};
     Win32Thunks runtime(root);
     const auto thread_imports = Win32Thunks::guest_thread_imports();
-    const auto thunk = thread_imports.front().guest_address;
     Guest guest;
-    guest.cpu.eip = thunk;
-    check(!runtime.describe(thunk) && !runtime.invoke(guest.cpu, guest.memory) &&
-          std::ranges::none_of(Win32Thunks::imports(), [&](const auto& item) { return item.guest_address == thunk; }),
-          "Unconfigured CreateThread was exposed in the default import table");
+    for (const auto& import : thread_imports) {
+        guest.cpu.eip = import.guest_address;
+        check(!runtime.describe(import.guest_address) && !runtime.invoke(guest.cpu, guest.memory) &&
+              std::ranges::none_of(Win32Thunks::imports(), [&](const auto& item) {
+                  return item.guest_address == import.guest_address || item.symbol == import.symbol;
+              }), "Unconfigured thread API was exposed in the default import table");
+    }
     const auto event = guest.call(runtime, "CreateEventA", {0, TRUE, TRUE, 0});
     check(event != 0, "Could not create the guest thread wait fixture event");
 
@@ -711,9 +715,13 @@ void guest_thread_calls(const std::filesystem::path& root) {
             shutdown_wait.store(worker.call(runtime, "WaitForSingleObject", {event, 0}));
         }
         probe.finished.set_value(stop.stop_requested());
-        return 0u;
+        return completed_code;
     }, 1);
-    check(runtime.describe(thunk).has_value(), "Configured CreateThread has no thunk description");
+    for (const auto& import : thread_imports) {
+        const auto description = runtime.describe(import.guest_address);
+        check(description && description->module == import.module && description->symbol == import.symbol,
+              "Configured thread API has an incorrect thunk description");
+    }
 
     guest.put(id_address, sentinel);
     check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, CREATE_SUSPENDED, id_address}) == 0 &&
@@ -729,6 +737,20 @@ void guest_thread_calls(const std::filesystem::path& root) {
     guest.put(id_address + 4, sentinel);
     const auto first = guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, 0, id_address});
     check(first != 0 && first_started.wait_for(5s) == std::future_status::ready, "First guest worker did not start");
+    guest.put(exit_address, sentinel);
+    guest.put(exit_address + 4, sentinel);
+    check(guest.call_import(runtime, thread_imports, "GetExitCodeThread", {event, exit_address}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE && guest.get(exit_address) == sentinel,
+          "GetExitCodeThread accepted an event handle or wrote an output on failure");
+    check(guest.call_import(runtime, thread_imports, "GetExitCodeThread", {first, Guest::read_only}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS,
+          "GetExitCodeThread accepted a read-only guest output");
+    guest.cpu.last_error = ERROR_INVALID_DATA;
+    check(guest.call_import(runtime, thread_imports, "GetExitCodeThread", {first, exit_address}) == TRUE &&
+          guest.get(exit_address) == STILL_ACTIVE && guest.get(exit_address + 4) == sentinel &&
+          guest.cpu.last_error == ERROR_INVALID_DATA,
+          "GetExitCodeThread did not write only STILL_ACTIVE or changed last error on success");
+
     const auto first_args = first_started.get();
     check(first_args == std::array<std::uint32_t, 3>{entry, 0, guest.get(id_address)} &&
           first_args[2] != 0 && guest.get(id_address + 4) == sentinel, "Guest worker arguments or ID output were incorrect");
@@ -746,6 +768,9 @@ void guest_thread_calls(const std::filesystem::path& root) {
     check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 5000}) == WAIT_OBJECT_0 &&
           guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_OBJECT_0 && !first_finished.get(),
           "Completed worker did not signal wait-all and single wait");
+    check(guest.call_import(runtime, thread_imports, "GetExitCodeThread", {first, exit_address}) == TRUE &&
+          guest.get(exit_address) == completed_code && guest.get(exit_address + 4) == sentinel,
+          "GetExitCodeThread did not preserve the worker's full 32-bit exit code");
 
     const auto second = guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 1, 0, 0});
     check(second != 0 && second_started.wait_for(5s) == std::future_status::ready,
@@ -757,6 +782,10 @@ void guest_thread_calls(const std::filesystem::path& root) {
           guest.call(runtime, "WaitForSingleObject", {second, 0}) == WAIT_FAILED &&
           guest.cpu.last_error == ERROR_INVALID_HANDLE && second_finished.wait_for(0ms) == std::future_status::timeout,
           "Closing a guest thread handle either kept it waitable or canceled its worker");
+    guest.put(exit_address, sentinel);
+    check(guest.call_import(runtime, thread_imports, "GetExitCodeThread", {second, exit_address}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE && guest.get(exit_address) == sentinel,
+          "GetExitCodeThread accepted a closed thread handle or wrote an output on failure");
     guest.put(id_address, sentinel);
     check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, 0, id_address}) == 0 &&
           guest.cpu.last_error == ERROR_MAX_THRDS_REACHED && guest.get(id_address) == sentinel,
@@ -819,6 +848,9 @@ void guest_thread_calls(const std::filesystem::path& root) {
     const auto failed = guest.call_import(faults, thread_imports, "CreateThread", {0, 0, entry, 0, 0, 0});
     check(failed && guest.call(faults, "WaitForSingleObject", {failed, 5000}) == WAIT_OBJECT_0,
           "Throwing executor did not terminate its worker and signal the handle");
+    check(guest.call_import(faults, thread_imports, "GetExitCodeThread", {failed, exit_address}) == TRUE &&
+          guest.get(exit_address) == ERROR_UNHANDLED_EXCEPTION && guest.get(exit_address + 4) == sentinel,
+          "GetExitCodeThread did not report the executor's exception exit code");
     const auto next = guest.call_import(faults, thread_imports, "CreateThread", {0, 0, entry, 1, 0, 0});
     check(next && guest.call(faults, "WaitForSingleObject", {next, 5000}) == WAIT_OBJECT_0 &&
           normal_returns.load() == 1,
@@ -826,6 +858,7 @@ void guest_thread_calls(const std::filesystem::path& root) {
     check(guest.call(faults, "CloseHandle", {failed}) == TRUE &&
           guest.call(faults, "CloseHandle", {next}) == TRUE, "Executor fault fixture handle cleanup failed");
     std::puts("PASS: guest executor exception signals its handle and permits a replacement worker");
+    std::puts("PASS: opt-in guest thread exit codes, invalid handles and guest output validation");
     std::puts("PASS: opt-in guest thread ID, bounded workers, wait, handle close and cooperative shutdown");
 }
 
