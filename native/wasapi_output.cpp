@@ -7,8 +7,10 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cwchar>
 #include <future>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 
@@ -21,6 +23,51 @@ using wasapi::AcquireStatus;
 using wasapi::OpenStatus;
 using wasapi::PumpStatus;
 using wasapi::StreamState;
+
+constexpr auto render_flow = eRender;
+constexpr auto render_role = eConsole;
+
+class DefaultEndpointNotification final : public IMMNotificationClient {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) noexcept override {
+        if (!out) { return E_POINTER; }
+        *out = nullptr;
+        if (id != __uuidof(IUnknown) && id != __uuidof(IMMNotificationClient)) { return E_NOINTERFACE; }
+        *out = static_cast<IMMNotificationClient*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const auto remaining = --references_;
+        if (!remaining) { delete this; }
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) noexcept override {
+        if (flow == render_flow && role == render_role) { changes.notify(); }
+        return S_OK;
+    }
+
+    wasapi::DefaultEndpointChanges changes;
+
+private:
+    std::atomic<ULONG> references_{1};
+};
+
+using EndpointId = std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)>;
+
+EndpointId endpoint_id(IMMDevice& endpoint) {
+    LPWSTR string{};
+    const auto status = endpoint.GetId(&string);
+    EndpointId id(string, &CoTaskMemFree);
+    if (FAILED(status)) { id.reset(); }
+    return id;
+}
 
 struct ComApartment {
     HRESULT status = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -45,15 +92,21 @@ OpenStatus classify_open(HRESULT result) {
 
 struct RenderStream {
     RenderStream(std::uint64_t& generation, const WasapiOutput::ObservePadding& observe)
-        : generation_source(generation), observe_padding(observe) {}
+        : generation_source(generation), observe_padding(observe) {
+        notice.Attach(new (std::nothrow) DefaultEndpointNotification);
+    }
 
+    ComPtr<DefaultEndpointNotification> notice;
+    ComPtr<IMMDeviceEnumerator> enumerator;
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> renderer;
     wasapi::RenderPackets packets;
     std::uint64_t& generation_source;
     const WasapiOutput::ObservePadding& observe_padding;
     UINT32 capacity{};
+    EndpointId selected_id{nullptr, &CoTaskMemFree};
     bool started{};
+    bool watching{};
 
     OpenStatus open() {
         const auto status = connect();
@@ -63,18 +116,26 @@ struct RenderStream {
     }
 
     void close() {
+        if (watching) {
+            // Registration does not own a reference. Keep notice alive until after unregistering and releasing the enumerator.
+            enumerator->UnregisterEndpointNotificationCallback(notice.Get());
+            watching = false;
+        }
         if (started) {
             client->Stop();
             started = false;
         }
         renderer.Reset();
         client.Reset();
+        enumerator.Reset();
+        selected_id.reset();
     }
 
     PumpStatus pump(const WasapiOutput::RenderAndSubmit& render) {
+        const auto replace = watching && notice.Get()->changes.needs_reopen([&] { return default_matches(); });
         return packets.pump(*this, capacity, render, [&](std::uint32_t padding, std::uint64_t generation) {
             if (observe_padding) { observe_padding(padding, generation); }
-        });
+        }, replace);
     }
 
     PumpStatus read_padding(std::uint32_t& padding) {
@@ -110,15 +171,26 @@ struct RenderStream {
     }
 
 private:
+    bool default_matches() {
+        if (!selected_id) { return false; }
+        ComPtr<IMMDevice> endpoint;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(render_flow, render_role, &endpoint))) { return false; }
+        const auto id = endpoint_id(*endpoint.Get());
+        return id && std::wcscmp(id.get(), selected_id.get()) == 0;
+    }
+
     OpenStatus connect() {
-        ComPtr<IMMDeviceEnumerator> enumerator;
         auto result = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&enumerator));
         if (FAILED(result)) { return classify_open(result); }
+        // A failed optional subscription leaves normal HRESULT-driven endpoint recovery available.
+        watching = notice && SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(notice.Get()));
+        if (watching) { notice.Get()->changes.before_lookup(); }
         ComPtr<IMMDevice> endpoint;
-        result = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint);
+        result = enumerator->GetDefaultAudioEndpoint(render_flow, render_role, &endpoint);
         if (result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) { return OpenStatus::retry; }
         if (FAILED(result)) { return classify_open(result); }
+        if (watching) { selected_id = endpoint_id(*endpoint.Get()); }
         result = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
                                     reinterpret_cast<void**>(client.GetAddressOf()));
         if (FAILED(result)) { return classify_open(result); }

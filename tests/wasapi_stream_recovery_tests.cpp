@@ -7,6 +7,7 @@
 #include <span>
 #include <stdexcept>
 #include <stop_token>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -113,6 +114,36 @@ void playback_while_reconnecting() {
           "Playback requests were not accepted through recovery and resumed with the next endpoint");
     check(!accepts_playback(stopped) && !accepts_playback(starting) && accepts_playback(running),
           "The endpoint start decision accepted initial or terminal failure");
+}
+
+void default_endpoint_changes() {
+    DefaultEndpointChanges changes;
+    std::string_view selected = "old";
+    std::string_view reported = selected;
+    unsigned lookups{};
+    const auto default_matches = [&] {
+        ++lookups;
+        return reported == selected;
+    };
+    changes.before_lookup();
+    check(!changes.needs_reopen(default_matches) && !lookups, "Unchanged endpoint was queried during normal polling");
+    changes.notify();
+    changes.notify();
+    check(!changes.needs_reopen(default_matches) && !changes.needs_reopen(default_matches) && lookups == 1,
+          "A duplicate notification reopened the current endpoint or repeated its lookup");
+
+    changes.before_lookup();
+    changes.notify(); // Arrives while opening the endpoint selected before the notification.
+    reported = "new";
+    check(changes.needs_reopen(default_matches) && lookups == 2, "Default change during open was lost");
+    selected = reported;
+    changes.notify();
+    check(!changes.needs_reopen([&] {
+        changes.notify();
+        return default_matches();
+    }), "A notification that still resolves to the current endpoint requested early reopening");
+    reported = {}; // No endpoint is available for the selected role.
+    check(changes.needs_reopen(default_matches) && lookups == 4, "A change during lookup was lost when the default went away");
 }
 
 enum class CancelWhen { before_open, opening, starting, running, pumping, poll_wait, recovering, retry_wait };
@@ -291,6 +322,15 @@ void packet_transactions() {
     check(packets.pump(endpoint, capacity, legacy, observe) == active && rendered == 4 &&
           endpoint.releases == 7 && !endpoint.released_silence && !endpoint.held && observations == observations_before_render,
           "Legacy two-argument callback did not release exactly once");
+    const auto previous_acquisitions = endpoint.acquires;
+    check(packets.pump(endpoint, capacity, render, observe, true) == reopen &&
+          endpoint.acquires == previous_acquisitions && endpoint.releases == 7 && rendered == 4 &&
+          observations == observations_before_render + 1,
+          "Default replacement failed to preserve valid old padding without acquiring another packet");
+    endpoint.position = failed;
+    check(packets.pump(endpoint, capacity, render, observe, true) == reopen &&
+          endpoint.acquires == previous_acquisitions && observations == observations_before_render + 1,
+          "A stale old endpoint blocked its announced replacement or published invalid padding");
 }
 
 } // namespace
@@ -326,8 +366,10 @@ int main() {
         cancel_worker(CancelWhen::retry_wait, Open::opened, reopen, 1, 1, {running, recovering, stopped}, {250ms});
         packet_transactions();
         playback_while_reconnecting();
+        default_endpoint_changes();
         std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and ten stop-token boundaries");
         std::puts("PASS: established WASAPI streams accept queued playback while reconnecting");
+        std::puts("PASS: changes to the default WASAPI endpoint coalesce and trigger confirmed-padding handoff");
         std::puts("PASS: WASAPI packet backpressure, bounded acquisition retry and release ordering");
         return 0;
     } catch (const std::exception& error) {

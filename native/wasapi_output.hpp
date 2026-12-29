@@ -19,7 +19,7 @@ public:
     // Fill the samples before calling Submit on the worker thread. The sample span is invalid after Submit.
     // The callback must neither retain Submit nor transfer it to another thread.
     using RenderAndSubmit = std::function<void(std::span<std::int16_t>, std::uint32_t padding_frames, const Submit&)>;
-    // Delivers valid padding when acquisition fails before the render callback.
+    // Delivers valid padding before a default endpoint handoff or after a failed buffer acquisition.
     using ObservePadding = std::function<void(std::uint32_t padding_frames, std::uint64_t stream_generation)>;
 
     explicit WasapiOutput(Render render);

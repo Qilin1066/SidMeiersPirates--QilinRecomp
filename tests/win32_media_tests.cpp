@@ -325,7 +325,7 @@ void rejected_audio_packets(Fixture& guest) {
     std::puts("PASS: rejected render packets keep earlier DirectSound and waveOut retirement");
 }
 
-void replacement_endpoint(Fixture& guest) {
+void replacement_endpoint(Fixture& guest, bool default_changed) {
     const auto write_sound = [&](std::uint32_t buffer, std::uint32_t offset, std::span<const std::int16_t> input) {
         const auto bytes = static_cast<std::uint32_t>(input.size_bytes());
         check(guest.method(buffer, 11, {offset, bytes, lock_out, lock_out + 4, 0, 0, 0}) == DS_OK,
@@ -402,17 +402,23 @@ void replacement_endpoint(Fixture& guest) {
     old_stream.begin_stream(11);
     unsigned observations{};
     unsigned renders{};
-    const auto pump_old = [&] {
+    const auto pump_old = [&](bool replace) {
         return old_stream.pump(old_endpoint, 3,
             [&](std::span<std::int16_t>, std::uint32_t, const wasapi::SubmitPacket&) { ++renders; },
             [&](std::uint32_t padding, std::uint64_t generation) {
                 guest.media->observe_headless_padding(padding, generation);
                 ++observations;
-            });
+            }, replace);
     };
-    check(pump_old() == wasapi::PumpStatus::active && pump_old() == wasapi::PumpStatus::reopen && observations == 1 &&
-          old_endpoint.acquisitions == 1 && !old_endpoint.releases && !renders,
-          "Old endpoint failed to publish one valid padding observation before invalidating");
+    if (default_changed) {
+        check(pump_old(true) == wasapi::PumpStatus::reopen && old_endpoint.queries == 1 && !old_endpoint.acquisitions,
+              "Announced replacement kept acquiring packets on the still-valid old endpoint");
+    } else {
+        check(pump_old(false) == wasapi::PumpStatus::active && pump_old(false) == wasapi::PumpStatus::reopen &&
+              old_endpoint.acquisitions == 1, "Old endpoint did not recover after acquisition failure and invalidation");
+    }
+    check(observations == 1 && !old_endpoint.releases && !renders,
+          "Old endpoint failed to publish one valid padding observation before replacement");
     check(sound_cursors(active_sound, 4, 12) && wave_position(active_wave, 1) &&
           guest.get(first_header + 16) == (WHDR_PREPARED | WHDR_DONE) &&
           guest.get(second_header + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "Old endpoint did not confirm exactly one frame");
@@ -441,7 +447,8 @@ void replacement_endpoint(Fixture& guest) {
           guest.get(second_header + 16) == (WHDR_PREPARED | WHDR_DONE) &&
           guest.call("waveOutClose", {active_wave}) == MMSYSERR_NOERROR &&
           guest.call("waveOutClose", {reset_wave}) == MMSYSERR_NOERROR, "Replacement playback did not finish cleanly");
-    std::puts("PASS: replacement audio endpoint re-renders only unconfirmed and still-active PCM");
+    std::puts(default_changed ? "PASS: default endpoint handoff retires known playback before switching from a valid endpoint" :
+              "PASS: replacement audio endpoint re-renders only unconfirmed and still-active PCM");
 }
 
 void wave_position_units(Fixture& guest) {
@@ -1615,7 +1622,9 @@ int main(int argc, char* argv[]) {
         Fixture rejected;
         rejected_audio_packets(rejected);
         Fixture replacement;
-        replacement_endpoint(replacement);
+        replacement_endpoint(replacement, false);
+        Fixture new_default;
+        replacement_endpoint(new_default, true);
         Fixture positions;
         wave_position_units(positions);
         input_transitions(guest);

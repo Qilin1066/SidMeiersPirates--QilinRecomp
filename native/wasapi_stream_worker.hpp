@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <stop_token>
 
@@ -12,6 +13,28 @@ enum class PumpStatus { active, reopen, failed };
 constexpr bool accepts_playback(StreamState state) noexcept {
     return state == StreamState::running || state == StreamState::recovering;
 }
+
+class DefaultEndpointChanges {
+public:
+    void notify() noexcept { ++revision_; }
+
+    // Sample before querying the default endpoint so changes during open stay visible.
+    void before_lookup() noexcept { observed_ = revision_.load(); }
+
+    template<class DefaultIsCurrent>
+    bool needs_reopen(const DefaultIsCurrent& default_is_current) {
+        const auto current = revision_.load();
+        if (current == observed_) { return false; }
+        // Combine notifications already delivered. A change during the lookup is still pending on the next poll.
+        observed_ = current;
+        return !default_is_current();
+    }
+
+private:
+    static_assert(std::atomic<unsigned>::is_always_lock_free);
+    std::atomic<unsigned> revision_{};
+    unsigned observed_{};
+};
 
 // The endpoint and its COM interfaces are owned by the worker for its entire lifetime.
 template<class Stream, class Render, class Publish, class Wait>
