@@ -1,5 +1,6 @@
 #include "fsr3_temporal_inputs.hpp"
 #ifdef PIRATES_TEST_SOURCE_FSR3
+#include "vulkan_display_overlay.hpp"
 #include "vulkan_fsr3_source.hpp"
 #else
 #include "vulkan_fsr3.hpp"
@@ -105,6 +106,75 @@ void upload_scene(const vk::raii::CommandBuffer& command, const Image& image, vk
                   Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
 }
 
+void copy_output(const vk::raii::CommandBuffer& command, vk::Image output, vk::Buffer readback,
+                 vk::DeviceSize offset = 0) {
+    const vk::BufferImageCopy2 copy{
+        .bufferOffset = offset,
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+        .imageExtent = {display_size.width, display_size.height, 1},
+    };
+    command.copyImageToBuffer2({.srcImage = output, .srcImageLayout = Layout::eTransferSrcOptimal,
+                                .dstBuffer = readback, .regionCount = 1, .pRegions = &copy});
+}
+
+#ifdef PIRATES_TEST_SOURCE_FSR3
+constexpr std::array<std::uint8_t, 4> overlay_color{38, 91, 13, 119};
+
+bool covers_overlay(std::uint32_t x, std::uint32_t y) {
+    // Cross all three scene split positions and include a one-pixel-wide mark.
+    return (x >= 108 && x < 145 && y >= 17 && y < 24) || (x == 33 && y >= 31 && y < 55);
+}
+
+void write_overlay(const vk::raii::DeviceMemory& memory) {
+    auto* pixel = static_cast<std::uint8_t*>(memory.mapMemory(0, readback_bytes));
+    for (std::uint32_t y = 0; y < display_size.height; ++y) {
+        for (std::uint32_t x = 0; x < display_size.width; ++x) {
+            const auto color = covers_overlay(x, y) ? overlay_color : std::array<std::uint8_t, 4>{};
+            pixel = std::ranges::copy(color, pixel).out;
+        }
+    }
+    memory.unmapMemory();
+}
+
+void upload_overlay(const vk::raii::CommandBuffer& command, const Image& overlay, vk::Buffer staging) {
+    image_barrier(command, overlay, Layout::eUndefined, Layout::eTransferDstOptimal,
+                  Stage::eNone, Access::eNone, Stage::eCopy, Access::eTransferWrite);
+    constexpr vk::BufferImageCopy2 copy{
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+        .imageExtent = {display_size.width, display_size.height, 1},
+    };
+    command.copyBufferToImage2({.srcBuffer = staging, .dstImage = *overlay.image,
+                               .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &copy});
+    image_barrier(command, overlay, Layout::eTransferDstOptimal, Layout::eGeneral,
+                  Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderStorageRead);
+}
+
+void check_overlay_pixels(const vk::raii::DeviceMemory& memory) {
+    const auto* scene = static_cast<const std::uint8_t*>(memory.mapMemory(0, 2 * readback_bytes));
+    const auto* composited = scene + readback_bytes;
+    for (std::uint32_t y = 0; y < display_size.height; ++y) {
+        for (std::uint32_t x = 0; x < display_size.width; ++x) {
+            const bool covered = covers_overlay(x, y);
+            for (std::size_t channel = 0; channel < overlay_color.size(); ++channel) {
+                const auto expected = covered ?
+                    overlay_color[channel] + (scene[channel] * (255u - overlay_color[3]) + 127u) / 255u :
+                    scene[channel];
+                const auto observed = unsigned{composited[channel]};
+                if (std::abs(static_cast<int>(observed) - static_cast<int>(expected)) > (covered ? 1 : 0)) {
+                    std::fprintf(stderr, "Post-upscale overlay at (%u, %u), channel %zu got %u, expected %u\n",
+                                 x, y, channel, observed, expected);
+                    memory.unmapMemory();
+                    throw std::runtime_error("Post-upscale overlay differs from the native-resolution reference");
+                }
+            }
+            scene += overlay_color.size();
+            composited += overlay_color.size();
+        }
+    }
+    memory.unmapMemory();
+}
+#endif
+
 vk::raii::Device create_fsr_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
     const auto core = physical.getFeatures();
     if (!core.shaderStorageImageWriteWithoutFormat) {
@@ -207,6 +277,20 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
 #ifdef PIRATES_TEST_SOURCE_FSR3
     static_cast<void>(dll);
     VulkanFsr3Source fsr(physical, device, {true, true}, render_size, display_size);
+    const auto overlay = create_image(physical, device, display_size, rgba,
+                                      vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst);
+    const auto output_view = device.createImageView({.image = *output.image, .viewType = vk::ImageViewType::e2D,
+                                                     .format = rgba, .subresourceRange = range});
+    const auto overlay_view = device.createImageView({.image = *overlay.image, .viewType = vk::ImageViewType::e2D,
+                                                      .format = rgba, .subresourceRange = range});
+    const VulkanDisplayOverlay compositor(device, {*output.image, *output_view}, {*overlay.image, *overlay_view}, display_size);
+    vk::raii::DeviceMemory overlay_memory{nullptr};
+    const auto overlay_staging = device.createBuffer({.size = readback_bytes, .usage = vk::BufferUsageFlagBits::eTransferSrc});
+    overlay_memory = allocate(physical, device, overlay_staging.getMemoryRequirements(),
+                              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    overlay_staging.bindMemory(*overlay_memory, 0);
+    write_overlay(overlay_memory);
+    constexpr auto frame_readback_bytes = 2 * readback_bytes;
 #else
     constexpr Fsr3EnabledFeatures enabled{
         .compute_derivative_group_linear = true,
@@ -215,6 +299,7 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     VulkanFsr3 fsr(dll, static_cast<VkPhysicalDevice>(*physical), static_cast<VkDevice>(*device),
                    device.getDispatcher()->vkGetDeviceProcAddr, enabled,
                    static_cast<const VkExtent2D&>(render_size), static_cast<const VkExtent2D&>(display_size));
+    constexpr auto frame_readback_bytes = readback_bytes;
 #endif
 
     vk::raii::DeviceMemory upload_memory{nullptr};
@@ -233,7 +318,7 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
         const auto& scene = scenes[frame];
         write_scene(upload_memory, scene);
         vk::raii::DeviceMemory memory{nullptr};
-        const auto readback = device.createBuffer({.size = readback_bytes,
+        const auto readback = device.createBuffer({.size = frame_readback_bytes,
                                                    .usage = vk::BufferUsageFlagBits::eTransferDst});
         memory = allocate(physical, device, readback.getMemoryRequirements(),
                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -241,6 +326,11 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
         const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
         const auto& command = commands.front();
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        if (first) {
+            upload_overlay(command, overlay, *overlay_staging);
+        }
+#endif
         upload_scene(command, color, *upload, first);
         clear_input(command, depth, vk::ClearColorValue{.float32 = std::array{0.6f, 0.f, 0.f, 0.f}}, first);
         clear_input(command, motion, vk::ClearColorValue{.float32 = std::array{scene.motion_x, 0.f, 0.f, 0.f}}, first);
@@ -261,12 +351,16 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
                     .output = output.description, .jitter_x = jitter.x, .jitter_y = jitter.y, .reset = cut});
         image_barrier(command, output, Layout::eGeneral, Layout::eTransferSrcOptimal,
                       Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
-        constexpr vk::BufferImageCopy2 copy{
-            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
-            .imageExtent = {display_size.width, display_size.height, 1},
-        };
-        command.copyImageToBuffer2({.srcImage = *output.image, .srcImageLayout = Layout::eTransferSrcOptimal,
-                                    .dstBuffer = *readback, .regionCount = 1, .pRegions = &copy});
+        copy_output(command, *output.image, *readback);
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        image_barrier(command, output, Layout::eTransferSrcOptimal, Layout::eGeneral,
+                      Stage::eCopy | Stage::eComputeShader, Access::eTransferRead | Access::eShaderStorageWrite,
+                      Stage::eComputeShader, Access::eShaderStorageRead | Access::eShaderStorageWrite);
+        compositor.record(command);
+        image_barrier(command, output, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                      Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
+        copy_output(command, *output.image, *readback, readback_bytes);
+#endif
         constexpr vk::MemoryBarrier2 host{
             .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
             .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
@@ -281,6 +375,9 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
             throw std::runtime_error("FSR 3 readback timed out");
         }
         check_pixels(memory, scene);
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        check_overlay_pixels(memory);
+#endif
     }
 }
 
@@ -383,6 +480,9 @@ int main(int argc, char** argv) {
             return 77;
         }
         std::puts("PASS: FSR 3.1.6 upscales a moving 128x128 scene to 256x256 and resets on a color cut");
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        std::puts("PASS: post-upscale native-resolution overlay matches all 256x256 pixels on three frames");
+#endif
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
