@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <compare>
 #include <format>
 #include <map>
@@ -18,7 +19,8 @@ enum class Opcode : std::uint16_t {
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
     crs = 33, abs = 35, nrm = 36, sincos = 37,
-    texcoord = 64, texld = 66, expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88, dp2add = 90, dsx = 91, dsy = 92,
+    texcoord = 64, texkill = 65, texld = 66, expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88,
+    dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
 };
@@ -102,6 +104,7 @@ private:
     void define(std::span<const std::uint32_t> operands);
     std::size_t arity(Opcode opcode) const;
     void legacy_texture(Opcode opcode, std::uint32_t token);
+    void texture_kill(std::uint32_t token);
     void select_output(Register reg, unsigned mask);
     std::string source(std::uint32_t token);
     std::string texture(Opcode opcode, TextureControl control, std::span<const std::uint32_t> operands);
@@ -126,9 +129,11 @@ private:
     bool legacy_color_written_ = false;
     std::map<unsigned, std::array<std::uint32_t, 4>> constants_;
     std::set<Register> locals_;
+    std::array<unsigned, 32> temporary_writes_{};
     std::set<unsigned> samplers_;
     std::set<unsigned> used_samplers_;
     std::set<unsigned> legacy_coordinates_;
+    std::set<unsigned> legacy_texture_writes_;
     std::vector<Attribute> inputs_;
     std::vector<Attribute> outputs_;
     std::string body_;
@@ -220,6 +225,7 @@ void Translator::define(std::span<const std::uint32_t> operands) {
 void Translator::select_output(Register reg, unsigned mask) {
     if (reg.file == File::temporary && reg.index < temporary_limit()) {
         locals_.insert(reg);
+        temporary_writes_[reg.index] |= mask;
         if (legacy_pixel() && reg.index == 0) legacy_color_written_ = true;
         return;
     }
@@ -270,7 +276,7 @@ std::string Translator::source(std::uint32_t token) {
         }
     } else if (reg.file == File::temporary && reg.index < temporary_limit()) {
         locals_.insert(reg);
-    } else if (legacy_pixel() && reg.file == File::texture && legacy_coordinates_.contains(reg.index)) {
+    } else if (legacy_pixel() && reg.file == File::texture && legacy_texture_writes_.contains(reg.index)) {
         // A SM1 texture instruction has already populated this register.
     } else if (!std::ranges::any_of(inputs_, [&](const auto& input) { return input.reg == reg; })) {
         if (model_ == 1 && reg.file == File::input && reg.index < (vertex() ? 16u : 2u)) {
@@ -306,7 +312,8 @@ void Translator::legacy_texture(Opcode opcode, std::uint32_t token) {
     if (!legacy_pixel() || reg.file != File::texture || reg.index >= 4 || (token & 0x0fff0000u) != 0x000f0000u) {
         fail("legacy texture instruction requires an unmodified t0–t3 destination");
     }
-    if (!legacy_coordinates_.insert(reg.index).second) fail("repeated texture instruction for one stage");
+    if (!legacy_texture_writes_.insert(reg.index).second) fail("repeated texture instruction for one stage");
+    legacy_coordinates_.insert(reg.index);
     const auto texcoord = 2 + reg.index;
     const auto value = opcode == Opcode::texcoord
         ? std::format("vec4(clamp(d3d_input{}.xyz, 0.0, 1.0), 1.0)", texcoord)
@@ -314,6 +321,38 @@ void Translator::legacy_texture(Opcode opcode, std::uint32_t token) {
     if (opcode == Opcode::texld) used_samplers_.insert(reg.index);
     locals_.insert(reg);
     body_ += std::format("    {} = {};\n", reg_name(reg), value);
+}
+
+void Translator::texture_kill(std::uint32_t token) {
+    if (vertex()) fail("TEXKILL requires a pixel shader");
+    check_parameter(token);
+    auto mask = write_mask(token);
+    if (mask == 0 || (token & 0x0ff00000u) != 0) fail("TEXKILL requires a nonzero mask and no modifiers");
+    if (model_ < 3 && mask != 15) fail("TEXKILL requires a full write mask before shader model 3");
+
+    const auto reg = reg_of(token);
+    std::string value;
+    if (legacy_pixel()) {
+        if (reg.file != File::texture || reg.index >= 4) fail("Legacy TEXKILL requires a texture coordinate register");
+        legacy_coordinates_.insert(reg.index);
+        value = std::format("d3d_input{}", 2 + reg.index);
+        mask = 7; // PS 1.1–1.3 checks interpolated XYZ even when the texture register has been written.
+    } else if (reg.file == File::temporary && reg.index < temporary_limit()) {
+        if ((temporary_writes_[reg.index] & mask) != mask) fail("TEXKILL reads an uninitialized temporary component");
+        value = reg_name(reg);
+    } else {
+        if (reg.file != (model_ == 2 ? File::texture : File::input)) fail("TEXKILL requires a temporary or input register");
+        unsigned declared{};
+        for (const auto& input : inputs_) {
+            if (input.reg == reg) declared |= input.components;
+        }
+        if ((declared & mask) != mask) fail("TEXKILL reads an undeclared input component");
+        value = reg_name(reg);
+    }
+    value += mask_suffix(mask);
+    const auto count = std::popcount(mask);
+    const auto condition = count == 1 ? value + " < 0.0" : std::format("any(lessThan({}, vec{}(0.0)))", value, count);
+    body_ += "    if (" + condition + ") discard;\n";
 }
 
 std::string Translator::texture(Opcode opcode, TextureControl control, std::span<const std::uint32_t> operands) {
@@ -458,6 +497,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::nop: return 0;
     case Opcode::sincos: return model_ == 2 ? 4 : 2;
     case Opcode::texcoord: return 1;
+    case Opcode::texkill: return 1;
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
     case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::expp: case Opcode::logp:
@@ -485,6 +525,10 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
     }
     executable_ = true;
     const auto token = operands[0];
+    if (opcode == Opcode::texkill) {
+        texture_kill(token);
+        return;
+    }
     if (opcode == Opcode::texcoord || (opcode == Opcode::texld && legacy_pixel())) {
         legacy_texture(opcode, token);
         return;

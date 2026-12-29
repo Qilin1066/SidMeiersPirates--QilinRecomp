@@ -510,6 +510,48 @@ def check_shader_model_two_sincos(tool, root):
         assert not output.exists()
 
 
+def check_texkill(tool, root):
+    shader = root / "texkill.bin"
+    output = shader.with_suffix(".spv")
+    kill = 65
+    constant = register(2, source=True)
+    legacy = tuple((version, (kill, register(3), 1, register(0), constant), (3,))
+                   for version in (0xFFFF0101, 0xFFFF0102, 0xFFFF0103))
+    for version, instructions, comparison_widths in (
+        *legacy,
+        (0xFFFF0200, (*instruction(31, 0x80000000, register(3)), *instruction(kill, register(3)),
+                      *instruction(1, register(8), constant)), (4,)),
+        (0xFFFF0300, (*instruction(31, 0x80000005, register(1)),
+                      *instruction(1, register(0, mask=7), register(1, source=True)),
+                      *instruction(kill, register(0, mask=7)), *instruction(kill, register(1, mask=8)),
+                      *instruction(1, register(8), constant)), (3, 1)),
+    ):
+        binary(shader, (version, *instructions, 0xFFFF))
+        run(tool, "d3d", shader, output)
+        compiled = spirv(output)
+        check_stage(compiled, 4)
+        vector_widths = {args[0]: args[2] for opcode, args in compiled if opcode == 23}
+        assert tuple(vector_widths.get(args[0], 1) for opcode, args in compiled if opcode == 184) == comparison_widths
+        assert sum(opcode in (252, 4416) for opcode, _ in compiled) == len(comparison_widths)
+        assert locations(compiled, 1) == {2}  # TEXCOORD0, including the implicit legacy declaration.
+        assert not any(opcode == 87 for opcode, _ in compiled), "TEXKILL must not sample a texture"
+        output.unlink()
+
+    for words, diagnostic in (
+        ((0xFFFE0300, *instruction(kill, register(0)), 0xFFFF), "requires a pixel shader"),
+        ((0xFFFF0103, kill, register(0), 0xFFFF), "texture coordinate register"),
+        ((0xFFFF0200, *instruction(kill, register(3, mask=1)), 0xFFFF), "full write mask"),
+        ((0xFFFF0300, *instruction(kill, register(0)), 0xFFFF), "uninitialized temporary"),
+        ((0xFFFF0300, *instruction(kill, register(1)), 0xFFFF), "undeclared input"),
+        ((0xFFFF0300, *instruction(kill, register(2)), 0xFFFF), "temporary or input register"),
+        ((0xFFFF0300, *instruction(kill, register(0, mask=0)), 0xFFFF), "nonzero mask"),
+    ):
+        binary(shader, words)
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and diagnostic in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -551,6 +593,7 @@ def check(tool, root):
     check_power_trigonometry(tool, root)
     check_partial_exponent_logarithm(tool, root)
     check_shader_model_two_sincos(tool, root)
+    check_texkill(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)

@@ -146,6 +146,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
 
 enum class DrawShader {
     fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log, sm2_sincos,
+    legacy_texkill, texkill, masked_texkill,
 };
 
 struct DrawTest {
@@ -153,6 +154,7 @@ struct DrawTest {
     const char* label;
     std::array<int, 4> seed_color;
     std::array<int, 4> near_color;
+    bool discard_near{};
 };
 
 GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const DebugUtils& debug,
@@ -174,6 +176,23 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
     };
     using namespace pirates::shader;
     constexpr std::uint32_t def = 0x05000051u;
+    if (shader == DrawShader::legacy_texkill) {
+        constexpr std::array clip_vertex{
+            0xFFFE0200u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
+            def, 0xA00F0000u, 0u, 0u, 0u, 0x3F000000u, // c0 = (0,0,0,0.5).
+            mov, 0xC00F0000u, 0x90E40000u, mov, 0xD00F0000u, 0x90E40001u,
+            mov, 0x800F0000u, 0xA0E40000u,
+            0x03000002u, 0x80080000u, 0xA0E40000u, 0x91000001u, // r0.w = .5 - v1.x.
+            mov, 0xE00F0000u, 0x80E40000u, // MOV oT0, r0.
+            0x0000FFFFu,
+        };
+        constexpr std::array pixel_code{
+            0xFFFF0101u, 65u, 0xB00F0000u, 1u, 0x800F0000u, 0x90E40000u, 0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, clip_vertex, debug, "Synthetic D3D9 clip coordinate VS"),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 PS1 TEXKILL"));
+    }
     if (shader == DrawShader::sm2_sincos) {
         constexpr std::uint32_t sincos = 0x04000025u;
         constexpr std::uint32_t mul = 0x03000005u;
@@ -274,6 +293,18 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
             create_d3d_shader(device, passthrough_pixel, debug, "Synthetic D3D9 color passthrough PS"));
     }
     auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
+    if (shader == DrawShader::texkill || shader == DrawShader::masked_texkill) {
+        const std::array pixel_code{
+            0xFFFF0300u, dcl, color, 0x900F0000u,
+            def, 0xA00F0000u, 0u, 0u, 0u, 0x3F000000u,
+            mov, 0x800F0000u, 0xA0E40000u,
+            0x03000002u, 0x80080000u, 0xA0E40000u, 0x91000000u, // r0.w = .5 - v0.x.
+            0x01000041u, shader == DrawShader::texkill ? 0x800F0000u : 0x80070000u, // TEXKILL r0 or r0.xyz.
+            mov, 0x800F0800u, 0x90E40000u, 0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout, std::move(vertex),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 PS3 TEXKILL"));
+    }
     if (shader == DrawShader::power_trigonometry) {
         constexpr std::uint32_t sincos = 0x02000025u;
         constexpr std::array pixel_code{
@@ -484,7 +515,8 @@ void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format, 
             const auto index = y * target_size.width + x;
             const bool left = x < target_size.width / 2;
             const bool bottom = y >= target_size.height / 2;
-            const auto& expected_color = left ? (bottom ? test.near_color : test.seed_color) : clear_color;
+            const bool near_visible = bottom && !test.discard_near;
+            const auto& expected_color = left ? (near_visible ? test.near_color : test.seed_color) : clear_color;
             for (std::size_t channel = 0; channel < expected_color.size(); ++channel) {
                 const auto color = pixels[index * 4 + channel];
                 if (std::abs(static_cast<int>(color) - expected_color[channel]) > 1) {
@@ -497,8 +529,8 @@ void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format, 
             // Aspect copies use D32_SFLOAT or X8_D24_UNORM_PACK32 for depth, and S8_UINT for stencil.
             const float depth = depth_stencil_format == vk::Format::eD32SfloatS8Uint
                 ? std::bit_cast<float>(raw_depth) : static_cast<float>(raw_depth & 0x00ffffffu) / 16777215.0f;
-            const float expected_depth = left ? (bottom ? 0.25f : 0.5f) : 1.0f;
-            const int expected_stencil = left ? (bottom ? 2 : 1) : 0;
+            const float expected_depth = left ? (near_visible ? 0.25f : 0.5f) : 1.0f;
+            const int expected_stencil = left ? (near_visible ? 2 : 1) : 0;
             const auto stencil = pixels[stencil_offset + index];
             if (!(std::abs(depth - expected_depth) <= 0.000001f) || stencil != expected_stencil) {
                 throw std::runtime_error(std::format(
@@ -901,6 +933,9 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::power_trigonometry, "POW/SINCOS", {224, 174, 143, 143}, {247, 122, 64, 64}},
         DrawTest{DrawShader::partial_exp_log, "VS1 EXPP/LOGP", {128, 204, 214, 191}, {128, 32, 128, 128}},
         DrawTest{DrawShader::sm2_sincos, "SM2 SINCOS", {64, 36, 18, 191}, {101, 232, 116, 191}},
+        DrawTest{DrawShader::legacy_texkill, "PS1 TEXKILL", {64, 128, 191, 255}, {255, 64, 128, 255}},
+        DrawTest{DrawShader::texkill, "PS3 TEXKILL", {64, 128, 191, 255}, {255, 64, 128, 255}, true},
+        DrawTest{DrawShader::masked_texkill, "PS3 TEXKILL.xyz", {64, 128, 191, 255}, {255, 64, 128, 255}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;
