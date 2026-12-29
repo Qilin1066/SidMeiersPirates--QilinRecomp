@@ -2,6 +2,10 @@
 
 The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update the ticket row and the dated checkpoint when work lands. A green row covers the ticket's verification criteria. Partial means some behavior has evidence. Queued means the required implementation or verification still needs work.
 
+## Checkpoint, 2026-12-29
+
+- D25 models PostQuitMessage as a thread-wide quit after that thread's posted queue drains. Consecutive requests use the latest exit code. The fixture verified thread isolation, filters, peek without removal, retrieval timestamps, and one-time removal. The Windows thunk CTest passed. A native message-only HWND probe confirmed the same queue ordering and filter behavior. The code diff records 2 files changed, 61 insertions(+), 3 deletions(-).
+
 ## Checkpoint, 2026-12-28
 
 - F31 added 128 exact readback pixels for signed cross-product direction, normalization of all four result lanes using the XYZ length, and finite zero-length fallback. Strict MSVC exercised the existing D32/S8 and D24/S8 Vulkan fixture with synchronization validation. Existing fixed-function, texture, depth/stencil and cache checks passed, as did strict Clang compilation. The code diff records 1 file changed, 52 insertions(+), 22 deletions(-).

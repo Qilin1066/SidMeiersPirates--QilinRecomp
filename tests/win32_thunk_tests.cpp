@@ -327,6 +327,43 @@ void window_calls(Win32Thunks& runtime, const std::optional<X86WindowMessage>& d
 }
 
 
+void quit_message(const std::filesystem::path& root) {
+    const auto clock = std::make_shared<pirates::ManualWin32Clock>(7ms);
+    Win32Thunks runtime(root, {}, {}, {.clock = clock});
+    Guest guest;
+    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
+    constexpr auto msg = Guest::data + 0x81;
+    check(window != 0, "Quit fixture window creation failed");
+    guest.call(runtime, "PostQuitMessage", {3});
+    check(guest.call(runtime, "PostMessageA", {window, WM_APP + 1u, 11, 0}) == TRUE,
+          "Normal posting failed while quit was pending");
+    guest.call(runtime, "PostQuitMessage", {7});
+
+    bool leaked = true;
+    std::jthread other([&] {
+        Guest unrelated;
+        leaked = unrelated.call(runtime, "PeekMessageA", {msg, 0, 0, 0, PM_REMOVE}) != FALSE;
+    });
+    other.join();
+    check(!leaked && guest.call(runtime, "PeekMessageA", {msg, window, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE}) == FALSE,
+          "Quit leaked to another thread or took priority over an unmatched posted message");
+    check(guest.call(runtime, "PeekMessageA", {msg, 0, 0, 0, PM_REMOVE}) == TRUE &&
+          guest.get(msg) == window && guest.get(msg + 4) == WM_APP + 1u && guest.get(msg + 8) == 11,
+          "PostQuitMessage displaced a posted window message");
+    guest.call(runtime, "Sleep", {5});
+    check(guest.call(runtime, "PeekMessageA", {msg, window, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE}) == TRUE &&
+          guest.get(msg) == 0 && guest.get(msg + 4) == WM_QUIT && guest.get(msg + 8) == 7 &&
+          guest.get(msg + 12) == 0 && guest.get(msg + 16) == 12,
+          "Pending quit did not bypass the window and range filters with the latest exit code");
+    guest.call(runtime, "Sleep", {5});
+    check(guest.call(runtime, "PeekMessageA", {msg, 0xffffffffu, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE}) == TRUE &&
+          guest.get(msg + 4) == WM_QUIT && guest.get(msg + 8) == 7 && guest.get(msg + 16) == 17 &&
+          guest.call(runtime, "PeekMessageA", {msg, 0, 0, 0, PM_REMOVE}) == FALSE,
+          "Quit peek removed the message early or returned it more than once");
+    std::puts("PASS: thread-isolated, low-priority PostQuitMessage");
+}
+
+
 void cursor_calls(Win32Thunks& runtime) {
     Guest guest;
     const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
@@ -748,6 +785,7 @@ int main() {
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         cursor_calls(runtime);
+        quit_message(data.path);
         registry_calls(data.path);
         timing_calls(data.path);
         replay_calls(data.path);

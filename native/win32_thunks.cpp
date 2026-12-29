@@ -46,7 +46,7 @@ enum class Api : std::uint32_t {
     CreateWindow, PostMessage, PeekMessage, DispatchMessage,
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
     FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
-    ClipCursor, GetClipCursor, GetCursorPos
+    ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage
 };
 
 struct Definition {
@@ -94,8 +94,9 @@ constexpr std::array definitions{
     Definition{"user32.dll", "ClipCursor", 1, 0},
     Definition{"user32.dll", "GetClipCursor", 1, 0},
     Definition{"user32.dll", "GetCursorPos", 1, 0},
+    Definition{"user32.dll", "PostQuitMessage", 1, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCursorPos) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::PostQuitMessage) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -121,6 +122,7 @@ std::optional<std::uint32_t> api_index(std::uint32_t address) noexcept {
 std::string_view trace_api(Api api) {
     switch (api) {
     case Api::PostMessage: return "user32.dll!PostMessageA";
+    case Api::PostQuitMessage: return "user32.dll!PostQuitMessage";
     case Api::PeekMessage: return "user32.dll!PeekMessageA";
     case Api::GetClipCursor: return "user32.dll!GetClipCursor";
     case Api::GetCursorPos: return "user32.dll!GetCursorPos";
@@ -533,6 +535,7 @@ private:
     std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
     std::unordered_map<std::uint32_t, std::thread::id> windows_;
     std::deque<QueuedMessage> messages_;
+    std::unordered_map<std::thread::id, std::uint32_t> pending_quits_;
     POINT cursor_{};
     std::optional<RECT> cursor_clip_;
     std::uint32_t focused_cursor_window_{};
@@ -844,6 +847,11 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         windows_.emplace(token, caller);
         return token;
     }
+    if (api == Api::PostQuitMessage) {
+        const std::lock_guard lock(mutex_);
+        pending_quits_.insert_or_assign(caller, args[0]);
+        return 0;
+    }
     if (api == Api::PostMessage) {
         const std::lock_guard lock(mutex_);
         const auto window = windows_.find(args[0]);
@@ -893,7 +901,18 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         return entry.owner == caller && match_window && (match_range || msg.message == WM_QUIT);
     });
     if (found == messages_.end()) {
-        return FALSE;
+        const auto quit = pending_quits_.find(caller);
+        // PostQuitMessage produces a thread-wide message when its posted queue is empty.
+        if (quit == pending_quits_.end() ||
+            std::ranges::any_of(messages_, [&](const QueuedMessage& entry) { return entry.owner == caller; })) {
+            return FALSE;
+        }
+        serialize_message(output, {0, WM_QUIT, quit->second, 0,
+                                  static_cast<std::uint32_t>(timing_.counter() / 1'000'000), cursor_.x, cursor_.y});
+        if (args[4] & PM_REMOVE) {
+            pending_quits_.erase(quit);
+        }
+        return TRUE;
     }
     serialize_message(output, found->message);
     if (args[4] & PM_REMOVE) {
@@ -989,6 +1008,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return critical_section(api, args[0], memory);
     case Api::CreateWindow:
     case Api::PostMessage:
+    case Api::PostQuitMessage:
     case Api::PeekMessage:
     case Api::DispatchMessage:
         return window_call(api, args, memory);
