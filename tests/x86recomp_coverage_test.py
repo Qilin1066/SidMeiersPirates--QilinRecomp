@@ -218,8 +218,9 @@ def verify(tool, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
+    parser.add_argument("--work-dir", type=Path, help="Parent directory for generated builds")
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="pirates-coverage-") as folder:
+    with tempfile.TemporaryDirectory(prefix="pirates-coverage-", dir=options.work_dir) as folder:
         verify(options.tool.resolve(), Path(folder))
     print("PASS: linked function coverage, lookup misses, thunk and D3D traces, and trap limits")
 
