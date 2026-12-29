@@ -458,11 +458,18 @@ if(DEFINED X86RECOMP_ORIGIN_SDK AND EXISTS "${X86RECOMP_ORIGIN_BUILD}/CMakeCache
     if(_sdk STREQUAL _origin_sdk)
         set(_sdk_headers "${X86RECOMP_ORIGIN_SOURCE}")
         set(_refresh_stamp "${CMAKE_CURRENT_BINARY_DIR}/x86recomp-sdk-refresh.stamp")
+        set(_refresh_script "${CMAKE_CURRENT_BINARY_DIR}/refresh-recomp-sdk.cmake")
+        file(CONFIGURE OUTPUT "${_refresh_script}" CONTENT [=[
+file(LOCK "${origin_build}/x86recomp-sdk-refresh.lock" GUARD PROCESS TIMEOUT 240)
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${origin_build}"
+    --config "${origin_config}" --target PiratesX86RecompSdk COMMAND_ERROR_IS_FATAL ANY)
+]=] @ONLY)
         add_custom_command(OUTPUT "${_refresh_stamp}"
-            COMMAND "${CMAKE_COMMAND}" --build "${X86RECOMP_ORIGIN_BUILD}"
-                --config )cmake" << config << R"cmake( --target PiratesX86RecompSdk
+            COMMAND "${CMAKE_COMMAND}" "-Dorigin_build:PATH=${X86RECOMP_ORIGIN_BUILD}"
+                "-Dorigin_config:STRING=)cmake" << config << R"cmake(" -P "${_refresh_script}"
             COMMAND "${CMAKE_COMMAND}" -E touch "${_refresh_stamp}"
-            DEPENDS "${X86RECOMP_ORIGIN_SOURCE}/x86_lift_runtime.hpp"
+            DEPENDS "${_refresh_script}"
+                    "${X86RECOMP_ORIGIN_SOURCE}/x86_lift_runtime.hpp"
                     "${X86RECOMP_ORIGIN_SOURCE}/x86_call_abi.hpp"
                     "${X86RECOMP_ORIGIN_SOURCE}/x86_x87.hpp"
                     "${X86RECOMP_ORIGIN_SOURCE}/x86_recomp_runtime.hpp"

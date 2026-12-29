@@ -1,6 +1,7 @@
 """Record and replay an original PE32 guest with input, timer, and RNG imports."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -230,10 +231,18 @@ def main():
     parser.add_argument("--gpu", action="store_true", help="Render and compare a Vulkan offscreen frame")
     parser.add_argument("--desktop", action="store_true", help="Verify linked guest delivery from a real HWND")
     options = parser.parse_args()
+    tool = options.tool.resolve()
     with tempfile.TemporaryDirectory(prefix="pirates-replay-") as folder:
-        verify(options.tool.resolve(), Path(folder), options.gpu)
+        root = Path(folder)
         if options.desktop:
-            verify_desktop(options.tool.resolve(), Path(folder))
+            # Separate generated builds share the tool's development SDK.
+            with ThreadPoolExecutor(max_workers=2) as fixtures:
+                desktop = fixtures.submit(verify_desktop, tool, root)
+                replay = fixtures.submit(verify, tool, root, options.gpu)
+                desktop.result()
+                replay.result()
+        else:
+            verify(tool, root, options.gpu)
     print("PASS: input, RNG, and timer record/replay" + (" with Vulkan frame comparison" if options.gpu else ""))
 
 

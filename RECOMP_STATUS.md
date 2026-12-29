@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- A08 serializes SDK refreshes from generated CMake builds. Concurrent linked fixtures had hit MSBuild error MSB3374 in their shared ZERO_CHECK output. With the origin lock, both generated builds ran together successfully, including live guest WM_SIZE and offscreen replay. The separate portable SDK fixture also passed selective rebuilds and deterministic emission across 18 generated files. The code diff records 2 files changed, 21 insertions(+), 5 deletions(-).
+
 - F31 added EXPP and LOGP with native-probed VS1 lane results and scalar VS2/VS3 results. The VS1 zero logarithm follows the finite Windows software reference. The tested native D3D9 hardware uses different zero lanes. Three SPIR-V fixtures passed and four negatives identified DWORD 1. All 128 new Vulkan reference pixels matched with synchronization validation. Strict MSVC and Clang passed. The code diff records 3 files changed, 114 insertions(+), 3 deletions(-).
 
 - E27 retires valid endpoint padding even when packet acquisition fails. The injected failure and replacement preserved the confirmed DirectSound frame and completed waveOut header. Suppressing the observer failed the regression. Strict MSVC and diagnostic UBSan worker and media passed, along with live silent playback and underrun. The code diff records 7 files changed, 113 insertions(+), 36 deletions(-).
