@@ -1,3 +1,4 @@
+#include "vulkan_depth_stencil_copy.hpp"
 #include "vulkan_geometry_staging.hpp"
 #include "vulkan_graphics_pipeline_cache.hpp"
 #include "vulkan_legacy_shader.hpp"
@@ -49,6 +50,13 @@ constexpr auto seed_vertices = make_triangle(0.5f, {0.25f, 0.5f, 0.75f, 1.0f});
 constexpr auto far_vertices = make_triangle(0.75f, {0.0f, 1.0f, 0.0f, 1.0f});
 constexpr auto near_vertices = make_triangle(0.25f, {1.0f, 0.25f, 0.5f, 1.0f});
 constexpr std::array<std::uint16_t, 3> indices{5, 3, 4};
+
+constexpr auto derivative_triangle(float depth) {
+    auto vertices = make_triangle(depth, {});
+    vertices[4].color = {2.0f, 0.0f, -1.0f, 0.0f}; // Along the screen X axis.
+    vertices[5].color = {0.0f, 4.0f, -2.0f, 0.0f}; // Along the screen Y axis.
+    return vertices;
+}
 
 std::uint32_t memory_type(const vk::raii::PhysicalDevice& physical, vk::MemoryRequirements requirements,
                           vk::MemoryPropertyFlags flags) {
@@ -136,7 +144,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
     }, 2);
 }
 
-enum class DrawShader { fixed_function, vector_math, exp_log, distance_lighting };
+enum class DrawShader { fixed_function, vector_math, exp_log, distance_lighting, derivatives };
 
 struct DrawTest {
     DrawShader shader;
@@ -200,6 +208,22 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
             create_d3d_shader(device, passthrough_pixel, debug, "Synthetic D3D9 color passthrough PS"));
     }
     auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
+    if (shader == DrawShader::derivatives) {
+        constexpr std::uint32_t dsx = 0x0200005Bu;
+        constexpr std::uint32_t dsy = 0x0200005Cu;
+        constexpr std::array pixel_code{
+            0xFFFF0300u, dcl, color, 0x900F0000u,
+            dsx, 0x80010000u, 0x90E40000u, // DSX r0.x, v0.
+            dsy, 0x80020000u, 0x90E40000u, // DSY r0.y, v0.
+            dsx, 0x80040001u, 0x91E40000u, // DSX r1.z, -v0.
+            dsy, 0x80080001u, 0x91AA0000u, // DSY r1.w, -v0.z.
+            mov, 0x800C0000u, 0x80E40001u, // MOV r0.zw, r1.
+            mov, 0x800F0800u, 0x80E40000u, // MOV oC0, r0.
+            0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout, std::move(vertex),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 DSX and DSY PS"));
+    }
     if (shader == DrawShader::vector_math) {
         constexpr std::array pixel_code{
             0xFFFF0300u, dcl, color, 0x900F0000u,
@@ -595,6 +619,58 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     }
 }
 
+void check_depth_stencil_copy_contract(const DepthStencilCopySurface& source, const DepthStencilCopySurface& destination) {
+    const vk::raii::CommandBuffer no_command{nullptr};
+    const auto rejected = [&](const DepthStencilCopySurface& from, const DepthStencilCopySurface& to) {
+        try {
+            record_depth_stencil_copy(no_command, from, to);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("An incompatible depth/stencil copy reached Vulkan recording");
+    };
+    auto incompatible = destination;
+    incompatible.format = source.format == vk::Format::eD24UnormS8Uint ? vk::Format::eD32SfloatS8Uint
+                                                                        : vk::Format::eD24UnormS8Uint;
+    rejected(source, incompatible);
+    incompatible = destination;
+    --incompatible.extent.width;
+    rejected(source, incompatible);
+    incompatible = destination;
+    incompatible.samples = vk::SampleCountFlagBits::e2;
+    rejected(source, incompatible);
+    rejected(source, source);
+    auto color_source = source;
+    auto color_destination = destination;
+    color_source.format = color_destination.format = target_format;
+    rejected(color_source, color_destination);
+}
+
+void copy_depth_stencil_for_readback(const vk::raii::CommandBuffer& command, const DepthStencilCopySurface& source,
+                                     const DepthStencilCopySurface& destination) {
+    using Stage = vk::PipelineStageFlagBits2;
+    vk::ImageMemoryBarrier2 barrier{
+        .dstStageMask = Stage::eClear, .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = destination.image, .subresourceRange = depth_stencil_range,
+    };
+    const vk::DependencyInfo dependency{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier};
+    command.pipelineBarrier2(dependency);
+    command.clearDepthStencilImage(destination.image, vk::ImageLayout::eTransferDstOptimal,
+                                    vk::ClearDepthStencilValue{.depth = 0.875f, .stencil = 0xa5}, depth_stencil_range);
+    barrier.srcStageMask = Stage::eClear;
+    barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+    barrier.dstStageMask = Stage::eCopy;
+    barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+    command.pipelineBarrier2(dependency);
+    record_depth_stencil_copy(command, source, destination);
+    barrier.srcStageMask = Stage::eCopy;
+    barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+    barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+    command.pipelineBarrier2(dependency);
+}
+
 void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family, const DebugUtils& debug,
                  vk::Format depth_stencil_format, const DrawTest& test) {
     const auto device = create_device(physical, family);
@@ -603,8 +679,18 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
                                          color_range);
     const auto depth_stencil = create_attachment(physical, device, depth_stencil_format,
                                                  vk::ImageUsageFlagBits::eDepthStencilAttachment, depth_stencil_range);
+    const auto copy_target = create_attachment(physical, device, depth_stencil_format,
+                                               vk::ImageUsageFlagBits::eDepthStencilAttachment |
+                                                   vk::ImageUsageFlagBits::eTransferDst,
+                                               depth_stencil_range);
     debug.name(device, *color.image, "D3D9 triangle color target", guest);
     debug.name(device, *depth_stencil.image, "D3D9 triangle depth and stencil target", guest);
+    debug.name(device, *copy_target.image, "D3D9 depth and stencil copy target", guest);
+    const DepthStencilCopySurface source{*depth_stencil.image, depth_stencil_format, target_size};
+    const DepthStencilCopySurface destination{*copy_target.image, depth_stencil_format, target_size};
+    if (test.shader == DrawShader::fixed_function) {
+        check_depth_stencil_copy_contract(source, destination);
+    }
     const auto pass = create_pass(device, depth_stencil_format);
     const std::array views{*color.view, *depth_stencil.view};
     const auto framebuffer = device.createFramebuffer(vk::FramebufferCreateInfo{
@@ -628,9 +714,14 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
     const auto& command = staging.command();
     debug.name(device, *command, "Translated D3D9 triangle commands", guest);
     const auto index_bytes = std::as_bytes(std::span(indices));
-    const auto seed = staging.upload(std::as_bytes(std::span(seed_vertices)), index_bytes);
+    constexpr auto derivative_seed = derivative_triangle(0.5f);
+    constexpr auto derivative_near = derivative_triangle(0.25f);
+    const bool derivatives = test.shader == DrawShader::derivatives;
+    const auto& seed_input = derivatives ? derivative_seed : seed_vertices;
+    const auto& near_input = derivatives ? derivative_near : near_vertices;
+    const auto seed = staging.upload(std::as_bytes(std::span(seed_input)), index_bytes);
     const auto far_geometry = staging.upload(std::as_bytes(std::span(far_vertices)), index_bytes);
-    const auto near_geometry = staging.upload(std::as_bytes(std::span(near_vertices)), index_bytes);
+    const auto near_geometry = staging.upload(std::as_bytes(std::span(near_input)), index_bytes);
     debug.name(device, seed.buffer, "D3D9 triangle vertices and indices", guest);
     {
         const DebugUtils::ScopedLabel frame(debug, command, "D3D9 offscreen pass", guest);
@@ -682,7 +773,11 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
                               region(vk::ImageAspectFlagBits::eColor, 0));
     const std::array aspects{region(vk::ImageAspectFlagBits::eDepth, depth_offset),
                              region(vk::ImageAspectFlagBits::eStencil, stencil_offset)};
-    command.copyImageToBuffer(*depth_stencil.image, vk::ImageLayout::eTransferSrcOptimal, *readback.buffer, aspects);
+    {
+        const DebugUtils::ScopedLabel copy(debug, command, "D3D9 full depth/stencil surface copy", guest);
+        copy_depth_stencil_for_readback(command, source, destination);
+    }
+    command.copyImageToBuffer(*copy_target.image, vk::ImageLayout::eTransferSrcOptimal, *readback.buffer, aspects);
     const vk::MemoryBarrier2 transfer_barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eCopy, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead,
@@ -695,6 +790,8 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
 
     check_pixels(readback, depth_stencil_format, test);
     if (!fixed_function) return;
+    std::printf("PASS: all 64 depth/stencil destination texels matched after a full Vulkan copy on %s\n",
+                vk::to_string(depth_stencil_format).c_str());
     constexpr std::array implicit_samples{
         TextureSample{SampleOpcode::projected, false, "TEXLDP"}, TextureSample{SampleOpcode::biased, false, "TEXLDB"},
         TextureSample{SampleOpcode::projected, true, "TEXLDP"}, TextureSample{SampleOpcode::biased, true, "TEXLDB"},
@@ -717,6 +814,8 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::exp_log, "EXP/LOG", {214, 106, 214, 255}, {128, 255, 128, 255}},
         // Red and alpha include the clamped exponent results; green and blue combine DST and lit lanes.
         DrawTest{DrawShader::distance_lighting, "DST/LIT", {120, 16, 96, 135}, {120, 32, 32, 135}},
+        // The near viewport is half the seed's size, so slopes double in all four output channels.
+        DrawTest{DrawShader::derivatives, "DSX/DSY", {32, 64, 16, 32}, {64, 128, 32, 64}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;
@@ -727,7 +826,8 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         if (const auto adapter = find_graphics_queue(physical)) {
             constexpr std::array formats{vk::Format::eD32SfloatS8Uint, vk::Format::eD24UnormS8Uint};
             constexpr auto required =
-                vk::FormatFeatureFlagBits::eDepthStencilAttachment | vk::FormatFeatureFlagBits::eTransferSrc;
+                vk::FormatFeatureFlagBits::eDepthStencilAttachment | vk::FormatFeatureFlagBits::eTransferSrc |
+                vk::FormatFeatureFlagBits::eTransferDst;
             bool verified = false;
             for (const auto format : formats) {
                 if ((physical.getFormatProperties(format).optimalTilingFeatures & required) == required) {

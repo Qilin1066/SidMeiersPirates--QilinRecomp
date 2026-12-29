@@ -17,7 +17,8 @@ enum class Opcode : std::uint16_t {
     nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, crs = 33, abs = 35, nrm = 36,
-    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, texldd = 93, texldl = 95,
+    texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, dsx = 91, dsy = 92,
+    texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
 };
 
@@ -382,6 +383,8 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::rcp: return "vec4(1.0 / (" + a + ").x)";
         case Opcode::rsq: return "vec4(inversesqrt(abs((" + a + ").x)))";
         case Opcode::exp: return "vec4(exp2((" + a + ").x))";
+        case Opcode::dsx: return "dFdx(" + a + ')';
+        case Opcode::dsy: return "dFdy(" + a + ')';
         case Opcode::log:
             uses_log_ = true;
             return "vec4(d3d_log2((" + a + ").x))";
@@ -432,7 +435,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::texcoord: return 1;
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
-    case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::lit:
+    case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::lit: case Opcode::dsx: case Opcode::dsy:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
     case Opcode::crs: case Opcode::dst:
@@ -477,6 +480,9 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
     }
     if ((opcode == Opcode::dst || opcode == Opcode::lit) && !vertex()) {
         fail("DST and LIT require a vertex shader");
+    }
+    if ((opcode == Opcode::dsx || opcode == Opcode::dsy) && (vertex() || model_ != 3)) {
+        fail("DSX and DSY require pixel shader model 3");
     }
     if (opcode >= Opcode::m4x4 && opcode <= Opcode::m3x2) {
         const auto maximum_mask = opcode == Opcode::m4x4 || opcode == Opcode::m3x4 ? 15u : opcode == Opcode::m3x2 ? 3u : 7u;

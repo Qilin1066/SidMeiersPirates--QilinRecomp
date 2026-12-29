@@ -348,6 +348,39 @@ def check_distance_lighting(tool, root):
         assert not output.exists()
 
 
+def check_derivatives(tool, root):
+    source = root / "derivatives.bin"
+    output = source.with_suffix(".spv")
+    dx, dy = 91, 92
+    coordinate = register(1, source=True)
+    binary(source, (
+        0xFFFF0300, *instruction(31, 0x80000005, register(1)),
+        *instruction(dx, register(0, mask=3), register(1, source=True, swizzle=0x1B)),  # DSX r0.xy, v0.wzyx.
+        *instruction(dy, register(0, mask=12), coordinate | 0x01000000),  # DSY r0.zw, -v0.
+        *instruction(1, register(8), register(0, source=True)), 0xFFFF,
+    ))
+    run(tool, "d3d", source, output)
+    instructions = spirv(output)
+    check_stage(instructions, 4)
+    derivative_x, = [args for opcode, args in instructions if opcode == 207]
+    derivative_y, = [args for opcode, args in instructions if opcode == 208]
+    assert any(opcode == 79 and args[1] == derivative_x[2] and args[4:] == [3, 2, 1, 0]
+               for opcode, args in instructions), "DSX must apply the source swizzle"
+    assert any(opcode == 127 and args[1] == derivative_y[2] for opcode, args in instructions), "DSY must negate its source"
+    output.unlink()
+
+    for words in (
+        (0xFFFF0200, *instruction(dx, register(0), coordinate), 0xFFFF),
+        (0xFFFF0200, *instruction(dy, register(0), coordinate), 0xFFFF),
+        (0xFFFE0300, *instruction(dy, register(0), coordinate), 0xFFFF),
+        (0xFFFF0103, dx, register(0), coordinate, 0xFFFF),
+    ):
+        binary(source, words)
+        result = run(tool, "d3d", source, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and "require pixel shader model 3" in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -385,6 +418,7 @@ def check(tool, root):
     check_vector_math(tool, root)
     check_exp_log(tool, root)
     check_distance_lighting(tool, root)
+    check_derivatives(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)
