@@ -194,7 +194,8 @@ FP16 or compute derivatives.
 The pinned FSR 3.1.6 optical-flow preparation pass can also run independently.
 It converts synthetic color input to R8_UINT luminance and has no compute
 shader derivative requirement. This fixture covers luminance preparation.
-Frame interpolation still needs the other optical-flow and interpolation passes.
+The opt-in luminance pyramid fixture checks the next six levels independently.
+Frame interpolation still needs the remaining optical-flow and interpolation passes.
 
 ```powershell
 $luma = "$out/prepare_luma.spv"
@@ -202,6 +203,11 @@ python -B tools/fsr3_framegen_luma.py --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.ex
 cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_LUMA_SPIRV=$luma" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
 cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
 ctest --preset windows-x64 -R 'fsr3-source-framegen-luma' --output-on-failure
+
+$pyramid = "$out/luminance_pyramid.spv"
+python -B tools/fsr3_framegen_luma.py --pyramid --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $pyramid
+cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV=$pyramid" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+ctest --preset windows-x64 -R 'fsr3-source-framegen-pyramid' --output-on-failure
 ```
 
 ### Source-built Vulkan upscaler
@@ -351,6 +357,12 @@ In a counting run, an ABI entry supplies the number of bytes the callee pops aft
 ```
 
 Set `stack_bytes` to zero for cdecl or a zero-argument call. EAX defaults to zero. Pass `--strict-stubs` to stop at the first unresolved import even when its ABI is known. The trace includes the guest general-purpose, segment and SIMD registers and the active guest stack. Strict runs also write a partial report and return a nonzero exit status.
+
+The diagnostic CRT supplies the absolute target path as argv[0] and exposes
+an empty guest environment by default. Repeat `--guest-arg TEXT` and
+`--guest-env NAME=VALUE` to supply explicit guest startup inputs. These are
+stored in guest memory and do not modify or inherit the host environment.
+This startup path supports the observed non-wildcard ANSI CRT mode.
 
 Use `--data-dir DIR` to select the guest file root and `--max-instructions N` to set the execution budget. Diagnostic file calls open existing files read-only. The runtime uses an in-memory registry, headless audio, polling waits and a manual clock. It supplies a small guest TEB and maps through the PE32 loader. Binaries that need unsupported Windows loader services or thunks can stop before reaching their later imports.
 

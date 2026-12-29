@@ -221,7 +221,129 @@ void check_gpu(const std::filesystem::path& shader_path, const vk::raii::Physica
     }
 }
 
-bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma) {
+void check_pyramid_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
+                       std::uint32_t family) {
+    constexpr std::uint32_t edge = 64;
+    constexpr std::uint32_t levels = 6;
+    constexpr std::uint32_t level_pixels = 1365; // 32x32 through 1x1.
+    constexpr auto usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
+                           vk::ImageUsageFlagBits::eTransferDst;
+    const float priority = 1.f;
+    const vk::DeviceQueueCreateInfo queue_info{
+        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority,
+    };
+    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceFeatures features{
+        .shaderStorageImageReadWithoutFormat = VK_TRUE, .shaderStorageImageWriteWithoutFormat = VK_TRUE,
+    };
+    const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
+                                                .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
+    const auto queue = device.getQueue(family, 0);
+    std::vector<Image> images;
+    for (std::uint32_t level = 0; level <= levels; ++level) {
+        const auto size = edge >> level;
+        images.push_back(make_image(physical, device, {size, size, 1}, vk::Format::eR8Uint, usage));
+    }
+    constexpr auto quadrant = [](std::uint32_t x, std::uint32_t y, std::uint32_t half) {
+        return static_cast<std::uint8_t>(20 + 40 * (x >= half) + 80 * (y >= half));
+    };
+    const auto upload = make_buffer(physical, device, edge * edge, vk::BufferUsageFlagBits::eTransferSrc);
+    auto* const input = static_cast<std::uint8_t*>(upload.memory.mapMemory(0, edge * edge));
+    for (std::uint32_t y = 0; y < edge; ++y) {
+        for (std::uint32_t x = 0; x < edge; ++x) {
+            input[y * edge + x] = quadrant(x, y, edge / 2);
+        }
+    }
+    upload.memory.unmapMemory();
+    const auto readback = make_buffer(physical, device, level_pixels, vk::BufferUsageFlagBits::eTransferDst);
+
+    constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+    constexpr auto storage = vk::DescriptorType::eStorageImage;
+    std::array<vk::DescriptorSetLayoutBinding, levels + 1> bindings{};
+    for (std::uint32_t level = 0; level <= levels; ++level) {
+        bindings[level] = vk::DescriptorSetLayoutBinding{128 + level, storage, 1, stage, nullptr};
+    }
+    const auto layout = device.createDescriptorSetLayout({.bindingCount = levels + 1, .pBindings = bindings.data()});
+    constexpr vk::DescriptorPoolSize size{storage, levels + 1};
+    const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size});
+    const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1,
+                                                     .pSetLayouts = &*layout});
+    const auto set = *sets.front();
+    std::array<vk::DescriptorImageInfo, levels + 1> infos{};
+    std::array<vk::WriteDescriptorSet, levels + 1> writes{};
+    for (std::uint32_t level = 0; level <= levels; ++level) {
+        infos[level] = {.imageView = *images[level].view, .imageLayout = Layout::eGeneral};
+        writes[level] = {.dstSet = set, .dstBinding = 128 + level, .descriptorCount = 1,
+                         .descriptorType = storage, .pImageInfo = &infos[level]};
+    }
+    device.updateDescriptorSets(writes, {});
+    const auto pipeline_layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*layout});
+    const auto shader = create_shader_module(device, read_shader(shader_path));
+    const auto pipeline = device.createComputePipeline(nullptr,
+        {.stage = {.stage = stage, .module = *shader, .pName = "CS"}, .layout = *pipeline_layout});
+    const auto command_pool = device.createCommandPool({.queueFamilyIndex = family});
+    const auto commands = device.allocateCommandBuffers({.commandPool = *command_pool, .commandBufferCount = 1});
+    const auto& command = commands.front();
+
+    command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    transition(command, *images.front().image, Layout::eUndefined, Layout::eTransferDstOptimal,
+               Stage::eNone, Access::eNone, Stage::eCopy, Access::eTransferWrite);
+    constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+    constexpr vk::BufferImageCopy2 upload_region{.imageSubresource = layers, .imageExtent = {edge, edge, 1}};
+    command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = *images.front().image,
+        .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &upload_region});
+    transition(command, *images.front().image, Layout::eTransferDstOptimal, Layout::eGeneral,
+               Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderStorageRead);
+    for (std::uint32_t level = 1; level <= levels; ++level) {
+        transition(command, *images[level].image, Layout::eUndefined, Layout::eGeneral,
+                   Stage::eNone, Access::eNone, Stage::eComputeShader, Access::eShaderStorageWrite);
+    }
+    command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+    command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
+    command.dispatch(1, 1, 1);
+
+    vk::DeviceSize offset = 0;
+    for (std::uint32_t level = 1; level <= levels; ++level) {
+        const auto mip = edge >> level;
+        transition(command, *images[level].image, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                   Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
+        const vk::BufferImageCopy2 region{
+            .bufferOffset = offset, .imageSubresource = layers, .imageExtent = {mip, mip, 1},
+        };
+        command.copyImageToBuffer2({.srcImage = *images[level].image, .srcImageLayout = Layout::eTransferSrcOptimal,
+                                   .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &region});
+        offset += mip * mip;
+    }
+    constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+                                     .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
+    command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+    command.end();
+    const auto fence = device.createFence({});
+    const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
+    queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
+    if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
+        device.waitIdle();
+        throw std::runtime_error("FSR optical-flow pyramid readback timed out");
+    }
+    std::array<std::uint8_t, level_pixels> output{};
+    std::memcpy(output.data(), readback.memory.mapMemory(0, level_pixels), level_pixels);
+    readback.memory.unmapMemory();
+    std::size_t index = 0;
+    for (std::uint32_t level = 1; level <= levels; ++level) {
+        const auto mip = edge >> level;
+        for (std::uint32_t y = 0; y < mip; ++y) {
+            for (std::uint32_t x = 0; x < mip; ++x) {
+                const auto expected = mip == 1 ? 80 : quadrant(x, y, mip / 2);
+                if (output[index++] != expected) {
+                    throw std::runtime_error("FSR optical-flow pyramid did not match the expected quadrant averages");
+                }
+            }
+        }
+    }
+}
+
+bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -231,12 +353,22 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
                           vk::QueueFlagBits::eCompute) || !physical.getFeatures().shaderStorageImageWriteWithoutFormat) {
             continue;
         }
-        const auto formats = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(luma ? vk::Format::eR8Uint : vk::Format::eR8Unorm);
+        const auto format = luma || pyramid ? vk::Format::eR8Uint : vk::Format::eR8Unorm;
+        const auto formats = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format);
         if (!(formats.get<vk::FormatProperties3>().optimalTilingFeatures &
               vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat)) {
             continue;
         }
-        check_gpu(shader, physical, adapter->queue_family, luma);
+        if (pyramid) {
+            if (!physical.getFeatures().shaderStorageImageReadWithoutFormat ||
+                !(formats.get<vk::FormatProperties3>().optimalTilingFeatures &
+                  vk::FormatFeatureFlagBits2::eStorageReadWithoutFormat)) {
+                continue;
+            }
+            check_pyramid_gpu(shader, physical, adapter->queue_family);
+        } else {
+            check_gpu(shader, physical, adapter->queue_family, luma);
+        }
         return true;
     }
     return false;
@@ -247,15 +379,20 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
 int main(int argc, char** argv) {
     try {
         const bool luma = argc == 3 && std::string_view(argv[2]) == "--framegen-luma";
-        if (argc != 2 && !luma) {
-            throw std::invalid_argument("Pass the validated FSR 3.1.6 SPIR-V path and --framegen-luma for optical flow");
+        const bool pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-pyramid";
+        if (argc != 2 && !luma && !pyramid) {
+            throw std::invalid_argument("Pass the validated FSR 3.1.6 SPIR-V path and the optional --framegen-luma or --framegen-pyramid");
         }
         VulkanValidationLog validation;
-        const auto ran = run(argv[1], validation, luma);
+        const auto ran = run(argv[1], validation, luma, pyramid);
         validation.require_clean();
         if (!ran) {
-            std::puts("SKIP: no Vulkan device with R8 formatless storage writes");
+            std::puts("SKIP: no Vulkan device with the required R8 formatless storage access");
             return 77;
+        }
+        if (pyramid) {
+            std::puts("PASS: source-built FSR 3.1.6 optical-flow pyramid matched all 1365 R8_UINT pixels across six levels");
+            return 0;
         }
         std::puts(luma ? "PASS: source-built FSR 3.1.6 optical-flow luma matched all 1024 R8_UINT pixels"
                        : "PASS: source-built FSR 3.1.6 reactive mask matched all 128 R8 pixels");
