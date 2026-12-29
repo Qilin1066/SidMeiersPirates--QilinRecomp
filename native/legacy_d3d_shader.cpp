@@ -121,6 +121,7 @@ private:
     bool uses_legacy_logp_ = false;
     bool uses_lit_ = false;
     bool uses_sincos_ = false;
+    bool uses_sincos_sm2_ = false;
     unsigned position_written_{};
     bool legacy_color_written_ = false;
     std::map<unsigned, std::array<std::uint32_t, 4>> constants_;
@@ -424,6 +425,9 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::lrp: return std::format("mix({}, {}, {})", c, b, a);
         case Opcode::cnd: return std::format("({}).a > 0.5 ? {} : {}", a, b, c);
         case Opcode::cmp: return std::format("mix({}, {}, greaterThanEqual({}, vec4(0.0)))", c, b, a);
+        case Opcode::sincos:
+            uses_sincos_sm2_ = true;
+            return std::format("d3d_sincos_sm2(({}).x, {}, {})", a, b, c);
         case Opcode::dp2add: {
             if (vertex() || model_ < 2) fail("DP2ADD requires pixel shader model 2 or 3");
             if (!has_replicate_swizzle(args[2])) fail("DP2ADD requires a third-source replicate swizzle");
@@ -525,11 +529,21 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
         }
     }
     if (opcode == Opcode::sincos) {
-        if (model_ != 3) fail("SINCOS requires shader model 3");
+        if (model_ < 2) fail("SINCOS requires shader model 2 or 3");
         if (reg.file != File::temporary || (mask & ~3u) != 0) {
             fail("SINCOS requires a temporary destination with mask .x, .y or .xy");
         }
         if (!has_replicate_swizzle(operands[1])) fail("SINCOS requires an angle replicate swizzle");
+        if (model_ == 2) {
+            if (reg == reg_of(operands[1])) fail("SM2 SINCOS requires a destination distinct from the angle");
+            const auto first = reg_of(operands[2]);
+            const auto second = reg_of(operands[3]);
+            if (first.file != File::constant || second.file != File::constant || first == second ||
+                ((operands[2] >> 16) & 0xfffu) != identity_swizzle ||
+                ((operands[3] >> 16) & 0xfffu) != identity_swizzle) {
+                fail("SM2 SINCOS requires two different unmodified constant registers");
+            }
+        }
     }
     if (opcode == Opcode::crs || opcode == Opcode::nrm) {
         if (model_ < 2) fail("CRS and NRM require shader model 2 or 3");
@@ -612,6 +626,17 @@ std::string Translator::glsl() const {
     if (uses_sincos_) {
         code += "vec4 d3d_sincos(float angle) {\n"
                 "    return vec4(cos(angle), sin(angle), 0.0, 0.0);\n"
+                "}\n";
+    }
+    if (uses_sincos_sm2_) {
+        code += "vec4 d3d_sincos_sm2(float angle, vec4 first, vec4 second) {\n"
+                "    vec2 squared = vec2(angle * angle);\n"
+                "    vec2 half_angle = fma(squared, first.xy, first.wz);\n"
+                "    half_angle = fma(half_angle, squared, second.xy);\n"
+                "    half_angle = fma(half_angle, squared, second.wz);\n"
+                "    half_angle.x *= angle;\n"
+                "    vec2 doubled = 2.0 * half_angle * half_angle.x;\n"
+                "    return vec4(second.z - doubled.x, doubled.y, 0.0, 0.0);\n"
                 "}\n";
     }
     code += "void main() {\n";

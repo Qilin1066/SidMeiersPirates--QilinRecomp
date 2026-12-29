@@ -419,8 +419,6 @@ def check_power_trigonometry(tool, root):
         ((0xFFFE0101, power, *raise_power[1:], 0xFFFF), "shader model 2 or 3"),
         ((0xFFFF0300, *instruction(power, register(0), register(2, source=True), exponent), 0xFFFF), "replicate swizzles"),
         ((0xFFFF0300, *instruction(power, register(0, 2), base, exponent), 0xFFFF), "distinct from the exponent"),
-        ((0xFFFF0200, *instruction(sincos, register(0, mask=3), angle, register(2, 1, source=True),
-                                  register(2, 2, source=True)), 0xFFFF), "requires shader model 3"),
         ((0xFFFF0300, *instruction(sincos, register(0), angle), 0xFFFF), ".x, .y or .xy"),
         ((0xFFFE0300, *instruction(sincos, register(0, mask=1), register(2, source=True)), 0xFFFF), "replicate swizzle"),
     ):
@@ -472,6 +470,46 @@ def check_partial_exponent_logarithm(tool, root):
         assert not output.exists()
 
 
+def check_shader_model_two_sincos(tool, root):
+    shader = root / "sm2-sincos.bin"
+    output = shader.with_suffix(".spv")
+    sincos = 37
+    angle = register(2, 2, source=True, swizzle=0)
+    first = register(2, source=True)
+    second = register(2, 1, source=True)
+    coefficients = (
+        *instruction(81, register(2), 0xB5D00D01, 0xB7B60B61, 0x3B2AAAAB, 0x39888889),
+        *instruction(81, register(2, 1), 0xBCAAAAAB, 0xBE000000, 0x3F800000, 0x3F000000),
+    )
+    for version, stage, output_register in ((0xFFFE0200, 0, register(4)), (0xFFFF0200, 4, register(8))):
+        # Exercise inline DEF in VS2 and the runtime constant bank in PS2.
+        binary(shader, (version, *(coefficients if stage == 0 else ()),
+                        *instruction(1, register(0), register(2, 2, source=True)),
+                        *instruction(sincos, register(0, mask=3), angle, first, second),
+                        *instruction(1, register(0, mask=4), angle),
+                        *instruction(1, output_register, register(0, source=True)), 0xFFFF))
+        run(tool, "d3d", shader, output)
+        instructions = spirv(output)
+        check_stage(instructions, stage)
+        assert sum(opcode == 12 and args[3] == 50 for opcode, args in instructions) == 3, (
+            "Expected the three coefficient-driven Fma operations"
+        )
+        assert not any(opcode == 12 and args[3] in (13, 14) for opcode, args in instructions)
+        output.unlink()
+
+    for operands, diagnostic in (
+        ((register(0, mask=1), angle, first, first), "different unmodified constant registers"),
+        ((register(0, mask=1), angle, first, register(0, 1, source=True)), "different unmodified constant registers"),
+        ((register(0, mask=1), angle, first, register(2, 1, source=True, swizzle=0)),
+         "different unmodified constant registers"),
+        ((register(0, mask=1), register(0, source=True, swizzle=0), first, second), "distinct from the angle"),
+    ):
+        binary(shader, (0xFFFF0200, *instruction(sincos, *operands), 0xFFFF))
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and diagnostic in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -512,6 +550,7 @@ def check(tool, root):
     check_derivatives(tool, root)
     check_power_trigonometry(tool, root)
     check_partial_exponent_logarithm(tool, root)
+    check_shader_model_two_sincos(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)

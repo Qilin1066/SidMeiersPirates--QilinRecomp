@@ -145,7 +145,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
 }
 
 enum class DrawShader {
-    fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log,
+    fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log, sm2_sincos,
 };
 
 struct DrawTest {
@@ -174,6 +174,39 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
     };
     using namespace pirates::shader;
     constexpr std::uint32_t def = 0x05000051u;
+    if (shader == DrawShader::sm2_sincos) {
+        constexpr std::uint32_t sincos = 0x04000025u;
+        constexpr std::uint32_t mul = 0x03000005u;
+        constexpr std::uint32_t add = 0x03000002u;
+        constexpr std::uint32_t mad = 0x04000004u;
+        constexpr std::array legacy_vertex{
+            0xFFFE0200u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
+            mov, 0xC00F0000u, 0x90E40000u, mov, 0xD00F0000u, 0x90E40001u, 0x0000FFFFu,
+        };
+        constexpr std::array pixel_code{
+            0xFFFF0200u, dcl, 0x80000000u, 0x900F0000u,
+            def, 0xA00F0000u, 0xB5D00D01u, 0xB7B60B61u, 0x3B2AAAABu, 0x39888889u, // D3DSINCOSCONST1.
+            def, 0xA00F0001u, 0xBCAAAAABu, 0xBE000000u, 0x3F800000u, 0x3F000000u, // D3DSINCOSCONST2.
+            def, 0xA00F0002u, 0x40800000u, 0x3F000000u, 0x3E000000u, 0x3E800000u, // 4, .5, .125, .25.
+            mul, 0x800F0001u, 0x90AA0000u, 0xA0000002u, // r1.x = 4 * v0.z (3 or 2 radians).
+            mov, 0x800F0000u, 0xA0E40002u,
+            mov, 0x800F0002u, 0xA0E40002u,
+            mov, 0x800F0003u, 0xA0E40002u,
+            sincos, 0x80030000u, 0x80000001u, 0xA0E40000u, 0xA0E40001u, // SINCOS r0.xy, r1.x, c0, c1.
+            sincos, 0x80010002u, 0x80000001u, 0xA0E40000u, 0xA0E40001u, // SINCOS r2.x, r1.x, c0, c1.
+            sincos, 0x80020003u, 0x81000001u, 0xA0E40000u, 0xA0E40001u, // SINCOS r3.y, -r1.x, c0, c1.
+            add, 0x80010000u, 0x80E40000u, 0x80E40002u,
+            mad, 0x80010000u, 0x80000000u, 0xA0AA0002u, 0xA0550002u, // Red = .5 + .25 * cos(angle).
+            mul, 0x80040000u, 0x81550003u, 0xA0550002u, // Blue = -.5 * sin(-angle).
+            add, 0x80080000u, 0x80E40000u, 0x80E40002u,
+            add, 0x80080000u, 0x80E40000u, 0x80E40003u, // Alpha = the sum of the three untouched w lanes.
+            mov, 0x800F0800u, 0x80E40000u,
+            0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, legacy_vertex, debug, "Synthetic D3D9 SM2 position/color VS"),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 SM2 SINCOS PS"));
+    }
     if (shader == DrawShader::partial_exp_log) {
         constexpr std::array partial_vertex{
             0xFFFE0101u,
@@ -867,6 +900,7 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         // Separately masked cosine and sine writes leave the replicated power in blue and alpha.
         DrawTest{DrawShader::power_trigonometry, "POW/SINCOS", {224, 174, 143, 143}, {247, 122, 64, 64}},
         DrawTest{DrawShader::partial_exp_log, "VS1 EXPP/LOGP", {128, 204, 214, 191}, {128, 32, 128, 128}},
+        DrawTest{DrawShader::sm2_sincos, "SM2 SINCOS", {64, 36, 18, 191}, {101, 232, 116, 191}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;
