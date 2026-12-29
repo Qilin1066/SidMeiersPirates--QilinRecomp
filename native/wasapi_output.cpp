@@ -1,5 +1,4 @@
 #include "wasapi_output.hpp"
-#include "wasapi_render_packet.hpp"
 
 #include <windows.h>
 #include <audioclient.h>
@@ -67,7 +66,7 @@ struct RenderStream {
         client.Reset();
     }
 
-    PumpStatus pump(const WasapiOutput::Render& render) {
+    PumpStatus pump(const WasapiOutput::RenderAndSubmit& render) {
         return packets.pump(*this, capacity, render);
     }
 
@@ -143,7 +142,7 @@ private:
 
 class WasapiOutput::Impl {
 public:
-    explicit Impl(Render render) : render_(std::move(render)) {}
+    explicit Impl(RenderAndSubmit render) : render_(std::move(render)) {}
 
     bool start() {
         const std::lock_guard lock(start_mutex_);
@@ -184,13 +183,23 @@ public:
     }
 
 private:
-    Render render_;
+    RenderAndSubmit render_;
     std::mutex start_mutex_;
     std::atomic<StreamState> state_{StreamState::stopped};
     std::jthread thread_;
 };
 
-WasapiOutput::WasapiOutput(Render render) : impl_(std::make_unique<Impl>(std::move(render))) {}
+WasapiOutput::WasapiOutput(Render render)
+    : WasapiOutput(TransactionalTag{}, [render = std::move(render)](auto samples, auto padding, const Submit& submit) {
+          render(samples, padding);
+          static_cast<void>(submit());
+      }) {}
+
+WasapiOutput WasapiOutput::with_submit(RenderAndSubmit render) {
+    return WasapiOutput(TransactionalTag{}, std::move(render));
+}
+
+WasapiOutput::WasapiOutput(TransactionalTag, RenderAndSubmit render) : impl_(std::make_unique<Impl>(std::move(render))) {}
 WasapiOutput::~WasapiOutput() = default;
 bool WasapiOutput::start() { return impl_->start(); }
 

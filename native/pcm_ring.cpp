@@ -97,6 +97,16 @@ void PcmRing::retire(std::uint64_t played_frames) noexcept {
     }
 }
 
+PcmRing::RenderCheckpoint PcmRing::checkpoint_render() const noexcept {
+    return {submitted_.size(), render_phase_, rendering_};
+}
+
+void PcmRing::restore_render(RenderCheckpoint checkpoint) noexcept {
+    while (submitted_.size() > checkpoint.submitted) { submitted_.pop_back(); }
+    render_phase_ = checkpoint.phase;
+    rendering_ = checkpoint.rendering;
+}
+
 std::uint32_t PcmRing::mix(std::span<float> stereo, std::uint64_t first_output_frame) {
     if (!rendering_) {
         return 0;

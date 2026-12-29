@@ -26,6 +26,12 @@ struct RingWindow {
 
 class PcmRing {
 public:
+    struct RenderCheckpoint {
+        std::size_t submitted;
+        std::uint64_t phase;
+        bool rendering;
+    };
+
     PcmRing(PcmFormat format, std::uint32_t bytes);
     [[nodiscard]] std::uint32_t size() const noexcept;
     [[nodiscard]] RingWindow split(std::uint32_t offset, std::uint32_t bytes) const;
@@ -34,6 +40,10 @@ public:
     void stop() noexcept;
     void seek(std::uint32_t bytes);
     void retire(std::uint64_t played_frames) noexcept;
+    // Save or restore speculative mix state while leaving earlier retirement intact.
+    // Only mix may mutate the ring between checkpoint and restore.
+    [[nodiscard]] RenderCheckpoint checkpoint_render() const noexcept;
+    void restore_render(RenderCheckpoint checkpoint) noexcept;
     std::uint32_t mix(std::span<float> stereo, std::uint64_t first_output_frame);
     [[nodiscard]] std::uint32_t play_cursor() const noexcept;
     [[nodiscard]] std::uint32_t write_cursor() const noexcept;

@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -82,6 +83,7 @@ void exercise(std::initializer_list<OpenStatus> opens, std::initializer_list<Pum
 }
 
 void packet_transactions() {
+    static_assert(!std::is_copy_constructible_v<SubmitPacket> && !std::is_move_constructible_v<SubmitPacket>);
     constexpr std::uint32_t capacity = 8;
     struct Endpoint {
         std::uint32_t padding{};
@@ -116,10 +118,13 @@ void packet_transactions() {
     } endpoint;
     RenderPackets packets;
     unsigned rendered{};
-    const auto render = [&](std::span<std::int16_t> samples, std::uint32_t padding) {
+    const auto render = [&](std::span<std::int16_t> samples, std::uint32_t padding, const SubmitPacket& submit) {
         check(samples.data() == endpoint.samples.data() && samples.size() == endpoint.held * 2 &&
               padding == endpoint.padding, "Render did not receive the acquired packet and matching padding");
         ++rendered;
+        const auto accepted = submit();
+        check(!endpoint.held && accepted == (endpoint.submission == PumpStatus::active) && submit() == accepted,
+              "Submit did not synchronously report a single release result");
     };
     const auto pump = [&] { return packets.pump(endpoint, capacity, render); };
     using enum PumpStatus;
@@ -165,10 +170,18 @@ void packet_transactions() {
     endpoint.submission = failed;
     check(pump() == failed && rendered == 3 && endpoint.releases == 3 && !endpoint.held,
           "Fatal packet release failure was not propagated to the worker");
-    check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t) {
+    check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket&) {
               throw std::runtime_error("Injected render failure");
           }) == failed && endpoint.releases == 4 && endpoint.released_silence && !endpoint.held,
           "Render exception did not release the packet as silence");
+    check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket& submit) {
+              static_cast<void>(submit());
+              throw std::runtime_error("Injected failure after ReleaseBuffer");
+          }) == failed && endpoint.releases == 5 && !endpoint.released_silence && !endpoint.held,
+          "An exception after submission released a packet twice");
+    check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket&) {}) == failed &&
+          endpoint.releases == 6 && endpoint.released_silence && !endpoint.held,
+          "A callback that omitted submission leaked the packet");
 }
 
 } // namespace

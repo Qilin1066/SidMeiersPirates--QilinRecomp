@@ -601,11 +601,15 @@ struct InputState {
 } // namespace
 
 class Win32Media::Impl {
+    enum class Sink { wasapi, headless, headless_packet };
+
 public:
     explicit Impl(Win32MediaConfig config)
         : arena_(config), headless_(config.headless),
           poll_gamepad_(std::move(config.poll_gamepad)), physical_gamepad_(!headless_ && !poll_gamepad_),
-          output_([this](auto samples, auto padding) { render(samples, padding, false); }) {}
+          output_(WasapiOutput::with_submit([this](auto samples, auto padding, const WasapiOutput::Submit& submit) {
+              render(samples, padding, Sink::wasapi, submit);
+          })) {}
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
     void message(const X86WindowMessage& message) {
@@ -635,7 +639,12 @@ public:
         });
     }
 
-    void render(std::span<std::int16_t> samples, std::uint32_t padding, bool headless);
+    void render_headless(std::span<std::int16_t> samples) {
+        render(samples, 0, Sink::headless, [] { return true; });
+    }
+    void render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted) {
+        render(samples, padding, Sink::headless_packet, [accepted] { return accepted; });
+    }
     TraceInputFormat trace_input_format(std::uint32_t address) {
         const std::lock_guard lock(mutex_);
         const auto found = objects_.find(address);
@@ -655,6 +664,8 @@ public:
     }
 
 private:
+    template<class Submit>
+    void render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, const Submit& submit);
     bool has_foreground(const Device& device) const;
     bool focus_message(const X86WindowMessage& message);
     void refresh_focus(bool clear_gamepads = false);
@@ -686,6 +697,7 @@ private:
     std::uint32_t next_wave_handle_ = 0xe2000000;
     std::uint64_t submitted_frames_{};
     std::vector<float> mixed_;
+    std::vector<std::pair<PcmRing*, PcmRing::RenderCheckpoint>> render_checkpoints_;
     WasapiOutput output_;
 };
 
@@ -1367,36 +1379,54 @@ std::uint32_t Win32Media::Impl::call(Interface type, std::uint32_t slot, Args ar
     }
 }
 
-void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t padding, bool headless) {
-    if (headless != headless_ || samples.size() % WasapiOutput::channels) {
+template<class Submit>
+void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, const Submit& submit) {
+    if ((sink != Sink::wasapi) != headless_ || samples.size() % WasapiOutput::channels) {
         throw std::invalid_argument("Invalid multimedia render sink or frame size");
     }
     const std::lock_guard lock(mutex_);
     const auto played = submitted_frames_ - std::min<std::uint64_t>(submitted_frames_, padding);
-    mixed_.assign(samples.size(), 0.0f);
     for (auto& [address, object] : objects_) {
-        if (object.buffer) {
-            auto& pcm = object.buffer->pcm;
-            pcm.retire(played);
-            pcm.mix(mixed_, submitted_frames_);
-        }
+        if (object.buffer) { object.buffer->pcm.retire(played); }
     }
-    for (auto& [handle, wave] : waves_) {
-        retire_wave(wave, played);
-        if (wave.paused) {
-            continue;
+    for (auto& [handle, wave] : waves_) { retire_wave(wave, played); }
+
+    mixed_.assign(samples.size(), 0.0f);
+    const auto mix = [&](PcmRing& pcm, std::size_t offset) {
+        render_checkpoints_.emplace_back(&pcm, pcm.checkpoint_render());
+        return pcm.mix(std::span(mixed_).subspan(WasapiOutput::channels * offset), submitted_frames_ + offset);
+    };
+    const auto discard = [&] {
+        for (const auto& [pcm, checkpoint] : render_checkpoints_) { pcm->restore_render(checkpoint); }
+        render_checkpoints_.clear();
+    };
+    // Keep guest calls from seeing speculative cursor and queue state before the endpoint accepts it.
+    try {
+        for (auto& [address, object] : objects_) {
+            if (object.buffer) { mix(object.buffer->pcm, 0); }
         }
-        std::size_t offset = 0;
-        for (auto& job : wave.jobs) {
-            offset += job.pcm.mix(std::span(mixed_).subspan(2 * offset), submitted_frames_ + offset);
-            if (offset == mixed_.size() / 2) { break; }
+        for (auto& [handle, wave] : waves_) {
+            if (wave.paused) { continue; }
+            std::size_t offset = 0;
+            for (auto& job : wave.jobs) {
+                offset += mix(job.pcm, offset);
+                if (offset == mixed_.size() / WasapiOutput::channels) { break; }
+            }
         }
+        std::ranges::transform(mixed_, samples.begin(), [](float sample) {
+            return static_cast<std::int16_t>(std::clamp(std::lround(std::clamp(sample, -1.0f, 1.0f) * 32768.0f), -32768l, 32767l));
+        });
+        if (!submit()) {
+            discard();
+            return;
+        }
+    } catch (...) {
+        discard();
+        throw;
     }
-    std::ranges::transform(mixed_, samples.begin(), [](float sample) {
-        return static_cast<std::int16_t>(std::clamp(std::lround(std::clamp(sample, -1.0f, 1.0f) * 32768.0f), -32768l, 32767l));
-    });
+    render_checkpoints_.clear();
     submitted_frames_ += samples.size() / WasapiOutput::channels;
-    if (headless) {
+    if (sink == Sink::headless) {
         for (auto& [handle, wave] : waves_) { retire_wave(wave, submitted_frames_); }
         for (auto& [address, object] : objects_) {
             if (object.buffer) { object.buffer->pcm.retire(submitted_frames_); }
@@ -1573,6 +1603,10 @@ void Win32Media::service(const X86Memory& memory) { impl_->service(memory); }
 
 void Win32Media::on_message(const X86WindowMessage& message) { impl_->message(message); }
 
-void Win32Media::render_headless(std::span<std::int16_t> samples) { impl_->render(samples, 0, true); }
+void Win32Media::render_headless(std::span<std::int16_t> samples) { impl_->render_headless(samples); }
+
+void Win32Media::render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted) {
+    impl_->render_headless_packet(samples, padding, accepted);
+}
 
 } // namespace pirates

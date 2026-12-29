@@ -265,6 +265,66 @@ void wave_playback(Fixture& guest) {
     check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Completed waveform could not close");
 }
 
+void rejected_audio_packets(Fixture& guest) {
+    constexpr std::array<std::int16_t, 10> sound{100, -100, 200, -200, 300, -300, 400, -400, 500, -500};
+    const auto buffer = make_sound(guest, 20);
+    check(guest.method(buffer, 11, {0, 20, lock_out, lock_out + 4, 0, 0, 0}) == DS_OK,
+          "Could not lock PCM for packet rejection test");
+    const auto samples = guest.get(lock_out);
+    guest.copy(samples, std::span<const std::int16_t>(sound));
+    check(guest.method(buffer, 19, {samples, 20, 0, 0}) == DS_OK && guest.method(buffer, 12, {0, 0, 0}) == DS_OK,
+          "Could not start DirectSound PCM for packet rejection test");
+
+    check(guest.call("waveOutOpen", {out, WAVE_MAPPER, format, 0, 0, CALLBACK_NULL}) == MMSYSERR_NOERROR,
+          "Could not open waveform device for packet rejection test");
+    const auto wave = guest.get(out);
+    constexpr auto first_header = Fixture::data + 0x120;
+    constexpr auto second_header = Fixture::data + 0x140;
+    constexpr auto audio = Fixture::data + 0x1a0;
+    constexpr std::array<std::int16_t, 8> waveform{10, -10, 20, -20, 30, -30, 40, -40};
+    guest.copy(audio, std::span<const std::int16_t>(waveform));
+    for (const auto header : {first_header, second_header}) {
+        guest.put(header, audio + (header == first_header ? 0 : 8));
+        guest.put(header + 4, 8);
+        check(guest.call("waveOutPrepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.call("waveOutWrite", {wave, header, 32}) == MMSYSERR_NOERROR,
+              "Could not queue waveform packets for submission test");
+    }
+    const auto sound_cursors = [&](std::uint32_t play, std::uint32_t write) {
+        return guest.method(buffer, 4, {out, out + 4}) == DS_OK && guest.get(out) == play && guest.get(out + 4) == write;
+    };
+    const auto wave_position = [&](std::uint32_t frames, std::uint32_t first, std::uint32_t second) {
+        guest.put(out, TIME_SAMPLES);
+        return guest.call("waveOutGetPosition", {wave, out, 12}) == MMSYSERR_NOERROR && guest.get(out + 4) == frames &&
+               guest.get(first_header + 16) == (WHDR_PREPARED | first) &&
+               guest.get(second_header + 16) == (WHDR_PREPARED | second);
+    };
+
+    std::array<std::int16_t, 4> mixed{};
+    guest.media->render_headless_packet(mixed, 0, true);
+    check(mixed == std::array<std::int16_t, 4>{110, -110, 220, -220} && sound_cursors(0, 8) &&
+          wave_position(0, WHDR_INQUEUE, WHDR_INQUEUE), "An accepted packet advanced the play position before retirement");
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        guest.media->render_headless_packet(mixed, 0, false);
+        check(mixed == std::array<std::int16_t, 4>{330, -330, 440, -440} && sound_cursors(8, 8) &&
+              wave_position(2, WHDR_DONE, WHDR_INQUEUE), "Rejecting a packet discarded prior retirement or consumed new samples");
+    }
+    guest.media->render_headless_packet(mixed, 0, true);
+    check(mixed == std::array<std::int16_t, 4>{330, -330, 440, -440} && sound_cursors(8, 16) &&
+          wave_position(2, WHDR_DONE, WHDR_INQUEUE), "Audio did not resume from the rejected packet's first sample");
+
+    guest.media->render_headless_packet(mixed, 1, false);
+    check(mixed == std::array<std::int16_t, 4>{500, -500, 0, 0} && sound_cursors(12, 16) &&
+          wave_position(3, WHDR_DONE, WHDR_INQUEUE), "Partial padding retired unaccepted samples or dropped a valid retirement");
+    guest.media->render_headless_packet(mixed, 1, true);
+    check(mixed == std::array<std::int16_t, 4>{500, -500, 0, 0} && sound_cursors(12, 0) &&
+          wave_position(3, WHDR_DONE, WHDR_INQUEUE), "The one-shot DirectSound buffer did not resume after rejection");
+    guest.media->render_headless_packet({}, 0, true);
+    check(sound_cursors(0, 0) && wave_position(4, WHDR_DONE, WHDR_DONE) &&
+          guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Resumed packets did not finish retiring");
+    std::puts("PASS: rejected render packets keep earlier DirectSound and waveOut retirement");
+}
+
 void wave_position_units(Fixture& guest) {
     // Use stereo PCM at 32 kHz so both byte alignment and conversion from the 48 kHz render clock matter.
     guest.put(format, 0x00020001);
@@ -1433,6 +1493,8 @@ int main(int argc, char* argv[]) {
         sound_wrap(guest);
         Fixture waveform;
         wave_playback(waveform);
+        Fixture rejected;
+        rejected_audio_packets(rejected);
         Fixture positions;
         wave_position_units(positions);
         input_transitions(guest);
