@@ -39,6 +39,8 @@ constexpr std::size_t guest_cs_size = 24;
 constexpr std::size_t guest_find_data_size = 320;
 constexpr std::uint32_t thunk_base = 0xf1000000;
 constexpr std::uint32_t thunk_stride = 16;
+// Each isolated runtime models one process. Worker IDs occupy the range below it.
+constexpr std::uint32_t guest_process_id = 0x7fffffffu;
 constexpr std::array module_imports{
     Pe32ImportThunk{"kernel32.dll", std::string_view{"GetModuleHandleA"}, 0xf2a00000u},
 };
@@ -67,7 +69,7 @@ enum class Api : std::uint32_t {
     GetFileAttributes, FindFirst, FindNext, FindClose,
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
-    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime
+    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId
 };
 
 struct Definition {
@@ -133,8 +135,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "CreateMutexA", 3, 0},
     Definition{"kernel32.dll", "ReleaseMutex", 1, FALSE},
     Definition{"kernel32.dll", "GetSystemTimeAsFileTime", 1, ERROR_NOACCESS},
+    Definition{"kernel32.dll", "GetCurrentProcessId", 0, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetSystemTimeAsFileTime) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCurrentProcessId) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -833,7 +836,7 @@ std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32
     std::erase_if(active_threads_, [](const auto& worker) {
         return WaitForSingleObject(worker->handle.get(), 0) == WAIT_OBJECT_0;
     });
-    if (active_threads_.size() == max_threads_ || next_thread_id_ == UINT32_MAX) {
+    if (active_threads_.size() == max_threads_ || next_thread_id_ == guest_process_id) {
         api_error(ERROR_MAX_THRDS_REACHED);
     }
     const auto guest_id = next_thread_id_++;
@@ -1764,6 +1767,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         write32(output, 4, static_cast<std::uint32_t>(value >> 32));
         return 0;
     }
+    case Api::GetCurrentProcessId:
+        return guest_process_id;
     case Api::Sleep:
         timing_.sleep(args[0]);
         return 0;
