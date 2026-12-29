@@ -46,7 +46,7 @@ enum class Api : std::uint32_t {
     CreateWindow, PostMessage, PeekMessage, DispatchMessage,
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
     FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
-    ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage
+    ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient
 };
 
 struct Definition {
@@ -95,8 +95,11 @@ constexpr std::array definitions{
     Definition{"user32.dll", "GetClipCursor", 1, 0},
     Definition{"user32.dll", "GetCursorPos", 1, 0},
     Definition{"user32.dll", "PostQuitMessage", 1, 0},
+    Definition{"user32.dll", "GetClientRect", 2, 0},
+    Definition{"user32.dll", "ClientToScreen", 2, 0},
+    Definition{"user32.dll", "ScreenToClient", 2, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::PostQuitMessage) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::ScreenToClient) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -126,6 +129,9 @@ std::string_view trace_api(Api api) {
     case Api::PeekMessage: return "user32.dll!PeekMessageA";
     case Api::GetClipCursor: return "user32.dll!GetClipCursor";
     case Api::GetCursorPos: return "user32.dll!GetCursorPos";
+    case Api::GetClientRect: return "user32.dll!GetClientRect";
+    case Api::ClientToScreen: return "user32.dll!ClientToScreen";
+    case Api::ScreenToClient: return "user32.dll!ScreenToClient";
     case Api::QueryPerformanceCounter: return "kernel32.dll!QueryPerformanceCounter";
     case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
     case Api::Sleep: return "kernel32.dll!Sleep";
@@ -146,6 +152,9 @@ std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::u
         }
         if (api == Api::GetClipCursor || api == Api::GetCursorPos) {
             return x86_abi::TraceOutput{args[0], api == Api::GetClipCursor ? 16u : 8u};
+        }
+        if (api == Api::GetClientRect || api == Api::ClientToScreen || api == Api::ScreenToClient) {
+            return x86_abi::TraceOutput{args[1], api == Api::GetClientRect ? 16u : 8u};
         }
     }
     return std::nullopt;
@@ -533,7 +542,13 @@ private:
     std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
     std::unordered_map<std::wstring, std::weak_ptr<Object>> named_events_;
     std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
-    std::unordered_map<std::uint32_t, std::thread::id> windows_;
+    struct Window {
+        std::thread::id owner;
+        POINT client_origin;
+        std::uint32_t width;
+        std::uint32_t height;
+    };
+    std::unordered_map<std::uint32_t, Window> windows_;
     std::deque<QueuedMessage> messages_;
     std::unordered_map<std::thread::id, std::uint32_t> pending_quits_;
     POINT cursor_{};
@@ -789,6 +804,14 @@ bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, con
     X86WindowMessage queued{guest_window, message.message, message.wparam, message.lparam,
                             message.time, message.screen_x, message.screen_y};
     const auto kind = message.message;
+    if (kind == WM_MOVE) {
+        window->second.client_origin = {GET_X_LPARAM(message.lparam), GET_Y_LPARAM(message.lparam)};
+    }
+    if (kind == WM_SIZE) {
+        const auto size = message.wparam == SIZE_MINIMIZED ? 0 : message.lparam;
+        window->second.width = LOWORD(size);
+        window->second.height = HIWORD(size);
+    }
     const bool app_deactivated = kind == WM_ACTIVATEAPP && !message.wparam;
     const bool window_deactivated = kind == WM_KILLFOCUS || kind == WM_CLOSE ||
         (kind == WM_SIZE && message.wparam == SIZE_MINIMIZED) ||
@@ -825,7 +848,7 @@ bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, con
     if (messages_.size() >= message_limit) {
         return false;
     }
-    messages_.push_back({window->second, queued});
+    messages_.push_back({window->second.owner, queued});
     return true;
 }
 
@@ -844,8 +867,44 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
             api_error(ERROR_INVALID_WINDOW_HANDLE);
         }
         const auto token = new_token();
-        windows_.emplace(token, caller);
+        const auto initial_position = [](std::uint32_t value) {
+            const auto signed_value = std::bit_cast<std::int32_t>(value);
+            return signed_value == CW_USEDEFAULT ? 0 : signed_value;
+        };
+        const auto initial_size = [](std::uint32_t value) {
+            return static_cast<std::uint32_t>(std::max(0, std::bit_cast<std::int32_t>(value)));
+        };
+        windows_.emplace(token, Window{caller, {initial_position(args[4]), initial_position(args[5])},
+                                       initial_size(args[6]), initial_size(args[7])});
         return token;
+    }
+    if (api == Api::GetClientRect || api == Api::ClientToScreen || api == Api::ScreenToClient) {
+        const std::lock_guard lock(mutex_);
+        const auto window = windows_.find(args[0]);
+        if (window == windows_.end()) {
+            api_error(ERROR_INVALID_WINDOW_HANDLE);
+        }
+        const auto& geometry = window->second;
+        if (api == Api::GetClientRect) {
+            const auto fields = memory.write(args[1], 16);
+            write32(fields, 0, 0);
+            write32(fields, 4, 0);
+            write32(fields, 8, geometry.width);
+            write32(fields, 12, geometry.height);
+            return TRUE;
+        }
+        const auto fields = memory.write(args[1], 8);
+        const auto direction = api == Api::ClientToScreen ? 1 : -1;
+        const auto x = std::bit_cast<std::int32_t>(read32(fields, 0)) +
+                       direction * std::int64_t{geometry.client_origin.x};
+        const auto y = std::bit_cast<std::int32_t>(read32(fields, 4)) +
+                       direction * std::int64_t{geometry.client_origin.y};
+        if (!std::in_range<std::int32_t>(x) || !std::in_range<std::int32_t>(y)) {
+            api_error(ERROR_ARITHMETIC_OVERFLOW);
+        }
+        write32(fields, 0, static_cast<std::uint32_t>(x));
+        write32(fields, 4, static_cast<std::uint32_t>(y));
+        return TRUE;
     }
     if (api == Api::PostQuitMessage) {
         const std::lock_guard lock(mutex_);
@@ -861,7 +920,7 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         if (messages_.size() >= message_limit) {
             api_error(ERROR_NOT_ENOUGH_QUOTA);
         }
-        messages_.push_back({window == windows_.end() ? caller : window->second,
+        messages_.push_back({window == windows_.end() ? caller : window->second.owner,
                              {args[0], args[1], args[2], std::bit_cast<std::int32_t>(args[3]),
                               static_cast<std::uint32_t>(timing_.counter() / 1'000'000), 0, 0}});
         return TRUE;
@@ -874,7 +933,7 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         {
             const std::lock_guard lock(mutex_);
             const auto window = windows_.find(message.window);
-            if (window == windows_.end() || window->second != caller) {
+            if (window == windows_.end() || window->second.owner != caller) {
                 api_error(ERROR_INVALID_WINDOW_HANDLE);
             }
         }
@@ -888,7 +947,7 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
     constexpr std::uint32_t thread_messages_only = 0xffffffffu;
     if (args[1] && args[1] != thread_messages_only) {
         const auto window = windows_.find(args[1]);
-        if (window == windows_.end() || window->second != caller) {
+        if (window == windows_.end() || window->second.owner != caller) {
             api_error(ERROR_INVALID_WINDOW_HANDLE);
         }
     }
@@ -1011,6 +1070,9 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::PostQuitMessage:
     case Api::PeekMessage:
     case Api::DispatchMessage:
+    case Api::GetClientRect:
+    case Api::ClientToScreen:
+    case Api::ScreenToClient:
         return window_call(api, args, memory);
     case Api::ClipCursor:
     case Api::GetClipCursor:
@@ -1116,7 +1178,18 @@ bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* 
         };
         if (auto* trace = impl_->trace()) {
             if (const auto name = trace_api(api); !name.empty()) {
-                return x86_abi::observe(*trace, name, args, thread, memory, live,
+                std::array<std::uint32_t, 4> point_args{};
+                auto observed_args = args;
+                if (api == Api::ClientToScreen || api == Api::ScreenToClient) {
+                    try {
+                        const auto point = memory.read(args[1], 8);
+                        point_args = {args[0], args[1], read32(point, 0), read32(point, 4)};
+                        observed_args = point_args;
+                    } catch (const X86MemoryFault&) {
+                        // The live thunk owns access checks and the guest's LastError.
+                    }
+                }
+                return x86_abi::observe(*trace, name, observed_args, thread, memory, live,
                                        [&](std::uint32_t eax) { return trace_output(api, args, eax); });
             }
         }

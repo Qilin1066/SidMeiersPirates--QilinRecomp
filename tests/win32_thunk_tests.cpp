@@ -379,11 +379,28 @@ void cursor_calls(Win32Thunks& runtime) {
     check(runtime.post_host_window_message(window, {WM_SETFOCUS, 0, 0, 0, 0, 0}) &&
           runtime.post_host_window_message(other, {WM_MOUSEMOVE, 0, 0, 0, -100, -33}),
           "Host focus and hover did not reach the two windows");
-    guest.put(rect + 0, value(-110));
-    guest.put(rect + 4, value(-50));
-    guest.put(rect + 8, value(-90));
-    guest.put(rect + 12, value(-30));
-    check(guest.call(runtime, "ClipCursor", {rect}) == TRUE, "Cursor clip rejected a signed rectangle");
+    check(guest.call(runtime, "GetClientRect", {window, rect}) == TRUE &&
+          guest.get(rect + 8) == 100 && guest.get(rect + 12) == 100, "Initial guest client size was lost");
+    check(runtime.post_host_window_message(window, {WM_MOVE, 0, std::bit_cast<std::int32_t>(0xffceff92u),
+                                                     0, 0, 0}) &&
+          runtime.post_host_window_message(window, {WM_SIZE, SIZE_RESTORED, 0x00140014, 0, 0, 0}),
+          "Host geometry did not reach the guest window");
+    check(guest.call(runtime, "GetClientRect", {window, rect}) == TRUE &&
+          !guest.get(rect) && !guest.get(rect + 4) && guest.get(rect + 8) == 20 && guest.get(rect + 12) == 20,
+          "Client rect did not reflect its host resize");
+    check(guest.call(runtime, "ClientToScreen", {window, rect}) == TRUE &&
+          guest.call(runtime, "ClientToScreen", {window, rect + 8}) == TRUE &&
+          guest.get(rect) == value(-110) && guest.get(rect + 4) == value(-50) &&
+          guest.get(rect + 8) == value(-90) && guest.get(rect + 12) == value(-30) &&
+          guest.call(runtime, "ClipCursor", {rect}) == TRUE, "Client-space rectangle did not yield a screen clip");
+    guest.put(result, value(-90));
+    guest.put(result + 4, value(-30));
+    check(guest.call(runtime, "ScreenToClient", {window, result}) == TRUE &&
+          guest.get(result) == 20 && guest.get(result + 4) == 20, "Inverse coordinate conversion lost the origin");
+    guest.put(result, 0x7fffffff);
+    check(guest.call(runtime, "ScreenToClient", {window, result}) == FALSE &&
+          guest.cpu.last_error == ERROR_ARITHMETIC_OVERFLOW && guest.get(result) == 0x7fffffff &&
+          guest.get(result + 4) == 20, "Coordinate overflow partially changed the guest point");
     guest.put(rect + 8, value(-110));
     check(guest.call(runtime, "ClipCursor", {rect}) == FALSE && guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
           guest.call(runtime, "ClipCursor", {0xffffffffu}) == FALSE && guest.cpu.last_error == ERROR_NOACCESS,
@@ -421,6 +438,8 @@ void cursor_calls(Win32Thunks& runtime) {
     check(runtime.post_host_window_message(window, {WM_SIZE, SIZE_MINIMIZED, 0, 0, 0, 0}) &&
           runtime.post_host_window_message(window, move), "Minimize did not reach the cursor owner");
     read_mouse(client, -125, -10, WM_MOUSEMOVE);
+    check(guest.call(runtime, "GetClientRect", {window, result}) == TRUE &&
+          !guest.get(result + 8) && !guest.get(result + 12), "Minimize did not clear the drawable client area");
     check(guest.call(runtime, "GetClipCursor", {result}) == TRUE && guest.get(result) == default_left &&
           guest.get(result + 8) == default_right, "Minimize did not release the clip");
     guest.put(rect + 8, value(-90));
@@ -741,8 +760,20 @@ void replay_calls(const std::filesystem::path& root) {
               "Replay lost the cursor confinement rectangle");
     };
     cursor_queries(record, recording_guest);
-    check(trace.entries.size() == 9 && trace.entries.front().api == "kernel32.dll!QueryPerformanceCounter" &&
-          trace.entries.back().api == "user32.dll!GetClipCursor", "Trace omitted or misidentified a thunk call");
+    check(record.post_host_window_message(window, {WM_MOVE, 0, std::bit_cast<std::int32_t>(0xffceff92u),
+                                                     0, 0, 0}), "Recording failed to receive a client move");
+    const auto convert = [&](Win32Thunks& runtime, Guest& guest) {
+        guest.put(output, 20);
+        guest.put(output + 4, 20);
+        check(guest.call(runtime, "ClientToScreen", {window, output}) == TRUE &&
+              guest.get(output) == 0xffffffa6u && guest.get(output + 4) == 0xffffffe2u,
+              "Replay lost the signed geometry conversion");
+    };
+    convert(record, recording_guest);
+    check(trace.entries.size() == 10 && trace.entries.front().api == "kernel32.dll!QueryPerformanceCounter" &&
+          trace.entries.back().api == "user32.dll!ClientToScreen" &&
+          trace.entries.back().args == std::vector<std::uint32_t>{window, output, 20, 20},
+          "Trace omitted the original point data or misidentified a thunk call");
 
     trace.replay = true;
     const auto playback_clock = std::make_shared<pirates::ManualWin32Clock>(22ms);
@@ -750,6 +781,7 @@ void replay_calls(const std::filesystem::path& root) {
     Guest playback_guest;
     play(playback, playback_guest);
     cursor_queries(playback, playback_guest);
+    convert(playback, playback_guest);
     check(playback_clock->elapsed() == 22ms && trace.cursor == trace.entries.size() &&
           playback_guest.cpu.last_error == ERROR_BUSY, "Replay called the live clock or lost LastError");
 

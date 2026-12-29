@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- D25 added guest client rectangle and coordinate conversions backed by Win32 host move and resize events. The test derives a signed screen clip from a 20-by-20 client area, checks the inverse conversion, rejects overflowing coordinates without changing guest memory, and replays the recorded conversion with original point data. The Windows thunk CTest passed in 0.13 seconds. The code diff records 2 files changed, 121 insertions(+), 16 deletions(-).
+
 - D25 models PostQuitMessage as a thread-wide quit after that thread's posted queue drains. Consecutive requests use the latest exit code. The fixture verified thread isolation, filters, peek without removal, retrieval timestamps, and one-time removal. The Windows thunk CTest passed. A native message-only HWND probe confirmed the same queue ordering and filter behavior. The code diff records 2 files changed, 61 insertions(+), 3 deletions(-).
 
 ## Checkpoint, 2026-12-28
@@ -183,7 +185,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
-| D25 | Partial | The HWND forwarding and virtual guest cursor tests pass for signed screen and client coordinates, focus loss, minimize, clip release and deterministic playback. The active guest window still needs to bind to the presenter sink. Physical Alt-Tab and confinement on a real desktop remain. |
+| D25 | Partial | The real HWND and guest tests pass for focus, DPI resize, signed coordinate conversion, cursor clipping and release, deterministic playback, and low-priority quit. The active guest still needs to bind to the presenter sink. Physical Alt-Tab and desktop confinement remain. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Playback retirement, stale estimates, underrun gaps, write cursors and bounded startup retry passed. The worker retries transient endpoint failures and stops on permanent reopen errors. Seven silent live callback-stall underruns recovered. Physical disconnect/reopen and hardware overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |
