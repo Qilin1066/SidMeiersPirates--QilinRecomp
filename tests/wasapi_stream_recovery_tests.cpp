@@ -83,7 +83,39 @@ void exercise(std::initializer_list<OpenStatus> opens, std::initializer_list<Pum
     check(renders == expected_renders, "Unexpected number of renders across reconnection");
 }
 
-enum class CancelWhen { before_open, opening, running, pumping, poll_wait, recovering, retry_wait };
+void playback_while_reconnecting() {
+    using enum OpenStatus;
+    using enum StreamState;
+    constexpr std::array opens{retry, opened, retry, opened, OpenStatus::failed};
+    constexpr std::array pumps{PumpStatus::active, PumpStatus::reopen, PumpStatus::active, PumpStatus::reopen};
+    FixtureStream stream{opens, pumps};
+    unsigned accepted{};
+    unsigned pending{};
+    unsigned rendered{};
+    unsigned rejected{};
+    run_stream_worker(stream,
+        [&](std::span<const short>) {
+            rendered += pending;
+            pending = 0;
+        },
+        [&](StreamState state) {
+            if (state == running) { return; }
+            if (accepts_playback(state)) {
+                check(state == recovering, "Startup accepted playback before any endpoint was established");
+                ++accepted;
+                ++pending;
+            } else {
+                check(state == starting || state == stopped, "An established stream refused playback while reconnecting");
+                ++rejected;
+            }
+        }, [](std::chrono::milliseconds) { return true; });
+    check(accepted == 2 && rendered == 1 && pending == 1 && rejected == 2,
+          "Playback requests were not accepted through recovery and resumed with the next endpoint");
+    check(!accepts_playback(stopped) && !accepts_playback(starting) && accepts_playback(running),
+          "The endpoint start decision accepted initial or terminal failure");
+}
+
+enum class CancelWhen { before_open, opening, starting, running, pumping, poll_wait, recovering, retry_wait };
 
 void cancel_worker(CancelWhen when, OpenStatus opened, PumpStatus pumped,
                    unsigned expected_opens, unsigned expected_pumps,
@@ -124,6 +156,7 @@ void cancel_worker(CancelWhen when, OpenStatus opened, PumpStatus pumped,
     run_stream_worker(endpoint, nullptr,
         [&](StreamState state) {
             states.push_back(state);
+            if (state == StreamState::starting) { endpoint.reach(CancelWhen::starting); }
             if (state == StreamState::running) { endpoint.reach(CancelWhen::running); }
             if (state == StreamState::recovering) { endpoint.reach(CancelWhen::recovering); }
         },
@@ -260,10 +293,10 @@ int main() {
     using enum StreamState;
     try {
         exercise({Open::failed}, {}, {stopped}, {}, 0);
-        exercise({Open::retry, Open::opened}, {active}, {recovering, running, stopped}, {250ms, 4ms}, 1, true);
-        exercise({Open::retry, Open::retry}, {}, {recovering, stopped}, {250ms}, 0);
-        exercise({Open::retry, Open::failed}, {}, {recovering, stopped}, {250ms}, 0);
-        exercise({Open::retry}, {}, {recovering, stopped}, {250ms}, 0, true);
+        exercise({Open::retry, Open::opened}, {active}, {starting, running, stopped}, {250ms, 4ms}, 1, true);
+        exercise({Open::retry, Open::retry}, {}, {starting, stopped}, {250ms}, 0);
+        exercise({Open::retry, Open::failed}, {}, {starting, stopped}, {250ms}, 0);
+        exercise({Open::retry}, {}, {starting, stopped}, {250ms}, 0, true);
         exercise({Open::opened}, {failed}, {running, stopped}, {}, 0);
         exercise({Open::opened}, {active}, {running, stopped}, {4ms}, 1, true);
         exercise({Open::opened}, {reopen}, {running, recovering, stopped}, {250ms}, 0, true);
@@ -276,14 +309,17 @@ int main() {
         cancel_worker(CancelWhen::before_open, Open::opened, active, 0, 0, {stopped}, {});
         cancel_worker(CancelWhen::opening, Open::opened, active, 1, 0, {stopped}, {});
         cancel_worker(CancelWhen::opening, Open::retry, active, 1, 0, {stopped}, {});
+        cancel_worker(CancelWhen::starting, Open::retry, active, 1, 0, {starting, stopped}, {});
         cancel_worker(CancelWhen::running, Open::opened, active, 1, 0, {running, stopped}, {});
         cancel_worker(CancelWhen::pumping, Open::opened, active, 1, 1, {running, stopped}, {});
         cancel_worker(CancelWhen::pumping, Open::opened, reopen, 1, 1, {running, stopped}, {});
         cancel_worker(CancelWhen::poll_wait, Open::opened, active, 1, 1, {running, stopped}, {4ms});
-        cancel_worker(CancelWhen::recovering, Open::retry, active, 1, 0, {recovering, stopped}, {});
+        cancel_worker(CancelWhen::recovering, Open::opened, reopen, 1, 1, {running, recovering, stopped}, {});
         cancel_worker(CancelWhen::retry_wait, Open::opened, reopen, 1, 1, {running, recovering, stopped}, {250ms});
         packet_transactions();
-        std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and nine stop-token boundaries");
+        playback_while_reconnecting();
+        std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and ten stop-token boundaries");
+        std::puts("PASS: established WASAPI streams accept queued playback while reconnecting");
         std::puts("PASS: WASAPI packet backpressure, bounded acquisition retry and release ordering");
         return 0;
     } catch (const std::exception& error) {

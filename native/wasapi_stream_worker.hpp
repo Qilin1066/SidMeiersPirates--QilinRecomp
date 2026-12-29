@@ -5,15 +5,19 @@
 
 namespace pirates::wasapi {
 
-enum class StreamState { stopped, running, recovering };
+enum class StreamState { stopped, starting, running, recovering };
 enum class OpenStatus { opened, retry, failed };
 enum class PumpStatus { active, reopen, failed };
+
+constexpr bool accepts_playback(StreamState state) noexcept {
+    return state == StreamState::running || state == StreamState::recovering;
+}
 
 // The endpoint and its COM interfaces are owned by the worker for its entire lifetime.
 template<class Stream, class Render, class Publish, class Wait>
 void run_stream_worker(Stream& stream, const Render& render, Publish publish, Wait wait, std::stop_token stop = {}) {
     using namespace std::chrono_literals;
-    bool recovering = false;
+    bool retrying = false;
     bool has_opened = false;
     while (!stop.stop_requested()) {
         const auto open_status = stream.open();
@@ -23,7 +27,7 @@ void run_stream_worker(Stream& stream, const Render& render, Publish publish, Wa
         }
         if (open_status == OpenStatus::opened) {
             has_opened = true;
-            recovering = false;
+            retrying = false;
             publish(StreamState::running);
             auto status = PumpStatus::active;
             while (!stop.stop_requested()) {
@@ -37,14 +41,14 @@ void run_stream_worker(Stream& stream, const Render& render, Publish publish, Wa
         } else {
             stream.close();
             // Give startup one retry after transient invalidation.
-            if (open_status == OpenStatus::failed || (!has_opened && recovering)) {
+            if (open_status == OpenStatus::failed || (!has_opened && retrying)) {
                 break;
             }
         }
         if (stop.stop_requested()) { break; }
-        if (!recovering) {
-            recovering = true;
-            publish(StreamState::recovering);
+        if (!retrying) {
+            retrying = true;
+            publish(has_opened ? StreamState::recovering : StreamState::starting);
         }
         if (stop.stop_requested() || !wait(250ms)) {
             break;

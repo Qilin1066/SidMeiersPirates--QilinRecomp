@@ -23,6 +23,7 @@ public:
     explicit WasapiOutput(Render render);
     [[nodiscard]] static WasapiOutput with_submit(RenderAndSubmit render);
     ~WasapiOutput();
+    // Wait for the first endpoint. An established stream can accept playback while it reconnects.
     [[nodiscard]] bool start();
 
 private:

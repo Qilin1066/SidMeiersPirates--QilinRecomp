@@ -150,7 +150,7 @@ public:
     bool start() {
         const std::lock_guard lock(start_mutex_);
         if (const auto state = state_.load(); state != StreamState::stopped) {
-            return state == StreamState::running;
+            return wasapi::accepts_playback(state);
         }
         if (thread_.joinable()) {
             thread_.join();
@@ -168,7 +168,7 @@ public:
             bool reported = false;
             const auto publish = [&](StreamState state) {
                 state_ = state;
-                if (!reported && state != StreamState::recovering) {
+                if (!reported && (state == StreamState::running || state == StreamState::stopped)) {
                     reported = true;
                     opened.set_value(state == StreamState::running);
                 }

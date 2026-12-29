@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- E27 distinguishes first startup from reconnection of an established endpoint. The worker accepts new playback only after establishment and renders queued work after reconnect. The old running-only behavior failed the new fixture. Strict MSVC media and worker and diagnostic UBSan worker passed. Silent live playback and underrun passed after a 140 ms stall. Four callbacks resumed and retired 9,600 bytes. The code diff records 4 files changed, 57 insertions(+), 16 deletions(-).
+
 - Final isolated Windows x64 C++23 Release build passed all 27 CTests in 23.02 seconds with Vulkan synchronization validation, including 13 GPU and five desktop tests. Win32 thunks passed in 0.17 seconds, the linked-window CTest in 0.76 seconds, the media suite in 0.02 seconds, and the GPU shader fixture in 1.06 seconds. Linked bring-up and input, RNG and timer replay passed. The linked desktop guest received the real 464-by-281 WM_SIZE.
 
 - H44 MSVC AddressSanitizer passed the PCM, WASAPI worker and Win32 media suites. It also passed the two project-owned shader suites in 14.73 seconds with 69 offline translator calls, and the instrumented depth/stencil Vulkan fixture matched 640 destination texels across both formats. Cached third-party shader libraries stayed outside instrumentation, and the scratch builds disabled STL annotations to match those archives. The three audio suites also passed diagnostic UBSan.
