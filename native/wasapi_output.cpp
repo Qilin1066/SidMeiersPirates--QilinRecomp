@@ -44,12 +44,14 @@ OpenStatus classify_open(HRESULT result) {
 }
 
 struct RenderStream {
-    explicit RenderStream(std::uint64_t& generation) : generation_source(generation) {}
+    RenderStream(std::uint64_t& generation, const WasapiOutput::ObservePadding& observe)
+        : generation_source(generation), observe_padding(observe) {}
 
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> renderer;
     wasapi::RenderPackets packets;
     std::uint64_t& generation_source;
+    const WasapiOutput::ObservePadding& observe_padding;
     UINT32 capacity{};
     bool started{};
 
@@ -70,7 +72,9 @@ struct RenderStream {
     }
 
     PumpStatus pump(const WasapiOutput::RenderAndSubmit& render) {
-        return packets.pump(*this, capacity, render);
+        return packets.pump(*this, capacity, render, [&](std::uint32_t padding, std::uint64_t generation) {
+            if (observe_padding) { observe_padding(padding, generation); }
+        });
     }
 
     PumpStatus read_padding(std::uint32_t& padding) {
@@ -145,7 +149,7 @@ private:
 
 class WasapiOutput::Impl {
 public:
-    explicit Impl(RenderAndSubmit render) : render_(std::move(render)) {}
+    Impl(RenderAndSubmit render, ObservePadding observe) : render_(std::move(render)), observe_(std::move(observe)) {}
 
     bool start() {
         const std::lock_guard lock(start_mutex_);
@@ -164,7 +168,7 @@ public:
                 return;
             }
 
-            RenderStream stream(generation_);
+            RenderStream stream(generation_, observe_);
             bool reported = false;
             const auto publish = [&](StreamState state) {
                 state_ = state;
@@ -187,6 +191,7 @@ public:
 
 private:
     RenderAndSubmit render_;
+    ObservePadding observe_;
     std::mutex start_mutex_;
     std::atomic<StreamState> state_{StreamState::stopped};
     // Only the current worker changes the generation. Start joins the old worker before creating another.
@@ -195,13 +200,14 @@ private:
 };
 
 WasapiOutput::WasapiOutput(Render render)
-    : WasapiOutput(TransactionalTag{}, wasapi::submit_after_render(std::move(render))) {}
+    : WasapiOutput(TransactionalTag{}, wasapi::submit_after_render(std::move(render)), {}) {}
 
-WasapiOutput WasapiOutput::with_submit(RenderAndSubmit render) {
-    return WasapiOutput(TransactionalTag{}, std::move(render));
+WasapiOutput WasapiOutput::with_submit(RenderAndSubmit render, ObservePadding observe) {
+    return WasapiOutput(TransactionalTag{}, std::move(render), std::move(observe));
 }
 
-WasapiOutput::WasapiOutput(TransactionalTag, RenderAndSubmit render) : impl_(std::make_unique<Impl>(std::move(render))) {}
+WasapiOutput::WasapiOutput(TransactionalTag, RenderAndSubmit render, ObservePadding observe)
+    : impl_(std::make_unique<Impl>(std::move(render), std::move(observe))) {}
 WasapiOutput::~WasapiOutput() = default;
 bool WasapiOutput::start() { return impl_->start(); }
 

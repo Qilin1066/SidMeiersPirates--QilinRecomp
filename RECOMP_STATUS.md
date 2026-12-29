@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- E27 retires valid endpoint padding even when packet acquisition fails. The injected failure and replacement preserved the confirmed DirectSound frame and completed waveOut header. Suppressing the observer failed the regression. Strict MSVC and diagnostic UBSan worker and media passed, along with live silent playback and underrun. The code diff records 7 files changed, 113 insertions(+), 36 deletions(-).
+
 - F33 added a validated StretchRect surface dispatcher and routed Vulkan replay color blits through it. The GPU fixture rejected unsupported metadata and matched all 32 independently authored D24/S8 and D32/S8 depth and stencil texels. The four affected CTests passed in 4.57 seconds under synchronization validation. Strict Clang syntax passed. The code diff records 4 files changed, 508 insertions(+), 35 deletions(-).
 
 - D25 extended the real desktop regression to destroy the guest primary while keeping the presenter open. The replacement guest received the cached 337-by-219 extent, the subsequent 349-by-227 HWND resize, and another presented frame. The headless and desktop cases each passed five consecutive times in 5.45 seconds with Vulkan synchronization validation for desktop. The code diff records 1 file changed, 12 insertions(+), 2 deletions(-).
@@ -237,7 +239,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
 | D25 | Partial | The linked Vulkan guest receives native messages. Tests cover startup geometry, resize, minimize clip release, restore, dispatch, close and destroy ordering, and rebinding a new primary window. Physical Alt-Tab and real desktop confinement remain unverified. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
-| E27 | Partial | Simulated full buffers, rejected acquisition/release, cancellation and endpoint replacement pass. Generation-aware remix preserves confirmed retirement and restores unconfirmed audio from current PCM. Frames the old endpoint played after its final observed padding may repeat. Earlier silent live playback and underrun passed. Hardware disconnect and forced overrun remain unverified. |
+| E27 | Partial | Simulated full buffers, rejected acquisition/release, cancellation and endpoint replacement pass. Established recovery accepts new playback and preserves retirement confirmed on failed acquisition. Frames played after the final observed padding may repeat. Live silent playback and underrun passed. Physical disconnect and forced overrun remain unverified. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |
 | E29 | Green | Synthetic keyboard, mouse, and gamepad polling and buffering passed, including focus, overflow, acquisition, exclusive fallback and replay. Custom and SDK gamepad layouts pass through the known virtual instance. Guest enumeration and physical device integration remain. |
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |

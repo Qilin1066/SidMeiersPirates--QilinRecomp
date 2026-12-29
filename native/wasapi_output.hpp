@@ -19,16 +19,18 @@ public:
     // Fill the samples before calling Submit on the worker thread. The sample span is invalid after Submit.
     // The callback must neither retain Submit nor transfer it to another thread.
     using RenderAndSubmit = std::function<void(std::span<std::int16_t>, std::uint32_t padding_frames, const Submit&)>;
+    // Delivers valid padding when acquisition fails before the render callback.
+    using ObservePadding = std::function<void(std::uint32_t padding_frames, std::uint64_t stream_generation)>;
 
     explicit WasapiOutput(Render render);
-    [[nodiscard]] static WasapiOutput with_submit(RenderAndSubmit render);
+    [[nodiscard]] static WasapiOutput with_submit(RenderAndSubmit render, ObservePadding observe = {});
     ~WasapiOutput();
     // Wait for the first endpoint. An established stream can accept playback while it reconnects.
     [[nodiscard]] bool start();
 
 private:
     struct TransactionalTag {};
-    WasapiOutput(TransactionalTag, RenderAndSubmit render);
+    WasapiOutput(TransactionalTag, RenderAndSubmit render, ObservePadding observe);
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

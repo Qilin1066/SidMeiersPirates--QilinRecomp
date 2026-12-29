@@ -55,6 +55,8 @@ public:
     // Supply a different nonzero generation to model a replacement endpoint.
     void render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted,
                                 std::uint64_t generation = 1);
+    // Models a successful padding query followed by a failed packet acquisition.
+    void observe_headless_padding(std::uint32_t padding, std::uint64_t generation = 1);
 
 private:
     class Impl;

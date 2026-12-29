@@ -380,7 +380,39 @@ void replacement_endpoint(Fixture& guest) {
     std::array<std::int16_t, 6> mixed{};
     guest.media->render_headless_packet(mixed, 0, true, 11);
     check(mixed == std::array<std::int16_t, 6>{3110, -3110, 3220, -3220, 3330, -3330}, "Unexpected original endpoint mix");
-    guest.media->render_headless_packet({}, 2, false, 11);
+    struct InvalidatedEndpoint {
+        unsigned queries{};
+        unsigned acquisitions{};
+        unsigned releases{};
+        wasapi::PumpStatus read_padding(std::uint32_t& padding) {
+            padding = 2;
+            return queries++ == 0 ? wasapi::PumpStatus::active : wasapi::PumpStatus::reopen;
+        }
+        wasapi::AcquiredPacket acquire(std::uint32_t frames) {
+            check(frames == 1, "Old endpoint did not request its single available frame");
+            ++acquisitions;
+            return {wasapi::AcquireStatus::retry};
+        }
+        wasapi::PumpStatus release(std::uint32_t, bool) {
+            ++releases;
+            return wasapi::PumpStatus::failed;
+        }
+    } old_endpoint;
+    wasapi::RenderPackets old_stream;
+    old_stream.begin_stream(11);
+    unsigned observations{};
+    unsigned renders{};
+    const auto pump_old = [&] {
+        return old_stream.pump(old_endpoint, 3,
+            [&](std::span<std::int16_t>, std::uint32_t, const wasapi::SubmitPacket&) { ++renders; },
+            [&](std::uint32_t padding, std::uint64_t generation) {
+                guest.media->observe_headless_padding(padding, generation);
+                ++observations;
+            });
+    };
+    check(pump_old() == wasapi::PumpStatus::active && pump_old() == wasapi::PumpStatus::reopen && observations == 1 &&
+          old_endpoint.acquisitions == 1 && !old_endpoint.releases && !renders,
+          "Old endpoint failed to publish one valid padding observation before invalidating");
     check(sound_cursors(active_sound, 4, 12) && wave_position(active_wave, 1) &&
           guest.get(first_header + 16) == (WHDR_PREPARED | WHDR_DONE) &&
           guest.get(second_header + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "Old endpoint did not confirm exactly one frame");

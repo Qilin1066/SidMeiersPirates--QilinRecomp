@@ -209,6 +209,7 @@ void packet_transactions() {
     std::uint64_t generation = 7;
     packets.begin_stream(generation);
     unsigned rendered{};
+    unsigned observations{};
     const auto render = [&](std::span<std::int16_t> samples, std::uint32_t padding, const SubmitPacket& submit) {
         check(samples.data() == endpoint.samples.data() && samples.size() == endpoint.held * 2 &&
               padding == endpoint.padding && submit.stream_generation() == generation,
@@ -218,31 +219,37 @@ void packet_transactions() {
         check(!endpoint.held && accepted == (endpoint.submission == PumpStatus::active) && submit() == accepted,
               "Submit did not synchronously report a single release result");
     };
-    const auto pump = [&] { return packets.pump(endpoint, capacity, render); };
+    const auto observe = [&](std::uint32_t padding, std::uint64_t observed_generation) {
+        check(!endpoint.held && padding == endpoint.padding && observed_generation == generation,
+              "Padding-only observation reported the wrong endpoint or acquired a packet");
+        ++observations;
+    };
+    const auto pump = [&] { return packets.pump(endpoint, capacity, render, observe); };
     using enum PumpStatus;
 
     endpoint.padding = capacity;
-    check(pump() == active && !endpoint.acquires && !endpoint.releases && !rendered,
+    check(pump() == active && !endpoint.acquires && !endpoint.releases && !rendered && !observations,
           "A full endpoint should be polled again without acquiring or rendering");
     endpoint.padding = capacity + 1;
-    check(pump() == failed && !endpoint.acquires, "Invalid padding reached the buffer acquisition");
+    check(pump() == failed && !endpoint.acquires && !observations, "Invalid padding reached the mixer");
     endpoint.padding = 5;
     endpoint.position = reopen;
-    check(pump() == reopen && !endpoint.acquires, "Position invalidation reached the buffer acquisition");
+    check(pump() == reopen && !endpoint.acquires && !observations, "Position invalidation reached the mixer");
     endpoint.position = active;
     endpoint.acquisition = AcquireStatus::reopen;
-    check(pump() == reopen && endpoint.acquires == 1 && !endpoint.releases && !rendered,
+    check(pump() == reopen && endpoint.acquires == 1 && !endpoint.releases && !rendered && observations == 1,
           "Acquisition invalidation touched the render cursor");
     endpoint.acquisition = AcquireStatus::failed;
-    check(pump() == failed && endpoint.acquires == 2 && !endpoint.releases && !rendered,
+    check(pump() == failed && endpoint.acquires == 2 && !endpoint.releases && !rendered && observations == 2,
           "Fatal acquisition failure entered the render transaction");
     endpoint.acquisition = AcquireStatus::retry;
     for (unsigned attempt = 0; attempt < 7; ++attempt) {
-        check(pump() == active && !endpoint.releases && !rendered, "Temporary unavailability touched the render cursor");
+        check(pump() == active && !endpoint.releases && !rendered && observations == attempt + 3,
+              "Temporary unavailability did not report valid padding without rendering");
     }
     endpoint.acquisition = AcquireStatus::ready;
     endpoint.padding = 3;
-    check(pump() == active && rendered == 1 && endpoint.releases == 1 && !endpoint.released_silence,
+    check(pump() == active && rendered == 1 && endpoint.releases == 1 && !endpoint.released_silence && observations == 9,
           "The first available packet was not rendered and released once");
 
     endpoint.acquisition = AcquireStatus::retry;
@@ -254,6 +261,7 @@ void packet_transactions() {
           "Repeated acquisition failure did not request stream recovery");
     packets.begin_stream(++generation);
     check(pump() == active && rendered == 1, "A replacement stream inherited the old retry budget");
+    const auto observations_before_render = observations;
 
     endpoint.acquisition = AcquireStatus::ready;
     endpoint.submission = reopen;
@@ -264,14 +272,14 @@ void packet_transactions() {
           "Fatal packet release failure was not propagated to the worker");
     check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket&) {
               throw std::runtime_error("Injected render failure");
-          }) == failed && endpoint.releases == 4 && endpoint.released_silence && !endpoint.held,
+          }, observe) == failed && endpoint.releases == 4 && endpoint.released_silence && !endpoint.held,
           "Render exception did not release the packet as silence");
     check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket& submit) {
               static_cast<void>(submit());
               throw std::runtime_error("Injected failure after ReleaseBuffer");
-          }) == failed && endpoint.releases == 5 && !endpoint.released_silence && !endpoint.held,
+          }, observe) == failed && endpoint.releases == 5 && !endpoint.released_silence && !endpoint.held,
           "An exception after submission released a packet twice");
-    check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket&) {}) == failed &&
+    check(packets.pump(endpoint, capacity, [](std::span<std::int16_t>, std::uint32_t, const SubmitPacket&) {}, observe) == failed &&
           endpoint.releases == 6 && endpoint.released_silence && !endpoint.held,
           "A callback that omitted submission leaked the packet");
     endpoint.submission = active;
@@ -280,8 +288,8 @@ void packet_transactions() {
               "Legacy callback did not run before the endpoint released its packet");
         ++rendered;
     });
-    check(packets.pump(endpoint, capacity, legacy) == active && rendered == 4 &&
-          endpoint.releases == 7 && !endpoint.released_silence && !endpoint.held,
+    check(packets.pump(endpoint, capacity, legacy, observe) == active && rendered == 4 &&
+          endpoint.releases == 7 && !endpoint.released_silence && !endpoint.held && observations == observations_before_render,
           "Legacy two-argument callback did not release exactly once");
 }
 

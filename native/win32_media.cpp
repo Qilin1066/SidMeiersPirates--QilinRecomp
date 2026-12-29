@@ -607,9 +607,11 @@ public:
     explicit Impl(Win32MediaConfig config)
         : arena_(config), headless_(config.headless),
           poll_gamepad_(std::move(config.poll_gamepad)), physical_gamepad_(!headless_ && !poll_gamepad_),
-          output_(WasapiOutput::with_submit([this](auto samples, auto padding, const WasapiOutput::Submit& submit) {
-              render(samples, padding, Sink::wasapi, submit.stream_generation(), submit);
-          })) {}
+          output_(WasapiOutput::with_submit(
+              [this](auto samples, auto padding, const WasapiOutput::Submit& submit) {
+                  render(samples, padding, Sink::wasapi, submit.stream_generation(), submit);
+              },
+              [this](std::uint32_t padding, std::uint64_t generation) { observe_padding(padding, generation); })) {}
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
     void message(const X86WindowMessage& message) {
@@ -646,6 +648,10 @@ public:
                                 std::uint64_t generation) {
         render(samples, padding, Sink::headless_packet, generation, [accepted] { return accepted; });
     }
+    void observe_headless_padding(std::uint32_t padding, std::uint64_t generation) {
+        if (!headless_ || !generation) { throw std::invalid_argument("Invalid headless padding observation"); }
+        observe_padding(padding, generation);
+    }
     TraceInputFormat trace_input_format(std::uint32_t address) {
         const std::lock_guard lock(mutex_);
         const auto found = objects_.find(address);
@@ -668,6 +674,8 @@ private:
     template<class Submit>
     void render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, std::uint64_t generation,
                 const Submit& submit);
+    void observe_padding(std::uint32_t padding, std::uint64_t generation);
+    void retire_audio(std::uint32_t padding, std::uint64_t generation);
     void replace_audio_endpoint(std::uint64_t generation) noexcept;
     bool has_foreground(const Device& device) const;
     bool focus_message(const X86WindowMessage& message);
@@ -1398,6 +1406,20 @@ void Win32Media::Impl::replace_audio_endpoint(std::uint64_t generation) noexcept
     endpoint_generation_ = generation;
 }
 
+void Win32Media::Impl::observe_padding(std::uint32_t padding, std::uint64_t generation) {
+    const std::lock_guard lock(mutex_);
+    retire_audio(padding, generation);
+}
+
+void Win32Media::Impl::retire_audio(std::uint32_t padding, std::uint64_t generation) {
+    if (generation && generation != endpoint_generation_) { replace_audio_endpoint(generation); }
+    const auto played = submitted_frames_ - std::min<std::uint64_t>(submitted_frames_, padding);
+    for (auto& [address, object] : objects_) {
+        if (object.buffer) { object.buffer->pcm.retire(played); }
+    }
+    for (auto& [handle, wave] : waves_) { retire_wave(wave, played); }
+}
+
 template<class Submit>
 void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, std::uint64_t generation,
                              const Submit& submit) {
@@ -1406,13 +1428,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         throw std::invalid_argument("Invalid multimedia render sink or frame size");
     }
     const std::lock_guard lock(mutex_);
-    if (generation && generation != endpoint_generation_) { replace_audio_endpoint(generation); }
-    const auto played = submitted_frames_ - std::min<std::uint64_t>(submitted_frames_, padding);
-    for (auto& [address, object] : objects_) {
-        if (object.buffer) { object.buffer->pcm.retire(played); }
-    }
-    for (auto& [handle, wave] : waves_) { retire_wave(wave, played); }
-
+    retire_audio(padding, generation);
     mixed_.assign(samples.size(), 0.0f);
     const auto mix = [&](PcmRing& pcm, std::size_t offset) {
         render_checkpoints_.emplace_back(&pcm, pcm.checkpoint_render());
@@ -1630,6 +1646,10 @@ void Win32Media::render_headless(std::span<std::int16_t> samples) { impl_->rende
 void Win32Media::render_headless_packet(std::span<std::int16_t> samples, std::uint32_t padding, bool accepted,
                                         std::uint64_t generation) {
     impl_->render_headless_packet(samples, padding, accepted, generation);
+}
+
+void Win32Media::observe_headless_padding(std::uint32_t padding, std::uint64_t generation) {
+    impl_->observe_headless_padding(padding, generation);
 }
 
 } // namespace pirates

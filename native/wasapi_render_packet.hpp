@@ -49,8 +49,8 @@ public:
         reset();
     }
 
-    template<class Endpoint, class Render>
-    PumpStatus pump(Endpoint& endpoint, std::uint32_t capacity, const Render& render) {
+    template<class Endpoint, class Render, class ObservePadding>
+    PumpStatus pump(Endpoint& endpoint, std::uint32_t capacity, const Render& render, const ObservePadding& observe) {
         std::uint32_t padding{};
         const auto position = endpoint.read_padding(padding);
         if (position != PumpStatus::active) { return position; }
@@ -62,6 +62,13 @@ public:
 
         const auto frames = capacity - padding;
         const auto packet = endpoint.acquire(frames);
+        if (packet.status != AcquireStatus::ready) {
+            try {
+                observe(padding, generation_);
+            } catch (...) {
+                return PumpStatus::failed;
+            }
+        }
         switch (packet.status) {
         case AcquireStatus::retry:
             // Give the shared engine several regular polls before replacing the stream.
