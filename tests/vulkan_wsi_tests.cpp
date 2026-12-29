@@ -1,3 +1,4 @@
+#include "vulkan_portability.hpp"
 #include "vulkan_wsi.hpp"
 
 #include <algorithm>
@@ -5,8 +6,40 @@
 #include <stdexcept>
 #include <string_view>
 
+namespace {
+
+bool portability_extensions_are_selected() {
+    using namespace pirates::smoke::detail;
+    constexpr char subset[] = "VK_KHR_portability_subset";
+    constexpr char named_subset[] = "VK_KHR_portability_subset";
+    constexpr char swapchain[] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    constexpr char named_swapchain[] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char* const requested[] = {swapchain, named_swapchain};
+    const char* const explicit_subset[] = {swapchain, subset, named_subset};
+    constexpr const char* opt_in[] = {VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME};
+    vk::ExtensionProperties subset_property{};
+    std::ranges::copy(subset, subset_property.extensionName.begin());
+    const std::span advertised{&subset_property, 1};
+
+    const auto native = device_extensions(requested, {});
+    const auto portable = device_extensions(requested, advertised);
+    const auto explicit_portable = device_extensions(explicit_subset, advertised);
+    return portability_instance_flags({}) == vk::InstanceCreateFlags{} &&
+           portability_instance_flags(opt_in) == vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR &&
+           native.size() == 1 && native[0] == swapchain &&
+           portable.size() == 2 && portable[0] == swapchain && std::string_view(portable[1]) == subset &&
+           explicit_portable.size() == 2 && explicit_portable[0] == swapchain && explicit_portable[1] == subset;
+}
+
+} // namespace
+
 int main() {
     using namespace pirates::smoke;
+
+    if (!portability_extensions_are_selected()) {
+        std::fputs("Unexpected Vulkan portability extension selection\n", stderr);
+        return 1;
+    }
 
     const auto extensions = native_surface_extensions();
 #ifdef VK_USE_PLATFORM_WIN32_KHR

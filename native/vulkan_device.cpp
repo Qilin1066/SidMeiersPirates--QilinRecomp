@@ -1,11 +1,12 @@
 #include "vulkan_smoke.hpp"
 
+#include "vulkan_portability.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <format>
 #include <stdexcept>
-#include <vector>
 
 namespace pirates::smoke {
 namespace {
@@ -102,12 +103,13 @@ vk::raii::Device create_device(const vk::raii::PhysicalDevice& physical, std::ui
         .pQueuePriorities = &priority,
     };
     const vk::PhysicalDeviceVulkan13Features features{.synchronization2 = VK_TRUE};
+    const auto enabled = detail::device_extensions(extensions, physical.enumerateDeviceExtensionProperties());
     return physical.createDevice(vk::DeviceCreateInfo{
         .pNext = &features,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue_info,
-        .enabledExtensionCount = static_cast<std::uint32_t>(extensions.size()),
-        .ppEnabledExtensionNames = extensions.data(),
+        .enabledExtensionCount = static_cast<std::uint32_t>(enabled.size()),
+        .ppEnabledExtensionNames = enabled.data(),
     });
 }
 
@@ -143,10 +145,8 @@ vk::raii::Instance VulkanLoader::create_instance(std::span<const char* const> ex
         .pApplicationName = "Pirates Vulkan Smoke Test",
         .apiVersion = VK_API_VERSION_1_3,
     };
-    std::vector<const char*> enabled(extensions.begin(), extensions.end());
-    bool debug_enabled = std::ranges::any_of(enabled, [](const char* name) {
-        return name && std::string_view(name) == VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
-    });
+    auto enabled = detail::unique_extensions(extensions);
+    bool debug_enabled = detail::contains_extension(enabled, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     const bool validate = validation && validation->enabled();
     if (validate) {
         const auto layers = context_.enumerateInstanceLayerProperties();
@@ -166,6 +166,7 @@ vk::raii::Instance VulkanLoader::create_instance(std::span<const char* const> ex
     const auto messenger = validate ? validation->messenger_info() : vk::DebugUtilsMessengerCreateInfoEXT{};
     auto instance = context_.createInstance(vk::InstanceCreateInfo{
         .pNext = validate ? &messenger : nullptr,
+        .flags = detail::portability_instance_flags(enabled),
         .pApplicationInfo = &application,
         .enabledLayerCount = validate ? 1u : 0u,
         .ppEnabledLayerNames = validate ? &validation_layer : nullptr,
