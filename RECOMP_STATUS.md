@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- D25 added a presenter-owner close request and verified it through the real HWND. Two close requests produced one guest WM_CLOSE on the rebound primary, followed by one thread WM_QUIT. The closed presenter rejected new frames. The headless thunk and desktop integration tests each passed five consecutive runs in 5.16 seconds with Vulkan synchronization validation for the desktop test. The code diff records 3 files changed, 33 insertions(+), 9 deletions(-).
+
 - Final Windows x64 C++23 Release verification passed 28/28 CTests in 23.57 seconds with core and synchronization validation for 14 GPU tests, including five desktop tests. No owned compiler or linker warnings. The linked desktop guest received a 462-by-273 native WM_SIZE. Bring-up, replay and manifest/packaged SDK selective rebuild checks passed after serializing the concurrent SDK refresh.
 
 - H44 MSVC AddressSanitizer passed the headless and desktop Win32 window tests 2/2 in 2.06 seconds, the standalone instrumented StretchRect GPU fixture, and the PCM, media and WASAPI worker suites. The final WASAPI worker and media tests also passed diagnostic Clang UBSan. Silent live playback and underrun passed. After a 140 ms stall drained 960 queued frames of a 1,920-frame buffer, four callbacks resumed and retired 9,600 more bytes.

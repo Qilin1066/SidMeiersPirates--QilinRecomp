@@ -51,6 +51,8 @@ public:
     void resize(std::uint32_t width, std::uint32_t height);
     void minimize();
     void restore();
+    // Post a close request on the owner thread so the input sink receives WM_CLOSE.
+    void close();
     PresenterStats stats() const;
     void check_failure() const;
     // Shut down presentation and report failures observed during teardown.

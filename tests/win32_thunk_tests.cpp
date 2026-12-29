@@ -1048,8 +1048,27 @@ void presenter_input(const std::filesystem::path& root) {
     presenter.resize(349, 227);
     wait_for_size(SIZE_RESTORED, 349, 227);
     frame(3);
+
+    presenter.close();
+    presenter.close();
+    until([&] { return presenter.stats().closed; }, "Closing the host window did not stop presentation");
+    check(!presenter.present({}), "A closed presenter accepted another frame");
+    unsigned closes = 0, quits = 0;
+    while (guest.call(runtime, "PeekMessageA", {msg, 0, 0, 0, PM_REMOVE}) == TRUE) {
+        if (guest.get(msg + 4) == WM_CLOSE) {
+            check(guest.get(msg) == window && quits == 0, "Host close reached the wrong guest window or order");
+            guest.call(runtime, "DispatchMessageA", {msg});
+            check(dispatched && dispatched->window == window && dispatched->message == WM_CLOSE,
+                  "Guest dispatch lost WM_CLOSE");
+            ++closes;
+        } else if (guest.get(msg + 4) == WM_QUIT) {
+            check(guest.get(msg) == 0 && closes == 1, "Host quit did not follow the guest close");
+            ++quits;
+        }
+    }
+    check(closes == 1 && quits == 1, "Duplicate or missing guest close and quit messages");
     presenter.finish();
-    std::puts("PASS: real HWND resize, minimize, clip release, restore and primary-window rebinding");
+    std::puts("PASS: real HWND resize, minimize, clip release, restore, primary rebinding and guest quit");
 }
 #endif
 

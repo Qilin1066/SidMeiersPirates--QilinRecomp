@@ -42,7 +42,7 @@ std::unique_ptr<void, CloseEvent> make_wake_event() {
     return result;
 }
 
-enum class WindowAction { resize, minimize, restore };
+enum class WindowAction { resize, minimize, restore, close };
 
 struct WindowRequest {
     WindowAction action;
@@ -106,6 +106,9 @@ public:
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
+            if (closed_) {
+                break;
+            }
         }
         check_input_failure();
     }
@@ -135,6 +138,9 @@ public:
             break;
         case WindowAction::restore:
             ShowWindow(window_, SW_SHOWNOACTIVATE);
+            break;
+        case WindowAction::close:
+            SendMessageW(window_, WM_CLOSE, 0, 0);
             break;
         }
     }
@@ -585,12 +591,7 @@ private:
 
         while (!stop.stop_requested()) {
             window.pump();
-            if (window.closed()) {
-                const std::lock_guard lock(mutex_);
-                status_.closed = true;
-                status_.drawable = false;
-                return;
-            }
+            if (window.closed()) { return; }
             std::deque<WindowRequest> requests;
             {
                 const std::lock_guard lock(mutex_);
@@ -598,8 +599,9 @@ private:
             }
             for (const auto& request : requests) {
                 window.apply(request);
+                window.check_input_failure();
+                if (window.closed()) { return; }
             }
-            window.check_input_failure();
             if (window.revision() != last_revision) {
                 last_revision = window.revision();
                 timing.discontinuity();
@@ -684,6 +686,7 @@ void Win32Presenter::resize(std::uint32_t width, std::uint32_t height) {
 
 void Win32Presenter::minimize() { impl_->request({WindowAction::minimize}); }
 void Win32Presenter::restore() { impl_->request({WindowAction::restore}); }
+void Win32Presenter::close() { impl_->request({WindowAction::close}); }
 PresenterStats Win32Presenter::stats() const { return impl_->stats(); }
 void Win32Presenter::check_failure() const { impl_->check_failure(); }
 void Win32Presenter::finish() { impl_->finish(); }
