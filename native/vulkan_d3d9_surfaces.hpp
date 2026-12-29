@@ -15,9 +15,22 @@ struct VulkanD3d9Blit {
     VulkanSurfaceBlit work;
 };
 
-// Surface-only backend. No device/swapchain is created here. The scheduler
-// supplies command recording and queue dependencies, returns the guest HRESULT,
-// and retains the blit through GPU completion if it submits work.
+// Serial, synchronous transfer submission on graphics queue zero. Callers
+// serialize access to the queue and keep the device alive. Submitted images
+// must start UNDEFINED on first use or GENERAL if initialized, and finish GENERAL.
+class VulkanD3d9TransferQueue {
+public:
+    VulkanD3d9TransferQueue(const vk::raii::Device& device, std::uint32_t queue_family);
+    [[nodiscard]] std::uint32_t submit(VulkanD3d9Blit blit, bool source_initialized, bool destination_initialized);
+
+private:
+    const vk::raii::Device& device_;
+    vk::raii::Queue queue_;
+    vk::raii::CommandPool pool_;
+};
+
+// Surface-only backend. No device/swapchain is created here. An injected
+// scheduler supplies recording and retains submitted work through completion.
 // Keep the physical and logical Vulkan devices alive through pending work.
 class VulkanD3d9Surfaces final : public Win32D3d9Backend {
 public:
@@ -25,6 +38,8 @@ public:
 
     VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                        Schedule schedule);
+    VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                       std::uint32_t transfer_queue_family);
     VulkanD3d9Surfaces(const VulkanD3d9Surfaces&) = delete;
     VulkanD3d9Surfaces& operator=(const VulkanD3d9Surfaces&) = delete;
 
@@ -35,6 +50,7 @@ public:
 private:
     std::shared_ptr<VulkanSurfaceStore> store_;
     Schedule schedule_;
+    std::unique_ptr<VulkanD3d9TransferQueue> transfer_queue_;
 };
 
 } // namespace pirates::smoke

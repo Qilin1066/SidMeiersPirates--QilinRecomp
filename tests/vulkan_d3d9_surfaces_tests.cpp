@@ -31,13 +31,15 @@ void require(bool condition, const char* message) {
     }
 }
 
-VulkanD3d9Blit queue_guest_blit(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device) {
+std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                                        std::optional<std::uint32_t> queue_family) {
     constexpr std::uint32_t base = 0x00700000;
     constexpr std::uint32_t parameters = base + 0x100;
     constexpr std::uint32_t device_out = base + 0x180;
     constexpr std::uint32_t source_out = device_out + 4;
     constexpr std::uint32_t destination_out = device_out + 8;
     constexpr std::uint32_t rectangle = base + 0x190;
+    constexpr std::uint32_t alias_source = rectangle + 16;
     constexpr std::uint32_t return_address = 0x00401234;
     constexpr std::uint32_t arena_offset = 0x1000;
     constexpr std::uint32_t arena_size = 0x7000;
@@ -47,7 +49,7 @@ VulkanD3d9Blit queue_guest_blit(const vk::raii::PhysicalDevice& physical, const 
 
     std::optional<VulkanD3d9Blit> queued;
     unsigned scheduled{};
-    auto backend = std::make_shared<VulkanD3d9Surfaces>(physical, device, [&](VulkanD3d9Blit blit) -> std::uint32_t {
+    const auto capture = [&](VulkanD3d9Blit blit) -> std::uint32_t {
         require(blit.source->description().format == vk::Format::eB8G8R8A8Unorm &&
                     blit.source->description().extent == vk::Extent2D{1, 1} &&
                     blit.destination->description().extent == output_size &&
@@ -60,7 +62,9 @@ VulkanD3d9Blit queue_guest_blit(const vk::raii::PhysicalDevice& physical, const 
         require(!queued, "Received an unexpected guest StretchRect");
         queued.emplace(std::move(blit));
         return S_OK;
-    });
+    };
+    auto backend = queue_family ? std::make_shared<VulkanD3d9Surfaces>(physical, device, *queue_family)
+                                : std::make_shared<VulkanD3d9Surfaces>(physical, device, capture);
     auto bridge = std::make_shared<Win32D3d9>(base + arena_offset, arena_size, backend);
     Win32Thunks thunks(std::filesystem::current_path(), {}, {}, {.d3d9 = bridge});
 
@@ -103,15 +107,24 @@ VulkanD3d9Blit queue_guest_blit(const vk::raii::PhysicalDevice& physical, const 
     put(rectangle + 8, 3);
     put(rectangle + 12, 3);
     const auto stretch = method(guest_device, 34);
-    require(call(stretch, {guest_device, source, 0, destination, rectangle, D3DTEXF_POINT}) ==
-                static_cast<std::uint32_t>(D3DERR_DEVICELOST) &&
-                call(stretch, {guest_device, source, 0, destination, rectangle, D3DTEXF_POINT}) == S_OK &&
-                scheduled == 2 && queued.has_value(),
-            "Guest StretchRect did not preserve the scheduler’s result");
+    const auto first = call(stretch, {guest_device, source, 0, destination, rectangle, D3DTEXF_POINT});
+    const auto second = call(stretch, {guest_device, source, 0, destination, rectangle, D3DTEXF_POINT});
+    if (queue_family) {
+        put(alias_source + 8, 2);
+        put(alias_source + 12, 2);
+        require(first == S_OK && second == S_OK &&
+                    call(stretch, {guest_device, destination, alias_source, destination, rectangle, D3DTEXF_POINT}) == S_OK &&
+                    call(stretch, {guest_device, destination, 0, source, 0, D3DTEXF_POINT}) == S_OK,
+                "Guest StretchRect did not submit first-use, repeated, in-place, and reversed Vulkan transfers");
+    } else {
+        require(first == static_cast<std::uint32_t>(D3DERR_DEVICELOST) && second == S_OK &&
+                    scheduled == 2 && queued.has_value(),
+                "Guest StretchRect did not preserve the scheduler result");
+    }
     for (const auto object : {source, destination, guest_device, factory}) {
         require(call(method(object, 2), {object}) == 0, "Guest COM surface was not released");
     }
-    return std::move(*queued);
+    return queued;
 }
 
 void image_barrier(const vk::raii::CommandBuffer& command, const VulkanSurface& surface, Layout before, Layout after,
@@ -127,7 +140,8 @@ void image_barrier(const vk::raii::CommandBuffer& command, const VulkanSurface& 
 }
 
 void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, std::uint32_t family) {
-    auto blit = queue_guest_blit(physical, device);
+    static_cast<void>(guest_blits(physical, device, family));
+    auto blit = *guest_blits(physical, device, std::nullopt);
     // The bridge and backend have been destroyed; only scheduled work owns the images.
     vk::raii::DeviceMemory storage{nullptr};
     const auto readback = device.createBuffer({.size = sizeof(Pixels), .usage = vk::BufferUsageFlagBits::eTransferDst});
@@ -144,8 +158,17 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
     readback.bindMemory(*storage, 0);
 
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
-    const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
+    const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 2});
     const auto& command = commands.front();
+    const auto submit = [&](const vk::raii::CommandBuffer& buffer) {
+        const auto fence = device.createFence({});
+        const vk::CommandBufferSubmitInfo info{.commandBuffer = *buffer};
+        device.getQueue(family, 0).submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &info}, *fence);
+        if (device.waitForFences(*fence, VK_TRUE, 5'000'000'000) != vk::Result::eSuccess) {
+            device.waitIdle();
+            throw std::runtime_error("Guest D3D9 fixture submission timed out");
+        }
+    };
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     for (const auto* surface : {blit.source.get(), blit.destination.get()}) {
         image_barrier(command, *surface, Layout::eUndefined, Layout::eTransferDstOptimal, {}, {},
@@ -155,32 +178,32 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
                             vk::ClearColorValue{.float32 = std::array{0.0f, 1.0f, 1.0f, 1.0f}}, blit.source->range());
     command.clearColorImage(blit.destination->image(), Layout::eTransferDstOptimal,
                             vk::ClearColorValue{.float32 = {}}, blit.destination->range());
-    image_barrier(command, *blit.source, Layout::eTransferDstOptimal, blit.source_layout,
-                  Stage::eClear, Access::eTransferWrite, blit.work.source_stages(), Access::eTransferRead);
-    image_barrier(command, *blit.destination, Layout::eTransferDstOptimal, blit.destination_layout,
-                  Stage::eClear, Access::eTransferWrite, blit.work.destination_stage(), Access::eTransferWrite);
-    require(blit.work.record(command), "Scheduled guest StretchRect did not record Vulkan work");
-    image_barrier(command, *blit.destination, blit.destination_layout, Layout::eTransferSrcOptimal,
-                  blit.work.destination_stage(), Access::eTransferWrite, Stage::eCopy, Access::eTransferRead);
+    for (const auto* surface : {blit.source.get(), blit.destination.get()}) {
+        image_barrier(command, *surface, Layout::eTransferDstOptimal, Layout::eGeneral,
+                      Stage::eClear, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+    }
+    command.end();
+    submit(command);
+
+    const auto destination = blit.destination;
+    VulkanD3d9TransferQueue transfer(device, family);
+    require(transfer.submit(std::move(blit), true, true) == S_OK, "Guest StretchRect did not submit Vulkan work");
+    const auto& copy = commands.back();
+    copy.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    image_barrier(copy, *destination, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                  Stage::eAllCommands, Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
     constexpr vk::BufferImageCopy region{
         .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
         .imageExtent = {output_size.width, output_size.height, 1},
     };
-    command.copyImageToBuffer(blit.destination->image(), Layout::eTransferSrcOptimal, *readback, region);
+    copy.copyImageToBuffer(destination->image(), Layout::eTransferSrcOptimal, *readback, region);
     constexpr vk::MemoryBarrier2 host{
         .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
         .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
     };
-    command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
-    command.end();
-    const auto fence = device.createFence({});
-    const vk::CommandBufferSubmitInfo command_info{.commandBuffer = *command};
-    const vk::SubmitInfo2 submission{.commandBufferInfoCount = 1, .pCommandBufferInfos = &command_info};
-    device.getQueue(family, 0).submit2(submission, *fence);
-    if (device.waitForFences(*fence, VK_TRUE, 5'000'000'000) != vk::Result::eSuccess) {
-        device.waitIdle();
-        throw std::runtime_error("Guest D3D9 surface readback timed out");
-    }
+    copy.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+    copy.end();
+    submit(copy);
 
     Pixels pixels{};
     std::memcpy(pixels.data(), storage.mapMemory(0, sizeof(pixels)), sizeof(pixels));
@@ -219,7 +242,7 @@ int main() {
         VulkanValidationLog validation;
         run(validation);
         validation.require_clean();
-        std::puts("PASS: guest D3D9 scheduled Vulkan surfaces survived COM release and copied all inset pixels");
+        std::puts("PASS: guest D3D9 transfer queue handled repeated and in-place blits and copied all inset pixels");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

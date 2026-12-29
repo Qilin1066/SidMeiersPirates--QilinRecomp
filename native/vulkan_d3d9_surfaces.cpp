@@ -2,8 +2,11 @@
 
 #include <d3d9.h>
 
+#include <array>
+#include <limits>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace pirates::smoke {
@@ -11,6 +14,8 @@ namespace {
 
 using Usage = vk::ImageUsageFlagBits;
 using Layout = vk::ImageLayout;
+using Stage = vk::PipelineStageFlagBits2;
+using Access = vk::AccessFlagBits2;
 
 class OwnedSurface final : public Win32D3d9Surface {
 public:
@@ -24,6 +29,7 @@ public:
 
     std::shared_ptr<VulkanSurfaceStore> store;
     VulkanSurfaceId id{};
+    bool initialized{};
 };
 
 std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexcept {
@@ -56,7 +62,93 @@ StretchRectFilter surface_filter(Win32D3d9Filter filter) {
     throw std::invalid_argument("Unsupported guest StretchRect filter");
 }
 
+vk::ImageMemoryBarrier2 transfer_barrier(const VulkanSurface& surface, Layout transfer_layout,
+                                         vk::PipelineStageFlags2 stages, vk::AccessFlags2 access,
+                                         bool initialized, bool to_transfer) {
+    const auto idle_layout = initialized ? Layout::eGeneral : Layout::eUndefined;
+    const auto idle_stage = initialized ? vk::PipelineStageFlags2{Stage::eAllCommands} : vk::PipelineStageFlags2{};
+    const auto idle_access = initialized ? Access::eMemoryRead | Access::eMemoryWrite : vk::AccessFlags2{};
+    return {
+        .srcStageMask = to_transfer ? idle_stage : stages,
+        .srcAccessMask = to_transfer ? idle_access : access,
+        .dstStageMask = to_transfer ? stages : idle_stage,
+        .dstAccessMask = to_transfer ? access : idle_access,
+        .oldLayout = to_transfer ? idle_layout : transfer_layout,
+        .newLayout = to_transfer ? transfer_layout : idle_layout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = surface.image(),
+        .subresourceRange = surface.range(),
+    };
+}
+
+void wait_for_transfer(const vk::raii::Device& device, const vk::raii::Queue& queue, vk::Fence fence) {
+    for (;;) {
+        try {
+            if (device.waitForFences(fence, VK_TRUE, std::numeric_limits<std::uint64_t>::max()) ==
+                vk::Result::eSuccess) {
+                return;
+            }
+        } catch (const vk::OutOfHostMemoryError&) {
+        } catch (const vk::OutOfDeviceMemoryError&) {
+        }
+        // Submission has already succeeded. Keep the command and images owned
+        // until an idle/fence wait completes or Vulkan reports device loss.
+        try {
+            queue.waitIdle();
+            return;
+        } catch (const vk::OutOfHostMemoryError&) {
+        } catch (const vk::OutOfDeviceMemoryError&) {
+        }
+        std::this_thread::yield();
+    }
+}
+
 } // namespace
+
+VulkanD3d9TransferQueue::VulkanD3d9TransferQueue(const vk::raii::Device& device, std::uint32_t queue_family)
+    : device_(device), queue_(device.getQueue(queue_family, 0)),
+      pool_(device.createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eTransient,
+                                      .queueFamilyIndex = queue_family})) {}
+
+std::uint32_t VulkanD3d9TransferQueue::submit(VulkanD3d9Blit blit, bool source_initialized,
+                                             bool destination_initialized) {
+    const bool alias = blit.source == blit.destination;
+    const auto source_stages = blit.work.source_stages();
+    const auto destination_stage = blit.work.destination_stage();
+    if (!destination_stage) {
+        return S_OK;
+    }
+    const auto stages = alias ? source_stages | destination_stage : source_stages;
+    const auto access = alias ? Access::eTransferRead | Access::eTransferWrite : vk::AccessFlags2{Access::eTransferRead};
+    const auto transition = [&](const vk::raii::CommandBuffer& command, bool to_transfer) {
+        const std::array barriers{
+            transfer_barrier(*blit.source, blit.source_layout, stages, access,
+                             !to_transfer || source_initialized, to_transfer),
+            transfer_barrier(*blit.destination, blit.destination_layout, destination_stage, Access::eTransferWrite,
+                             !to_transfer || destination_initialized, to_transfer),
+        };
+        command.pipelineBarrier2({.imageMemoryBarrierCount = alias ? 1u : 2u, .pImageMemoryBarriers = barriers.data()});
+    };
+
+    try {
+        const auto commands = device_.allocateCommandBuffers({.commandPool = *pool_, .commandBufferCount = 1});
+        const auto& command = commands.front();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        transition(command, true);
+        static_cast<void>(blit.work.record(command));
+        transition(command, false);
+        command.end();
+
+        const auto fence = device_.createFence({});
+        const vk::CommandBufferSubmitInfo info{.commandBuffer = *command};
+        queue_.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &info}, *fence);
+        wait_for_transfer(device_, queue_, *fence);
+        return S_OK;
+    } catch (const vk::DeviceLostError&) {
+        return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    }
+}
 
 VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                                        Schedule schedule)
@@ -65,6 +157,11 @@ VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical,
         throw std::invalid_argument("Vulkan D3D9 surfaces require a scheduler");
     }
 }
+
+VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                                       std::uint32_t transfer_queue_family)
+    : store_(std::make_shared<VulkanSurfaceStore>(physical, device)),
+      transfer_queue_(std::make_unique<VulkanD3d9TransferQueue>(device, transfer_queue_family)) {}
 
 std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32D3d9SurfaceDesc& description) {
     const auto format = surface_format(description);
@@ -90,8 +187,8 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
 
 std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
                                              const Win32D3d9StretchRect& request) {
-    const auto* from = dynamic_cast<OwnedSurface*>(&source);
-    const auto* to = dynamic_cast<OwnedSurface*>(&destination);
+    auto* from = dynamic_cast<OwnedSurface*>(&source);
+    auto* to = dynamic_cast<OwnedSurface*>(&destination);
     if (!from || !to || from->store != store_ || to->store != store_) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
@@ -104,12 +201,21 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
         if (!work.destination_stage()) {
             return S_OK;
         }
-        return schedule_({
+        VulkanD3d9Blit blit{
             .source = store_->acquire(from->id), .destination = store_->acquire(to->id),
             .source_layout = Layout::eTransferSrcOptimal,
             .destination_layout = from->id == to->id ? Layout::eTransferSrcOptimal : Layout::eTransferDstOptimal,
             .work = std::move(work),
-        });
+        };
+        if (!transfer_queue_) {
+            return schedule_(std::move(blit));
+        }
+        const auto result = transfer_queue_->submit(std::move(blit), from->initialized, to->initialized);
+        if (result == S_OK) {
+            from->initialized = true;
+            to->initialized = true;
+        }
+        return result;
     } catch (const std::invalid_argument&) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     } catch (const vk::FormatNotSupportedError&) {
