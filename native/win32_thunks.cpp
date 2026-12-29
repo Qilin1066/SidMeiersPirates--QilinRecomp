@@ -50,7 +50,8 @@ enum class Api : std::uint32_t {
     RegOpenKey, RegQueryValue, RegSetValue, RegCloseKey, QueryPerformanceCounter, QueryPerformanceFrequency, Sleep,
     FindResource, LoadResource, LockResource, SizeofResource, Rand, Srand, RegEnumKey, FindResourceWide, LoadStringAnsi,
     ClipCursor, GetClipCursor, GetCursorPos, PostQuitMessage, GetClientRect, ClientToScreen, ScreenToClient, GetMessage, DestroyWindow,
-    GetFileAttributes, FindFirst, FindNext, FindClose
+    GetFileAttributes, FindFirst, FindNext, FindClose,
+    CreateFileWide, WriteFile
 };
 
 struct Definition {
@@ -108,8 +109,10 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "FindFirstFileA", 2, 0xffffffffu},
     Definition{"kernel32.dll", "FindNextFileA", 2, FALSE},
     Definition{"kernel32.dll", "FindClose", 1, FALSE},
+    Definition{"kernel32.dll", "CreateFileW", 7, 0xffffffffu},
+    Definition{"kernel32.dll", "WriteFile", 5, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::FindClose) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::WriteFile) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -584,7 +587,8 @@ private:
     std::uint32_t new_token();
     std::shared_ptr<Object> object(std::uint32_t token, std::optional<HandleType> type = {});
     std::uint32_t insert(std::shared_ptr<Object> object);
-    std::uint32_t create_file(std::span<const std::uint32_t> args, X86ThreadState& thread, const X86Memory& memory);
+    std::uint32_t create_file(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
+                              const X86Memory& memory);
     std::uint32_t find_first(std::uint32_t pattern, std::uint32_t output, const X86Memory& memory);
     std::uint32_t find_next(std::uint32_t token, std::uint32_t output, const X86Memory& memory);
     std::uint32_t create_event(std::span<const std::uint32_t> args, X86ThreadState& thread, const X86Memory& memory);
@@ -665,9 +669,9 @@ std::uint32_t Win32Thunks::Impl::insert(std::shared_ptr<Object> object) {
     return token;
 }
 
-std::uint32_t Win32Thunks::Impl::create_file(std::span<const std::uint32_t> args, X86ThreadState& thread,
-                                           const X86Memory& memory) {
-    const auto name = widen(memory.string(args[0]));
+std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
+                                            const X86Memory& memory) {
+    auto name = api == Api::CreateFileWide ? memory.wide_string(args[0]) : widen(memory.string(args[0]));
     auto attributes = read_security(memory, args[3]);
     const auto disposition = args[4];
     constexpr DWORD read_access = GENERIC_READ | FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES |
@@ -685,7 +689,7 @@ std::uint32_t Win32Thunks::Impl::create_file(std::span<const std::uint32_t> args
 
     // Serialize the lookup and open across guest callers to keep case-insensitive creation consistent.
     const std::lock_guard paths_lock(paths_);
-    const auto target = virtual_path(root_, name);
+    const auto target = virtual_path(root_, std::move(name));
     const auto host_disposition = disposition == CREATE_ALWAYS ? OPEN_ALWAYS : disposition;
     if (disposition == CREATE_ALWAYS && !(args[1] & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA))) {
         api_error(ERROR_ACCESS_DENIED);
@@ -764,6 +768,26 @@ std::uint32_t Win32Thunks::Impl::file_io(Api api, std::span<const std::uint32_t>
         DWORD count{};
         std::byte empty{};
         if (!ReadFile(file->handle.get(), args[2] ? buffer.data() : &empty, args[2], &count, nullptr)) {
+            api_error(GetLastError());
+        }
+        write32(count_output, 0, count);
+        return TRUE;
+    }
+
+    if (api == Api::WriteFile) {
+        if (args[4]) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+        const auto count_output = memory.write(args[3], 4);
+        write32(count_output, 0, 0);
+        if (headless_diagnostics_) {
+            api_error(ERROR_ACCESS_DENIED);
+        }
+        const auto buffer = args[2] ? memory.read(args[1], args[2]) : std::span<const std::byte>{};
+        const auto file = object(args[0], HandleType::file);
+        DWORD count{};
+        const std::byte empty{};
+        if (!WriteFile(file->handle.get(), args[2] ? buffer.data() : &empty, args[2], &count, nullptr)) {
             api_error(GetLastError());
         }
         write32(count_output, 0, count);
@@ -1302,7 +1326,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
                                     const X86Memory& memory) {
     switch (api) {
     case Api::CreateFile:
-        return create_file(args, thread, memory);
+    case Api::CreateFileWide:
+        return create_file(api, args, thread, memory);
     case Api::GetFileAttributes: {
         const auto name = widen(memory.string(args[0]));
         const std::lock_guard paths_lock(paths_);
@@ -1331,6 +1356,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return TRUE;
     }
     case Api::ReadFile:
+    case Api::WriteFile:
     case Api::SetFilePointer:
         return file_io(api, args, thread, memory);
     case Api::CloseHandle: {

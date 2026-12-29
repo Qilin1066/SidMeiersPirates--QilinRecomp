@@ -60,6 +60,7 @@ public:
         std::error_code error;
         std::filesystem::remove(path / L"MiXeD" / L"Demo.BIN", error);
         std::filesystem::remove(path / L"MiXeD" / L"new.bin", error);
+        std::filesystem::remove(path / L"MiXeD" / L"\u00c9crit.BIN", error);
         std::filesystem::remove(path / L"MiXeD" / L"Link.BIN", error);
         std::filesystem::remove(path / L"MiXeD", error);
         std::filesystem::remove(path / L"registry.json", error);
@@ -95,6 +96,14 @@ struct Guest {
     void string(std::uint32_t address, std::string_view text) const {
         auto bytes = memory.write(address, text.size() + 1);
         std::memcpy(bytes.data(), text.data(), text.size());
+        bytes.back() = std::byte{};
+    }
+
+    void wide_string(std::uint32_t address, std::wstring_view text) const {
+        static_assert(sizeof(wchar_t) == 2);
+        auto bytes = memory.write(address, (text.size() + 1) * sizeof(wchar_t));
+        std::memcpy(bytes.data(), text.data(), text.size() * sizeof(wchar_t));
+        bytes[bytes.size() - 2] = std::byte{};
         bytes.back() = std::byte{};
     }
 
@@ -230,6 +239,94 @@ void file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
     check(guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, security,
                                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0}) == 0xffffffffu &&
           guest.cpu.last_error == ERROR_NOT_SUPPORTED, "Guest security descriptor pointer was accepted");
+}
+
+void wide_file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
+    constexpr auto path = Guest::data;
+    constexpr auto buffer = Guest::data + 0x100;
+    constexpr auto count = Guest::data + 0x180;
+    constexpr auto failure = 0xffffffffu;
+    constexpr auto guard = 0xdeadbeefu;
+
+    Guest guest;
+    guest.wide_string(path, L"E:\\mixed/\u00c9crit.BIN");
+    const auto file = guest.call(runtime, "CreateFileW", {
+        path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0,
+    });
+    check(file != failure, "CreateFileW failed to create a Unicode file under the virtual root");
+
+    guest.wide_string(path, L"D:\\MIXED\\\u00e9CRIT.bin");
+    check(guest.call(runtime, "CreateFileW", {path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0}) == failure &&
+          guest.cpu.last_error == ERROR_SHARING_VIOLATION,
+          "Mixed-case CreateFileW failed to honor file sharing");
+
+    std::memcpy(guest.ro.data(), "xY!", 3);
+    guest.put(count, guard);
+    guest.put(count + 4, guard);
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    check(guest.call(runtime, "WriteFile", {file, Guest::read_only, 3, count, 0}) == TRUE &&
+          guest.get(count) == 3 && guest.get(count + 4) == guard &&
+          guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "WriteFile failed to read guest-protected data or narrow the byte count to a DWORD");
+
+    check(guest.call(runtime, "WriteFile", {file, 0, 0, count, 0}) == TRUE &&
+          guest.get(count) == 0 && guest.call(runtime, "SetFilePointer", {file, 0, 0, FILE_CURRENT}) == 3,
+          "Zero-byte WriteFile changed the file position or required a data pointer");
+
+    guest.put(count, guard);
+    check(guest.call(runtime, "WriteFile", {file, Guest::read_only, 3, Guest::read_only, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS, "WriteFile accepted a read-only byte count");
+    check(guest.call(runtime, "WriteFile", {file, Guest::read_only, 3, Guest::last_byte - 2, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS, "WriteFile accepted a truncated byte count");
+    check(guest.call(runtime, "WriteFile", {file, Guest::last_byte, 2, count, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS && guest.get(count) == 0 && guest.get(count + 4) == guard,
+          "WriteFile accepted a truncated input or failed to zero the byte count");
+    check(guest.call(runtime, "WriteFile", {file, Guest::read_only, 3, count, buffer}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOT_SUPPORTED,
+          "WriteFile accepted an overlapped request");
+
+    guest.string(buffer, "z?");
+    check(guest.call(runtime, "WriteFile", {file, buffer, 2, count, 0}) == TRUE && guest.get(count) == 2 &&
+          guest.call(runtime, "SetFilePointer", {file, 0, 0, FILE_CURRENT}) == 5,
+          "WriteFile did not advance the file pointer");
+    check(guest.call(runtime, "CloseHandle", {file}) == TRUE, "Could not close the guest write handle");
+    check(std::filesystem::exists(root / L"MiXeD" / L"\u00c9crit.BIN"), "CreateFileW lost the UTF-16 name");
+
+    const auto read = guest.call(runtime, "CreateFileW", {
+        path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0,
+    });
+    check(read != failure && guest.call(runtime, "ReadFile", {read, buffer, 8, count, 0}) == TRUE &&
+          guest.get(count) == 5 && std::memcmp(guest.memory.read(buffer, 5).data(), "xY!z?", 5) == 0,
+          "Reopening the mixed-case wide name did not read back the exact guest data");
+    check(guest.call(runtime, "WriteFile", {read, Guest::read_only, 3, count, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_ACCESS_DENIED && guest.get(count) == 0,
+          "WriteFile accepted a handle with read-only access");
+    check(guest.call(runtime, "CloseHandle", {read}) == TRUE, "Could not close the guest read handle");
+
+    Win32Thunks diagnostics(root, {}, {}, {.headless_diagnostics = true});
+    check(guest.call(diagnostics, "CreateFileW", {path, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0}) == failure &&
+          guest.cpu.last_error == ERROR_ACCESS_DENIED,
+          "Diagnostics accepted a wide file open with write access");
+    const auto probe = guest.call(diagnostics, "CreateFileW", {
+        path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0,
+    });
+    check(probe != failure && guest.call(diagnostics, "WriteFile", {probe, Guest::read_only, 3, count, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_ACCESS_DENIED && guest.get(count) == 0,
+          "Diagnostics did not reject the write with a zero result count");
+    check(guest.call(diagnostics, "CloseHandle", {probe}) == TRUE, "Could not close the diagnostic read handle");
+
+    for (const auto bad : {L"..\\escape.bin", L"\\\\host\\share\\file", L"Mixed\\Demo.BIN:secret"}) {
+        guest.wide_string(path, bad);
+        check(guest.call(runtime, "CreateFileW", {path, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0}) == failure &&
+              guest.cpu.last_error == ERROR_INVALID_NAME, "CreateFileW accepted an unconfined guest path");
+    }
+    guest.wide_string(path, L"mixed\\LINK.bin\\escape.bin");
+    check(guest.call(runtime, "CreateFileW", {path, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0}) == failure &&
+          guest.cpu.last_error == ERROR_ACCESS_DENIED, "CreateFileW traversed a directory junction");
 }
 
 void make_directory_junction(const std::filesystem::path& link, const std::filesystem::path& target) {
@@ -1212,6 +1309,7 @@ int main(int argc, char** argv) {
         check_dispatch_frame(runtime, guest);
         file_calls(runtime, data.path);
         file_search_calls(runtime, data.path);
+        wide_file_calls(runtime, data.path);
         event_calls(runtime);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
