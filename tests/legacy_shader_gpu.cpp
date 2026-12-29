@@ -144,7 +144,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
     }, 2);
 }
 
-enum class DrawShader { fixed_function, vector_math, exp_log, distance_lighting, derivatives };
+enum class DrawShader { fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry };
 
 struct DrawTest {
     DrawShader shader;
@@ -208,6 +208,21 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
             create_d3d_shader(device, passthrough_pixel, debug, "Synthetic D3D9 color passthrough PS"));
     }
     auto vertex = create_d3d_shader(device, vertex_code, debug, "Synthetic D3D9 position/color VS");
+    if (shader == DrawShader::power_trigonometry) {
+        constexpr std::uint32_t sincos = 0x02000025u;
+        constexpr std::array pixel_code{
+            0xFFFF0300u, dcl, color, 0x900F0000u,
+            def, 0xA00F0000u, 0x40000000u, 0u, 0u, 0u, // c0.x = 2.
+            0x03000020u, 0x800F0000u, 0x91AA0000u, 0xA0000000u, // POW r0, -v0.z, c0.x.
+            sincos, 0x80010000u, 0x90550000u, // SINCOS r0.x, v0.y.
+            sincos, 0x80020000u, 0x91AA0000u, // SINCOS r0.y, -v0.z.
+            mov, 0x80020000u, 0x81550000u, // Convert the negative sine into a visible color.
+            mov, 0x800F0800u, 0x80E40000u, // MOV oC0, r0.
+            0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout, std::move(vertex),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 POW and SINCOS PS"));
+    }
     if (shader == DrawShader::derivatives) {
         constexpr std::uint32_t dsx = 0x0200005Bu;
         constexpr std::uint32_t dsy = 0x0200005Cu;
@@ -816,6 +831,8 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::distance_lighting, "DST/LIT", {120, 16, 96, 135}, {120, 32, 32, 135}},
         // The near viewport is half the seed's size, so slopes double in all four output channels.
         DrawTest{DrawShader::derivatives, "DSX/DSY", {32, 64, 16, 32}, {64, 128, 32, 64}},
+        // Separately masked cosine and sine writes leave the replicated power in blue and alpha.
+        DrawTest{DrawShader::power_trigonometry, "POW/SINCOS", {224, 174, 143, 143}, {247, 122, 64, 64}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;

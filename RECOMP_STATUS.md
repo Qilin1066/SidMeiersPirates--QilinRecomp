@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- F31 added VS/PS 2?3 POW and VS/PS 3 SINCOS. Four authored shaders passed SPIR-V validation and six invalid forms reported DWORD 1. All 128 new Vulkan reference pixels matched across D32/S8 and D24/S8 under synchronization validation. Strict MSVC and Clang builds passed. The code diff records 3 files changed, 98 insertions(+), 3 deletions(-).
+
 - E27 distinguishes first startup from reconnection of an established endpoint. The worker accepts new playback only after establishment and renders queued work after reconnect. The old running-only behavior failed the new fixture. Strict MSVC media and worker and diagnostic UBSan worker passed. Silent live playback and underrun passed after a 140 ms stall. Four callbacks resumed and retired 9,600 bytes. The code diff records 4 files changed, 57 insertions(+), 16 deletions(-).
 
 - Final isolated Windows x64 C++23 Release build passed all 27 CTests in 23.02 seconds with Vulkan synchronization validation, including 13 GPU and five desktop tests. Win32 thunks passed in 0.17 seconds, the linked-window CTest in 0.76 seconds, the media suite in 0.02 seconds, and the GPU shader fixture in 1.06 seconds. Linked bring-up and input, RNG and timer replay passed. The linked desktop guest received the real 464-by-281 WM_SIZE.
@@ -233,7 +235,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |
 | E29 | Green | Synthetic keyboard, mouse, and gamepad polling and buffering passed, including focus, overflow, acquisition, exclusive fallback and replay. Custom and SDK gamepad layouts pass through the known virtual instance. Guest enumeration and physical device integration remain. |
 | E30 | Green | Seeded PCM wraps and DirectInput FIFO bursts match independent sample and device-state models. Guard checks and both ASan runs passed with reproducible seeds and burst indices. |
-| F31 | Partial | SPIR-V and Vulkan pixels pass for PS3 component derivatives, DST, LIT, EXP, LOG, CRS, NRM, DP2ADD and the supported projected, biased, gradient and LOD sampling paths. Remaining shader models and opcodes are open. |
+| F31 | Partial | SPIR-V and Vulkan pixels pass for POW, shader model 3 SINCOS, PS3 component derivatives, DST, LIT, EXP, LOG, CRS, NRM, DP2ADD and the supported projected, biased, gradient and LOD sampling paths. Remaining shader models and opcodes are open. |
 | F32 | Green | Vulkan GPU tests verify hashed normalized pipeline and sampler keys, dynamic draw state, creation, reuse, eviction and retained handles. Replay uses the shared cache and preserves frame hashes. Guest render-state mapping remains integration work. |
 | F33 | Partial | Color blits pass nearest and linear conversion, paired clipping, flips, fractional source and destination clipping and same-image overlap. Full-surface matched-format depth/stencil copies pass independent readback for D24/S8 and D32/S8. Guest surface state and StretchRect entry wiring remain. |
 | F34 | Green | Timeline-gated two-slot tests and 36 three-slot readbacks verify wrap, capacity growth, fence-gated reuse and exact vertices and indices with synchronization validation. A real translated shader fixture consumes the staged indexed geometry. |

@@ -381,6 +381,55 @@ def check_derivatives(tool, root):
         assert not output.exists()
 
 
+def check_power_trigonometry(tool, root):
+    source = root / "power-trigonometry.bin"
+    output = source.with_suffix(".spv")
+    power, sincos = 32, 37
+    base = register(2, source=True, swizzle=0x55) | 0x01000000
+    exponent = register(0, 2, source=True, swizzle=0xAA)
+    angle = register(2, source=True, swizzle=0xFF)
+    raise_power = instruction(power, register(0), base, exponent)
+    sine_cosine = instruction(sincos, register(0, mask=3), angle)
+    for version, stage, destination in (
+        (0xFFFE0200, 0, register(4)), (0xFFFE0300, 0, register(6)),
+        (0xFFFF0200, 4, register(8)), (0xFFFF0300, 4, register(8)),
+    ):
+        shader_model_3 = (version & 0xFF00) == 0x0300
+        declarations = instruction(31, 0x80000000, destination) if version == 0xFFFE0300 else ()
+        binary(source, (version, *declarations, *instruction(1, register(0, 2), register(2, 1, source=True)),
+                        *raise_power, *(sine_cosine if shader_model_3 else ()),
+                        *instruction(1, destination, register(0, source=True)), 0xFFFF))
+        run(tool, "d3d", source, output)
+        instructions = spirv(output)
+        check_stage(instructions, stage)
+        ext_ops = {args[3]: args for opcode, args in instructions if opcode == 12}
+        assert ext_ops[26][4] == ext_ops[4][1], "POW must use the magnitude of the base"
+        assert any(opcode == 80 and args[2:] == [ext_ops[26][1]] * 4 for opcode, args in instructions)
+        if shader_model_3:
+            loads = {args[1]: args[2] for opcode, args in instructions if opcode == 61}
+            sine_angle, cosine_angle = ext_ops[13][4], ext_ops[14][4]
+            assert loads.get(sine_angle, sine_angle) == loads.get(cosine_angle, cosine_angle), (
+                "Sine and cosine must share the selected angle"
+            )
+            assert any(opcode == 80 and args[2:4] == [ext_ops[14][1], ext_ops[13][1]]
+                       for opcode, args in instructions), "Cosine and sine must be the first two lanes"
+        output.unlink()
+
+    for words, diagnostic in (
+        ((0xFFFE0101, power, *raise_power[1:], 0xFFFF), "shader model 2 or 3"),
+        ((0xFFFF0300, *instruction(power, register(0), register(2, source=True), exponent), 0xFFFF), "replicate swizzles"),
+        ((0xFFFF0300, *instruction(power, register(0, 2), base, exponent), 0xFFFF), "distinct from the exponent"),
+        ((0xFFFF0200, *instruction(sincos, register(0, mask=3), angle, register(2, 1, source=True),
+                                  register(2, 2, source=True)), 0xFFFF), "requires shader model 3"),
+        ((0xFFFF0300, *instruction(sincos, register(0), angle), 0xFFFF), ".x, .y or .xy"),
+        ((0xFFFE0300, *instruction(sincos, register(0, mask=1), register(2, source=True)), 0xFFFF), "replicate swizzle"),
+    ):
+        binary(source, words)
+        result = run(tool, "d3d", source, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and diagnostic in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -419,6 +468,7 @@ def check(tool, root):
     check_exp_log(tool, root)
     check_distance_lighting(tool, root)
     check_derivatives(tool, root)
+    check_power_trigonometry(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)

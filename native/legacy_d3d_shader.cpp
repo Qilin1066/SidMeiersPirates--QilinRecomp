@@ -16,7 +16,8 @@ namespace {
 enum class Opcode : std::uint16_t {
     nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
-    m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, crs = 33, abs = 35, nrm = 36,
+    m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
+    crs = 33, abs = 35, nrm = 36, sincos = 37,
     texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
@@ -117,6 +118,7 @@ private:
     bool uses_nrm_ = false;
     bool uses_log_ = false;
     bool uses_lit_ = false;
+    bool uses_sincos_ = false;
     unsigned position_written_{};
     bool legacy_color_written_ = false;
     std::map<unsigned, std::array<std::uint32_t, 4>> constants_;
@@ -394,6 +396,9 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::nrm:
             uses_nrm_ = true;
             return "d3d_normalize(" + a + ')';
+        case Opcode::sincos:
+            uses_sincos_ = true;
+            return "d3d_sincos((" + a + ").x)";
         default: fail("unsupported unary arithmetic opcode");
         }
     }
@@ -420,6 +425,7 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
     case Opcode::dp3: return std::format("vec4(dot(({}).xyz, ({}).xyz))", a, b);
     case Opcode::dp4: return std::format("vec4(dot({}, {}))", a, b);
     case Opcode::crs: return std::format("vec4(cross(({}).xyz, ({}).xyz), 0.0)", a, b);
+    case Opcode::pow: return std::format("vec4(pow(abs(({}).x), ({}).x))", a, b);
     case Opcode::dst: return std::format("vec4(1.0, ({}).y * ({}).y, ({}).z, ({}).w)", a, b, a, b);
     case Opcode::min: return std::format("min({}, {})", a, b);
     case Opcode::max: return std::format("max({}, {})", a, b);
@@ -432,13 +438,14 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
 std::size_t Translator::arity(Opcode opcode) const {
     switch (opcode) {
     case Opcode::nop: return 0;
+    case Opcode::sincos: return model_ == 2 ? 4 : 2;
     case Opcode::texcoord: return 1;
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
     case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::lit: case Opcode::dsx: case Opcode::dsy:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
-    case Opcode::crs: case Opcode::dst:
+    case Opcode::crs: case Opcode::dst: case Opcode::pow:
     case Opcode::max: case Opcode::slt: case Opcode::sge: case Opcode::texldl:
     case Opcode::m4x4: case Opcode::m4x3: case Opcode::m3x4: case Opcode::m3x3: case Opcode::m3x2:
         return 3;
@@ -489,6 +496,22 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
         if ((mask & ~maximum_mask) != 0) fail("invalid matrix destination mask");
     }
     const auto reg = reg_of(token);
+    if (opcode == Opcode::pow) {
+        if (model_ < 2) fail("POW requires shader model 2 or 3");
+        if (!has_replicate_swizzle(operands[1]) || !has_replicate_swizzle(operands[2])) {
+            fail("POW requires two source replicate swizzles");
+        }
+        if (reg.file != File::temporary || reg == reg_of(operands[2])) {
+            fail("POW requires a temporary destination distinct from the exponent");
+        }
+    }
+    if (opcode == Opcode::sincos) {
+        if (model_ != 3) fail("SINCOS requires shader model 3");
+        if (reg.file != File::temporary || (mask & ~3u) != 0) {
+            fail("SINCOS requires a temporary destination with mask .x, .y or .xy");
+        }
+        if (!has_replicate_swizzle(operands[1])) fail("SINCOS requires an angle replicate swizzle");
+    }
     if (opcode == Opcode::crs || opcode == Opcode::nrm) {
         if (model_ < 2) fail("CRS and NRM require shader model 2 or 3");
         if (reg.file != File::temporary || reg == reg_of(operands[1]) ||
@@ -550,6 +573,11 @@ std::string Translator::glsl() const {
                 "    float exponent = clamp(value.w, -127.99609375, 127.99609375);\n"
                 "    float specular = illuminated && value.y > 0.0 ? pow(value.y, exponent) : 0.0;\n"
                 "    return vec4(1.0, illuminated ? value.x : 0.0, specular, 1.0);\n"
+                "}\n";
+    }
+    if (uses_sincos_) {
+        code += "vec4 d3d_sincos(float angle) {\n"
+                "    return vec4(cos(angle), sin(angle), 0.0, 0.0);\n"
                 "}\n";
     }
     code += "void main() {\n";
