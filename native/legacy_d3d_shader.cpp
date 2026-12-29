@@ -16,7 +16,7 @@ namespace {
 enum class Opcode : std::uint16_t {
     nop = 0, mov = 1, add = 2, sub = 3, mad = 4, mul = 5, rcp = 6, rsq = 7, dp3 = 8, dp4 = 9,
     min = 10, max = 11, slt = 12, sge = 13, lrp = 18, frc = 19,
-    m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, abs = 35,
+    m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, crs = 33, abs = 35, nrm = 36,
     texcoord = 64, texld = 66, cnd = 80, def = 81, cmp = 88, dp2add = 90, texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
 };
@@ -108,6 +108,7 @@ private:
     unsigned model_{};
     unsigned runtime_constants_{};
     bool executable_ = false;
+    bool uses_nrm_ = false;
     unsigned position_written_{};
     bool legacy_color_written_ = false;
     std::map<unsigned, std::array<std::uint32_t, 4>> constants_;
@@ -373,6 +374,9 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
         case Opcode::frc: return "fract(" + a + ')';
         case Opcode::rcp: return "vec4(1.0 / (" + a + ").x)";
         case Opcode::rsq: return "vec4(inversesqrt(abs((" + a + ").x)))";
+        case Opcode::nrm:
+            uses_nrm_ = true;
+            return "d3d_normalize(" + a + ')';
         default: fail("unsupported unary arithmetic opcode");
         }
     }
@@ -399,6 +403,7 @@ std::string Translator::expression(Opcode opcode, std::span<const std::uint32_t>
     case Opcode::mul: return std::format("{} * {}", a, b);
     case Opcode::dp3: return std::format("vec4(dot(({}).xyz, ({}).xyz))", a, b);
     case Opcode::dp4: return std::format("vec4(dot({}, {}))", a, b);
+    case Opcode::crs: return std::format("vec4(cross(({}).xyz, ({}).xyz), 0.0)", a, b);
     case Opcode::min: return std::format("min({}, {})", a, b);
     case Opcode::max: return std::format("max({}, {})", a, b);
     case Opcode::slt: return std::format("mix(vec4(0.0), vec4(1.0), lessThan({}, {}))", a, b);
@@ -413,8 +418,10 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::texcoord: return 1;
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
+    case Opcode::nrm:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
+    case Opcode::crs:
     case Opcode::max: case Opcode::slt: case Opcode::sge: case Opcode::texldl:
     case Opcode::m4x4: case Opcode::m4x3: case Opcode::m3x4: case Opcode::m3x3: case Opcode::m3x2:
         return 3;
@@ -455,6 +462,17 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
         if ((mask & ~maximum_mask) != 0) fail("invalid matrix destination mask");
     }
     const auto reg = reg_of(token);
+    if (opcode == Opcode::crs || opcode == Opcode::nrm) {
+        if (model_ < 2) fail("CRS and NRM require shader model 2 or 3");
+        if (reg.file != File::temporary || reg == reg_of(operands[1]) ||
+            (opcode == Opcode::crs && reg == reg_of(operands[2]))) {
+            fail("CRS and NRM require a temporary destination distinct from its sources");
+        }
+    }
+    if (opcode == Opcode::crs && ((mask & 8u) || ((operands[1] >> 16) & 0xffu) != identity_swizzle ||
+        ((operands[2] >> 16) & 0xffu) != identity_swizzle)) {
+        fail("CRS requires an XYZ write mask and identity source swizzles");
+    }
     select_output(reg, mask);
     auto value = opcode == Opcode::texld || opcode == Opcode::texldd || opcode == Opcode::texldl
         ? texture(opcode, control, operands) : expression(opcode, operands.subspan(1));
@@ -485,6 +503,13 @@ std::string Translator::glsl() const {
         if (!output.position) {
             code += std::format("layout(location = {}) out vec4 d3d_output{};\n", output.location, output.location);
         }
+    }
+    if (uses_nrm_) {
+        code += "vec4 d3d_normalize(vec4 value) {\n"
+                "    float squared_length = dot(value.xyz, value.xyz);\n"
+                "    float scale = squared_length == 0.0 ? uintBitsToFloat(0x7f7fffffu) : inversesqrt(squared_length);\n"
+                "    return value * scale;\n"
+                "}\n";
     }
     code += "void main() {\n";
     for (const auto reg : locals_) code += std::format("    vec4 {} = vec4(0.0);\n", reg_name(reg));

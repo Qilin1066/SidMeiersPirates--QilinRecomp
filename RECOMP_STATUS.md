@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-28
 
+- F31 added CRS and NRM to VS/PS 2?3. Four authored SPIR-V modules passed and seven malformed cases reported DWORD 1. The old translator reported unsupported CRS at DWORD 4. Strict MSVC and Clang builds passed. Windows CTest also passed the full offline shader suite. The code diff records 2 files changed, 71 insertions(+), 1 deletion(-).
+
 - D25 implements guest ClipCursor, GetClipCursor and GetCursorPos with signed coordinates, client and screen mouse payload translation, and release on focus loss, minimize, or an explicit null rectangle. Existing guest-posted coordinates remain intact. Trace playback returned the recorded clip and cursor position without host events. The targeted Windows CTest passed 1/1 in 0.18 seconds. The code diff records 3 files changed, 208 insertions(+), 8 deletions(-).
 
 - F33 renders the original transform into a bounded scratch image when destination clipping requires fractional Vulkan offsets. The copy crops the visible pixels without shifting the sampling phase or overwriting the border. All 143,360 RGBA pixels matched the independent reference. Three targeted Windows CTests passed with core and synchronization validation and the replay hash stayed bcab5869f672b325. Fractional source clipping and guest StretchRect integration remain. The code diff records 4 files changed, 223 insertions(+), 25 deletions(-).

@@ -228,6 +228,50 @@ def check_dp2add(tool, root):
         assert not output.exists()
 
 
+def check_vector_math(tool, root):
+    shader = root / "vector-math.bin"
+    output = shader.with_suffix(".spv")
+    crs, nrm = 33, 36
+    v0 = register(1, source=True)
+    c0 = register(2, source=True)
+    r0 = register(0, source=True)
+    cross = instruction(crs, register(0, mask=7), v0, c0)
+    normalize = instruction(nrm, register(0, 1), r0)
+    for version, stage, declarations, destination in (
+        (0xFFFE0200, 0, instruction(31, 0x80000000, register(1)), register(4)),
+        (0xFFFE0300, 0, (*instruction(31, 0x80000000, register(1)),
+                         *instruction(31, 0x80000000, register(6))), register(6)),
+        (0xFFFF0200, 4, instruction(31, 0x80000000, register(1)), register(8)),
+        (0xFFFF0300, 4, instruction(31, 0x8000000A, register(1)), register(8)),
+    ):
+        binary(shader, (version, *declarations, *instruction(1, register(0, mask=8), c0), *cross, *normalize,
+                        *instruction(1, destination, register(0, 1, source=True)), 0xFFFF))
+        run(tool, "d3d", shader, output)
+        instructions = spirv(output)
+        check_stage(instructions, stage)
+        ext_ops = {args[3] for opcode, args in instructions if opcode == 12}  # GLSL.std.450
+        assert {32, 68} <= ext_ops, "Expected InverseSqrt and Cross"
+        assert any(opcode == 148 for opcode, _ in instructions), "Expected a squared vector length"
+        assert any(opcode == 43 and args[2] == 0x7F7FFFFF for opcode, args in instructions), "Expected FLT_MAX"
+        assert any(opcode == 142 for opcode, _ in instructions), "Normalization must scale all four lanes"
+        output.unlink()
+
+    for words, error in (
+        ((0xFFFE0101, crs, *cross[1:], 0xFFFF), "shader model 2 or 3"),
+        ((0xFFFF0103, nrm, *normalize[1:], 0xFFFF), "shader model 2 or 3"),
+        ((0xFFFF0300, *instruction(crs, register(0), v0, c0), 0xFFFF), "XYZ write mask"),
+        ((0xFFFF0300, *instruction(crs, register(0, mask=7), register(1, source=True, swizzle=0), c0), 0xFFFF),
+         "identity source swizzles"),
+        ((0xFFFF0300, *instruction(crs, register(0, mask=7), v0, r0), 0xFFFF), "distinct from its sources"),
+        ((0xFFFE0300, *instruction(nrm, register(0), r0), 0xFFFF), "distinct from its sources"),
+        ((0xFFFF0300, *instruction(nrm, register(8), c0), 0xFFFF), "temporary destination"),
+    ):
+        binary(shader, words)
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert "D3D9 DWORD 1:" in result.stderr and error in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check(tool, root):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -262,6 +306,7 @@ def check(tool, root):
     check_texture_controls(tool, root)
     check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
+    check_vector_math(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)
