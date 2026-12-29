@@ -10,16 +10,22 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 | --- | --- | --- |
 | 1 | Clear the Win32ThunkOptions SDK ABI regression | Verified. Clean Windows x64 SDK rebuild, four archive hashes and linked Vulkan desktop replay. |
 | 2 | Measure local PC startup blockers (G39) | First stop verified. Strict diagnostics stopped at GetModuleHandleA. The report ranks static import and CFG candidates. Later dynamic frequencies remain open. |
-| 3 | Close guest heap, threading and file enumeration gaps (C20, D24, D21) | Partial. Confined GetFileAttributesA and file enumeration are tested with a real NTFS junction. Heap and missing synchronization APIs remain. |
+| 3 | Close guest heap, threading and file enumeration gaps (C20, D24, D21) | Partial. D21 is green, including confined Unicode opens, synchronous writes and file enumeration. Heap and additional synchronization APIs remain. |
 | 4 | Close observed CPU and SEH gaps (B09, B12, B13, B14, A07) | Open. The PC trace did not reach an unsupported opcode. Target individual confirmed CPU gaps with the independent synthetic x86 oracle. |
 | 5 | Connect persistent Vulkan surfaces and D3D9 imports (F33) | Partial. Standalone guest-to-Vulkan StretchRect is verified. A persistent scene surface owner and graphics arena in the linked runner remain open. |
 | 6 | Expand D3D9 state and shader coverage (F31, F32) | Partial. Synthetic shader and GPU readback fixtures pass. Title screen and gameplay rendering have no verification. |
-| 7 | Add native FSR 3.1.6 and display controls | In progress. Verified portable motion, overlay, 13 source-built shader modules and an on-device reactive-mask dispatch. The full source Vulkan host and display integration remain. |
+| 7 | Add native FSR 3.1.6 and display controls | Partial. The complete source-built temporal upscaler passes synthetic motion and reset tests on the GTX 1080 Ti. The linked scene, native HUD integration, display controls and frame generation remain. |
 | 8 | Validate optional console-dump inputs (H46) | Open. Local path and hash validation can be tested with synthetic data. No optional console dump is needed by the current work. |
 | 9 | Recreate console mini-games through overrides (G40) | Outside scope. Generic override infrastructure remains independently testable with original fixtures. |
 | 10 | Add iPadOS ARM64 support (H45) | Open. No UIKit, CoreAudio or MoltenVK build or device test has been verified. |
 
 ## Checkpoint, 2026-12-29
+
+- Plan item 3 / D21 added confined CreateFileW and synchronous WriteFile in c56526a. The Win32 thunk fixture verified mixed-case UTF-16 paths, sharing, DWORD byte counts, pointer advancement, zero-byte writes, readback of written bytes, read-only diagnostics and rejection of traversal, UNC paths, alternate data streams and a real NTFS junction. The focused heavy test passed in 0.19 seconds and the full suite's Win32 thunk test passed in 0.14 seconds. The file I/O code diff records 2 files changed, 132 insertions(+), 8 deletions(-). D21 meets its backlog acceptance criteria. C20 and D24 remain open under plan item 3.
+
+- Plan item 7 added the source-built AMD FSR 3.1.6 Vulkan host, a verified shader table for all 13 portable variants, and RAII ownership of backend scratch, context and three shared GPU resources. The GTX 1080 Ti ran full temporal upscaling from 128-by-128 to 256-by-256 on a moving synthetic scene with nonzero motion and a color-cut history reset. That test passed in 0.28 seconds with core and synchronization validation. Four shader-table tests passed in 0.18 seconds. The signed-provider test still skips on this card. The source-host code, tests and documentation diff records 8 files changed, 972 insertions(+), 30 deletions(-). The linked renderer still needs scene color, depth, motion, native HUD input, and display controls. Frame generation remains open.
+
+- The isolated Windows x64 Release build and full CTest suite passed 36 tests in 33.54 seconds with one hardware skip. Linked Vulkan desktop replay and standalone linked bring-up passed, including real 462-by-273 WM_SIZE, frame comparison, resources, TLS and WinMain. The local GOG diagnostic still stops at GetModuleHandleA. All eight original D: edit hashes matched. Logs are fsr-stock-full-ctest.log, fsr-stock-linked-replay.log and fsr-stock-linked-bringup.log in C:/Users/Thomas/pirates-runtime-verification.
 
 - Plan item 3 / D21 added confined FindFirstFileA, FindNextFileA and FindClose in 207b304. The strict Windows x64 thunk fixture verified mixed-case wildcard matching, 320-byte guest records, output validation before cursor advance, distinct search handles, exhaustion and a real NTFS junction escape case. The isolated thunk test passed and the original PC diagnostic still stops on the first GetModuleHandleA call. The file enumeration code and test diff records 2 files changed, 209 insertions(+), 4 deletions(-).
 
@@ -288,7 +294,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | C18 | Green | Linked bring-up verifies ANSI and UTF-16 resource names, numeric identifiers, neutral language selection, resource handles, ANSI string truncation, and missing and malformed resource errors. |
 | C19 | Partial | Linked bring-up verifies static TLS and process attach. Dynamic per-thread callbacks and DLL detach/error paths remain. |
 | C20 | Queued | Audit allocation coverage and implement the guard-byte and guest-heap ownership cases. |
-| D21 | Partial | Tests verify confined case-insensitive file open, attributes and wildcard enumeration with guest find records, search lifetime and real junction escape rejection. CreateFileW and WriteFile coverage remain. |
+| D21 | Green | The Windows x64 thunk fixture covers mixed-case ANSI and UTF-16 paths, synchronous writes and readback, seeking, wildcard enumeration and attributes. It rejects traversal, UNC, ADS and a real junction escape. |
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |

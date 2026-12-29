@@ -83,7 +83,7 @@ Export the synthetic replay frame on Windows or Linux by passing a decimal or he
 .\out\native-x64\native\Release\PiratesVulkanSmoke.exe --capture-replay 0x12345678 replay.ppm
 ```
 
-The command renders offscreen, writes a 64×64 RGB image, and prints the hash of the RGBA readback. It uses a Vulkan 1.3 graphics queue and also accepts software Vulkan implementations.
+The command renders offscreen, writes a 64Ã—64 RGB image, and prints the hash of the RGBA readback. It uses a Vulkan 1.3 graphics queue and also accepts software Vulkan implementations.
 
 Configure with `-DPIRATES_ENABLE_VALIDATION_TEST=ON` on a host with the Khronos validation layer installed. The GPU CTest entries enable synchronization validation and fail on warning or error diagnostics. The dedicated validation test submits synthetic messages to verify the reporting path.
 
@@ -145,12 +145,33 @@ cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
 ctest --preset windows-x64 -R 'fsr3-source-reactive|fsr3-spirv-tools' --output-on-failure
 ```
 
-The source-built fixture dispatches AMD's reactive-mask shader and checks
-128 output pixels against the maximum RGB difference. It exercises
-formatless R8 writes without the signed SDK DLL, FP16 or compute derivatives.
-It does not exercise the complete upscaler. That path still needs AMD's
-Vulkan host, shader tables and caller-owned dilated-motion, dilated-depth and
-reconstructed-depth images.
+The reactive-mask fixture checks 128 output pixels against the maximum RGB
+difference. It exercises formatless R8 writes without the signed SDK DLL,
+FP16 or compute derivatives.
+
+### Source-built Vulkan upscaler
+
+The optional Windows x64 source host builds AMD's Vulkan backend against
+the pinned SDK and the shader table generated from the bundle above. Use
+the byte-exact AMD source checkout and the amalgamated miniz 3.1.1 package.
+CMake verifies the required source hashes before building. It stages the
+AMD files locally, where it omits the private DLL-provider include unused
+by the direct host.
+
+```powershell
+$miniz = 'C:/Local SDKs/miniz-3.1.1'
+cmake --preset windows-x64 "-DPIRATES_FSR_SOURCE_SDK_ROOT=$sdk" "-DPIRATES_FSR_SOURCE_SHADER_MANIFEST=$out/manifest.json" "-DPIRATES_FSR_SOURCE_MINIZ_ROOT=$miniz" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceUpscaleTests
+ctest --preset windows-x64 -R 'fsr3-source-upscale|fsr3-embed' --output-on-failure
+```
+
+The direct adapter owns a stable per-device backend context, scratch memory,
+and the three shared Vulkan images AMD requests for depth and motion.
+It needs formatless storage reads and writes enabled on the device. The GPU
+fixture uses a moving two-color scene, nonzero motion input and a color-cut
+reset to verify 128 by 128 to 256 by 256 upscaling. It does not load AMD's
+signed provider. The linked game still needs a scene color, depth and
+motion pipeline before it can use this path.
 
 ## Windows x64 PE32 loader
 
@@ -260,7 +281,7 @@ The default registry is in memory. Set `Win32ThunkOptions::registry_file` to loa
 
 `RegOpenKeyExA` opens existing virtual keys. Seed subkeys in the file before starting the runtime. `RegEnumKeyExA` enumerates immediate subkeys in case-insensitive ordinal order and returns an empty class and a zero last-write time. A successful write replaces the file atomically. Use a single runtime writer per file.
 
-`QueryPerformanceCounter`, `QueryPerformanceFrequency`, `timeGetTime`, and `Sleep` share a monotonic clock. The performance counter uses nanosecond ticks with a 1 GHz frequency, and `timeGetTime` returns elapsed milliseconds modulo 2³². WinMM timer-period requests are tracked within the runtime. [Microsoft performance counter documentation](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter) and [Microsoft timeGetTime documentation](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegettime).
+`QueryPerformanceCounter`, `QueryPerformanceFrequency`, `timeGetTime`, and `Sleep` share a monotonic clock. The performance counter uses nanosecond ticks with a 1 GHz frequency, and `timeGetTime` returns elapsed milliseconds modulo 2Â³Â². WinMM timer-period requests are tracked within the runtime. [Microsoft performance counter documentation](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter) and [Microsoft timeGetTime documentation](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegettime).
 
 Pass a shared `ManualWin32Clock` in `Win32ThunkOptions::clock` for deterministic execution. Finite guest sleeps advance the mock clock immediately. The real clock supports indefinite sleeps, and the mock reports an infinite sleep as an error. The Win32 thunk test covers registry persistence, buffer sizing, access rights, clock rollover, and finite sleep in both modes.
 
@@ -442,13 +463,13 @@ The linked executable accepts `--record-trace FILE` and `--play-trace FILE`. Use
 & '.\out\recompiled-pilot\recompiled.exe' --play-trace trace.json --offscreen after.ppm --arg 0
 ```
 
-`--offscreen FILE` renders a 64 × 64 diagnostic frame through Vulkan 1.3 and writes a binary PPM image. The diagnostic draw uses the trace and final guest CPU state as its seed. Running offscreen without a trace uses the final guest outcome. Recording stores the frame dimensions and hash in the trace. Playback automatically renders and compares the hash when the recorded trace contains a frame. Pass `--offscreen` on playback to keep the comparison image as well. The replay test checks a pinned trace of an authored PE32 fixture alongside fresh recording and playback. Its `--gpu` option checks the pinned frame hash and exact fresh-frame image equality on a host with an available Vulkan 1.3 device.
+`--offscreen FILE` renders a 64 Ã— 64 diagnostic frame through Vulkan 1.3 and writes a binary PPM image. The diagnostic draw uses the trace and final guest CPU state as its seed. Running offscreen without a trace uses the final guest outcome. Recording stores the frame dimensions and hash in the trace. Playback automatically renders and compares the hash when the recorded trace contains a frame. Pass `--offscreen` on playback to keep the comparison image as well. The replay test checks a pinned trace of an authored PE32 fixture alongside fresh recording and playback. Its `--gpu` option checks the pinned frame hash and exact fresh-frame image equality on a host with an available Vulkan 1.3 device.
 
 Windows CI runs the pinned replay and an independent pixel-reference test with the SwiftShader software Vulkan driver. [Chromium SwiftShader documentation](https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/swiftshader.md)
 
 ## D3D shaders and Vulkan capture labels
 
-`PiratesShaderTranslate` converts raw little-endian D3D9 shader tokens and JSON texture-stage state to Vulkan 1.3 SPIR-V. The C++ translator emits GLSL, compiles it through glslang, and validates the result with SPIRV-Tools before writing or creating a Vulkan shader module. [D3D instruction token format](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/instruction-token) · [Khronos SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)
+`PiratesShaderTranslate` converts raw little-endian D3D9 shader tokens and JSON texture-stage state to Vulkan 1.3 SPIR-V. The C++ translator emits GLSL, compiles it through glslang, and validates the result with SPIRV-Tools before writing or creating a Vulkan shader module. [D3D instruction token format](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/instruction-token) Â· [Khronos SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)
 
 ```powershell
 & '.\out\native-x64\native\Release\PiratesShaderTranslate.exe' d3d vertex.vso vertex.spv

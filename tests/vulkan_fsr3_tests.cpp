@@ -1,5 +1,9 @@
 #include "fsr3_temporal_inputs.hpp"
+#ifdef PIRATES_TEST_SOURCE_FSR3
+#include "vulkan_fsr3_source.hpp"
+#else
 #include "vulkan_fsr3.hpp"
+#endif
 #include "vulkan_smoke.hpp"
 
 #include <algorithm>
@@ -26,6 +30,13 @@ constexpr vk::ImageSubresourceRange range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1,
 };
 constexpr vk::DeviceSize readback_bytes = vk::DeviceSize{display_size.width} * display_size.height * 4;
+constexpr vk::DeviceSize scene_bytes = vk::DeviceSize{render_size.width} * render_size.height * 4;
+
+struct Scene {
+    std::array<std::uint8_t, 3> left, right;
+    std::uint32_t split;
+    float motion_x;
+};
 
 vk::raii::DeviceMemory allocate(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                                vk::MemoryRequirements requirements, vk::MemoryPropertyFlags flags) {
@@ -80,11 +91,28 @@ void clear_input(const vk::raii::CommandBuffer& command, const Image& image, vk:
                   Stage::eClear, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
 }
 
+void upload_scene(const vk::raii::CommandBuffer& command, const Image& image, vk::Buffer staging, bool first) {
+    image_barrier(command, image, first ? Layout::eUndefined : Layout::eShaderReadOnlyOptimal,
+                  Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eComputeShader,
+                  first ? Access::eNone : Access::eShaderSampledRead, Stage::eCopy, Access::eTransferWrite);
+    constexpr vk::BufferImageCopy2 region{
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+        .imageExtent = {render_size.width, render_size.height, 1},
+    };
+    command.copyBufferToImage2({.srcBuffer = staging, .dstImage = *image.image,
+                                .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
+    image_barrier(command, image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
+                  Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
+}
+
 vk::raii::Device create_fsr_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
     const auto core = physical.getFeatures();
     if (!core.shaderStorageImageWriteWithoutFormat) {
         throw std::runtime_error("The Vulkan FSR 3 test requires shader storage writes without a declared format");
     }
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    const vk::PhysicalDeviceVulkan13Features enabled13{.synchronization2 = VK_TRUE};
+#else
     const auto features = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
                                                vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features>();
     const auto& supported11 = features.get<vk::PhysicalDeviceVulkan11Features>();
@@ -103,38 +131,65 @@ vk::raii::Device create_fsr_device(const vk::raii::PhysicalDevice& physical, std
         .pNext = &derivatives, .subgroupSizeControl = supported13.subgroupSizeControl,
         .computeFullSubgroups = supported13.computeFullSubgroups, .synchronization2 = VK_TRUE,
     };
+#endif
     constexpr float priority = 1;
     const vk::DeviceQueueCreateInfo queue{
         .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority,
     };
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    const vk::PhysicalDeviceFeatures enabled{
+        .shaderStorageImageReadWithoutFormat = VK_TRUE, .shaderStorageImageWriteWithoutFormat = VK_TRUE,
+    };
+    return physical.createDevice({.pNext = &enabled13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
+                                  .pEnabledFeatures = &enabled});
+#else
     const char* extensions[] = {VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME};
     return physical.createDevice({.pNext = &enabled13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
                                   .enabledExtensionCount = 1, .ppEnabledExtensionNames = extensions,
                                   .pEnabledFeatures = &core});
+#endif
 }
 
-void check_pixels(const vk::raii::DeviceMemory& memory, const std::array<int, 3>& expected) {
+void check_pixels(const vk::raii::DeviceMemory& memory, const Scene& scene) {
     const auto* pixels = static_cast<const std::uint8_t*>(memory.mapMemory(0, readback_bytes));
+    const auto split = scene.split * display_size.width / render_size.width;
     bool matches = true;
-    // Sample the interior to avoid depending on a driver's handling of taps beyond the viewport.
-    for (std::uint32_t y = 8; y < display_size.height - 8; y += 3) {
-        for (std::uint32_t x = 8; x < display_size.width - 8; x += 3) {
+    // Stay clear of the reconstruction taps at the viewport and the moving color boundary.
+    for (std::uint32_t y = 8; y < display_size.height - 8 && matches; y += 3) {
+        for (std::uint32_t x = 8; x < display_size.width - 8 && matches; x += 3) {
+            if (x + 8 >= split && x <= split + 8) {
+                continue;
+            }
+            const auto& expected = x < split ? scene.left : scene.right;
             const auto* pixel = pixels + (y * display_size.width + x) * 4;
             for (std::size_t channel = 0; channel < expected.size(); ++channel) {
-                matches &= std::abs(static_cast<int>(pixel[channel]) - expected[channel]) <= 8;
+                if (std::abs(int{pixel[channel]} - int{expected[channel]}) > 8) {
+                    std::fprintf(stderr, "FSR 3 at (%u, %u), channel %zu got %u, expected %u\n",
+                                 x, y, channel, unsigned{pixel[channel]}, unsigned{expected[channel]});
+                    matches = false;
+                    break;
+                }
             }
         }
     }
-    if (!matches) {
-        const auto* center = pixels + ((display_size.height / 2) * display_size.width + display_size.width / 2) * 4;
-        std::fprintf(stderr, "FSR 3 center RGB %u %u %u, expected %d %d %d\n",
-                     unsigned{center[0]}, unsigned{center[1]}, unsigned{center[2]},
-                     expected[0], expected[1], expected[2]);
-    }
     memory.unmapMemory();
     if (!matches) {
-        throw std::runtime_error("FSR 3 readback did not reproduce the synthetic scene color");
+        throw std::runtime_error("FSR 3 readback did not reproduce the moving synthetic scene");
     }
+}
+
+void write_scene(const vk::raii::DeviceMemory& memory, const Scene& scene) {
+    auto* output = static_cast<std::uint8_t*>(memory.mapMemory(0, scene_bytes));
+    for (std::uint32_t y = 0; y < render_size.height; ++y) {
+        for (std::uint32_t x = 0; x < render_size.width; ++x) {
+            const auto& color = x < scene.split ? scene.left : scene.right;
+            for (const auto component : color) {
+                *output++ = component;
+            }
+            *output++ = 255;
+        }
+    }
+    memory.unmapMemory();
 }
 
 void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalDevice& physical,
@@ -149,6 +204,10 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     const auto depth = create_image(physical, device, render_size, vk::Format::eR32Sfloat, input_usage);
     const auto motion = create_image(physical, device, render_size, vk::Format::eR16G16Sfloat, input_usage);
     const auto output = create_image(physical, device, display_size, rgba, output_usage);
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    static_cast<void>(dll);
+    VulkanFsr3Source fsr(physical, device, {true, true}, render_size, display_size);
+#else
     constexpr Fsr3EnabledFeatures enabled{
         .compute_derivative_group_linear = true,
         .storage_write_without_format = true,
@@ -156,11 +215,23 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     VulkanFsr3 fsr(dll, static_cast<VkPhysicalDevice>(*physical), static_cast<VkDevice>(*device),
                    device.getDispatcher()->vkGetDeviceProcAddr, enabled,
                    static_cast<const VkExtent2D&>(render_size), static_cast<const VkExtent2D&>(display_size));
+#endif
 
-    for (unsigned frame = 0; frame < 3; ++frame) {
+    vk::raii::DeviceMemory upload_memory{nullptr};
+    const auto upload = device.createBuffer({.size = scene_bytes, .usage = vk::BufferUsageFlagBits::eTransferSrc});
+    upload_memory = allocate(physical, device, upload.getMemoryRequirements(),
+                             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    upload.bindMemory(*upload_memory, 0);
+    constexpr std::array scenes{
+        Scene{{64, 128, 192}, {192, 96, 32}, 56, 0.f},
+        Scene{{64, 128, 192}, {192, 96, 32}, 64, -8.f},
+        Scene{{192, 64, 128}, {32, 80, 208}, 72, 0.f},
+    };
+    for (std::size_t frame = 0; frame < scenes.size(); ++frame) {
         const bool first = frame == 0;
         const bool cut = frame == 2;
-        const auto expected = cut ? std::array{192, 64, 128} : std::array{64, 128, 192};
+        const auto& scene = scenes[frame];
+        write_scene(upload_memory, scene);
         vk::raii::DeviceMemory memory{nullptr};
         const auto readback = device.createBuffer({.size = readback_bytes,
                                                    .usage = vk::BufferUsageFlagBits::eTransferDst});
@@ -170,10 +241,9 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
         const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
         const auto& command = commands.front();
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-        clear_input(command, color, vk::ClearColorValue{.float32 = std::array{float(expected[0]) / 255.f, float(expected[1]) / 255.f,
-                                                float(expected[2]) / 255.f, 1.f}}, first);
+        upload_scene(command, color, *upload, first);
         clear_input(command, depth, vk::ClearColorValue{.float32 = std::array{0.6f, 0.f, 0.f, 0.f}}, first);
-        clear_input(command, motion, vk::ClearColorValue{.float32 = std::array<float, 4>{}}, first);
+        clear_input(command, motion, vk::ClearColorValue{.float32 = std::array{scene.motion_x, 0.f, 0.f, 0.f}}, first);
         image_barrier(command, output, first ? Layout::eUndefined : Layout::eTransferSrcOptimal,
                       Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eCopy,
                       first ? Access::eNone : Access::eTransferRead, Stage::eClear, Access::eTransferWrite);
@@ -182,7 +252,11 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
                       Stage::eClear, Access::eTransferWrite, Stage::eComputeShader,
                       Access::eShaderStorageRead | Access::eShaderStorageWrite);
         const auto jitter = fsr3_jitter(cut ? 0 : frame, render_size.width, display_size.width).value();
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        fsr.record(command,
+#else
         fsr.record(static_cast<VkCommandBuffer>(*command),
+#endif
                    {.color = color.description, .depth = depth.description, .motion = motion.description,
                     .output = output.description, .jitter_x = jitter.x, .jitter_y = jitter.y, .reset = cut});
         image_barrier(command, output, Layout::eGeneral, Layout::eTransferSrcOptimal,
@@ -206,11 +280,15 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
             device.waitIdle();
             throw std::runtime_error("FSR 3 readback timed out");
         }
-        check_pixels(memory, expected);
+        check_pixels(memory, scene);
     }
 }
 
 bool supports_sdk(const vk::raii::PhysicalDevice& physical) {
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    const auto features = physical.getFeatures();
+    return features.shaderStorageImageReadWithoutFormat && features.shaderStorageImageWriteWithoutFormat;
+#else
     const auto extensions = physical.enumerateDeviceExtensionProperties();
     if (!std::ranges::any_of(extensions, [](const auto& extension) {
             return std::string_view(extension.extensionName.data()) == VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
@@ -221,8 +299,10 @@ bool supports_sdk(const vk::raii::PhysicalDevice& physical) {
                                                vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
     return features.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageWriteWithoutFormat &&
            features.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>().computeDerivativeGroupLinear;
+#endif
 }
 
+#ifndef PIRATES_TEST_SOURCE_FSR3
 void check_feature_gate(const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
     const auto device = create_device(physical, family);
     for (const Fsr3EnabledFeatures enabled : {Fsr3EnabledFeatures{false, true}, Fsr3EnabledFeatures{true, false}}) {
@@ -241,6 +321,8 @@ void check_feature_gate(const vk::raii::PhysicalDevice& physical, std::uint32_t 
     }
 }
 
+#endif
+
 bool run(const std::filesystem::path& dll, VulkanValidationLog& validation, bool feature_gate) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
@@ -251,10 +333,14 @@ bool run(const std::filesystem::path& dll, VulkanValidationLog& validation, bool
                           vk::QueueFlagBits::eCompute)) {
             continue;
         }
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        static_cast<void>(feature_gate);
+#else
         if (feature_gate) {
             check_feature_gate(physical, adapter->queue_family);
             return true;
         }
+#endif
         if (supports_sdk(physical)) {
             check_upscaling(dll, physical, adapter->queue_family);
             return true;
@@ -267,10 +353,16 @@ bool run(const std::filesystem::path& dll, VulkanValidationLog& validation, bool
 
 int main(int argc, char** argv) {
     try {
+        VulkanValidationLog validation;
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        static_cast<void>(argc);
+        static_cast<void>(argv);
+        const bool supported = run({}, validation, false);
+        validation.require_clean();
+#else
         if (argc != 2) {
             throw std::invalid_argument("Pass the absolute path to the AMD Vulkan FSR loader DLL");
         }
-        VulkanValidationLog validation;
         const bool feature_gate = std::string_view(argv[1]) == "--check-feature-gate";
         const bool supported = run(std::filesystem::path(argv[1]), validation, feature_gate);
         validation.require_clean();
@@ -281,11 +373,16 @@ int main(int argc, char** argv) {
             std::puts("PASS: FSR 3.1.6 rejects individually missing enabled features before loading the SDK");
             return 0;
         }
+#endif
         if (!supported) {
+#ifdef PIRATES_TEST_SOURCE_FSR3
+            std::puts("SKIP: no Vulkan 1.3 device with formatless storage reads and writes");
+#else
             std::puts("SKIP: no Vulkan 1.3 device with computeDerivativeGroupLinear and formatless storage writes");
+#endif
             return 77;
         }
-        std::puts("PASS: FSR 3.1.6 upscales three 128x128 frames to 256x256 and resets on a color cut");
+        std::puts("PASS: FSR 3.1.6 upscales a moving 128x128 scene to 256x256 and resets on a color cut");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
