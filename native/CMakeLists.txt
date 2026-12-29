@@ -306,8 +306,11 @@ if(WIN32)
         add_test(NAME pirates-vulkan-resize-three-slots COMMAND PiratesVulkanSmoke --present --frames 12
             --frames-in-flight 3 --fps 120 --histogram --exercise-resize)
         add_test(NAME pirates-vulkan-recovery COMMAND PiratesVulkanSmoke --exercise-wsi-recovery)
+        target_compile_definitions(PiratesWin32ThunkTests PRIVATE PIRATES_TEST_PRESENT_INPUT)
+        target_link_libraries(PiratesWin32ThunkTests PRIVATE PiratesVulkanHost)
+        add_test(NAME pirates-vulkan-guest-input COMMAND PiratesWin32ThunkTests --present-input)
         set_tests_properties(pirates-vulkan-present pirates-vulkan-resize pirates-vulkan-resize-three-slots
-            pirates-vulkan-recovery
+            pirates-vulkan-recovery pirates-vulkan-guest-input
             PROPERTIES LABELS "gpu;desktop" RUN_SERIAL TRUE TIMEOUT 30)
     endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")

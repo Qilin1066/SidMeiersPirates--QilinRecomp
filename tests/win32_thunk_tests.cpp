@@ -1,6 +1,10 @@
 #include "win32_thunks.hpp"
 #include "win32_replay.hpp"
 
+#ifdef PIRATES_TEST_PRESENT_INPUT
+#include "win32_presenter.hpp"
+#endif
+
 #include <windows.h>
 #include <mmsystem.h>
 
@@ -800,11 +804,96 @@ void replay_calls(const std::filesystem::path& root) {
 }
 
 
+#ifdef PIRATES_TEST_PRESENT_INPUT
+void presenter_input(const std::filesystem::path& root) {
+    std::optional<X86WindowMessage> dispatched;
+    Win32Thunks runtime(root, [&](const X86WindowMessage& event) {
+        dispatched = event;
+        return 0;
+    });
+    Guest guest;
+    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
+    check(window != 0, "Guest input window was not created");
+
+    pirates::smoke::Win32Presenter presenter({.input_sink = [&](const pirates::HostWindowMessage& event) {
+        check(runtime.post_host_window_message(window, event), "Real HWND event did not reach the guest queue");
+    }});
+    const auto until = [&](const auto& predicate, const char* failure) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        do {
+            presenter.check_failure();
+            if (predicate()) {
+                return;
+            }
+            std::this_thread::sleep_for(2ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        presenter.check_failure();
+        throw std::runtime_error(failure);
+    };
+    const auto frame = [&](std::uint64_t previous) {
+        check(presenter.present({}), "Presenter rejected a frame while the guest window was open");
+        until([&] { return presenter.stats().presented > previous; }, "Guest-backed HWND did not present a frame");
+    };
+
+    constexpr auto msg = Guest::data + 0x81;
+    constexpr auto rect = Guest::data + 1;
+    const auto wait_for_size = [&](std::uint32_t kind, std::uint32_t w, std::uint32_t h) {
+        until([&] {
+            if (!guest.call(runtime, "PeekMessageA", {msg, window, WM_SIZE, WM_SIZE, PM_REMOVE})) {
+                return false;
+            }
+            guest.call(runtime, "DispatchMessageA", {msg});
+            check(dispatched && dispatched->window == window && dispatched->message == WM_SIZE,
+                  "Native resize was dispatched to the wrong guest window");
+            return dispatched->wparam == kind && LOWORD(dispatched->lparam) == w && HIWORD(dispatched->lparam) == h;
+        }, "Timed out waiting for the host WM_SIZE in the guest queue");
+        check(guest.call(runtime, "GetClientRect", {window, rect}) == TRUE && !guest.get(rect) &&
+              !guest.get(rect + 4) && guest.get(rect + 8) == w && guest.get(rect + 12) == h,
+              "Guest client geometry diverged from the real Win32 resize");
+    };
+
+    frame(0);
+    presenter.resize(337, 219);
+    wait_for_size(SIZE_RESTORED, 337, 219);
+    frame(1);
+
+    const auto clip_rect = [&] {
+        check(guest.call(runtime, "GetClipCursor", {rect}) == TRUE, "Cursor clip query failed");
+        return std::array{guest.get(rect), guest.get(rect + 4), guest.get(rect + 8), guest.get(rect + 12)};
+    };
+    const auto desktop = clip_rect();
+    const std::array confined{0xffffff9cu, 0xffffffd8u, 80u, 70u};
+    for (std::size_t index = 0; index < confined.size(); ++index) {
+        guest.put(rect + static_cast<std::uint32_t>(index) * 4, confined[index]);
+    }
+    check(guest.call(runtime, "ClipCursor", {rect}) == TRUE && clip_rect() == confined,
+          "Guest could not set its test cursor clip");
+    presenter.minimize();
+    wait_for_size(SIZE_MINIMIZED, 0, 0);
+    check(clip_rect() == desktop, "Real HWND minimize did not release guest cursor confinement");
+    until([&] { return !presenter.stats().drawable; }, "Minimizing did not pause presentation");
+
+    presenter.restore();
+    wait_for_size(SIZE_RESTORED, 337, 219);
+    frame(2);
+    presenter.finish();
+    std::puts("PASS: real HWND resize, minimize, clip release, restore and guest dispatch across threads");
+}
+#endif
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const DataDirectory data;
+#ifdef PIRATES_TEST_PRESENT_INPUT
+        if (argc == 2 && std::string_view(argv[1]) == "--present-input") {
+            presenter_input(data.path);
+            return 0;
+        }
+#endif
+        static_cast<void>(argv);
+        check(argc == 1, "Unknown Win32 thunk test option");
         std::optional<X86WindowMessage> dispatched;
         Win32Thunks runtime(data.path, [&](const X86WindowMessage& message) {
             dispatched = message;
