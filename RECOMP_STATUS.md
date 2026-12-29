@@ -4,6 +4,8 @@ The [backlog](RECOMP_BACKLOG.md) defines verification for all 46 tickets. Update
 
 ## Checkpoint, 2026-12-29
 
+- D25 wired the linked executable's Vulkan presenter to the first top-level guest window. The linked guest received a real 464-by-281 WM_SIZE through GetMessageA with synchronization validation. The headless and desktop tests passed 2/2 in 0.99 seconds, including startup geometry, shutdown order and separate secondary-window routing. Inverting the isolated startup patch recovered the original D runtime edits byte-for-byte. The code diff records 6 files changed, 135 insertions(+), 32 deletions(-).
+
 - Final Windows x64 C++23 Release configure and build passed. The build log contained zero compiler and linker warnings. All 27 CTests passed in 26.96 seconds with synchronization validation for 13 GPU tests, including five desktop tests. Win32 thunks passed in 0.16 seconds, the guest presentation bridge in 0.90 seconds, the WASAPI worker in 0.01 seconds, the Vulkan histogram in 0.97 seconds, and the Vulkan shader fixture in 0.94 seconds. Standalone bring-up and linked Vulkan replay passed.
 
 - H44 MSVC x64 AddressSanitizer passed the new Win32 thunk and guest presentation tests 2/2 in 1.92 seconds and the in-place blit regression group 3/3 in 8.50 seconds. Khronos synchronization validation was enabled for both GPU runs. Diagnostic Windows Clang 23.1.5 UBSan passed the updated portable Win32 thunk and WASAPI recovery tests.
@@ -209,7 +211,7 @@ The current scope is C++23 runtime, media, input, windowing, Vulkan and build ve
 | D22 | Green | Guest registry open, query, set, enumeration, and close passed. The tests verified size negotiation, deterministic ordering after reload, and isolated hives and runtime instances. |
 | D23 | Green | Guest timer tests cover both clock modes, real and zero delays, timed-out and signaled waits, timer-period limits, exact virtual advancement and DWORD wrap. Linked deterministic timer replay also passed. |
 | D24 | Queued | Implement and verify the guest threading and wait lifetime semantics. |
-| D25 | Partial | The real HWND-to-guest test verifies presentation, resize, minimize clip release, restore and dispatch. Thunk tests cover blocking filtered retrieval, focus, DPI, signed geometry, clip release, replay and quit. Production guest startup still needs to attach a presenter sink. Physical Alt-Tab and desktop confinement remain. |
+| D25 | Partial | The linked Vulkan guest receives native messages and the CTests verify startup geometry, resize, minimize clip release, restore, dispatch and close ordering. The presenter targets the first top-level guest window. Physical Alt-Tab and real desktop confinement remain unverified. |
 | E26 | Green | `pirates-pcm-resampling` passes all 1,024 scenarios and queued rate change, seek, and stop. `pirates-win32-media` passes the guest DirectSound and WinMM thunk checks. |
 | E27 | Partial | Simulated full buffers, rejected acquisition/release, cancellation and endpoint invalidation pass. Earlier silent live playback and underrun checks passed. The replacement endpoint cannot confirm playback beyond the former endpoint's last known padding. The mixer currently retires that old pending remainder on replacement. Hardware disconnect and forced overrun proof remain. |
 | E28 | Green | The x86 guest multimedia test passes prepare/write/unprepare/reset, pause/restart, header completion, all three partial-playback position units, short-buffer rejection and reset with partial and queued jobs. |

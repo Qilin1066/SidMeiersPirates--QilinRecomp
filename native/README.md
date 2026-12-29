@@ -263,7 +263,7 @@ Failures emit one JSON line per case with only the fields that differ. Use `--ca
 
 ## Standalone x86 recompilation
 
-`x86recomp` discovers the PE32 control-flow graph, emits the selected entry and its reachable code as sharded C++23 sources, and invokes CMake to link a Windows x64 executable against the project runtime. Configure the x64 project with `-DPIRATES_BUILD_PE32_ANALYZER=ON`. Run with CMake on `PATH` and Visual Studio 2022 x64 Build Tools installed. Keep the generated `x86recomp-sdk` folder next to the CLI. The linked executable requires the standard MSVC redistributable and runs headless by default. `--vulkan` checks presentation through the Vulkan 1.3 host and requires a compatible driver.
+`x86recomp` discovers the PE32 control-flow graph, emits the selected entry and its reachable code as sharded C++23 sources, and invokes CMake to link a Windows x64 executable against the project runtime. Configure the x64 project with `-DPIRATES_BUILD_PE32_ANALYZER=ON`. Run with CMake on `PATH` and Visual Studio 2022 x64 Build Tools installed. Keep the generated `x86recomp-sdk` folder next to the CLI. The linked executable requires the standard MSVC redistributable and runs headless by default. `--vulkan` requires a compatible Vulkan 1.3 driver. It presents an initial frame and keeps the host window open to forward messages to the first top-level guest window.
 
 ```powershell
 cmake --build out/native-x64 --config Release --target x86recomp

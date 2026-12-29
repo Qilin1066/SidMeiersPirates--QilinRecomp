@@ -210,8 +210,7 @@ std::uint32_t read_dword(std::span<const std::byte> source) {
     return value;
 }
 
-void verify_vulkan_present() {
-    smoke::Win32Presenter presenter(smoke::PresentationOptions{});
+void verify_vulkan_present(smoke::Win32Presenter& presenter) {
     if (!presenter.present({})) {
         presenter.check_failure();
         throw std::runtime_error("Vulkan presenter closed before accepting a frame");
@@ -221,7 +220,6 @@ void verify_vulkan_present() {
         presenter.check_failure();
         const auto state = presenter.stats();
         if (state.presented > 0) {
-            presenter.finish();
             std::printf("Vulkan 1.3 frame presented on %s\n", state.device_name.c_str());
             return;
         }
@@ -396,6 +394,13 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                                                                    program.resources.size, image);
     }
     Win32Thunks thunks(options.data_directory, {}, media, thunk_options);
+    std::optional<smoke::Win32Presenter> presenter;
+    if (options.vulkan) {
+        presenter.emplace(smoke::PresentationOptions{.input_sink = [&](const HostWindowMessage& event) {
+            thunks.post_primary_host_window_message(event);
+        }});
+        verify_vulkan_present(*presenter);
+    }
 
     std::uint32_t last_error{};
     const auto record_thunk = [&](CoverageThunk thunk) {
@@ -425,6 +430,9 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         }
     };
     const auto result = [&](int code) {
+        if (presenter && code == 0) {
+            presenter->finish();
+        }
         if (coverage) {
             coverage->code_writes(watch.events(), fallback_steps);
         }
@@ -739,7 +747,6 @@ int run(const Program& program, int argc, wchar_t** argv) {
                            program.entry_va, options.arguments);
         }
         offscreen = options.offscreen;
-        if (options.vulkan) verify_vulkan_present();
         exit_code = execute(program, std::move(options), coverage ? &*coverage : nullptr, replay ? &*replay : nullptr,
                             replay || !offscreen.empty() ? &outcome : nullptr);
     } catch (const std::exception& fault) {

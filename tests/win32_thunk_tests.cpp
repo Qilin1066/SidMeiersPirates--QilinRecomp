@@ -403,6 +403,28 @@ void blocking_message(const std::filesystem::path& root) {
 }
 
 
+void primary_host_close(const std::filesystem::path& root) {
+    Win32Thunks runtime(root);
+    runtime.post_primary_host_window_message({WM_SIZE, SIZE_RESTORED, 0x02580320, 1, 0, 0});
+    runtime.post_primary_host_window_message({WM_KEYDOWN, 'A', 1, 2, 0, 0});
+    runtime.post_primary_host_window_message({WM_SIZE, SIZE_RESTORED, 0x00c8012c, 3, 0, 0});
+    runtime.post_primary_host_window_message({WM_CLOSE, 0, 0, 4, 0, 0});
+    Guest guest;
+    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
+    constexpr auto msg = Guest::data + 0x81;
+    check(window && guest.call(runtime, "GetMessageA", {msg, window, 0, 0}) == TRUE &&
+          guest.get(msg) == window && guest.get(msg + 4) == WM_SIZE && guest.get(msg + 12) == 0x00c8012c &&
+          guest.get(msg + 16) == 3, "Primary window did not receive the latest startup geometry");
+    check(guest.call(runtime, "GetMessageA", {msg, window, 0, 0}) == TRUE &&
+          guest.get(msg) == window && guest.get(msg + 4) == WM_CLOSE,
+          "Host close did not follow startup geometry");
+    check(guest.call(runtime, "GetMessageA", {msg, window, 0, 0}) == FALSE &&
+          guest.get(msg + 4) == WM_QUIT && guest.get(msg + 8) == 0,
+          "Host close did not quit the owning guest message loop");
+    std::puts("PASS: primary guest binding preserves startup geometry and host close order");
+}
+
+
 void cursor_calls(Win32Thunks& runtime) {
     Guest guest;
     const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
@@ -859,11 +881,8 @@ void presenter_input(const std::filesystem::path& root) {
         return 0;
     });
     Guest guest;
-    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
-    check(window != 0, "Guest input window was not created");
-
     pirates::smoke::Win32Presenter presenter({.input_sink = [&](const pirates::HostWindowMessage& event) {
-        check(runtime.post_host_window_message(window, event), "Real HWND event did not reach the guest queue");
+        runtime.post_primary_host_window_message(event);
     }});
     const auto until = [&](const auto& predicate, const char* failure) {
         const auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -882,6 +901,11 @@ void presenter_input(const std::filesystem::path& root) {
         until([&] { return presenter.stats().presented > previous; }, "Guest-backed HWND did not present a frame");
     };
 
+    frame(0);
+    const auto initial = presenter.stats();
+    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
+    const auto other = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
+    check(window && other, "Guest input windows were not created");
     constexpr auto msg = Guest::data + 0x81;
     constexpr auto rect = Guest::data + 1;
     const auto wait_for_size = [&](std::uint32_t kind, std::uint32_t w, std::uint32_t h) {
@@ -899,9 +923,12 @@ void presenter_input(const std::filesystem::path& root) {
               "Guest client geometry diverged from the real Win32 resize");
     };
 
-    frame(0);
+    wait_for_size(SIZE_RESTORED, initial.width, initial.height);
+    check(initial.width != 64 && initial.height != 64, "Presenter startup did not supply real client dimensions");
     presenter.resize(337, 219);
     wait_for_size(SIZE_RESTORED, 337, 219);
+    check(guest.call(runtime, "PeekMessageA", {msg, other, WM_SIZE, WM_SIZE, PM_REMOVE}) == FALSE,
+          "The host queued primary resize events for a second guest window");
     frame(1);
 
     const auto clip_rect = [&] {
@@ -955,6 +982,7 @@ int main(int argc, char** argv) {
         cursor_calls(runtime);
         quit_message(data.path);
         blocking_message(data.path);
+        primary_host_close(data.path);
         registry_calls(data.path);
         timing_calls(data.path);
         replay_calls(data.path);

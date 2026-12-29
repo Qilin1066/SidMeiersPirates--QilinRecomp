@@ -96,6 +96,9 @@ public:
     // May be called on the presenter thread while this thunk table is alive.
     [[nodiscard]] bool post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
 
+    // Routes presenter input to the first top-level guest window. A host close queues thread quit.
+    void post_primary_host_window_message(const HostWindowMessage& message);
+
     using MessageHandler = std::function<std::int32_t(const X86WindowMessage&)>;
 
     explicit Win32Thunks(const std::filesystem::path& data_directory, MessageHandler handler = {},

@@ -495,6 +495,7 @@ public:
                        const X86Memory& memory);
 
     bool post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
+    void post_primary_host_window_message(const HostWindowMessage& message);
 
     Win32Trace* trace() const noexcept { return trace_; }
 
@@ -532,6 +533,8 @@ private:
     std::uint32_t resource_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t cursor_call(Api api, std::uint32_t address, const X86Memory& memory);
     void confine_cursor() noexcept;
+    bool enqueue_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
+    void enqueue_primary_host_window_message(const HostWindowMessage& message);
     std::optional<X86WindowMessage> poll_message(std::thread::id caller, std::span<const std::uint32_t> args,
                                                   bool remove);
     std::uint32_t retrieve_message(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
@@ -558,6 +561,8 @@ private:
         std::uint32_t height;
     };
     std::unordered_map<std::uint32_t, Window> windows_;
+    std::uint32_t primary_window_{};
+    std::deque<HostWindowMessage> startup_window_events_;
     std::condition_variable message_changed_;
     std::deque<QueuedMessage> messages_;
     std::unordered_map<std::thread::id, std::uint32_t> pending_quits_;
@@ -806,6 +811,32 @@ std::uint32_t Win32Thunks::Impl::cursor_call(Api api, std::uint32_t address, con
 
 bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     const std::lock_guard lock(mutex_);
+    return enqueue_host_window_message(guest_window, message);
+}
+
+void Win32Thunks::Impl::post_primary_host_window_message(const HostWindowMessage& message) {
+    const std::lock_guard lock(mutex_);
+    if (!primary_window_) {
+        if (message.message == WM_MOVE || message.message == WM_SIZE || message.message == WM_CLOSE) {
+            std::erase_if(startup_window_events_, [&](const auto& previous) {
+                return previous.message == message.message;
+            });
+            startup_window_events_.push_back(message);
+        }
+        return;
+    }
+    enqueue_primary_host_window_message(message);
+}
+
+void Win32Thunks::Impl::enqueue_primary_host_window_message(const HostWindowMessage& message) {
+    enqueue_host_window_message(primary_window_, message);
+    if (message.message == WM_CLOSE) {
+        pending_quits_.try_emplace(windows_.at(primary_window_).owner, 0);
+        message_changed_.notify_all();
+    }
+}
+
+bool Win32Thunks::Impl::enqueue_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     const auto window = windows_.find(guest_window);
     if (window == windows_.end()) {
         return false;
@@ -887,6 +918,13 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         };
         windows_.emplace(token, Window{caller, {initial_position(args[4]), initial_position(args[5])},
                                        initial_size(args[6]), initial_size(args[7])});
+        if (!args[8] && !primary_window_) {
+            primary_window_ = token;
+            for (const auto& event : startup_window_events_) {
+                enqueue_primary_host_window_message(event);
+            }
+            startup_window_events_.clear();
+        }
         return token;
     }
     if (api == Api::GetClientRect || api == Api::ClientToScreen || api == Api::ScreenToClient) {
@@ -1175,6 +1213,10 @@ Win32Thunks::~Win32Thunks() = default;
 
 bool Win32Thunks::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     return impl_->post_host_window_message(guest_window, message);
+}
+
+void Win32Thunks::post_primary_host_window_message(const HostWindowMessage& message) {
+    impl_->post_primary_host_window_message(message);
 }
 
 std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {

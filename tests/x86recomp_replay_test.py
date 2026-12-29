@@ -21,7 +21,7 @@ def dword(value):
     return struct.pack("<I", value)
 
 
-def make_target(path):
+def make_target(path, *, windowed=False):
     image = bytearray(0xA00)
     nt, optional = 0x80, 0x98
     image[:2] = b"MZ"
@@ -40,8 +40,9 @@ def make_target(path):
         struct.pack_into("<8sIIIIIIHHI", image, optional + 224 + 40 * index,
                          name, size, rva, size, raw, 0, 0, 0, 0, flags)
 
+    user32 = ("CreateWindowExA", "GetMessageA") if windowed else ("PostMessageA", "PeekMessageA")
     imports = (("kernel32.dll", ("QueryPerformanceCounter",)), ("winmm.dll", ("timeGetTime",)),
-               ("user32.dll", ("PostMessageA", "PeekMessageA")), ("msvcrt.dll", ("srand", "rand")))
+               ("user32.dll", user32), ("msvcrt.dll", ("srand", "rand")))
     iat = {}
     cursor = 0x150
     for index, (module, names) in enumerate(imports):
@@ -70,26 +71,33 @@ def make_target(path):
     def store_eax():
         body.extend(b"\xa3" + dword(ACCUMULATOR))
 
-    call("QueryPerformanceCounter", COUNTER)
-    body.extend(b"\xa1" + dword(COUNTER))
-    xor_eax(COUNTER + 4)
-    store_eax()
-    call("timeGetTime")
-    xor_eax(ACCUMULATOR)
-    store_eax()
-    call("PostMessageA", 0, MESSAGE_CODE, WPARAM, LPARAM)
-    call("PeekMessageA", MESSAGE, 0, 0, 0, 1)
-    for address in (MESSAGE + 4, MESSAGE + 8, MESSAGE + 12, MESSAGE + 16, ACCUMULATOR):
-        xor_eax(address)
-    store_eax()
-    call("srand", SEED)
-    body.extend(b"\x83\xc4\x04")  # msvcrt uses cdecl and the caller removes its own argument.
-    call("rand")
-    xor_eax(ACCUMULATOR)
-    store_eax()
-    call("rand")
-    xor_eax(ACCUMULATOR)
-    body.extend(b"\xc3")
+    if windowed:
+        call("CreateWindowExA", 0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0)
+        # GetMessageA(..., guest HWND, WM_SIZE, WM_SIZE), then return the host client dimensions.
+        body.extend(b"\x6a\x05\x6a\x05\x50\x68" + dword(MESSAGE))
+        body.extend(b"\xff\x15" + dword(iat["GetMessageA"]))
+        body.extend(b"\xa1" + dword(MESSAGE + 12) + b"\xc3")
+    else:
+        call("QueryPerformanceCounter", COUNTER)
+        body.extend(b"\xa1" + dword(COUNTER))
+        xor_eax(COUNTER + 4)
+        store_eax()
+        call("timeGetTime")
+        xor_eax(ACCUMULATOR)
+        store_eax()
+        call("PostMessageA", 0, MESSAGE_CODE, WPARAM, LPARAM)
+        call("PeekMessageA", MESSAGE, 0, 0, 0, 1)
+        for address in (MESSAGE + 4, MESSAGE + 8, MESSAGE + 12, MESSAGE + 16, ACCUMULATOR):
+            xor_eax(address)
+        store_eax()
+        call("srand", SEED)
+        body.extend(b"\x83\xc4\x04")  # msvcrt uses cdecl and the caller removes its own argument.
+        call("rand")
+        xor_eax(ACCUMULATOR)
+        store_eax()
+        call("rand")
+        xor_eax(ACCUMULATOR)
+        body.extend(b"\xc3")
 
     assert len(body) <= 0x200
     image[0x200:0x200 + len(body)] = body
@@ -204,13 +212,28 @@ def verify(tool, root, gpu):
         assert_divergence(program, root, trace, change_frame, "frame|hash|offscreen|replay")
 
 
+def verify_desktop(tool, root):
+    target = root / "desktop.exe"
+    linked = root / "linked-desktop"
+    make_target(target, windowed=True)
+    subprocess.run([tool, target, "--build-dir", linked], check=True, timeout=240)
+    result = execute(linked / "recompiled.exe", root, "--vulkan")
+    dimensions = eax(result)
+    width, height = dimensions & 0xffff, dimensions >> 16
+    assert "Vulkan 1.3 frame presented" in result.stdout and width > 64 and height > 64, result
+    print(f"PASS: linked guest received live Vulkan presenter WM_SIZE ({width}x{height})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
     parser.add_argument("--gpu", action="store_true", help="Render and compare a Vulkan offscreen frame")
+    parser.add_argument("--desktop", action="store_true", help="Verify linked guest delivery from a real HWND")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pirates-replay-") as folder:
         verify(options.tool.resolve(), Path(folder), options.gpu)
+        if options.desktop:
+            verify_desktop(options.tool.resolve(), Path(folder))
     print("PASS: input, RNG, and timer record/replay" + (" with Vulkan frame comparison" if options.gpu else ""))
 
 
