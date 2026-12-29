@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -42,6 +43,23 @@ constexpr std::uint32_t max_input_buffer_slots = 4096;
 
 enum class Interface : std::uint32_t { exports, sound, buffer, input, device };
 enum class InputDevice { keyboard, mouse, gamepad };
+struct InputIdentity {
+    const GUID& guid;
+    std::string_view name;
+    DWORD type;
+};
+
+constexpr std::array input_identities{
+    InputIdentity{GUID_SysKeyboard, "System Keyboard", DI8DEVTYPE_KEYBOARD},
+    InputIdentity{GUID_SysMouse, "System Mouse", DI8DEVTYPE_MOUSE},
+    InputIdentity{win32_gamepad_instance, "Virtual XInput Gamepad", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)},
+};
+
+static_assert(sizeof(DIDEVCAPS_DX3) == 24 && sizeof(DIDEVCAPS) == 44);
+static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == 560 && sizeof(DIDEVICEINSTANCEA) == 580);
+static_assert(sizeof(DIDEVCAPS_DX3) == offsetof(DIDEVCAPS, dwFFSamplePeriod));
+static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == offsetof(DIDEVICEINSTANCEA, guidFFDriver));
+
 enum Export : std::uint32_t {
     sound_create, sound_create8, time_get, time_begin, time_end, time_caps, input_create,
     wave_count, wave_open, wave_prepare, wave_write, wave_position, wave_reset, wave_unprepare, wave_close,
@@ -1191,18 +1209,18 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
     };
     switch (slot) {
     case 3: { // GetCapabilities
-        auto bytes = memory.write(args[1], 44);
-        if (read32(bytes) != 44) { reject(DIERR_INVALIDPARAM); }
+        const auto size = read32(memory.read(args[1], 4));
+        if (size != sizeof(DIDEVCAPS) && size != sizeof(DIDEVCAPS_DX3)) { reject(DIERR_INVALIDPARAM); }
+        auto bytes = memory.write(args[1], size);
         std::ranges::fill(bytes.subspan(4), std::byte{});
         const auto polling = gamepad ? DIDC_POLLEDDEVICE | DIDC_POLLEDDATAFORMAT : 0;
         write32(bytes, 4, DIDC_ATTACHED | DIDC_EMULATED | polling);
+        write32(bytes, 8, input_identities[static_cast<std::size_t>(device.kind)].type);
         if (gamepad) {
-            write32(bytes, 8, DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8));
             write32(bytes, 12, 5);
             write32(bytes, 16, static_cast<std::uint32_t>(gamepad_buttons.size()));
             write32(bytes, 20, 1);
         } else {
-            write32(bytes, 8, mouse ? DI8DEVTYPE_MOUSE : DI8DEVTYPE_KEYBOARD);
             write32(bytes, 12, mouse ? 3 : 0);
             write32(bytes, 16, mouse ? 5 : 256);
         }
@@ -1343,6 +1361,21 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         device.cooperative_window = args[1];
         device.foreground = (args[2] & DISCL_FOREGROUND) != 0;
         // Virtual devices accept exclusive requests without locking host devices or excluding guest peers.
+        return DI_OK;
+    }
+    case 15: { // GetDeviceInfo
+        const auto size = read32(memory.read(args[1], 4));
+        if (size != sizeof(DIDEVICEINSTANCEA) && size != sizeof(DIDEVICEINSTANCE_DX3A)) {
+            reject(DIERR_INVALIDPARAM);
+        }
+        const auto& description = input_identities[static_cast<std::size_t>(device.kind)];
+        DIDEVICEINSTANCEA identity{};
+        identity.dwSize = size;
+        identity.guidInstance = identity.guidProduct = description.guid;
+        identity.dwDevType = description.type;
+        std::ranges::copy(description.name, identity.tszInstanceName);
+        std::ranges::copy(description.name, identity.tszProductName);
+        std::memcpy(memory.write(args[1], size).data(), &identity, size);
         return DI_OK;
     }
     case 25: // Poll

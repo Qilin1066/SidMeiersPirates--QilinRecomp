@@ -13,6 +13,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <future>
@@ -37,6 +38,7 @@ void check(bool condition, const char* message) {
 class Fixture {
 public:
     static constexpr std::uint32_t memory_base = 0x100000;
+    static constexpr std::uint32_t memory_size = 0x3000;
     static constexpr std::uint32_t arena_base = 0x200000;
     static constexpr std::uint32_t arena_size = 0x30000;
     static constexpr std::uint32_t data = memory_base + 0x200;
@@ -56,9 +58,10 @@ public:
         std::memcpy(memory_.write(address, 4).data(), &value, 4);
     }
 
-    auto get(std::uint32_t address) const {
-        std::uint32_t value{};
-        std::memcpy(&value, memory_.read(address, 4).data(), 4);
+    template<class T = std::uint32_t>
+    T get(std::uint32_t address) const {
+        T value{};
+        std::memcpy(&value, memory_.read(address, sizeof(value)).data(), sizeof(value));
         return value;
     }
 
@@ -100,7 +103,7 @@ private:
         return state.eax;
     }
 
-    std::array<std::byte, 0x3000> heap_{};
+    std::array<std::byte, memory_size> heap_{};
     std::vector<std::byte> arena_ = std::vector<std::byte>(arena_size);
     const std::array<X86MemoryRegion, 2> regions_{{{memory_base, heap_}, {arena_base, arena_}}};
     const X86Memory memory_{regions_};
@@ -1108,6 +1111,78 @@ struct InputTrace final : Win32Trace {
     bool replay{};
 };
 
+void directinput_device_info() {
+    Fixture guest(true, {}, [] { return std::optional{Win32GamepadState{}}; });
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK,
+          "Could not create DirectInput for identity queries");
+    const auto input = guest.get(out);
+    struct ExpectedDevice {
+        const GUID* guid;
+        std::uint32_t type;
+        std::string_view name;
+        std::uint32_t axes, buttons, povs;
+    };
+    constexpr std::array devices{
+        ExpectedDevice{&GUID_SysKeyboard, DI8DEVTYPE_KEYBOARD, "System Keyboard", 0, 256, 0},
+        ExpectedDevice{&GUID_SysMouse, DI8DEVTYPE_MOUSE, "System Mouse", 3, 5, 0},
+        ExpectedDevice{&win32_gamepad_instance, DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8),
+                       "Virtual XInput Gamepad", 5, 10, 1},
+    };
+    constexpr auto memory_end = Fixture::memory_base + Fixture::memory_size;
+    constexpr auto data = Fixture::data + 0x181;
+    constexpr std::uint32_t sentinel = 0x7d6c5b4a;
+    for (const auto& device : devices) {
+        guest.copy(format, std::span(device.guid, 1));
+        check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not open the expected virtual input device");
+        const auto object = guest.get(out);
+        for (const std::uint32_t size : {560u, 580u}) {
+            guest.put(data - 4, sentinel);
+            guest.put(data, size);
+            guest.put(data + size, sentinel);
+            check(guest.method(object, 15, {data}) == DI_OK && guest.get(data) == size &&
+                  guest.get<GUID>(data + 4) == *device.guid && guest.get<GUID>(data + 20) == *device.guid &&
+                  guest.get(data + 36) == device.type && guest.get(data - 4) == sentinel &&
+                  guest.get(data + size) == sentinel, "GetDeviceInfo wrote an invalid ANSI identity or exceeded its buffer");
+            for (const auto name : {data + 40, data + 300}) {
+                for (std::uint32_t index = 0; index < device.name.size(); ++index) {
+                    check(guest.byte(name + index) == static_cast<unsigned char>(device.name[index]),
+                          "GetDeviceInfo wrote an unexpected device name");
+                }
+                check(guest.byte(name + static_cast<std::uint32_t>(device.name.size())) == 0 && guest.byte(name + 259) == 0,
+                      "GetDeviceInfo wrote an unterminated ANSI device name");
+            }
+            if (size == 580) {
+                check(guest.get<GUID>(data + 560) == GUID{} && guest.get(data + 576) == 0,
+                      "GetDeviceInfo advertised unsupported force-feedback driver or HID metadata");
+            }
+        }
+        for (const std::uint32_t size : {24u, 44u}) {
+            const auto caps = memory_end - size;
+            guest.put(caps, size);
+            check(guest.method(object, 3, {caps}) == DI_OK && guest.get(caps) == size &&
+                  (guest.get(caps + 4) & (DIDC_ATTACHED | DIDC_EMULATED)) == (DIDC_ATTACHED | DIDC_EMULATED) &&
+                  guest.get(caps + 8) == device.type && guest.get(caps + 12) == device.axes &&
+                  guest.get(caps + 16) == device.buttons && guest.get(caps + 20) == device.povs,
+                  "GetCapabilities wrote an invalid result at the guest memory boundary");
+        }
+        for (const auto [slot, valid_size] : {std::pair{3u, 44u}, std::pair{15u, 580u}}) {
+            guest.put(data, valid_size - 1);
+            guest.put(data + 4, sentinel);
+            check(guest.method(object, slot, {data}) == static_cast<std::uint32_t>(DIERR_INVALIDPARAM) &&
+                  guest.get(data + 4) == sentinel, "DirectInput changed an invalid-size output buffer");
+            guest.put(memory_end - 4, valid_size);
+            check(guest.method(object, slot, {memory_end - 4}) == static_cast<std::uint32_t>(E_POINTER) &&
+                  guest.get(memory_end - 4) == valid_size &&
+                  guest.method(object, slot, {0}) == static_cast<std::uint32_t>(E_POINTER),
+                  "DirectInput accepted an unmapped guest output buffer");
+        }
+        check(guest.method(object, 2, {}) == 0, "Could not release a DirectInput device after identity queries");
+    }
+    check(guest.method(input, 2, {}) == 0, "Could not release DirectInput after identity queries");
+    std::puts("PASS: DirectInput ANSI device identity, DX3 and current capability sizes, and guest output bounds");
+}
+
 void directinput_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) {
     const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
     guest.copy(format, std::span(&IID_IDirectInput8A, 1));
@@ -1645,6 +1720,7 @@ int main(int argc, char* argv[]) {
         seeded_input_bursts(input_bursts);
         replay_buffered_input();
         replay_legacy_buffered_input();
+        directinput_device_info();
         replay_gamepad();
         replay_custom_gamepad();
         replay_buffered_gamepad();
