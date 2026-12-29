@@ -393,6 +393,43 @@ def exit_callbacks_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def main_arguments_fixture(path, arguments=(), environment=(), failure=None):
+    image = single_module_fixture(path, ("__getmainargs",), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e583ec10c745f0"))  # frame with argc, argv, envp and startupinfo DWORDs
+    code.extend(struct.pack("<I", failure == "mode"))
+    code.extend(bytes.fromhex("8d4df0516a") + bytes((failure == "wildcard",)))  # startinfo and wildcard
+    code.extend(bytes.fromhex("6a01" if failure == "output" else "8d4df451"))  # envp output address
+    code.extend(bytes.fromhex("8d4df8518d4dfc51ff15"))  # argv, argc, call through IAT
+    relocation = 0x3000 | len(code)
+    code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+    code.extend(bytes.fromhex("83c41485c074020f0b8d4df039cc74020f0b"))  # result and cdecl ESP check
+    code.extend(bytes.fromhex("837dfc") + bytes((len(arguments) + 1,)) + bytes.fromhex("74020f0b"))
+    code.extend(bytes.fromhex("8b75f88b7df48b0680380075020f0b"))  # esi=argv, edi=envp; argv[0] is nonempty
+
+    def check_vector(register, values, offset):
+        if register == "argv":
+            load, compare = 0x46, 0x7E
+        else:
+            load, compare = 0x47, 0x7F
+        for index, value in enumerate(values, start=offset):
+            code.extend(bytes((0x8B, load, index * 4)))  # load EAX from vector[index]
+            terminated = value + b"\0"
+            tail = 0
+            for byte_index in range(0, len(terminated) // 4 * 4, 4):
+                code.extend(bytes((0x81, 0x78, byte_index)) + terminated[byte_index:byte_index + 4])
+                code.extend(bytes.fromhex("74020f0b"))
+                tail = byte_index + 4
+            for byte_index in range(tail, len(terminated)):
+                code.extend(bytes((0x80, 0x78, byte_index, terminated[byte_index], 0x74, 2, 0x0F, 0x0B)))
+        code.extend(bytes((0x83, compare, (offset + len(values)) * 4, 0, 0x74, 2, 0x0F, 0x0B)))
+
+    check_vector("argv", arguments, 1)
+    check_vector("envp", environment, 0)
+    code.extend(bytes.fromhex("89ec31c0c3"))  # free locals and return zero
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, [relocation])
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -511,6 +548,28 @@ def main():
         result = invoke(exe, exit_target, initializer_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(initializer_report) == [], result.stderr
         print("PASS: CRT exit callbacks preserve duplicate and nested registrations and run in reverse order")
+
+        args_target = root / "crt arguments.exe"
+        args_report = root / "arguments-stubs.hpp"
+        main_arguments_fixture(args_target)
+        result = invoke(exe, args_target, args_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(args_report) == [], result.stderr
+        guest_args = ("two words", 'quote"and\\slash', "")
+        guest_env = ("GUEST_KEY=fixture", "EMPTY=")
+        main_arguments_fixture(args_target, tuple(x.encode("ascii") for x in guest_args),
+                               tuple(x.encode("ascii") for x in guest_env))
+        options = [argument for value in guest_args for argument in ("--guest-arg", value)]
+        options.extend(argument for value in guest_env for argument in ("--guest-env", value))
+        result = invoke(exe, args_target, args_report, "--strict-stubs", *options)
+        assert result.returncode == 0 and report_rows(args_report) == [], result.stderr
+        for case, message in (("wildcard", "requires wildcard expansion and new mode off"),
+                              ("mode", "requires wildcard expansion and new mode off"),
+                              ("output", "invalid_guest_memory")):
+            main_arguments_fixture(args_target, failure=case)
+            result = invoke(exe, args_target, args_report, "--strict-stubs")
+            assert result.returncode == 1 and message in result.stderr, result.stderr
+        print("PASS: CRT argument and environment vectors, empty defaults, cdecl frame and invalid setup")
+
 
 
 

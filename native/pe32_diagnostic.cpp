@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstring>
 #include <fcntl.h>
 #include <format>
 #include <fstream>
@@ -19,6 +20,7 @@
 #include <sstream>
 #include <system_error>
 #include <tuple>
+#include <vector>
 
 namespace {
 
@@ -45,6 +47,8 @@ struct Options {
     fs::path data_directory;
     fs::path abi_file;
     fs::path report = L"pe32-stubs.hpp";
+    std::vector<std::wstring> guest_arguments;
+    std::vector<std::wstring> guest_environment;
     std::uint64_t instruction_limit = 1'000'000;
     bool strict{};
     bool help{};
@@ -68,6 +72,15 @@ Options parse_args(int argc, wchar_t** argv) {
             options.abi_file = next();
         } else if (argument == L"--data-dir") {
             options.data_directory = next();
+        } else if (argument == L"--guest-arg") {
+            options.guest_arguments.emplace_back(next());
+        } else if (argument == L"--guest-env") {
+            const auto value = next();
+            const auto equals = value.find(L'=');
+            if (equals == std::wstring_view::npos || equals == 0) {
+                throw std::invalid_argument("Guest environment entries require NAME=VALUE");
+            }
+            options.guest_environment.emplace_back(value);
         } else if (argument == L"--max-instructions") {
             const auto value = next();
             if (value.empty() || !std::ranges::all_of(value, [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
@@ -109,6 +122,63 @@ std::vector<std::byte> read_target(const fs::path& path) {
         throw std::runtime_error("Could not read the target PE32 file");
     }
     return bytes;
+}
+
+std::string guest_ansi(std::wstring_view value) {
+    if (value.empty()) {
+        return {};
+    }
+    if (value.size() > DiagnosticCpu::crt_arguments_size) {
+        throw std::invalid_argument("Guest CRT argument or environment entry exceeds the arena");
+    }
+    const auto count = static_cast<int>(value.size());
+    const int length = WideCharToMultiByte(CP_ACP, 0, value.data(), count, nullptr, 0, nullptr, nullptr);
+    if (!length) {
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Encode guest CRT argument");
+    }
+    std::string result(static_cast<std::size_t>(length), '\0');
+    if (WideCharToMultiByte(CP_ACP, 0, value.data(), count, result.data(), length, nullptr, nullptr) != length) {
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Encode guest CRT argument");
+    }
+    return result;
+}
+
+struct MainArguments {
+    std::uint32_t count;
+    std::uint32_t argv;
+    std::uint32_t environment;
+};
+
+MainArguments prepare_main_arguments(const Options& options, const fs::path& target, std::uint32_t base,
+                                     const X86Memory& memory) {
+    using pirates::x86_abi::write32;
+    constexpr auto word = sizeof(std::uint32_t);
+    auto bytes = memory.write(base, DiagnosticCpu::crt_arguments_size);
+    const auto count = options.guest_arguments.size() + 1;
+    const auto env_slot = (count + 1) * word;
+    std::size_t cursor = env_slot + (options.guest_environment.size() + 1) * word;
+    if (cursor > bytes.size()) {
+        throw std::invalid_argument("Guest CRT argument vectors exceed the arena");
+    }
+    const auto put = [&](std::size_t slot, std::wstring_view value) {
+        const auto encoded = guest_ansi(value);
+        if (encoded.size() >= bytes.size() - cursor) {
+            throw std::invalid_argument("Guest CRT arguments and environment exceed the arena");
+        }
+        write32(bytes, slot, base + static_cast<std::uint32_t>(cursor));
+        std::memcpy(bytes.data() + cursor, encoded.c_str(), encoded.size() + 1);
+        cursor += encoded.size() + 1;
+    };
+    put(0, target.native());
+    for (std::size_t index = 0; index < options.guest_arguments.size(); ++index) {
+        put((index + 1) * word, options.guest_arguments[index]);
+    }
+    for (std::size_t index = 0; index < options.guest_environment.size(); ++index) {
+        put(env_slot + index * word, options.guest_environment[index]);
+    }
+    write32(bytes, count * word, 0);
+    write32(bytes, env_slot + options.guest_environment.size() * word, 0);
+    return {static_cast<std::uint32_t>(count), base, base + static_cast<std::uint32_t>(env_slot)};
 }
 
 std::string normalized_module(std::string name) {
@@ -202,6 +272,7 @@ constexpr Pe32ImportThunk set_crt_control_fp{"msvcr71.dll", std::string_view("_c
 constexpr Pe32ImportThunk run_crt_initializers{"msvcr71.dll", std::string_view("_initterm"), 0xf1100060};
 constexpr Pe32ImportThunk register_crt_exit{"msvcr71.dll", std::string_view("_onexit"), 0xf1100080};
 constexpr Pe32ImportThunk run_crt_exit{"msvcr71.dll", std::string_view("_cexit"), 0xf1100090};
+constexpr Pe32ImportThunk get_crt_main_arguments{"msvcr71.dll", std::string_view("__getmainargs"), 0xf11000a0};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 
@@ -328,7 +399,8 @@ int wmain(int argc, wchar_t** argv) {
         const auto options = parse_args(argc, argv);
         if (options.help || options.target.empty()) {
             std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
-                         "                            [--data-dir DIR] [--max-instructions N] TARGET\n";
+                         "                            [--data-dir DIR] [--max-instructions N]\n"
+                         "                            [--guest-arg TEXT] [--guest-env NAME=VALUE] TARGET\n";
             return options.help ? 0 : 2;
         }
         if (options.report.empty() || (fs::exists(options.report) &&
@@ -354,12 +426,14 @@ int wmain(int argc, wchar_t** argv) {
             run_crt_initializers,
             register_crt_exit,
             run_crt_exit,
+            get_crt_main_arguments,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
         DiagnosticCpu cpu(image, imports, options.instruction_limit);
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
+        const auto main_arguments = prepare_main_arguments(options, target, cpu.crt_arguments_address(), memory);
         const auto crt_data = cpu.crt_data_address();
         pirates::x86_abi::write32(memory.write(crt_data + crt_fmode_offset, 4), 0, _O_TEXT);
         const auto media = std::make_shared<Win32Media>(Win32MediaConfig{cpu.media_address(),
@@ -408,6 +482,23 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == run_crt_exit.guest_address) {
                     cpu.begin_exit_callbacks(current, guest);
+                    return true;
+                }
+                if (current.eip == get_crt_main_arguments.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 5, [&](auto args) {
+                        using pirates::x86_abi::read32;
+                        using pirates::x86_abi::write32;
+                        if (args[3] != 0 || read32(guest.read(args[4], 4)) != 0) {
+                            throw std::runtime_error("Diagnostic __getmainargs requires wildcard expansion and new mode off");
+                        }
+                        const auto argc_out = guest.write(args[0], 4);
+                        const auto argv_out = guest.write(args[1], 4);
+                        const auto env_out = guest.write(args[2], 4);
+                        write32(argc_out, 0, main_arguments.count);
+                        write32(argv_out, 0, main_arguments.argv);
+                        write32(env_out, 0, main_arguments.environment);
+                        return 0u;
+                    });
                     return true;
                 }
                 return trace.missing_call(current, guest);

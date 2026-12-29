@@ -19,6 +19,7 @@ public:
     [[nodiscard]] std::uint32_t media_address() const noexcept;
     [[nodiscard]] std::uint32_t exit_code() const noexcept;
     [[nodiscard]] std::uint32_t crt_data_address() const noexcept;
+    [[nodiscard]] std::uint32_t crt_arguments_address() const noexcept;
     [[nodiscard]] std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     [[nodiscard]] std::uint32_t register_exit_callback(std::uint32_t target);
@@ -27,6 +28,7 @@ public:
     static GuestStep step(void* instance, X86ThreadState& thread, const X86Memory& memory);
     static constexpr std::uint32_t media_size = 8 * 1024 * 1024;
     static constexpr std::uint32_t heap_size = 4 * 1024 * 1024;
+    static constexpr std::uint32_t crt_arguments_size = 64 * 1024;
     [[nodiscard]] std::uint32_t heap_address() const noexcept { return media_address() + media_size; }
 
 private:
