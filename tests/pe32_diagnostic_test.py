@@ -678,6 +678,50 @@ def locale_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def dynamic_tls_fixture(path):
+    names = ("TlsAlloc", "TlsSetValue", "TlsGetValue", "TlsFree", "GetLastError")
+    image = single_module_fixture(path, names)
+    code = bytearray(bytes.fromhex("89e5"))  # mov ebp,esp
+    relocations = []
+    marker = 0x195AD392
+
+    def call(name):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * names.index(name)))
+
+    def expect_eax(value):
+        code.extend(b"\x3d" + struct.pack("<I", value) + bytes.fromhex("74020f0b"))
+
+    call("TlsAlloc")
+    code.extend(bytes.fromhex("83f8ff75020f0b89c6"))  # require a valid index and save it
+    code.extend(b"\x68" + struct.pack("<I", marker) + b"\x56")
+    call("TlsSetValue")
+    expect_eax(1)
+    code.append(0x56)
+    call("TlsGetValue")
+    expect_eax(marker)
+    call("GetLastError")
+    expect_eax(0)
+    code.append(0x56)
+    call("TlsFree")
+    expect_eax(1)
+    call("TlsAlloc")
+    code.extend(bytes.fromhex("39f074020f0b56"))  # recycled index, then query its value
+    call("TlsGetValue")
+    expect_eax(0)
+    code.append(0x56)
+    call("TlsFree")
+    expect_eax(1)
+    code.extend(b"\x68" + struct.pack("<I", 1088))
+    call("TlsGetValue")
+    expect_eax(0)
+    call("GetLastError")
+    expect_eax(87)  # ERROR_INVALID_PARAMETER
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # verify original ESP and return
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -844,6 +888,13 @@ def main():
         result = invoke(exe, locale_target, locale_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(locale_report) == [], result.stderr
         print("PASS: diagnostic CRT locale defaults, mixed categories, invalid requests and cdecl return")
+
+        tls_target = root / "tls-dynamic.exe"
+        tls_report = root / "tls-dynamic-stubs.hpp"
+        dynamic_tls_fixture(tls_target)
+        result = invoke(exe, tls_target, tls_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(tls_report) == [], result.stderr
+        print("PASS: PE32 dynamic TLS import binding, slot reuse, values, LastError and stdcall return")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"

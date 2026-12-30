@@ -668,6 +668,61 @@ void mutex_calls(Win32Thunks& runtime) {
     std::puts("PASS: guest mutex ownership, recursive release, named reopening and abandoned waits");
 }
 
+void dynamic_tls_calls(const std::filesystem::path& root) {
+    constexpr std::size_t capacity = 1088;
+    Win32Thunks runtime(root);
+    Guest guest;
+    const auto imports = Win32Thunks::imports();
+    constexpr std::array<std::string_view, 4> names{"TlsAlloc", "TlsGetValue", "TlsSetValue", "TlsFree"};
+    const auto appended = imports.last(names.size() + 1);
+    check(std::get<std::string_view>(appended.front().symbol) == "SystemParametersInfoA",
+          "Dynamic TLS displaced an existing thunk-table entry");
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        check(appended[i + 1].module == "kernel32.dll" && std::get<std::string_view>(appended[i + 1].symbol) == names[i] &&
+              appended[i + 1].guest_address == appended[i].guest_address + 16,
+              "Dynamic TLS import name or append-only token was incorrect");
+    }
+
+    guest.cpu.last_error = ERROR_BUSY;
+    const auto slot = guest.call(runtime, "TlsAlloc", {});
+    check(slot < capacity && guest.cpu.last_error == ERROR_BUSY, "TlsAlloc changed last error on success");
+    check(guest.call(runtime, "TlsGetValue", {slot}) == 0 && guest.cpu.last_error == ERROR_SUCCESS,
+          "A new TLS slot did not contain an unambiguous null value");
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call(runtime, "TlsSetValue", {slot, 0x89abcdefu}) == TRUE && guest.cpu.last_error == ERROR_BUSY &&
+          guest.call(runtime, "TlsGetValue", {slot}) == 0x89abcdefu && guest.cpu.last_error == ERROR_SUCCESS,
+          "TLS failed to round-trip an opaque 32-bit payload or preserve set last error");
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call(runtime, "TlsFree", {slot}) == TRUE && guest.cpu.last_error == ERROR_BUSY &&
+          guest.call(runtime, "TlsGetValue", {slot}) == 0 && guest.cpu.last_error == ERROR_SUCCESS,
+          "TlsFree retained the old value or changed last error on success");
+    check(guest.call(runtime, "TlsFree", {slot}) == FALSE && guest.cpu.last_error == ERROR_INVALID_PARAMETER,
+          "TlsFree accepted a double free");
+    check(guest.call(runtime, "TlsSetValue", {slot, 0x11223344u}) == TRUE &&
+          guest.call(runtime, "TlsGetValue", {slot}) == 0x11223344u && guest.cpu.last_error == ERROR_SUCCESS &&
+          guest.call(runtime, "TlsAlloc", {}) == slot && guest.call(runtime, "TlsGetValue", {slot}) == 0,
+          "The Win32 free-index fast path or zero initialization on reuse was incorrect");
+    check(guest.call(runtime, "TlsGetValue", {static_cast<std::uint32_t>(capacity)}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          guest.call(runtime, "TlsSetValue", {TLS_OUT_OF_INDEXES, 1}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          guest.call(runtime, "TlsFree", {TLS_OUT_OF_INDEXES}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER, "Dynamic TLS accepted an out-of-range index");
+
+    std::array<bool, capacity> taken{};
+    taken[slot] = true;
+    for (std::size_t remaining = capacity - 1; remaining > 0; --remaining) {
+        const auto index = guest.call(runtime, "TlsAlloc", {});
+        check(index < capacity && !taken[index], "Dynamic TLS exhausted early or returned an allocated index");
+        taken[index] = true;
+    }
+    check(guest.call(runtime, "TlsAlloc", {}) == TLS_OUT_OF_INDEXES &&
+          guest.cpu.last_error == ERROR_NOT_ENOUGH_MEMORY, "Dynamic TLS exhaustion returned the wrong error");
+    check(guest.call(runtime, "TlsFree", {slot}) == TRUE && guest.call(runtime, "TlsAlloc", {}) == slot &&
+          guest.call(runtime, "TlsGetValue", {slot}) == 0, "Dynamic TLS did not reclaim a slot after exhaustion");
+    std::puts("PASS: Win32 TLS allocation, free-index access, last error, bounds and capacity");
+}
+
 void guest_thread_calls(const std::filesystem::path& root) {
     constexpr auto entry = 0x401200u;
     constexpr auto id_address = Guest::data;
@@ -678,7 +733,7 @@ void guest_thread_calls(const std::filesystem::path& root) {
     constexpr auto process_api = "GetCurrentProcessId";
     constexpr auto thread_api = "GetCurrentThreadId";
     struct Probe {
-        std::promise<std::array<std::uint32_t, 6>> started;
+        std::promise<std::array<std::uint32_t, 10>> started;
         std::promise<bool> finished;
         std::mutex mutex;
         std::condition_variable_any changed;
@@ -687,6 +742,7 @@ void guest_thread_calls(const std::filesystem::path& root) {
     std::array<Probe, 2> probes;
     std::atomic<bool> check_table_on_shutdown{false};
     std::atomic<std::uint32_t> shutdown_wait{WAIT_FAILED};
+    std::atomic<std::uint32_t> first_tls_after_reuse{0xffffffffu};
     Win32Thunks unrelated(root);
     Win32Thunks runtime(root);
     const auto thread_imports = Win32Thunks::guest_thread_imports();
@@ -717,6 +773,15 @@ void guest_thread_calls(const std::filesystem::path& root) {
                   return item.guest_address == import.guest_address || item.symbol == import.symbol;
               }), "Unconfigured thread API was exposed in the default import table");
     }
+    constexpr std::uint32_t main_tls_value = 0x13579bdfu;
+    constexpr std::uint32_t other_tls_value = 0x2468ace0u;
+    constexpr std::uint32_t worker_tls_value = 0x98765430u;
+    const auto tls_slot = guest.call(runtime, "TlsAlloc", {});
+    const auto other_slot = guest.call(unrelated, "TlsAlloc", {});
+    check(tls_slot != TLS_OUT_OF_INDEXES && tls_slot == other_slot &&
+          guest.call(runtime, "TlsSetValue", {tls_slot, main_tls_value}) == TRUE &&
+          guest.call(unrelated, "TlsSetValue", {other_slot, other_tls_value}) == TRUE,
+          "Could not prepare independent process-local TLS values");
     const auto event = guest.call(runtime, "CreateEventA", {0, TRUE, TRUE, 0});
     check(event != 0, "Could not create the guest thread wait fixture event");
 
@@ -728,11 +793,18 @@ void guest_thread_calls(const std::filesystem::path& root) {
                                                  std::uint32_t parameter, std::uint32_t id) {
         auto& probe = probes.at(parameter);
         Guest worker;
+        const auto initial_tls = worker.call(runtime, "TlsGetValue", {tls_slot});
+        const auto written_tls = worker.call(runtime, "TlsSetValue", {tls_slot, worker_tls_value + parameter});
         probe.started.set_value({address, parameter, id, worker.call(runtime, process_api, {}),
-                                 worker.call(runtime, thread_api, {}), worker.call(unrelated, thread_api, {})});
+                                 worker.call(runtime, thread_api, {}), worker.call(unrelated, thread_api, {}),
+                                 initial_tls, written_tls, worker.call(runtime, "TlsGetValue", {tls_slot}),
+                                 worker.call(unrelated, "TlsGetValue", {other_slot})});
         {
             std::unique_lock lock(probe.mutex);
             probe.changed.wait(lock, stop, [&] { return probe.released; });
+        }
+        if (parameter == 0) {
+            first_tls_after_reuse.store(worker.call(runtime, "TlsGetValue", {tls_slot}));
         }
         if (check_table_on_shutdown.load()) {
             shutdown_wait.store(worker.call(runtime, "WaitForSingleObject", {event, 0}));
@@ -775,16 +847,22 @@ void guest_thread_calls(const std::filesystem::path& root) {
           "GetExitCodeThread did not write only STILL_ACTIVE or changed last error on success");
 
     const auto first_args = first_started.get();
-    check(first_args == std::array<std::uint32_t, 6>{entry, 0, 1, process_id, guest.get(id_address), main_thread_id} &&
+    check(first_args == std::array<std::uint32_t, 10>{entry, 0, 1, process_id, guest.get(id_address), main_thread_id,
+                                                     0, TRUE, worker_tls_value, other_tls_value} &&
           first_args[2] == first_args[4] && first_args[2] != main_thread_id && first_args[2] != process_id &&
           guest.get(id_address + 4) == sentinel,
-          "Guest worker arguments or process/thread IDs were incorrect");
+          "Guest worker arguments, process/thread IDs or TLS values were incorrect");
     check(guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_TIMEOUT,
           "A running guest worker handle was signaled");
     guest.put(handles, event);
     guest.put(handles + 4, first);
     check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 0}) == WAIT_TIMEOUT,
           "Wait-all ignored a running guest worker");
+    check(guest.call(runtime, "TlsGetValue", {tls_slot}) == main_tls_value &&
+          guest.call(runtime, "TlsFree", {tls_slot}) == TRUE && guest.call(runtime, "TlsAlloc", {}) == tls_slot &&
+          guest.call(runtime, "TlsGetValue", {tls_slot}) == 0 &&
+          guest.call(runtime, "TlsSetValue", {tls_slot, main_tls_value + 1}) == TRUE,
+          "A live worker changed main-thread TLS or prevented process-wide slot reuse");
     {
         const std::lock_guard lock(probes[0].mutex);
         probes[0].released = true;
@@ -793,6 +871,8 @@ void guest_thread_calls(const std::filesystem::path& root) {
     check(guest.call(runtime, "WaitForMultipleObjects", {2, handles, TRUE, 5000}) == WAIT_OBJECT_0 &&
           guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_OBJECT_0 && !first_finished.get(),
           "Completed worker did not signal wait-all and single wait");
+    check(first_tls_after_reuse.load() == 0 && guest.call(runtime, "TlsGetValue", {tls_slot}) == main_tls_value + 1,
+          "TLS slot reuse returned a stale value to a running worker or changed the main thread's value");
     check(guest.call_import(runtime, thread_imports, "GetExitCodeThread", {first, exit_address}) == TRUE &&
           guest.get(exit_address) == completed_code && guest.get(exit_address + 4) == sentinel,
           "GetExitCodeThread did not preserve the worker's full 32-bit exit code");
@@ -801,9 +881,10 @@ void guest_thread_calls(const std::filesystem::path& root) {
     check(second != 0 && second_started.wait_for(5s) == std::future_status::ready,
           "Completed worker was not reaped from the limit or null ID output was rejected");
     const auto second_args = second_started.get();
-    check(second_args == std::array<std::uint32_t, 6>{entry, 1, 2, process_id, 2, main_thread_id} &&
+    check(second_args == std::array<std::uint32_t, 10>{entry, 1, 2, process_id, 2, main_thread_id,
+                                                      0, TRUE, worker_tls_value + 1, other_tls_value} &&
           second_args[2] != main_thread_id && second_args[2] != process_id,
-          "Second worker received an incorrect or reused process/thread ID");
+          "Second worker received an incorrect process/thread ID or reused TLS data");
     check(guest.call(runtime, "CloseHandle", {second}) == TRUE &&
           guest.call(runtime, "WaitForSingleObject", {second, 0}) == WAIT_FAILED &&
           guest.cpu.last_error == ERROR_INVALID_HANDLE && second_finished.wait_for(0ms) == std::future_status::timeout,
@@ -2000,6 +2081,7 @@ int main(int argc, char** argv) {
         semaphore_calls(runtime, data.path);
         wait_timeout_reports(data.path);
         mutex_calls(runtime);
+        dynamic_tls_calls(data.path);
         guest_thread_calls(data.path);
         critical_calls(runtime);
         window_calls(runtime, dispatched);

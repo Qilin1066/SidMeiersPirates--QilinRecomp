@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -54,6 +55,7 @@ constexpr std::array thread_imports{
     Pe32ImportThunk{"kernel32.dll", std::string_view{"GetExitCodeThread"}, thread_exit_code_address},
 };
 constexpr std::size_t guest_worker_limit = 64;
+constexpr std::size_t guest_tls_limit = TLS_MINIMUM_AVAILABLE + 1024; // Base slots plus Win32 expansion slots.
 
 struct ApiError {
     DWORD code;
@@ -73,7 +75,7 @@ enum class Api : std::uint32_t {
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
-    SystemParametersInfoAnsi
+    SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree
 };
 
 struct Definition {
@@ -144,8 +146,12 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetTickCount", 0, 0},
     Definition{"kernel32.dll", "GetVersionExA", 1, FALSE},
     Definition{"user32.dll", "SystemParametersInfoA", 4, FALSE},
+    Definition{"kernel32.dll", "TlsAlloc", 0, TLS_OUT_OF_INDEXES},
+    Definition{"kernel32.dll", "TlsGetValue", 1, 0},
+    Definition{"kernel32.dll", "TlsSetValue", 2, FALSE},
+    Definition{"kernel32.dll", "TlsFree", 1, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::SystemParametersInfoAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::TlsFree) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -508,6 +514,13 @@ struct Object {
     NativeHandle handle;
 };
 
+struct GuestTlsValue {
+    std::uint64_t generation{};
+    std::uint32_t value{};
+};
+
+using GuestTlsValues = std::array<GuestTlsValue, guest_tls_limit>;
+
 struct GuestThreadStart {
     const void* owner;
     std::shared_ptr<const Win32Thunks::GuestThreadExecutor> executor;
@@ -515,9 +528,10 @@ struct GuestThreadStart {
     std::uint32_t entry;
     std::uint32_t parameter;
     std::uint32_t id;
+    GuestTlsValues tls_values{};
 };
 
-thread_local const GuestThreadStart* active_guest_thread = nullptr;
+thread_local GuestThreadStart* active_guest_thread = nullptr;
 
 unsigned __stdcall run_guest_thread(void* context) noexcept {
     const std::unique_ptr<GuestThreadStart> start(static_cast<GuestThreadStart*>(context));
@@ -768,6 +782,7 @@ private:
     std::uint32_t wait_for_multiple(std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t create_guest_thread(std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t thread_exit_code(std::uint32_t token, std::uint32_t address, const X86Memory& memory);
+    std::uint32_t tls_call(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread);
     std::uint32_t file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                           const X86Memory& memory);
     std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
@@ -800,6 +815,10 @@ private:
     std::size_t max_threads_{};
     std::uint32_t next_thread_id_ = 1;
     bool threads_stopping_{};
+    std::mutex tls_mutex_;
+    // Odd generations are allocated. Allocating or freeing a slot invalidates every prior per-thread value.
+    std::array<std::uint64_t, guest_tls_limit> tls_generations_{};
+    GuestTlsValues main_tls_values_{};
     VirtualRegistry registry_;
     Win32Timing timing_;
     bool headless_diagnostics_;
@@ -918,6 +937,37 @@ std::uint32_t Win32Thunks::Impl::thread_exit_code(std::uint32_t token, std::uint
     }
     write32(output, 0, code);
     return TRUE;
+}
+
+std::uint32_t Win32Thunks::Impl::tls_call(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread) {
+    const std::lock_guard lock(tls_mutex_);
+    if (api == Api::TlsAlloc) {
+        const auto available = std::ranges::find_if(tls_generations_, [](std::uint64_t generation) {
+            // Leave room for both allocation and release without reviving any stale value on wraparound.
+            return (generation & 1u) == 0 && generation < std::numeric_limits<std::uint64_t>::max() - 1;
+        });
+        if (available == tls_generations_.end()) { api_error(ERROR_NOT_ENOUGH_MEMORY); }
+        ++*available;
+        return static_cast<std::uint32_t>(available - tls_generations_.begin());
+    }
+    const auto index = args[0];
+    if (index >= tls_generations_.size()) { api_error(ERROR_INVALID_PARAMETER); }
+    auto& generation = tls_generations_[index];
+    if (api == Api::TlsFree) {
+        if ((generation & 1u) == 0) { api_error(ERROR_INVALID_PARAMETER); }
+        ++generation;
+        return TRUE;
+    }
+    // The Win32 Get/Set fast paths accept any in-range index, including a slot that is currently free.
+    auto& values = active_guest_thread && active_guest_thread->owner == this ?
+        active_guest_thread->tls_values : main_tls_values_;
+    auto& value = values[index];
+    if (api == Api::TlsSetValue) {
+        value = {generation, args[1]};
+        return TRUE;
+    }
+    thread.last_error = ERROR_SUCCESS;
+    return value.generation == generation ? value.value : 0;
 }
 
 std::uint32_t Win32Thunks::Impl::new_token() {
@@ -1818,6 +1868,11 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return guest_process_id;
     case Api::GetCurrentThreadId:
         return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
+    case Api::TlsAlloc:
+    case Api::TlsGetValue:
+    case Api::TlsSetValue:
+    case Api::TlsFree:
+        return tls_call(api, args, thread);
     case Api::GetTickCount:
         return timing_.tick_count();
     case Api::GetVersionExAnsi: {
