@@ -1836,6 +1836,27 @@ void file_time_conversion_calls(const std::filesystem::path& root) {
     check(guest.call(runtime, "FileTimeToLocalFileTime", {input, input}) == TRUE &&
           guest.get(input) == local.dwLowDateTime && guest.get(input + 4) == local.dwHighDateTime,
           "In-place local file time did not match native behavior");
+
+    SYSTEMTIME system{};
+    check(::FileTimeToSystemTime(&utc, &system) != FALSE, "Native system time conversion failed");
+    guest.put(input, utc.dwLowDateTime);
+    guest.put(input + 4, utc.dwHighDateTime);
+    const auto system_region = guest.memory.write(output - 1, sizeof(system) + 2);
+    std::ranges::fill(system_region, std::byte{0xa5});
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    check(guest.call(runtime, "FileTimeToSystemTime", {input, output}) == TRUE &&
+          std::memcmp(system_region.data() + 1, &system, sizeof(system)) == 0 &&
+          guest.cpu.last_error == ERROR_ALREADY_EXISTS && system_region.front() == std::byte{0xa5} &&
+          system_region.back() == std::byte{0xa5}, "System time result, boundary or LastError mismatch");
+    guest.put(input + 4, 0x80000000u);
+    check(guest.call(runtime, "FileTimeToSystemTime", {input, output}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          std::memcmp(system_region.data() + 1, &system, sizeof(system)) == 0,
+          "Out-of-range file time modified the system time output");
+    guest.put(input + 4, utc.dwHighDateTime);
+    check(guest.call(runtime, "FileTimeToSystemTime", {input, input}) == TRUE &&
+          std::memcmp(guest.memory.read(input, sizeof(system)).data(), &system, sizeof(system)) == 0,
+          "In-place system time did not match native behavior");
 }
 
 void file_time_calls(const std::filesystem::path& root) {
