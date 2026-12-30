@@ -79,7 +79,8 @@ enum class Api : std::uint32_t {
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
-    GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx
+    GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
+    RegisterSessionNotification, UnregisterSessionNotification
 };
 
 struct Definition {
@@ -167,8 +168,10 @@ constexpr std::array definitions{
     Definition{"gdi32.dll", "GetStockObject", 1, 0},
     Definition{"user32.dll", "RegisterClassExA", 1, 0},
     Definition{"user32.dll", "AdjustWindowRectEx", 4, FALSE},
+    Definition{"wtsapi32.dll", "WTSRegisterSessionNotification", 2, FALSE},
+    Definition{"wtsapi32.dll", "WTSUnRegisterSessionNotification", 1, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::AdjustWindowRectEx) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::UnregisterSessionNotification) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -912,6 +915,8 @@ private:
         std::uint32_t parent;
         std::vector<std::uint32_t> children{};
         bool destroying = false;
+        std::uint32_t session_registrations{};
+        bool all_sessions{};
     };
     std::unordered_map<std::uint32_t, Window> windows_;
     std::uint32_t primary_window_{};
@@ -1458,6 +1463,12 @@ void Win32Thunks::Impl::enqueue_primary_host_window_message(const HostWindowMess
 bool Win32Thunks::Impl::enqueue_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     const auto window = windows_.find(guest_window);
     if (window == windows_.end() || window->second.destroying) {
+        return false;
+    }
+    // Explicit notifications use guest session IDs. This runtime owns logical session 1.
+    constexpr std::int32_t guest_session = 1;
+    if (message.message == WM_WTSSESSION_CHANGE &&
+        (!window->second.session_registrations || (!window->second.all_sessions && message.lparam != guest_session))) {
         return false;
     }
 
@@ -2119,6 +2130,34 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return critical_section(api, args[0], memory);
     case Api::RegisterClassExAnsi:
         return register_window_class(args[0], memory);
+    case Api::RegisterSessionNotification:
+    case Api::UnregisterSessionNotification: {
+        const std::lock_guard lock(mutex_);
+        const auto window = windows_.find(args[0]);
+        if (window == windows_.end() || window->second.destroying) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        auto& registration = window->second;
+        if (api == Api::UnregisterSessionNotification) {
+            if (!registration.session_registrations) {
+                api_error(ERROR_FILE_NOT_FOUND);
+            }
+            --registration.session_registrations;
+            return TRUE;
+        }
+        if (args[1] > 1) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        if (registration.session_registrations == std::numeric_limits<std::uint32_t>::max()) {
+            api_error(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (!registration.session_registrations) {
+            registration.all_sessions = args[1] == 1;
+        }
+        ++registration.session_registrations;
+        thread.last_error = ERROR_SUCCESS;
+        return TRUE;
+    }
     case Api::AdjustWindowRectEx: {
         const auto bytes = memory.write(args[0], 16);
         RECT rectangle{std::bit_cast<std::int32_t>(read32(bytes, 0)),

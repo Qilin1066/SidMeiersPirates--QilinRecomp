@@ -1327,6 +1327,41 @@ void window_calls(Win32Thunks& runtime, const std::optional<X86WindowMessage>& d
 }
 
 
+void session_notification_calls(const std::filesystem::path& root) {
+    Win32Thunks runtime(root);
+    Guest guest;
+    constexpr auto reg = "WTSRegisterSessionNotification";
+    constexpr auto unreg = "WTSUnRegisterSessionNotification";
+    constexpr auto msg = Guest::data + 1;
+    constexpr pirates::HostWindowMessage local{WM_WTSSESSION_CHANGE, 7, 1, 20, 30, 40};
+    constexpr pirates::HostWindowMessage other{WM_WTSSESSION_CHANGE, 7, 2, 20, 30, 40};
+    const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 64, 64, 0, 0, 0, 0});
+    check(window != 0 && !runtime.post_host_window_message(window, local), "Unregistered window accepted a session event");
+    check(guest.call(runtime, reg, {0, 0}) == FALSE && guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          guest.call(runtime, reg, {window, 2}) == FALSE && guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          guest.call(runtime, unreg, {window}) == FALSE && guest.cpu.last_error == ERROR_FILE_NOT_FOUND,
+          "Session registration accepted invalid input");
+    check(guest.call(runtime, reg, {window, 0}) == TRUE && guest.cpu.last_error == ERROR_SUCCESS &&
+          guest.call(runtime, reg, {window, 1}) == TRUE && guest.cpu.last_error == ERROR_SUCCESS &&
+          !runtime.post_host_window_message(window, other), "Repeated registration changed the original session scope");
+    check(runtime.post_host_window_message(window, local) &&
+          guest.call(runtime, "PeekMessageA", {msg, window, WM_WTSSESSION_CHANGE, WM_WTSSESSION_CHANGE, PM_REMOVE}) == TRUE &&
+          guest.get(msg) == window && guest.get(msg + 4) == WM_WTSSESSION_CHANGE && guest.get(msg + 8) == 7 &&
+          guest.get(msg + 12) == 1 && guest.get(msg + 16) == 20, "Registered session event was not marshalled");
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call(runtime, unreg, {window}) == TRUE && guest.cpu.last_error == ERROR_BUSY &&
+          runtime.post_host_window_message(window, local) &&
+          guest.call(runtime, unreg, {window}) == TRUE && guest.cpu.last_error == ERROR_BUSY &&
+          !runtime.post_host_window_message(window, local) &&
+          guest.call(runtime, unreg, {window}) == FALSE && guest.cpu.last_error == ERROR_FILE_NOT_FOUND,
+          "Session notification registrations were not balanced");
+    check(guest.call(runtime, reg, {window, 1}) == TRUE && runtime.post_host_window_message(window, other) &&
+          guest.call(runtime, "DestroyWindow", {window}) == TRUE &&
+          !runtime.post_host_window_message(window, local) &&
+          guest.call(runtime, unreg, {window}) == FALSE && guest.cpu.last_error == ERROR_INVALID_PARAMETER,
+          "Destroyed window retained a session registration");
+}
+
 void quit_message(const std::filesystem::path& root) {
     const auto clock = std::make_shared<pirates::ManualWin32Clock>(7ms);
     Win32Thunks runtime(root, {}, {}, {.clock = clock});
@@ -2659,6 +2694,7 @@ int main(int argc, char** argv) {
         guest_thread_calls(data.path);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
+        session_notification_calls(data.path);
         stock_cursor_calls(runtime);
         stock_gdi_calls(runtime);
         adjust_window_rectangle_calls(runtime);
