@@ -1811,6 +1811,33 @@ void tick_count_calls(const std::filesystem::path& root) {
     check(tick - before <= after - before, "Live guest GetTickCount did not match the host uptime counter");
 }
 
+void file_time_conversion_calls(const std::filesystem::path& root) {
+    Win32Thunks runtime(root);
+    Guest guest;
+    constexpr auto input = Guest::data + 1;
+    constexpr auto output = Guest::data + 17;
+    constexpr FILETIME utc{0x89abcdefu, 0x01da2704u};
+    FILETIME local{};
+    check(::FileTimeToLocalFileTime(&utc, &local) != FALSE, "Native file time conversion failed");
+    guest.put(input, utc.dwLowDateTime);
+    guest.put(input + 4, utc.dwHighDateTime);
+    const auto surrounding = guest.memory.write(output - 1, 10);
+    std::ranges::fill(surrounding, std::byte{0xa5});
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    check(guest.call(runtime, "FileTimeToLocalFileTime", {input, output}) == TRUE &&
+          guest.get(output) == local.dwLowDateTime && guest.get(output + 4) == local.dwHighDateTime &&
+          guest.cpu.last_error == ERROR_ALREADY_EXISTS && surrounding.front() == std::byte{0xa5} &&
+          surrounding.back() == std::byte{0xa5}, "Local file time result, boundary or LastError mismatch");
+    check(guest.call(runtime, "FileTimeToLocalFileTime", {0, output}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS && guest.get(output) == local.dwLowDateTime &&
+          guest.get(output + 4) == local.dwHighDateTime, "Invalid file time input modified output");
+    check(guest.call(runtime, "FileTimeToLocalFileTime", {input, Guest::last_byte}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS, "Truncated local file time output succeeded");
+    check(guest.call(runtime, "FileTimeToLocalFileTime", {input, input}) == TRUE &&
+          guest.get(input) == local.dwLowDateTime && guest.get(input + 4) == local.dwHighDateTime,
+          "In-place local file time did not match native behavior");
+}
+
 void file_time_calls(const std::filesystem::path& root) {
     constexpr auto name = "GetSystemTimeAsFileTime";
     constexpr auto output = Guest::data + 1;
@@ -2128,6 +2155,7 @@ int main(int argc, char** argv) {
         tick_count_calls(data.path);
         version_info_calls(data.path);
         mouse_keys_calls(data.path);
+        file_time_conversion_calls(data.path);
         file_time_calls(data.path);
         replay_calls(data.path);
         std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");

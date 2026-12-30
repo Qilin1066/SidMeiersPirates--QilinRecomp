@@ -1,0 +1,3 @@
+﻿- [ ] Rebuild SDK for 96-byte Win32ThunkOptions and pass x86recomp_replay_test.py --gpu --desktop
+- [ ] Run PiratesPe32Diagnostic on local 2004 exe and save ranked boot blockers
+- [ ] Implement missing heap, thread, and file APIs surfaced by blocker report

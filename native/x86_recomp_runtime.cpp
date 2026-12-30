@@ -186,6 +186,11 @@ bool raises_software_exception(const Import& import) {
            (same_module(import.module, "kernel32.dll") || same_module(import.module, "kernelbase.dll"));
 }
 
+bool unwinds_seh(const Import& import) {
+    return !import.ordinal && import.name == "RtlUnwind" &&
+           (same_module(import.module, "ntdll.dll") || same_module(import.module, "kernel32.dll"));
+}
+
 std::uint32_t resolve_import(const Import& import) {
     if (same_module(import.module, "kernel32.dll") && !import.ordinal && import.name == "ExitProcess") {
         return exit_thunk;
@@ -346,6 +351,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
         const Import* import;
         std::uint32_t probe_alignment;
         bool raise_exception;
+        bool unwind;
     };
     std::map<std::uint32_t, SpecialImport> specials;
     auto next_special = missing_thunk_base;
@@ -361,7 +367,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
             }
             address = next_special++;
             specials.emplace(address, SpecialImport{&import, stack_probe_alignment(import),
-                                                      raises_software_exception(import)});
+                                                      raises_software_exception(import), unwinds_seh(import)});
         }
         store_dword(image.subspan(import.iat_rva, sizeof(address)), address);
     }
@@ -446,8 +452,24 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
     bool entry_started = false;
     std::optional<x86::CallSignature> active_signature;
     std::optional<ExceptionDispatch> exception;
+    const auto complete_exception = [&] {
+        if (!watch.executable(guest.eip)) {
+            throw std::runtime_error("Guest SEH continuation is outside executable memory");
+        }
+        if (coverage) {
+            if (const auto thunk_esp = exception->thunk_esp()) {
+                coverage->thunk_return(*thunk_esp, exception->continuation());
+            }
+        }
+        exception.reset();
+        fallback_active = false;
+    };
     const auto dispatch_exception = [&] {
         if (!exception->dispatch_next(guest)) {
+            if (exception->is_unwind()) {
+                complete_exception();
+                return;
+            }
             if (coverage) {
                 coverage->stop("seh_unhandled");
             }
@@ -509,16 +531,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                 if (disposition == ExceptionDispatch::Disposition::search) {
                     dispatch_exception();
                 } else {
-                    if (!watch.executable(guest.eip)) {
-                        throw std::runtime_error("Guest SEH continuation is outside executable memory");
-                    }
-                    if (coverage) {
-                        if (const auto thunk_esp = exception->thunk_esp()) {
-                            coverage->thunk_return(*thunk_esp, exception->continuation());
-                        }
-                    }
-                    exception.reset();
-                    fallback_active = false;
+                    complete_exception();
                 }
                 continue;
             }
@@ -558,7 +571,7 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                 const auto symbol = import.ordinal ? "#" + std::to_string(*import.ordinal) : std::string(import.name);
                 if (coverage) {
                     record_thunk({guest.eip, import.module, symbol, {}, import.iat_rva,
-                                  trap->second.probe_alignment != 0 || trap->second.raise_exception,
+                                  trap->second.probe_alignment != 0 || trap->second.raise_exception || trap->second.unwind,
                                   is_d3d(import.module)});
                 }
                 if (const auto alignment = trap->second.probe_alignment) {
@@ -568,11 +581,16 @@ int execute(const Program& program, Options options, Coverage* coverage, Win32Tr
                     }
                     continue;
                 }
-                if (trap->second.raise_exception) {
+                if (trap->second.raise_exception || trap->second.unwind) {
                     if (exception) {
-                        throw std::runtime_error("Nested guest RaiseException is unsupported");
+                        throw std::runtime_error(trap->second.unwind ? "Nested guest RtlUnwind is unsupported"
+                                                                   : "Nested guest RaiseException is unsupported");
                     }
-                    exception.emplace(guest, memory);
+                    if (trap->second.unwind) {
+                        exception.emplace(guest, memory, ExceptionDispatch::TargetUnwind{});
+                    } else {
+                        exception.emplace(guest, memory);
+                    }
                     if (coverage) {
                         coverage->finish_thunk(false);
                     }

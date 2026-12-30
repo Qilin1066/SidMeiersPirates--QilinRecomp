@@ -10,6 +10,7 @@ void x87_fldz(GuestContext& ctx);
 void x87_fld(GuestContext& ctx, unsigned source);
 void x87_fld(GuestContext& ctx, Operand source);
 void x87_fstp(GuestContext& ctx, unsigned destination);
+void x87_fadd(GuestContext& ctx, unsigned destination, unsigned source);
 void x87_fcom(GuestContext& ctx, unsigned source);
 void x87_fcom(GuestContext& ctx, Operand source);
 void x87_fcomp(GuestContext& ctx, unsigned source);

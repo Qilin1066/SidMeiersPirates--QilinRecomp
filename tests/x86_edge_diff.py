@@ -170,6 +170,71 @@ def extended_x87_cases():
                    status_mask=X87_STACK_STATUS | 0x8000, data=data)
 
 
+def x87_add_cases():
+    integer, quiet = 1 << 63, 1 << 62
+    infinity = (integer, 0x7FFF)
+    maximum = (2**64 - 1, 0x7FFE)
+    one, minus_one = (integer, 0x3FFF), (integer, 0xBFFF)
+    zero, minus_zero = (0, 0), (0, 0x8000)
+    minimum, minus_minimum = (integer, 1), (integer, 0x8001)
+    modes = ("nearest-even", "down", "up", "truncate")
+    status_mask = X87_STACK_STATUS | 0x8000
+    status = b"\xdf\xe0\x66\x25" + struct.pack("<H", status_mask) + b"\x66\x89\x46\x1c\xc3"
+    fld_operands = b"\xdb\x6e\x0c\xdb\x2e"  # FLD TBYTE [ESI+12] / FLD TBYTE [ESI].
+    default = b"\xd9\x6e\x16" + fld_operands + b"\xd8\xc1" + status
+
+    def inputs(left, right, control):
+        return with_data((0, "<Q", left[0]), (8, "<H", left[1]),
+                         (12, "<Q", right[0]), (20, "<H", right[1]), (22, "<H", control))
+
+    for precision, control_bits in ((24, 0x0000), (53, 0x0200), (64, 0x0300)):
+        halfway = 0x3FFF - precision
+        for mode, rounding in enumerate(modes):
+            for label, left, right in (
+                ("below-half", one, (2**64 - 1, halfway - 1)),
+                ("at-half-even", one, (integer, halfway)),
+                ("at-half-odd", (integer | (1 << (64 - precision)), 0x3FFF), (integer, halfway)),
+                ("above-half", one, (integer | 1, halfway)),
+                ("subtract-tiny", one, (integer, halfway | 0x8000)),
+                ("negative-add", minus_one, (integer | 1, halfway | 0x8000)),
+                ("carry", (2**64 - 1, 0x3FFF), (integer, 0x3FC0)),
+                ("sticky", one, minimum),
+                ("cancellation", one, minus_one),
+                ("negative-zero", minus_zero, minus_zero),
+                ("zero-plus-extended", zero, (integer | 1, 0x3FFF)),
+                ("crossing-tiny-exact", (integer | 1, 1), minus_minimum),
+                ("crossing-tiny-inexact", (integer | 0x123456789, 1), minus_minimum),
+                ("overflow", maximum, maximum),
+                ("negative-overflow", (maximum[0], 0xFFFE), (maximum[0], 0xFFFE)),
+            ):
+                data = inputs(left, right, 0x007F | control_bits | (mode << 10))
+                yield Case(f"x87/add/{precision}/{rounding}/{label}", default,
+                           flags_mask=ARITHMETIC & ~AF, status_mask=status_mask, data=data)
+
+    for label, left, right, mask in (
+        ("infinity", one, infinity, 0),
+        ("opposite-infinities", infinity, (integer, 0xFFFF), 0),
+        ("qnan", one, (integer | quiet | 9, 0x7FFF), 0),
+        ("snan", (integer | 1, 0x7FFF), one, 0),
+        ("nan-priority", (integer | quiet | 1, 0xFFFF), (integer | 9, 0x7FFF), 0),
+        ("unsupported", (quiet, 0x3FFF), one, 0),
+        ("exact-subnormal", (1, 0), (1, 0), 0),
+        ("pseudo-denormal", (integer | 1, 0), minimum, 0),
+        ("deferred-invalid", infinity, (integer, 0xFFFF), 1),
+        ("deferred-denormal", (1, 0), one, 2),
+        ("deferred-overflow", maximum, maximum, 8),
+        ("deferred-underflow", (integer | 1, 1), minus_minimum, 0x10),
+        ("deferred-inexact", one, (integer, 0x3FBF), 0x20),
+    ):
+        yield Case(f"x87/add/exception/{label}", default, flags_mask=ARITHMETIC & ~AF,
+                   status_mask=status_mask, data=inputs(left, right, 0x037F & ~mask))
+
+    yield Case("x87/add/reverse-destination", fld_operands + b"\xdc\xc1" + status,
+               flags_mask=ARITHMETIC & ~AF, status_mask=status_mask, data=inputs(one, one, 0x037F))
+    yield Case("x87/add/empty-source", b"\xd9\xe8\xd8\xc1" + status,
+               flags_mask=ARITHMETIC & ~AF, status_mask=status_mask)
+
+
 def condition_cases():
     names = ("o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g")
     for index, name in enumerate(names):
@@ -453,7 +518,7 @@ def main():
     if options.max_failures < 1:
         parser.error("--max-failures must be positive")
     options.build_dir = options.build_dir.resolve()
-    groups = (x87_cases(), extended_x87_cases(), condition_cases(), shift_cases(), tail_transfer_cases(), nested_cdecl_cases(),
+    groups = (x87_cases(), extended_x87_cases(), x87_add_cases(), condition_cases(), shift_cases(), tail_transfer_cases(), nested_cdecl_cases(),
               callee_cleanup_cases())
     cases = [case for group in groups
              for case in group

@@ -75,7 +75,7 @@ enum class Api : std::uint32_t {
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
-    SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime
+    SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal
 };
 
 struct Definition {
@@ -151,8 +151,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "TlsSetValue", 2, FALSE},
     Definition{"kernel32.dll", "TlsFree", 1, FALSE},
     Definition{"kernel32.dll", "GetFileTime", 4, FALSE},
+    Definition{"kernel32.dll", "FileTimeToLocalFileTime", 2, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetFileTime) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::FileTimeToLocal) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -1806,6 +1807,18 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
                 write32(outputs[i], 4, times[i].dwHighDateTime);
             }
         }
+        return TRUE;
+    }
+    case Api::FileTimeToLocal: {
+        const auto bytes = memory.read(args[0], 8);
+        const FILETIME utc{read32(bytes), read32(bytes, 4)};
+        FILETIME local{};
+        if (!::FileTimeToLocalFileTime(&utc, &local)) {
+            api_error(GetLastError());
+        }
+        const auto output = memory.write(args[1], 8);
+        write32(output, 0, local.dwLowDateTime);
+        write32(output, 4, local.dwHighDateTime);
         return TRUE;
     }
     case Api::CloseHandle: {

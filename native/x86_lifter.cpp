@@ -447,6 +447,17 @@ bool emit_instruction(std::ostream& output, Rva rva, const cs_insn& insn, std::u
         output << std::format("    x86::x87_{}(ctx, {});\n",
                               insn.id == X86_INS_FNSTSW ? "fnstsw" : "fldcw", op(0));
         return false;
+    case X86_INS_FADD:
+        if (x86.op_count == 1 && x86.operands[0].type == X86_OP_REG) {
+            output << std::format("    x86::x87_fadd(ctx, 0u, {});\n",
+                                  x87_operand(x86.operands[0], rva, insn, false));
+        } else {
+            require(2);
+            output << std::format("    x86::x87_fadd(ctx, {}, {});\n",
+                                  x87_operand(x86.operands[0], rva, insn, false),
+                                  x87_operand(x86.operands[1], rva, insn, false));
+        }
+        return false;
     case X86_INS_PUSH:
         require(1);
         output << std::format("    push(ctx, {});\n", op(0));

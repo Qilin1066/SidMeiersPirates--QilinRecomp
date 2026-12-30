@@ -831,8 +831,149 @@ void check_filter_v5_gpu(const std::filesystem::path& shader_path, const vk::rai
     }
 }
 
+void check_interpolation_setup_gpu(const std::filesystem::path& shader_path,
+                                   const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
+    constexpr vk::Extent3D extent{16, 16, 1};
+    constexpr vk::Extent3D scene_extent{3, 1, 1};
+    constexpr auto pixel_bytes = extent.width * extent.height * 2;
+    constexpr std::array seeded_counters{41u, 7u, 0xa5a5a5a5u, 0x5a5a5a5au};
+    // DXC's DX-layout cbFI contains 192 bytes with the reset word at byte 44.
+    constexpr std::size_t reset_word = 44 / sizeof(std::uint32_t);
+    std::array<std::uint32_t, 192 / sizeof(std::uint32_t)> constants_data{};
+    constexpr float priority = 1.f;
+    const vk::DeviceQueueCreateInfo queue_info{
+        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority,
+    };
+    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceFeatures features{.shaderStorageImageWriteWithoutFormat = VK_TRUE};
+    const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
+    const auto queue = device.getQueue(family, 0);
+    const auto upload = make_buffer(physical, device, scene_extent.width * sizeof(std::uint32_t),
+                                    vk::BufferUsageFlagBits::eTransferSrc);
+    const auto counters = make_buffer(physical, device, sizeof(seeded_counters), vk::BufferUsageFlagBits::eStorageBuffer);
+    const auto constants = make_buffer(physical, device, sizeof(constants_data), vk::BufferUsageFlagBits::eUniformBuffer);
+    const auto readback = make_buffer(physical, device, pixel_bytes, vk::BufferUsageFlagBits::eTransferDst);
+
+    using Descriptor = vk::DescriptorType;
+    constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+    constexpr std::array bindings{
+        vk::DescriptorSetLayoutBinding{0, Descriptor::eSampledImage, 1, stage, nullptr},
+        vk::DescriptorSetLayoutBinding{132, Descriptor::eStorageImage, 1, stage, nullptr},
+        vk::DescriptorSetLayoutBinding{133, Descriptor::eStorageBuffer, 1, stage, nullptr},
+        vk::DescriptorSetLayoutBinding{256, Descriptor::eUniformBuffer, 1, stage, nullptr},
+    };
+    constexpr std::array sizes{
+        vk::DescriptorPoolSize{Descriptor::eSampledImage, 1},
+        vk::DescriptorPoolSize{Descriptor::eStorageImage, 1},
+        vk::DescriptorPoolSize{Descriptor::eStorageBuffer, 1},
+        vk::DescriptorPoolSize{Descriptor::eUniformBuffer, 1},
+    };
+    const auto layout = device.createDescriptorSetLayout({.bindingCount = bindings.size(), .pBindings = bindings.data()});
+    const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = sizes.size(), .pPoolSizes = sizes.data()});
+    const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1,
+                                                     .pSetLayouts = &*layout});
+    const auto set = *sets.front();
+    const auto pipeline_layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*layout});
+    const auto shader = create_shader_module(device, read_shader(shader_path));
+    const auto pipeline = device.createComputePipeline(nullptr,
+        {.stage = {.stage = stage, .module = *shader, .pName = "CS"}, .layout = *pipeline_layout});
+    const auto command_pool = device.createCommandPool({.queueFamilyIndex = family});
+    constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+    struct Case {
+        const char* name;
+        std::uint32_t history, reset, expected_index;
+    };
+    constexpr std::array cases{
+        Case{"unchanged", 0x10, 0, 8},
+        Case{"changed", 0x08, 0, 0},
+        Case{"explicit reset", 0x10, 1, 0},
+    };
+    const auto write = [](const Buffer& buffer, const auto& values) {
+        std::memcpy(buffer.memory.mapMemory(0, sizeof(values)), values.data(), sizeof(values));
+        buffer.memory.unmapMemory();
+    };
+    for (const auto& [name, history, reset, expected_index] : cases) {
+        const std::array scene_data{0xffu, history, 0xffu};
+        constants_data[reset_word] = reset;
+        write(upload, scene_data);
+        write(counters, seeded_counters);
+        write(constants, constants_data);
+        const auto scene = make_image(physical, device, scene_extent, vk::Format::eR32Uint,
+                                      vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst);
+        const auto mask = make_image(physical, device, extent, vk::Format::eR8G8Unorm,
+            vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc);
+        const vk::DescriptorImageInfo input{.imageView = *scene.view, .imageLayout = Layout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo output{.imageView = *mask.view, .imageLayout = Layout::eGeneral};
+        const vk::DescriptorBufferInfo state{.buffer = *counters.buffer, .range = sizeof(seeded_counters)};
+        const vk::DescriptorBufferInfo params{.buffer = *constants.buffer, .range = sizeof(constants_data)};
+        const std::array writes{
+            vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                                   .descriptorType = Descriptor::eSampledImage, .pImageInfo = &input},
+            vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 132, .descriptorCount = 1,
+                                   .descriptorType = Descriptor::eStorageImage, .pImageInfo = &output},
+            vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 133, .descriptorCount = 1,
+                                   .descriptorType = Descriptor::eStorageBuffer, .pBufferInfo = &state},
+            vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 256, .descriptorCount = 1,
+                                   .descriptorType = Descriptor::eUniformBuffer, .pBufferInfo = &params},
+        };
+        device.updateDescriptorSets(writes, {});
+        const auto commands = device.allocateCommandBuffers({.commandPool = *command_pool, .commandBufferCount = 1});
+        const auto& command = commands.front();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        transition(command, *scene.image, Layout::eUndefined, Layout::eTransferDstOptimal,
+                   Stage::eNone, Access::eNone, Stage::eCopy, Access::eTransferWrite);
+        constexpr vk::BufferImageCopy2 scene_copy{.imageSubresource = layers, .imageExtent = scene_extent};
+        command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = *scene.image,
+            .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &scene_copy});
+        transition(command, *scene.image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
+                   Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
+        transition(command, *mask.image, Layout::eUndefined, Layout::eTransferDstOptimal,
+                   Stage::eNone, Access::eNone, Stage::eClear, Access::eTransferWrite);
+        constexpr vk::ClearColorValue seed{.float32 = std::array{1.f, 0.5f, 0.f, 0.f}};
+        command.clearColorImage(*mask.image, Layout::eTransferDstOptimal, seed, color_range);
+        transition(command, *mask.image, Layout::eTransferDstOptimal, Layout::eGeneral,
+                   Stage::eClear, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderStorageWrite);
+        command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+        command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
+        command.dispatch(extent.width / 8, extent.height / 8, 1);
+        transition(command, *mask.image, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                   Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
+        constexpr vk::BufferImageCopy2 mask_copy{.imageSubresource = layers, .imageExtent = extent};
+        command.copyImageToBuffer2({.srcImage = *mask.image, .srcImageLayout = Layout::eTransferSrcOptimal,
+            .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &mask_copy});
+        constexpr vk::MemoryBarrier2 host{
+            .srcStageMask = Stage::eComputeShader | Stage::eCopy,
+            .srcAccessMask = Access::eShaderStorageWrite | Access::eTransferWrite,
+            .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
+        };
+        command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+        command.end();
+        const auto fence = device.createFence({});
+        const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
+        queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
+        if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
+            device.waitIdle();
+            throw std::runtime_error("FSR frame-interpolation setup readback timed out");
+        }
+        std::array<std::uint8_t, pixel_bytes> pixels{};
+        std::memcpy(pixels.data(), readback.memory.mapMemory(0, sizeof(pixels)), sizeof(pixels));
+        readback.memory.unmapMemory();
+        std::array<std::uint32_t, seeded_counters.size()> values{};
+        std::memcpy(values.data(), counters.memory.mapMemory(0, sizeof(values)), sizeof(values));
+        counters.memory.unmapMemory();
+        const std::array expected{0u, expected_index, seeded_counters[2], seeded_counters[3]};
+        if (values != expected || !std::ranges::all_of(pixels, [](auto value) { return value == 0; })) {
+            throw std::runtime_error(std::string("FSR frame-interpolation setup wrote unexpected output for ") + name);
+        }
+        std::printf("PASS: FSR frame-interpolation setup %s, frame index %u, %u cleared RG8 pixels, intact canaries\n",
+                    name, values[1], extent.width * extent.height);
+    }
+}
+
 bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid,
-         bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5) {
+         bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5, bool interpolation_setup) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -841,6 +982,17 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
         if (!adapter || !(physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags &
                           vk::QueueFlagBits::eCompute)) {
             continue;
+        }
+        if (interpolation_setup) {
+            const auto scene = physical.getFormatProperties(vk::Format::eR32Uint).optimalTilingFeatures;
+            const auto mask = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(vk::Format::eR8G8Unorm);
+            if (!physical.getFeatures().shaderStorageImageWriteWithoutFormat ||
+                !(scene & vk::FormatFeatureFlagBits::eSampledImage) ||
+                !(mask.get<vk::FormatProperties3>().optimalTilingFeatures & vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat)) {
+                continue;
+            }
+            check_interpolation_setup_gpu(shader, physical, adapter->queue_family);
+            return true;
         }
         if (filter_v5) {
             const auto enabled = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>();
@@ -941,11 +1093,14 @@ int main(int argc, char** argv) {
         const bool flow_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-flow-v5";
         const bool filter_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-filter-v5";
         const bool scale_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-scale-v5";
-        if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5 && !scale_v5) {
+        const bool interpolation_setup = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-setup";
+        if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5 &&
+            !scale_v5 && !interpolation_setup) {
             throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
-        const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5, scale_v5);
+        const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5, scale_v5,
+                             interpolation_setup);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");
@@ -963,7 +1118,7 @@ int main(int argc, char** argv) {
             std::puts("PASS: stock FSR 3.1.6 optical-flow V5 matched 16 interior motion vectors and 36 scene-change reset vectors");
             return 0;
         }
-        if (divergence) {
+        if (divergence || interpolation_setup) {
             return 0;
         }
         if (histogram) {

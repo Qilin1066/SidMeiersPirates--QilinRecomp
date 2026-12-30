@@ -1,12 +1,16 @@
 #include "x86_x87.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <utility>
 
 namespace pirates::x86 {
 namespace {
 
 constexpr std::uint16_t invalid = 0x0001;
 constexpr std::uint16_t denormal = 0x0002;
+constexpr std::uint16_t overflow_exception = 0x0008;
+constexpr std::uint16_t underflow_exception = 0x0010;
 constexpr std::uint16_t inexact = 0x0020;
 constexpr std::uint16_t exception_flags = 0x003f;
 constexpr std::uint16_t stack_fault = 0x0040;
@@ -42,6 +46,66 @@ struct Extended {
 };
 
 constexpr Extended indefinite{integer_bit | quiet_bit, exponent_mask | sign_bit};
+
+std::uint16_t effective_exponent(Extended value) noexcept {
+    return std::max<std::uint16_t>(1, value.exponent());
+}
+
+// The three extra bits carry the guard, round, and sticky information through alignment
+// and a possible normalization shift. An addition can carry into the next high bit.
+struct AlignedSignificand {
+    std::uint64_t low;
+    std::uint64_t high;
+
+    explicit AlignedSignificand(std::uint64_t value) noexcept : low(value << 3), high(value >> 61) {}
+
+    void shift_right(unsigned count) noexcept {
+        if (!count) return;
+        if (count >= 64) {
+            if (count >= 68) {
+                low = (low | high) != 0;
+            } else {
+                const auto shift = count - 64;
+                const auto upper = high >> shift;
+                low = upper | static_cast<std::uint64_t>(low != 0 || (upper << shift) != high);
+            }
+            high = 0;
+            return;
+        }
+        const auto sticky = (low << (64 - count)) != 0;
+        low = (low >> count) | (high << (64 - count)) | static_cast<std::uint64_t>(sticky);
+        high >>= count;
+    }
+
+    void shift_left() noexcept {
+        high = (high << 1) | (low >> 63);
+        low <<= 1;
+    }
+
+    void add(AlignedSignificand other) noexcept {
+        const auto before = low;
+        low += other.low;
+        high += other.high + static_cast<std::uint64_t>(low < before);
+    }
+
+    void subtract(AlignedSignificand other) noexcept {
+        high -= other.high + static_cast<std::uint64_t>(low < other.low);
+        low -= other.low;
+    }
+
+    [[nodiscard]] bool zero() const noexcept { return (low | high) == 0; }
+    [[nodiscard]] bool normalized() const noexcept { return high >= 4; }
+    [[nodiscard]] std::uint64_t whole() const noexcept { return (high << 61) | (low >> 3); }
+};
+
+bool round_away(unsigned mode, bool negative) noexcept {
+    return (mode == 1 && negative) || (mode == 2 && !negative);
+}
+
+unsigned precision_bits(std::uint16_t control) noexcept {
+    constexpr std::array widths{24u, 64u, 53u, 64u};
+    return widths[(control >> 8) & 3u];
+}
 
 struct MemoryFloat {
     Extended value;
@@ -181,8 +245,8 @@ std::uint16_t compare_values(Extended left, Extended right) noexcept {
     if (left.zero() && right.zero()) return c3;
     if (left.negative() != right.negative()) return left.negative() ? c0 : 0;
     // Encoded exponent zero shares exponent one's scale. The integer bit distinguishes subnormals.
-    const auto left_exponent = left.exponent() ? left.exponent() : 1;
-    const auto right_exponent = right.exponent() ? right.exponent() : 1;
+    const auto left_exponent = effective_exponent(left);
+    const auto right_exponent = effective_exponent(right);
     if (left_exponent == right_exponent && left.significand == right.significand) return c3;
     const bool smaller_magnitude = left_exponent != right_exponent ? left_exponent < right_exponent
                                                                  : left.significand < right.significand;
@@ -224,6 +288,80 @@ void compare_memory(GuestContext& ctx, Comparison mode, Operand source) {
     wait(ctx.x87);
     const auto input = read_float(ctx, source);
     compare(ctx.x87, mode, input.value, input.denormalized);
+}
+
+void add_finite(X87State& x87, unsigned destination, Extended left, Extended right) {
+    auto exponent = static_cast<int>(effective_exponent(left));
+    auto source_exponent = static_cast<int>(effective_exponent(right));
+    if (exponent < source_exponent || (exponent == source_exponent && left.significand < right.significand)) {
+        std::swap(left, right);
+        std::swap(exponent, source_exponent);
+    }
+    const auto mode = (x87.control >> 10) & 3u;
+    const bool negative = left.negative();
+    const bool same_sign = negative == right.negative();
+    const auto sign = negative ? sign_bit : 0;
+    AlignedSignificand result(left.significand);
+    AlignedSignificand source(right.significand);
+    source.shift_right(static_cast<unsigned>(exponent - source_exponent));
+    if (same_sign) {
+        result.add(source);
+    } else {
+        result.subtract(source);
+    }
+    if (result.zero()) {
+        to_slot(x87, destination, {0, static_cast<std::uint16_t>((same_sign ? negative : mode == 1) ? sign_bit : 0)});
+        return;
+    }
+    if (result.high >= 8) {
+        result.shift_right(1);
+        ++exponent;
+    } else {
+        const bool scale_tiny = !(x87.control & underflow_exception);
+        while (!result.normalized() && (exponent > 1 || scale_tiny)) {
+            result.shift_left();
+            --exponent;
+        }
+    }
+
+    const auto discarded = 64u - precision_bits(x87.control);
+    const auto unit = std::uint64_t{1} << discarded;
+    const auto half = unit << 2;
+    auto significand = result.whole();
+    const auto tail = ((significand & (unit - 1)) << 3) | (result.low & 7u);
+    significand &= ~(unit - 1);
+    auto flags = static_cast<std::uint16_t>(tail ? inexact : 0);
+    bool rounded_up = tail && (mode == 0 ? (tail > half || (tail == half && (significand & unit)))
+                                        : round_away(mode, negative));
+    if (rounded_up) {
+        significand += unit;
+        if (!significand) {
+            significand = integer_bit;
+            ++exponent;
+        }
+    }
+
+    constexpr int range_bias = 24576;
+    if (exponent >= exponent_mask) {
+        flags |= overflow_exception;
+        if (x87.control & overflow_exception) {
+            flags |= inexact;
+            rounded_up = mode == 0 || round_away(mode, negative);
+            exponent = rounded_up ? exponent_mask : exponent_mask - 1;
+            significand = rounded_up ? integer_bit : ~(unit - 1);
+        } else {
+            exponent -= range_bias;
+        }
+    } else if (exponent < 1) {
+        flags |= underflow_exception;
+        exponent += range_bias;
+    } else if ((significand & integer_bit) == 0) {
+        exponent = 0;
+        if (tail) flags |= underflow_exception;
+    }
+    update_status(x87, c1, rounded_up ? c1 : 0);
+    if (flags) record_exception(x87, flags);
+    to_slot(x87, destination, {significand, static_cast<std::uint16_t>(sign | exponent)});
 }
 
 Extended encode_integer(std::uint64_t magnitude, bool negative) noexcept {
@@ -276,6 +414,44 @@ void x87_fstp(GuestContext& ctx, unsigned destination) {
     if (missing && !record_exception(x87, invalid | stack_fault)) return;
     to_slot(x87, physical, missing ? indefinite : from_slot(x87, top(x87)));
     pop_top(x87);
+}
+
+void x87_fadd(GuestContext& ctx, unsigned destination, unsigned source) {
+    wait(ctx.x87);
+    auto& x87 = ctx.x87;
+    const auto target = slot(x87, destination);
+    const auto argument = slot(x87, source);
+    update_status(x87, c1, 0);
+    const bool missing = empty(x87, target) || empty(x87, argument);
+    const auto left = from_slot(x87, target);
+    const auto right = from_slot(x87, argument);
+    if (missing || left.malformed() || right.malformed()) {
+        if (record_exception(x87, static_cast<std::uint16_t>(invalid | (missing ? stack_fault : 0)))) {
+            to_slot(x87, target, indefinite);
+        }
+        return;
+    }
+    if (left.nan() || right.nan()) {
+        if ((left.signaling_nan() || right.signaling_nan()) && !record_exception(x87, invalid)) return;
+        const bool pick_left = !right.nan() || (left.nan() &&
+            (left.significand > right.significand || (left.significand == right.significand && !left.negative())));
+        auto value = pick_left ? left : right;
+        value.significand |= quiet_bit;
+        to_slot(x87, target, value);
+        return;
+    }
+    if ((left.denormalized() || right.denormalized()) && !record_exception(x87, denormal)) return;
+    const bool infinite_left = left.exponent() == exponent_mask;
+    const bool infinite_right = right.exponent() == exponent_mask;
+    if (infinite_left && infinite_right && left.negative() != right.negative()) {
+        if (record_exception(x87, invalid)) to_slot(x87, target, indefinite);
+        return;
+    }
+    if (infinite_left || infinite_right) {
+        to_slot(x87, target, infinite_left ? left : right);
+        return;
+    }
+    add_finite(x87, target, left, right);
 }
 
 void x87_fcom(GuestContext& ctx, unsigned source) {
