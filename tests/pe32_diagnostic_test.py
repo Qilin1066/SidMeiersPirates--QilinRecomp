@@ -695,7 +695,7 @@ def substring_search_fixture(path, *, invalid=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def icon_resource_fixture(path, *, mode="valid"):
+def icon_resource_fixture(path, *, mode="valid", split_offset=None):
     fixture(path)
     image = bytearray(path.read_bytes())
     image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"user32.dll\0\0"
@@ -703,7 +703,10 @@ def icon_resource_fixture(path, *, mode="valid"):
     for table in (0x40, 0x80):
         struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0, 0)
     for offset, value in ((0x120, b"Original_Icon\0"), (0x140, b"original_icon\0"),
-                          (0x160, b"#7\0"), (0x170, b"Missing_Icon\0")):
+                          (0x160, b"#7\0"), (0x170, b"Missing_Icon\0"),
+                          (0x180, b"#7x\0"), (0x190, b"#+7\0"), (0x1a0, b"# 7\0"),
+                          (0x1b0, b"#4294967303\0"), (0x1c0, b"#65543\0"),
+                          (0x1d0, b"#\0"), (0x1e0, b"#-65529\0")):
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
 
     code = bytearray(bytes.fromhex("89e5bb"))  # Save ESP and load the remapped module base into EBX.
@@ -741,8 +744,12 @@ def icon_resource_fixture(path, *, mode="valid"):
         code.extend(bytes.fromhex("39f074020f0b"))  # Lookup is insensitive to the spelling's case.
         load(7)
         code.extend(bytes.fromhex("3d0100b0f274020f0b89c7"))  # Ordinal identity is distinct.
-        load(0x160, pointer=True)
-        code.extend(bytes.fromhex("39f874020f0b"))  # The decimal string aliases ordinal 7.
+        for decimal in (0x160, 0x180, 0x190, 0x1a0, 0x1b0):
+            load(decimal, pointer=True)
+            code.extend(bytes.fromhex("39f874020f0b"))  # The decimal string aliases ordinal 7.
+        for malformed in (0x1c0, 0x1d0, 0x1e0):
+            load(malformed, pointer=True)
+            expect_error(87)
         load(0x170, pointer=True)
         expect_error(1813)
         load(7, bad_module=True)
@@ -755,6 +762,24 @@ def icon_resource_fixture(path, *, mode="valid"):
     image = bytearray(path.read_bytes())
     resource_raw = RELOC_RAW + 0x80
     resource_rva = RELOC_RVA + 0x80
+    optional = 0x80 + 24
+    if split_offset is not None:
+        # Split the directory at a readable RW/RO boundary and retain the relocation block.
+        reloc_raw = IDATA_RAW + 0x1000
+        expanded = bytearray(reloc_raw + 0x400)
+        expanded[:RELOC_RAW] = image[:RELOC_RAW]
+        expanded[reloc_raw + 0x200:reloc_raw + 0x280] = image[RELOC_RAW:RELOC_RAW + 0x80]
+        idata_header = optional + 224 + 40
+        reloc_header = idata_header + 40
+        struct.pack_into("<I", expanded, idata_header + 8, 0x1000)
+        struct.pack_into("<I", expanded, idata_header + 16, 0x1000)
+        struct.pack_into("<I", expanded, idata_header + 36, 0xC0000040)
+        struct.pack_into("<I", expanded, reloc_header + 8, 0x400)
+        struct.pack_into("<II", expanded, reloc_header + 16, 0x400, reloc_raw)
+        struct.pack_into("<I", expanded, optional + 136, RELOC_RVA + 0x200)
+        image = expanded
+        resource_raw = reloc_raw - split_offset
+        resource_rva = RELOC_RVA - split_offset
     directory = bytearray(0x160)
     subtree = 0x80000000
 
@@ -780,7 +805,7 @@ def icon_resource_fixture(path, *, mode="valid"):
         struct.pack_into("<HHHBBBBHHIH", directory, payload, 0, 1, count, 1, 1, 0, 0, 1, 32, len(dib), 1)
         struct.pack_into("<II", directory, leaf, resource_rva + payload, 20)
     image[resource_raw:resource_raw + len(directory)] = directory
-    struct.pack_into("<II", image, 0x80 + 24 + 112, resource_rva, len(directory))
+    struct.pack_into("<II", image, optional + 112, resource_rva, len(directory))
     path.write_bytes(image)
 
 
@@ -1285,12 +1310,16 @@ def main():
             icon_resource_fixture(icon_target, mode=mode)
             result = invoke(exe, icon_target, icon_report, "--strict-stubs")
             assert result.returncode == 0 and report_rows(icon_report) == [], result.stderr
+        for split_offset in (0x80, 0xFA, 0x148):  # Split the directory, first group, or bitmap, respectively.
+            icon_resource_fixture(icon_target, split_offset=split_offset)
+            result = invoke(exe, icon_target, icon_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(icon_report) == [], result.stderr
         icon_resource_fixture(icon_target, mode="bad_pointer")
         result = invoke(exe, icon_target, icon_report, "--strict-stubs")
         event, = map(json.loads, result.stderr.splitlines())
         assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
         assert event["guest_address"] == "0x00010000" and event["access"] == "read_string", event
-        print("PASS: diagnostic LoadIconA named and ordinal identity, malformed resource and invalid pointer")
+        print("PASS: diagnostic LoadIconA named and ordinal identity, split resources, malformed group and invalid pointer")
 
         locale_target = root / "crt-locale.exe"
         locale_report = root / "locale-stubs.hpp"

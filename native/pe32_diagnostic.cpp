@@ -439,14 +439,23 @@ pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, s
     if (value <= UINT16_MAX) {
         return static_cast<std::uint16_t>(value);
     }
-    const auto name = memory.string(value);
+    auto name = memory.string(value);
     if (name.starts_with('#')) {
-        std::uint16_t ordinal{};
-        const auto parsed = std::from_chars(name.data() + 1, name.data() + name.size(), ordinal);
-        if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size()) {
+        const auto first = name.find_first_not_of(" \t\r\n\f\v", 1);
+        name.remove_prefix(std::min(first, name.size()));
+        if (name.starts_with('+')) {
+            name.remove_prefix(1);
+        }
+        std::size_t count = 0;
+        std::uint32_t ordinal = 0;
+        // The legacy conversion stops at the first non-digit and accumulates in a 32-bit ULONG.
+        while (count < name.size() && name[count] >= '0' && name[count] <= '9') {
+            ordinal = ordinal * 10u + static_cast<std::uint32_t>(name[count++] - '0');
+        }
+        if (!count || ordinal > UINT16_MAX) {
             throw pirates::Win32ResourceError{ERROR_INVALID_PARAMETER};
         }
-        return ordinal;
+        return static_cast<std::uint16_t>(ordinal);
     }
     if (!name.empty()) {
         const auto length = static_cast<int>(name.size());
@@ -482,7 +491,7 @@ public:
                 directory.size > image_.size() - directory.rva) {
                 throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
             }
-            static_cast<void>(memory.read(module + directory.rva, directory.size));
+            read_pages(memory, module + directory.rva, directory.size);
             resources_.emplace(module, directory.rva, directory.size,
                                std::span<const std::byte>(image_.data(), image_.size()));
         }
@@ -504,29 +513,33 @@ public:
             return existing->second;
         }
         const auto group_data = resources_->get(module, group);
-        const auto bytes = memory.read(group_data.address, group_data.size);
         constexpr std::size_t header_size = 6;
         constexpr std::size_t entry_size = 14;
-        const auto word = [bytes](std::size_t offset) {
+        std::array<std::byte, header_size + entry_size> prefix{};
+        if (group_data.size < prefix.size()) {
+            throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
+        }
+        read_pages(memory, group_data.address, prefix.size(), prefix);
+        const auto word = [&prefix](std::size_t offset) {
             std::uint16_t value;
-            std::memcpy(&value, bytes.data() + offset, sizeof(value));
+            std::memcpy(&value, prefix.data() + offset, sizeof(value));
             return value;
         };
-        if (bytes.size() < header_size || word(0) != 0 || word(2) != 1) {
+        if (word(0) != 0 || word(2) != 1) {
             throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
         }
         const auto count = word(4);
-        if (!count || count > (bytes.size() - header_size) / entry_size) {
+        if (!count || count > (group_data.size - header_size) / entry_size) {
             throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
         }
         // An opaque shared token needs a valid image reference. It doesn't select or decode native pixels.
-        const auto image_size = pirates::x86_abi::read32(bytes, header_size + 8);
+        const auto image_size = pirates::x86_abi::read32(prefix, header_size + 8);
         const auto ordinal = word(header_size + 12);
         const auto icon = resources_->get(module, resources_->find(module, ordinal, icon_type));
         if (!image_size || icon.size != image_size) {
             throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
         }
-        static_cast<void>(memory.read(icon.address, icon.size));
+        read_pages(memory, icon.address, icon.size);
         // Above allocated Win32 handle ranges and below the unresolved-import trap range.
         constexpr std::uint32_t first_icon_token = 0xf2b00000;
         if (handles_.size() == 4096) {
@@ -538,6 +551,27 @@ public:
     }
 
 private:
+    static void read_pages(const X86Memory& memory, std::uint32_t address, std::size_t size,
+                           std::span<std::byte> prefix = {}) {
+        constexpr std::size_t page_size = 4096; // DiagnosticCpu maps PE sections on page boundaries.
+        constexpr auto address_limit = std::uint64_t{1} << 32;
+        if (size > address_limit - address) {
+            throw pirates::X86MemoryFault("Icon resource crosses the x86 address limit",
+                                          {pirates::X86MemoryAccess::read, address, size});
+        }
+        for (std::size_t offset = 0; offset < size;) {
+            const auto cursor = address + static_cast<std::uint32_t>(offset);
+            const auto length = std::min(size - offset, page_size - cursor % page_size);
+            const auto bytes = memory.read(cursor, length);
+            if (!prefix.empty()) {
+                const auto copied = std::min(prefix.size(), length);
+                std::memcpy(prefix.data(), bytes.data(), copied);
+                prefix = prefix.subspan(copied);
+            }
+            offset += length;
+        }
+    }
+
     const Pe32Image& image_;
     std::optional<pirates::Win32Resources> resources_;
     std::map<std::uint32_t, std::uint32_t> handles_;
