@@ -2,6 +2,7 @@
 #include "guest_heap.hpp"
 #include "win32_media.hpp"
 #include "win32_process_heap.hpp"
+#include "win32_resources.hpp"
 #include "x86_abi.hpp"
 
 #include <windows.h>
@@ -19,6 +20,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <system_error>
 #include <tuple>
@@ -424,12 +426,122 @@ constexpr Pe32ImportThunk get_crt_argv{"msvcr71.dll", std::string_view("__p___ar
 constexpr Pe32ImportThunk crt_strchr{"msvcr71.dll", std::string_view("strchr"), 0xf1100170};
 constexpr Pe32ImportThunk crt_strrchr{"msvcr71.dll", std::string_view("strrchr"), 0xf1100180};
 constexpr Pe32ImportThunk crt_strstr{"msvcr71.dll", std::string_view("strstr"), 0xf1100190};
+constexpr Pe32ImportThunk load_icon{"user32.dll", std::string_view("LoadIconA"), 0xf11001a0};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 constexpr std::uint32_t crt_locale_offset = 8;
 constexpr std::size_t crt_locale_capacity = 2048;
 constexpr std::uint32_t crt_argv_offset = crt_locale_offset + crt_locale_capacity;
+
+pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, std::uint32_t value,
+                                                     std::wstring& storage) {
+    if (value <= UINT16_MAX) {
+        return static_cast<std::uint16_t>(value);
+    }
+    const auto name = memory.string(value);
+    if (name.starts_with('#')) {
+        std::uint16_t ordinal{};
+        const auto parsed = std::from_chars(name.data() + 1, name.data() + name.size(), ordinal);
+        if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size()) {
+            throw pirates::Win32ResourceError{ERROR_INVALID_PARAMETER};
+        }
+        return ordinal;
+    }
+    if (!name.empty()) {
+        const auto length = static_cast<int>(name.size());
+        const auto chars = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), length, nullptr, 0);
+        if (!chars) {
+            throw pirates::Win32ResourceError{GetLastError()};
+        }
+        storage.resize(static_cast<std::size_t>(chars));
+        if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), length, storage.data(), chars)) {
+            throw pirates::Win32ResourceError{GetLastError()};
+        }
+    }
+    return std::wstring_view(storage);
+}
+
+class DiagnosticIcons {
+public:
+    explicit DiagnosticIcons(const Pe32Image& image) : image_(image) {}
+
+    std::uint32_t load(std::uint32_t module, std::uint32_t name, const X86Memory& memory) {
+        if (!module) {
+            throw pirates::Win32ResourceError{ERROR_NOT_SUPPORTED}; // Stock system icons have no diagnostic consumer.
+        }
+        if (module != image_.base()) {
+            throw pirates::Win32ResourceError{ERROR_INVALID_HANDLE};
+        }
+        if (!resources_) {
+            const auto directory = image_.resource_directory();
+            if (!directory.rva && !directory.size) {
+                throw pirates::Win32ResourceError{ERROR_RESOURCE_DATA_NOT_FOUND};
+            }
+            if (!directory.rva || directory.size < 16 || directory.rva > image_.size() ||
+                directory.size > image_.size() - directory.rva) {
+                throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
+            }
+            static_cast<void>(memory.read(module + directory.rva, directory.size));
+            resources_.emplace(module, directory.rva, directory.size,
+                               std::span<const std::byte>(image_.data(), image_.size()));
+        }
+
+        constexpr std::uint16_t group_type = 14;
+        constexpr std::uint16_t icon_type = 3;
+        std::wstring storage;
+        const auto identifier = diagnostic_icon_name(memory, name, storage);
+        std::uint32_t group;
+        try {
+            group = resources_->find(module, identifier, group_type);
+        } catch (const pirates::Win32ResourceError& fault) {
+            if (fault.code == ERROR_RESOURCE_NAME_NOT_FOUND) {
+                throw pirates::Win32ResourceError{ERROR_RESOURCE_TYPE_NOT_FOUND};
+            }
+            throw;
+        }
+        if (const auto existing = handles_.find(group); existing != handles_.end()) {
+            return existing->second;
+        }
+        const auto group_data = resources_->get(module, group);
+        const auto bytes = memory.read(group_data.address, group_data.size);
+        constexpr std::size_t header_size = 6;
+        constexpr std::size_t entry_size = 14;
+        const auto word = [bytes](std::size_t offset) {
+            std::uint16_t value;
+            std::memcpy(&value, bytes.data() + offset, sizeof(value));
+            return value;
+        };
+        if (bytes.size() < header_size || word(0) != 0 || word(2) != 1) {
+            throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
+        }
+        const auto count = word(4);
+        if (!count || count > (bytes.size() - header_size) / entry_size) {
+            throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
+        }
+        // An opaque shared token needs a valid image reference. It doesn't select or decode native pixels.
+        const auto image_size = pirates::x86_abi::read32(bytes, header_size + 8);
+        const auto ordinal = word(header_size + 12);
+        const auto icon = resources_->get(module, resources_->find(module, ordinal, icon_type));
+        if (!image_size || icon.size != image_size) {
+            throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
+        }
+        static_cast<void>(memory.read(icon.address, icon.size));
+        // Above allocated Win32 handle ranges and below the unresolved-import trap range.
+        constexpr std::uint32_t first_icon_token = 0xf2b00000;
+        if (handles_.size() == 4096) {
+            throw pirates::Win32ResourceError{ERROR_NOT_ENOUGH_MEMORY};
+        }
+        const auto handle = first_icon_token + static_cast<std::uint32_t>(handles_.size());
+        handles_.emplace(group, handle);
+        return handle;
+    }
+
+private:
+    const Pe32Image& image_;
+    std::optional<pirates::Win32Resources> resources_;
+    std::map<std::uint32_t, std::uint32_t> handles_;
+};
 
 struct Observation {
     std::uint64_t count{};
@@ -597,12 +709,14 @@ int wmain(int argc, wchar_t** argv) {
             crt_strchr,
             crt_strrchr,
             crt_strstr,
+            load_icon,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
         imports.push_back({"msvcr71.dll", std::string_view("_acmdln"), pirates::diagnostic_crt_data_exports});
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
         DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit);
+        DiagnosticIcons icons(image);
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
         const auto main_arguments = prepare_main_arguments(options, target, cpu.crt_arguments_address(), memory);
@@ -759,6 +873,17 @@ int wmain(int argc, wchar_t** argv) {
                         const auto needle = guest.string(args[1]);
                         const auto offset = text.find(needle);
                         return offset == std::string_view::npos ? 0u : args[0] + static_cast<std::uint32_t>(offset);
+                    });
+                    return true;
+                }
+                if (current.eip == load_icon.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 2, [&](auto args) {
+                        try {
+                            return icons.load(args[0], args[1], guest);
+                        } catch (const pirates::Win32ResourceError& fault) {
+                            current.last_error = fault.code;
+                            return std::uint32_t{0};
+                        }
                     });
                     return true;
                 }

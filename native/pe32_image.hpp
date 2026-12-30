@@ -29,6 +29,11 @@ struct Pe32UnimplementedImport {
 
 class Pe32Image {
 public:
+    struct ResourceDirectory {
+        std::uint32_t rva;
+        std::uint32_t size;
+    };
+
     // Loads and protects the image. Failures throw std::runtime_error.
     [[nodiscard]] static Pe32Image load(std::span<const std::byte> file,
                                         std::span<const Pe32ImportThunk> thunks = {},
@@ -39,6 +44,7 @@ public:
     [[nodiscard]] std::uint32_t size() const noexcept { return size_; }
     [[nodiscard]] std::uint32_t entry_rva() const noexcept { return entry_rva_; }
     [[nodiscard]] bool is_dll() const noexcept { return is_dll_; }
+    [[nodiscard]] ResourceDirectory resource_directory() const noexcept { return resources_; }
     [[nodiscard]] std::span<const Pe32UnimplementedImport> unimplemented_imports() const noexcept {
         return unimplemented_imports_;
     }
@@ -50,12 +56,13 @@ private:
     using Mapping = std::unique_ptr<std::byte, FreeMapping>;
 
     Pe32Image(Mapping memory, std::uint32_t size, std::uint32_t entry_rva, bool is_dll,
-              std::vector<Pe32UnimplementedImport> unimplemented_imports) noexcept;
+              ResourceDirectory resources, std::vector<Pe32UnimplementedImport> unimplemented_imports) noexcept;
 
     Mapping memory_;
     std::uint32_t size_;
     std::uint32_t entry_rva_;
     bool is_dll_;
+    ResourceDirectory resources_;
     std::vector<Pe32UnimplementedImport> unimplemented_imports_;
 };
 

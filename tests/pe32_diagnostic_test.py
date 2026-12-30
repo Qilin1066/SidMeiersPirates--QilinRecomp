@@ -695,6 +695,95 @@ def substring_search_fixture(path, *, invalid=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def icon_resource_fixture(path, *, mode="valid"):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"user32.dll\0\0"
+    image[IDATA_RAW + 0xD0:IDATA_RAW + 0xDD] = b"\0\0LoadIconA\0\0"
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0, 0)
+    for offset, value in ((0x120, b"Original_Icon\0"), (0x140, b"original_icon\0"),
+                          (0x160, b"#7\0"), (0x170, b"Missing_Icon\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+
+    code = bytearray(bytes.fromhex("89e5bb"))  # Save ESP and load the remapped module base into EBX.
+    relocations = [0x3000 | len(code)]
+    code.extend(struct.pack("<I", IMAGE_BASE))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def load(name, *, pointer=False, bad_module=False):
+        code.append(0x68)
+        if pointer:
+            relocations.append(0x3000 | len(code))
+            name += IMAGE_BASE + IDATA_RVA
+        code.extend(struct.pack("<I", name))
+        code.extend(bytes.fromhex("6a01" if bad_module else "53"))
+        call(FIXTURE_IAT)
+
+    def expect_error(error):
+        code.extend(bytes.fromhex("85c074020f0b"))
+        call(KERNEL_IAT)
+        code.extend(b"\x3d" + struct.pack("<I", error) + bytes.fromhex("74020f0b"))
+
+    if mode == "bad_pointer":
+        load(0x10000)
+    elif mode == "broken_group":
+        load(0x120, pointer=True)
+        expect_error(193)
+    else:
+        load(0x120, pointer=True)
+        code.extend(bytes.fromhex("3d0000b0f274020f0b89c6"))  # Save the first diagnostic icon token in ESI.
+        load(0x140, pointer=True)
+        code.extend(bytes.fromhex("39f074020f0b"))  # Lookup is insensitive to the spelling's case.
+        load(7)
+        code.extend(bytes.fromhex("3d0100b0f274020f0b89c7"))  # Ordinal identity is distinct.
+        load(0x160, pointer=True)
+        code.extend(bytes.fromhex("39f874020f0b"))  # The decimal string aliases ordinal 7.
+        load(0x170, pointer=True)
+        expect_error(1813)
+        load(7, bad_module=True)
+        expect_error(6)
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+    # Author two icon groups referencing one 1×1 solid-color bitmap. Keep the
+    # resource tree in unused read-only bytes after the fixture's relocations.
+    image = bytearray(path.read_bytes())
+    resource_raw = RELOC_RAW + 0x80
+    resource_rva = RELOC_RVA + 0x80
+    directory = bytearray(0x160)
+    subtree = 0x80000000
+
+    def node(offset, named, *children):
+        struct.pack_into("<HH", directory, offset + 12, named, len(children) - named)
+        for index, entry in enumerate(children):
+            struct.pack_into("<II", directory, offset + 16 + index * 8, *entry)
+
+    node(0, 0, (3, subtree | 0x20), (14, subtree | 0x38))
+    node(0x20, 0, (1, subtree | 0x58))
+    node(0x38, 1, (subtree | 0xD0, subtree | 0x70), (7, subtree | 0x88))
+    node(0x58, 0, (0x409, 0xA0))
+    node(0x70, 0, (0x409, 0xB0))
+    node(0x88, 0, (0x409, 0xC0))
+    name = "ORIGINAL_ICON"
+    struct.pack_into("<H", directory, 0xD0, len(name))
+    directory[0xD2:0xD2 + len(name) * 2] = name.encode("utf-16le")
+    dib = struct.pack("<IiiHHIIiiII", 40, 1, 2, 1, 32, 0, 4, 0, 0, 0, 0) + b"\x20\x80\xe0\xff" + bytes(4)
+    directory[0x130:0x130 + len(dib)] = dib
+    struct.pack_into("<II", directory, 0xA0, resource_rva + 0x130, len(dib))
+    for leaf, payload in ((0xB0, 0xF0), (0xC0, 0x110)):
+        count = 50 if mode == "broken_group" and leaf == 0xB0 else 1
+        struct.pack_into("<HHHBBBBHHIH", directory, payload, 0, 1, count, 1, 1, 0, 0, 1, 32, len(dib), 1)
+        struct.pack_into("<II", directory, leaf, resource_rva + payload, 20)
+    image[resource_raw:resource_raw + len(directory)] = directory
+    struct.pack_into("<II", image, 0x80 + 24 + 112, resource_rva, len(directory))
+    path.write_bytes(image)
+
+
 def locale_fixture(path):
     image = single_module_fixture(path, ("setlocale",), b"MSVCR71.dll")
     kernel = ctypes.windll.kernel32
@@ -1189,6 +1278,19 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == "0x00000001" and event["access"] == "read_string", event
         print("PASS: diagnostic CRT strstr first match, empty strings, high byte, invalid pointers and cdecl stack")
+
+        icon_target = root / "load-icon.exe"
+        icon_report = root / "load-icon-stubs.hpp"
+        for mode in ("valid", "broken_group"):
+            icon_resource_fixture(icon_target, mode=mode)
+            result = invoke(exe, icon_target, icon_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(icon_report) == [], result.stderr
+        icon_resource_fixture(icon_target, mode="bad_pointer")
+        result = invoke(exe, icon_target, icon_report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+        assert event["guest_address"] == "0x00010000" and event["access"] == "read_string", event
+        print("PASS: diagnostic LoadIconA named and ordinal identity, malformed resource and invalid pointer")
 
         locale_target = root / "crt-locale.exe"
         locale_report = root / "locale-stubs.hpp"

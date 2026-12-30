@@ -440,9 +440,9 @@ void Fixups::bind_imports(std::span<const Pe32ImportThunk> thunks, Pe32MissingIm
 } // namespace
 
 Pe32Image::Pe32Image(Mapping memory, std::uint32_t size, std::uint32_t entry_rva, bool is_dll,
-                     std::vector<Pe32UnimplementedImport> unimplemented_imports) noexcept
+                     ResourceDirectory resources, std::vector<Pe32UnimplementedImport> unimplemented_imports) noexcept
     : memory_(std::move(memory)), size_(size), entry_rva_(entry_rva), is_dll_(is_dll),
-      unimplemented_imports_(std::move(unimplemented_imports)) {}
+      resources_(resources), unimplemented_imports_(std::move(unimplemented_imports)) {}
 
 void Pe32Image::FreeMapping::operator()(std::byte* memory) const noexcept {
     VirtualFree(memory, 0, MEM_RELEASE);
@@ -480,8 +480,10 @@ Pe32Image Pe32Image::load(std::span<const std::byte> file, std::span<const Pe32I
     for (const auto& section : layout.sections) {
         protect_region(base + section.header.VirtualAddress, section.size, section.protection);
     }
+    const auto resources = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE];
     return Pe32Image(std::move(memory), opt.SizeOfImage, opt.AddressOfEntryPoint,
-                     (layout.characteristics & IMAGE_FILE_DLL) != 0, std::move(unresolved));
+                     (layout.characteristics & IMAGE_FILE_DLL) != 0,
+                     {resources.VirtualAddress, resources.Size}, std::move(unresolved));
 }
 
 } // namespace pirates
