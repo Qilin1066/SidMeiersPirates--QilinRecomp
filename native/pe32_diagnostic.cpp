@@ -1366,7 +1366,8 @@ int wmain(int argc, wchar_t** argv) {
                     bool unsupported = false;
                     pirates::x86_abi::cdecl_call(result, guest, 3, [&](auto args) {
                         const auto format = guest.string(args[1]);
-                        if (format != "%d.%d.%d.%d") {
+                        const bool version_path = format == "\\StringFileInfo\\%04x%04x\\FileVersion";
+                        if (!version_path && format != "%d.%d.%d.%d") {
                             unsupported = true;
                             Json event{{"event", "unsupported_crt_format"},
                                        {"severity", options.strict ? "fatal" : "warning"},
@@ -1381,12 +1382,16 @@ int wmain(int argc, wchar_t** argv) {
                             return UINT32_MAX;
                         }
                         constexpr auto word_size = sizeof(std::uint32_t);
-                        const auto values = guest.read(args[2], 4 * word_size);
-                        const auto signed_word = [&](std::size_t index) {
-                            return std::bit_cast<std::int32_t>(pirates::x86_abi::read32(values, index * word_size));
+                        const auto values = guest.read(args[2], (version_path ? 2 : 4) * word_size);
+                        const auto word = [&](std::size_t index) {
+                            return pirates::x86_abi::read32(values, index * word_size);
                         };
-                        const auto text = std::format("{}.{}.{}.{}", signed_word(0), signed_word(1),
-                                                      signed_word(2), signed_word(3));
+                        const auto signed_word = [&](std::size_t index) {
+                            return std::bit_cast<std::int32_t>(word(index));
+                        };
+                        const auto text = version_path
+                            ? std::format("\\StringFileInfo\\{:04x}{:04x}\\FileVersion", word(0), word(1))
+                            : std::format("{}.{}.{}.{}", signed_word(0), signed_word(1), signed_word(2), signed_word(3));
                         const auto output = guest.write(args[0], text.size() + 1);
                         std::memcpy(output.data(), text.c_str(), output.size());
                         return static_cast<std::uint32_t>(text.size());

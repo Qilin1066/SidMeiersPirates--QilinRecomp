@@ -1180,18 +1180,29 @@ def isdigit_fixture(path, *, outside_domain=None):
 def vsprintf_fixture(path, mode):
     stricmp_fixture(path, invalid="left")
     image = bytearray(path.read_bytes())
-    for offset, value in ((0xD0, b"\0\0vsprintf\0"), (0x140, b"%d.%d.%d.%d\0"), (0x150, b"%s\0")):
+    version_path = mode == "version-path"
+    format_text = b"\\StringFileInfo\\%04x%04x\\FileVersion\0" if version_path else b"%d.%d.%d.%d\0"
+    for offset, value in ((0xD0, b"\0\0vsprintf\0"), (0x140, format_text)):
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    if mode == "unsupported":
+        image[IDATA_RAW + 0x150:IDATA_RAW + 0x153] = b"%s\0"
     for table in (0x40, 0x80):
         struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0)
-    cases = (
-        ((1, 0, 2, 0), b"1.0.2.0"),
-        ((-1, 0, 20, -300), b"-1.0.20.-300"),
-        ((-0x80000000,) * 4, b"-2147483648.-2147483648.-2147483648.-2147483648"),
-    )
+    if version_path:
+        cases = (
+            ((0x0409, 1252), b"\\StringFileInfo\\040904e4\\FileVersion"),
+            ((0x10000, 0xFFFFFFFF), b"\\StringFileInfo\\10000ffffffff\\FileVersion"),
+            ((0, 0), b"\\StringFileInfo\\00000000\\FileVersion"),
+        )
+    else:
+        cases = (
+            ((1, 0, 2, 0), b"1.0.2.0"),
+            ((-1, 0, 20, -300), b"-1.0.20.-300"),
+            ((-0x80000000,) * 4, b"-2147483648.-2147483648.-2147483648.-2147483648"),
+        )
     code = bytearray(bytes.fromhex("89e583ec408d7424046a00"))
     relocations = []
-    data_offset = 0x154
+    data_offset = 0x168 if version_path else 0x154
 
     def absolute(data_offset):
         relocations.append(0x3000 | len(code))
@@ -1211,13 +1222,14 @@ def vsprintf_fixture(path, mode):
     def format_case(values, expected):
         nonlocal data_offset
         code.extend(bytes.fromhex("89e7b910000000b8a5a5a5a5fcf3ab"))
-        struct.pack_into("<4i", image, IDATA_RAW + data_offset, *values)
+        arguments = struct.pack(f"<{len(values)}I", *(value & 0xFFFFFFFF for value in values))
+        image[IDATA_RAW + data_offset:IDATA_RAW + data_offset + len(arguments)] = arguments
         code.append(0x68)
         if mode in ("bad-args", "unsupported"):
             code.extend(struct.pack("<I", 0x10000))
         else:
             absolute(data_offset)
-        data_offset += 16
+        data_offset += len(arguments)
         code.append(0x68)
         if mode == "bad-format":
             code.extend(struct.pack("<I", 0x10004))
@@ -1229,7 +1241,7 @@ def vsprintf_fixture(path, mode):
         if mode == "unsupported":
             expect_eax(-1)
             expect(bytes.fromhex("813ea5a5a5a5"))
-        elif mode == "valid":
+        elif mode in ("valid", "version-path"):
             expect_eax(len(expected))
             assert IDATA_RAW + data_offset + len(expected) + 1 <= RELOC_RAW
             image[IDATA_RAW + data_offset:IDATA_RAW + data_offset + len(expected) + 1] = expected + b"\0"
@@ -1243,7 +1255,7 @@ def vsprintf_fixture(path, mode):
 
     call(KERNEL_IAT + 4)  # Seed LastError via CloseHandle(NULL).
     expect_eax(0)
-    for values, expected in (cases if mode == "valid" else cases[:1]):
+    for values, expected in (cases if mode in ("valid", "version-path") else cases[:1]):
         format_case(values, expected)
     call(KERNEL_IAT)
     expect_eax(6)
@@ -2370,9 +2382,10 @@ def main():
 
         vsprintf_target = root / "vsprintf.exe"
         vsprintf_report = root / "vsprintf-stubs.hpp"
-        vsprintf_fixture(vsprintf_target, "valid")
-        result = invoke(exe, vsprintf_target, vsprintf_report, "--strict-stubs")
-        assert result.returncode == 0 and report_rows(vsprintf_report) == [], result.stderr
+        for mode in ("valid", "version-path"):
+            vsprintf_fixture(vsprintf_target, mode)
+            result = invoke(exe, vsprintf_target, vsprintf_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(vsprintf_report) == [], (mode, result.stderr)
         vsprintf_fixture(vsprintf_target, "unsupported")
         for strict in (True, False):
             result = invoke(exe, vsprintf_target, vsprintf_report, *(("--strict-stubs",) if strict else ()))
@@ -2390,7 +2403,7 @@ def main():
             event, = map(json.loads, result.stderr.splitlines())
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
-        print("PASS: diagnostic CRT vsprintf observed format, signed boundaries, guest memory and cdecl stack")
+        print("PASS: diagnostic CRT vsprintf decimal and hexadecimal formats, guest memory and cdecl stack")
 
         library_target = root / "dynamic-library.exe"
         library_report = root / "dynamic-library-stubs.hpp"
