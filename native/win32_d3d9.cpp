@@ -33,6 +33,7 @@ constexpr std::array slot_counts{
     sizeof(IDirect3DSurface9Vtbl) / sizeof(void*),
 };
 static_assert(slot_counts[1] == 17 && slot_counts[2] == 119 && slot_counts[3] == 17);
+static_assert(sizeof(D3DCAPS9) == 304 && offsetof(D3DCAPS9, DeviceType) == 0 && offsetof(D3DCAPS9, AdapterOrdinal) == 4);
 
 constexpr std::uint32_t token(Interface type, std::uint32_t slot) noexcept {
     return token_base + static_cast<std::uint32_t>(type) * interface_stride + slot * slot_stride;
@@ -48,6 +49,7 @@ constexpr std::array thunk_pages_table{
 
 // Slots are offsets in the SDK vtable. The guest stores four-byte thunk tokens.
 constexpr auto adapter_count = offsetof(IDirect3D9Vtbl, GetAdapterCount) / sizeof(void*);
+constexpr auto device_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
 constexpr auto create_target = offsetof(IDirect3DDevice9Vtbl, CreateRenderTarget) / sizeof(void*);
@@ -66,7 +68,8 @@ struct Method {
 };
 
 constexpr std::array common_methods{Method{0, 3, "QueryInterface"}, Method{1, 1, "AddRef"}, Method{2, 1, "Release"}};
-constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}, Method{create_device, 7, "CreateDevice"}};
+constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}, Method{device_caps, 4, "GetDeviceCaps"},
+                                     Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
     Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
     Method{create_depth, 9, "CreateDepthStencilSurface"}, Method{stretch, 6, "StretchRect"},
@@ -339,6 +342,29 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
     if (thunk.type == Interface::factory) {
         if (thunk.slot == adapter_count) {
             return 1;
+        }
+        if (thunk.slot == device_caps) {
+            if (args[1] != D3DADAPTER_DEFAULT) {
+                return invalid_call;
+            }
+            if (!args[3]) {
+                return bad_pointer;
+            }
+            const auto caps = output(memory, args[3], sizeof(D3DCAPS9));
+            std::ranges::fill(caps, std::byte{});
+            switch (args[2]) {
+            case D3DDEVTYPE_HAL:
+                // This bridge exposes explicit surfaces and transfers without a raster pipeline.
+                write32(caps, offsetof(D3DCAPS9, DeviceType), D3DDEVTYPE_HAL);
+                write32(caps, offsetof(D3DCAPS9, AdapterOrdinal), D3DADAPTER_DEFAULT);
+                return S_OK;
+            case D3DDEVTYPE_REF:
+            case D3DDEVTYPE_SW:
+            case D3DDEVTYPE_NULLREF:
+                return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+            default:
+                return static_cast<std::uint32_t>(D3DERR_INVALIDDEVICE);
+            }
         }
         const auto result = output(memory, args[6], 4);
         write32(result, 0, 0);

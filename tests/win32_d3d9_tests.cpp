@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -14,6 +15,9 @@ namespace {
 
 using namespace pirates;
 constexpr auto invalid_call = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+constexpr auto invalid_device = static_cast<std::uint32_t>(D3DERR_INVALIDDEVICE);
+constexpr auto not_available = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+constexpr auto bad_pointer = static_cast<std::uint32_t>(E_POINTER);
 
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -80,6 +84,7 @@ public:
     static constexpr std::uint32_t parameters = 0x100300;
     static constexpr std::uint32_t scratch = 0x100400;
     static constexpr std::uint32_t arena = 0x200000;
+    static constexpr std::uint32_t read_only = 0x300000;
 
     explicit Fixture(std::uint32_t arena_capacity = 4096)
         : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend)),
@@ -146,9 +151,75 @@ private:
 
     std::array<std::byte, 0x500> heap{};
     std::array<std::byte, 4096> backing{};
-    const std::array<X86MemoryRegion, 2> regions{{{0x100000, heap}, {arena, backing}}};
+    std::array<std::byte, sizeof(D3DCAPS9)> read_only_caps{};
+    const std::array<X86MemoryRegion, 3> regions{{{0x100000, heap}, {arena, backing},
+                                                  {read_only, read_only_caps, false}}};
     const X86Memory memory{regions};
 };
+
+void verify_factory_caps() {
+    constexpr std::uint32_t slot = 14;
+    constexpr std::uint32_t output = Fixture::out;
+    constexpr std::uint32_t record_size = 304;
+    constexpr std::uint32_t canary = 0xa5a5a5a5;
+    static_assert(sizeof(D3DCAPS9) == record_size && offsetof(D3DCAPS9, DeviceType) == 0 &&
+                  offsetof(D3DCAPS9, AdapterOrdinal) == 4);
+
+    Fixture guest;
+    const auto factory = guest.factory();
+    const auto description = guest.thunks.describe(guest.entry(factory, slot));
+    check(description && description->interface_name == "IDirect3D9" &&
+              description->symbol == Pe32ImportSymbol{std::string_view{"GetDeviceCaps"}},
+          "GetDeviceCaps was not published in the guest IDirect3D9 vtable");
+    const auto fill = [&] {
+        for (std::uint32_t offset = 0; offset < record_size; offset += 4) {
+            guest.put(output + offset, canary);
+        }
+    };
+    const auto verify_bytes = [&](std::uint32_t first, std::uint32_t remaining) {
+        check(guest.get(output - 4) == canary && guest.get(output + record_size) == canary,
+              "GetDeviceCaps wrote outside the 304-byte guest record");
+        check(guest.get(output) == first, "GetDeviceCaps returned an unexpected DeviceType");
+        for (std::uint32_t offset = 4; offset < record_size; offset += 4) {
+            check(guest.get(output + offset) == remaining, "GetDeviceCaps wrote unexpected guest capability fields");
+        }
+    };
+
+    guest.put(output - 4, canary);
+    guest.put(output + record_size, canary);
+    fill();
+    check(guest.method(factory, slot, {0, D3DDEVTYPE_HAL, output}) == 0, "HAL GetDeviceCaps failed");
+    verify_bytes(D3DDEVTYPE_HAL, 0); // One adapter and a surface-only bridge advertise no draw capabilities.
+
+    fill();
+    check(guest.method(factory, slot, {1, D3DDEVTYPE_HAL, output}) == invalid_call &&
+              guest.method(factory, slot, {UINT32_MAX, D3DDEVTYPE_HAL, 0}) == invalid_call,
+          "GetDeviceCaps failed to reject an invalid adapter before examining the output");
+    verify_bytes(canary, canary);
+
+    guest.put(Fixture::scratch, canary);
+    const auto vtable = guest.get(factory);
+    for (const auto address : {0u, Fixture::scratch, Fixture::read_only, factory}) {
+        check(guest.method(factory, slot, {0, D3DDEVTYPE_HAL, address}) == bad_pointer,
+              "GetDeviceCaps accepted an invalid, short or reserved guest output");
+    }
+    check(guest.get(Fixture::scratch) == canary && guest.get(Fixture::read_only) == 0 && guest.get(factory) == vtable,
+          "GetDeviceCaps modified output bytes on a rejected write");
+
+    for (const auto type : {D3DDEVTYPE_REF, D3DDEVTYPE_SW, D3DDEVTYPE_NULLREF}) {
+        fill();
+        check(guest.method(factory, slot, {0, static_cast<std::uint32_t>(type), output}) == not_available,
+              "GetDeviceCaps did not reject an unimplemented device type");
+        verify_bytes(0, 0);
+    }
+    for (const auto type : {0u, 99u}) {
+        fill();
+        check(guest.method(factory, slot, {0, type, output}) == invalid_device,
+              "GetDeviceCaps did not reject an unrecognized device type");
+        verify_bytes(0, 0);
+    }
+    check(guest.method(factory, 2, {}) == 0, "GetDeviceCaps retained the factory");
+}
 
 void verify_color_and_ownership() {
     Fixture guest;
@@ -274,11 +345,12 @@ void verify_arena_reuse() {
 
 int main() {
     try {
+        verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall factory, device and surface lifetime, color pixels and depth restrictions");
+        std::puts("PASS: guest D3D9 stdcall factory capabilities, device and surface lifetime, color pixels and depth restrictions");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
