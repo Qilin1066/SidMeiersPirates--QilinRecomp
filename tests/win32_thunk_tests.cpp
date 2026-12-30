@@ -1563,6 +1563,93 @@ void stock_gdi_calls(Win32Thunks& runtime) {
           guest.cpu.last_error == ERROR_INVALID_HANDLE, "A stock GDI object was accepted as an ordinary handle");
 }
 
+void window_class_calls(const std::filesystem::path& root) {
+    Win32Thunks runtime(root, {}, {}, {.headless_diagnostics = true});
+    constexpr std::uint32_t module = 0x00400000u;
+    runtime.configure_main_module(module, L"class-fixture.exe");
+    Guest guest;
+    constexpr auto record = Guest::data + 1;
+    constexpr auto class_name = Guest::data + 0x80;
+    constexpr auto size = 48u;
+    const auto register_class = [&] { return guest.call(runtime, "RegisterClassExA", {record}); };
+    guest.put(record, size);
+    guest.put(record + 4, CS_DBLCLKS);
+    guest.put(record + 8, 0x0a0bad00u); // Guest callback and drawing handles stay opaque.
+    guest.put(record + 24, 0xf2b00000u);
+    guest.put(record + 28, 0xf2c07f00u);
+    guest.put(record + 32, 0xf2d00004u);
+    guest.put(record + 40, 0xc000u);
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "RegisterClassExA accepted an unknown string atom");
+    guest.put(record + 40, 0x1233u);
+    guest.cpu.last_error = ERROR_BUSY;
+    check(register_class() == 0x1233u && guest.cpu.last_error == ERROR_BUSY,
+          "RegisterClassExA did not preserve the explicitly requested class atom");
+
+    guest.string(class_name, "Synthetic.Class");
+    guest.put(record + 40, class_name);
+    const auto named_atom = register_class();
+    check(named_atom == 0xc000u && guest.cpu.last_error == ERROR_BUSY,
+          "RegisterClassExA failed or allocated outside the string-atom range");
+    guest.string(class_name, "synthetic.class");
+    guest.put(record + 20, module); // A null registration instance aliases the configured module.
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_CLASS_ALREADY_EXISTS,
+          "Case-insensitive duplicate class was accepted for the same instance");
+    guest.put(record + 20, 1); // A distinct module namespace may use the same class atom.
+    guest.cpu.last_error = ERROR_BUSY;
+    check(register_class() == named_atom && guest.cpu.last_error == ERROR_BUSY,
+          "Distinct guest instances did not share the named atom");
+    guest.put(record + 40, named_atom);
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_CLASS_ALREADY_EXISTS,
+          "Duplicate registration by a known atom was accepted");
+    guest.put(record + 20, 2);
+    check(register_class() == named_atom, "RegisterClassExA lost the identity of a known string atom");
+    guest.put(record + 40, 0x1234u);
+    guest.put(record + 8, 0); // Native registration stores a null procedure without invoking it.
+    check(register_class() == 0x1234u, "RegisterClassExA rejected a legacy explicit atom or null guest procedure");
+
+    guest.put(record, size - 4);
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+          guest.call(runtime, "RegisterClassExA", {Guest::last_byte - 46}) == 0 &&
+          guest.cpu.last_error == ERROR_NOACCESS, "RegisterClassExA accepted an invalid or truncated record");
+    guest.put(record, size);
+    guest.put(record + 40, 0x70000000u);
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_NOACCESS,
+          "RegisterClassExA accepted an inaccessible class name");
+    guest.put(record + 40, 0);
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_INVALID_PARAMETER,
+          "RegisterClassExA accepted a null class name");
+    guest.put(record + 40, class_name);
+    guest.string(class_name, "");
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_INVALID_NAME,
+          "RegisterClassExA accepted an empty class name");
+    guest.string(class_name, "Valid after failures");
+    guest.put(record + 12, 0xffffffffu);
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_INVALID_PARAMETER,
+          "RegisterClassExA accepted negative class extra bytes");
+    guest.put(record + 12, 0);
+    guest.string(class_name, std::string(256, 'a'));
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_INVALID_PARAMETER,
+          "RegisterClassExA accepted a class name longer than 255 characters");
+    guest.string(class_name, "Valid after failures");
+    check(register_class() == named_atom + 1, "Rejected registrations consumed an available class atom");
+
+    guest.string(class_name, "Synthetic.GlobalClass");
+    guest.put(record + 4, CS_GLOBALCLASS);
+    guest.put(record + 20, module);
+    const auto global_atom = register_class();
+    check(global_atom != 0, "RegisterClassExA rejected a guest global class");
+    guest.put(record + 20, 1);
+    check(register_class() == 0 && guest.cpu.last_error == ERROR_CLASS_ALREADY_EXISTS,
+          "RegisterClassExA accepted a duplicate global class from another instance");
+    guest.put(record + 4, 0);
+    check(register_class() == global_atom, "A local class in another instance did not share the global name atom");
+    guest.put(record + 20, module);
+    check(register_class() == global_atom && register_class() == 0 &&
+          guest.cpu.last_error == ERROR_CLASS_ALREADY_EXISTS,
+          "A local class did not shadow the same-module global class or allowed a duplicate");
+}
+
 void cursor_calls(Win32Thunks& runtime) {
     Guest guest;
     const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
@@ -2537,6 +2624,7 @@ int main(int argc, char** argv) {
         window_calls(runtime, dispatched);
         stock_cursor_calls(runtime);
         stock_gdi_calls(runtime);
+        window_class_calls(data.path);
         cursor_calls(runtime);
         quit_message(data.path);
         blocking_message(data.path);

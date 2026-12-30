@@ -37,6 +37,8 @@ constexpr std::uint64_t guest_limit = std::uint64_t{1} << 32;
 constexpr std::size_t max_ansi_string = 32768;
 constexpr std::size_t guest_msg_size = 28;
 constexpr std::size_t guest_cs_size = 24;
+constexpr std::size_t guest_window_class_size = 48;
+constexpr std::uint32_t first_string_atom = 0xc000;
 constexpr std::size_t guest_find_data_size = 320;
 constexpr std::uint32_t guest_mouse_keys_size = 28;
 static_assert(sizeof(MOUSEKEYS) == guest_mouse_keys_size);
@@ -77,7 +79,7 @@ enum class Api : std::uint32_t {
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
-    GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject
+    GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi
 };
 
 struct Definition {
@@ -163,8 +165,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetCurrentDirectoryA", 2, 0},
     Definition{"user32.dll", "LoadCursorA", 2, 0},
     Definition{"gdi32.dll", "GetStockObject", 1, 0},
+    Definition{"user32.dll", "RegisterClassExA", 1, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetStockObject) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::RegisterClassExAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -843,6 +846,7 @@ private:
                           const X86Memory& memory);
     std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
     std::uint32_t window_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
+    std::uint32_t register_window_class(std::uint32_t address, const X86Memory& memory);
     std::uint32_t resource_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t cursor_call(Api api, std::uint32_t address, const X86Memory& memory);
     void confine_cursor() noexcept;
@@ -891,6 +895,14 @@ private:
     std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
     std::unordered_map<std::wstring, std::weak_ptr<Object>> named_waitables_;
     std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
+    struct WindowClass {
+        std::uint32_t instance;
+        std::uint16_t atom;
+        std::wstring name;
+        std::array<std::byte, guest_window_class_size> record;
+    };
+    std::vector<WindowClass> window_classes_;
+    std::uint32_t next_class_atom_ = first_string_atom;
     struct Window {
         std::thread::id owner;
         POINT client_origin;
@@ -1570,6 +1582,75 @@ void Win32Thunks::Impl::destroy_window(std::uint32_t token, std::thread::id call
     }
 }
 
+std::uint32_t Win32Thunks::Impl::register_window_class(std::uint32_t address, const X86Memory& memory) {
+    const auto record = memory.read(address, guest_window_class_size);
+    if (read32(record) != guest_window_class_size || std::bit_cast<std::int32_t>(read32(record, 12)) < 0 ||
+        std::bit_cast<std::int32_t>(read32(record, 16)) < 0) {
+        api_error(ERROR_INVALID_PARAMETER);
+    }
+    const auto identifier = read32(record, 40);
+    if (!identifier) {
+        api_error(ERROR_INVALID_PARAMETER);
+    }
+    auto instance = read32(record, 20);
+    if (!instance && main_module_) {
+        instance = main_module_->base;
+    }
+    auto atom = std::uint16_t{};
+    std::wstring name;
+    if (identifier > UINT16_MAX) {
+        const auto ansi = memory.string(identifier);
+        if (ansi.empty()) {
+            api_error(ERROR_INVALID_NAME);
+        }
+        name = widen(ansi);
+        if (name.size() > 255) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+    } else {
+        atom = static_cast<std::uint16_t>(identifier);
+    }
+
+    const std::lock_guard lock(mutex_);
+    if (!name.empty()) {
+        const auto existing = std::ranges::find_if(window_classes_, [&](const WindowClass& entry) {
+            return !entry.name.empty() && equal_ordinal(entry.name, name);
+        });
+        if (existing != window_classes_.end()) {
+            atom = existing->atom;
+        }
+    } else if (atom >= first_string_atom &&
+               std::ranges::find(window_classes_, atom, &WindowClass::atom) == window_classes_.end()) {
+        api_error(ERROR_INVALID_HANDLE);
+    }
+    const bool global = (read32(record, 4) & CS_GLOBALCLASS) != 0;
+    if (atom && std::ranges::any_of(window_classes_, [&](const WindowClass& entry) {
+            const bool existing_global = (read32(entry.record, 4) & CS_GLOBALCLASS) != 0;
+            return entry.atom == atom && (existing_global ? global : entry.instance == instance);
+        })) {
+        api_error(ERROR_CLASS_ALREADY_EXISTS);
+    }
+    constexpr std::size_t max_window_classes = 0x4000;
+    if (window_classes_.size() == max_window_classes) {
+        api_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    const bool allocate_atom = !atom;
+    if (allocate_atom) {
+        if (next_class_atom_ > UINT16_MAX) {
+            api_error(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        atom = static_cast<std::uint16_t>(next_class_atom_);
+    }
+    // Retain guest attributes for future class queries without interpreting them as native handles or callbacks.
+    WindowClass entry{instance, atom, std::move(name), {}};
+    std::ranges::copy(record, entry.record.begin());
+    window_classes_.push_back(std::move(entry));
+    if (allocate_atom) {
+        ++next_class_atom_;
+    }
+    return atom;
+}
+
 std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint32_t> args,
                                             const X86Memory& memory) {
     const auto caller = std::this_thread::get_id();
@@ -2035,6 +2116,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::LeaveCriticalSection:
     case Api::DeleteCriticalSection:
         return critical_section(api, args[0], memory);
+    case Api::RegisterClassExAnsi:
+        return register_window_class(args[0], memory);
     case Api::CreateWindow:
     case Api::DestroyWindow:
     case Api::PostMessage:
