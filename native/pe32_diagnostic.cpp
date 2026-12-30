@@ -1,4 +1,5 @@
 #include "pe32_diagnostic_cpu.hpp"
+#include "guest_heap.hpp"
 #include "win32_media.hpp"
 #include "win32_process_heap.hpp"
 #include "x86_abi.hpp"
@@ -309,6 +310,8 @@ constexpr Pe32ImportThunk run_crt_exit{"msvcr71.dll", std::string_view("_cexit")
 constexpr Pe32ImportThunk get_crt_main_arguments{"msvcr71.dll", std::string_view("__getmainargs"), 0xf11000a0};
 constexpr Pe32ImportThunk crt_memset{"msvcr71.dll", std::string_view("memset"), 0xf11000b0};
 constexpr Pe32ImportThunk get_command_line{"kernel32.dll", std::string_view("GetCommandLineA"), 0xf11000c0};
+constexpr Pe32ImportThunk crt_malloc{"msvcr71.dll", std::string_view("malloc"), 0xf11000d0};
+constexpr Pe32ImportThunk crt_free{"msvcr71.dll", std::string_view("free"), 0xf11000e0};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 
@@ -465,6 +468,8 @@ int wmain(int argc, wchar_t** argv) {
             get_crt_main_arguments,
             crt_memset,
             get_command_line,
+            crt_malloc,
+            crt_free,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -481,6 +486,8 @@ int wmain(int argc, wchar_t** argv) {
                            {}, media, {.clock = clock, .headless_diagnostics = true});
         thunks.configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
         thunks.configure_main_module(image.base(), target.filename().native());
+        pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), DiagnosticCpu::crt_heap_size),
+                                    cpu.crt_heap_address());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         GuestHarness harness(thunks, std::cerr, GuestTraceOptions{
             .extra_symbols = diagnostic_imports,
@@ -550,6 +557,30 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == get_command_line.guest_address) {
                     pirates::x86_abi::stdcall(current, guest, 0, [&](auto) { return main_arguments.command_line; });
+                    return true;
+                }
+                if (current.eip == crt_malloc.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
+                        return crt_heap.allocate(args[0]).address;
+                    });
+                    return true;
+                }
+                if (current.eip == crt_free.guest_address) {
+                    const auto saved_eax = current.eax;
+                    pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
+                        const auto address = args[0];
+                        if (address) {
+                            const auto status = crt_heap.free(address);
+                            if (status != pirates::GuestHeapStatus::ok) {
+                                throw pirates::X86MemoryFault(
+                                    status == pirates::GuestHeapStatus::corrupted_guard ?
+                                        "Diagnostic CRT free found a corrupted allocation guard" :
+                                        "Diagnostic CRT free received an invalid allocation pointer",
+                                    {pirates::X86MemoryAccess::write, address, 1});
+                            }
+                        }
+                        return saved_eax;
+                    });
                     return true;
                 }
                 return trace.missing_call(current, guest);

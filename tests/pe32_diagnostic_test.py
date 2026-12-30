@@ -478,6 +478,115 @@ def command_line_fixture(path, arguments):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def crt_heap_fixture(path, failure=None):
+    image = single_module_fixture(path, ("malloc", "free"), b"MSVCR71.dll")
+    kernel_lookup, kernel_iat = 0x60, 0xB0
+    kernel_name = b"kernel32.dll\0"
+    image[IDATA_RAW + 0x140:IDATA_RAW + 0x140 + len(kernel_name)] = kernel_name
+    struct.pack_into("<I", image, 0x80 + 24 + 108, 60)  # two descriptors and the terminator
+    struct.pack_into("<5I", image, IDATA_RAW + 20, IDATA_RVA + kernel_lookup, 0, 0,
+                     IDATA_RVA + 0x140, IDATA_RVA + kernel_iat)
+    for index, name in enumerate((b"GetProcessHeap", b"HeapAlloc", b"HeapFree")):
+        offset = 0x160 + 0x18 * index
+        entry = b"\0\0" + name + b"\0"
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(entry)] = entry
+        for table in (kernel_lookup, kernel_iat):
+            struct.pack_into("<I", image, IDATA_RAW + table + 4 * index, IDATA_RVA + offset)
+
+    code = bytearray(b"\x89\xe6")  # save entry ESP in ESI
+    relocations = []
+
+    def call(slot, arguments=b"", cdecl=False):
+        code.extend(arguments + b"\xff\x15")
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+        if cdecl:
+            code.extend(b"\x83\xc4\x04")
+
+    def expect(jump):
+        code.extend(bytes((jump, 2, 0x0F, 0x0B)))  # skip UD2 on the expected flags
+
+    def nonzero():
+        code.extend(b"\x85\xc0")  # test eax,eax
+        expect(0x75)
+
+    def malloc(arguments):
+        call(KERNEL_IAT, arguments, cdecl=True)
+
+    def free(arguments):
+        call(KERNEL_IAT + 4, arguments, cdecl=True)
+
+    def process_alloc():
+        call(IDATA_RVA + kernel_iat)
+        nonzero()
+        code.extend(b"\x89\xc5")  # save process heap handle in EBP
+        call(IDATA_RVA + kernel_iat + 4, b"\x6a\x28\x6a\x00\x55")  # HeapAlloc(ebp,0,40)
+        nonzero()
+        code.extend(b"\x89\xc7")  # save the Win32 allocation in EDI
+
+    if failure == "foreign":
+        process_alloc()
+        free(b"\x57")
+    elif failure in ("double", "guard"):
+        malloc(b"\x6a\x28")
+        nonzero()
+        code.extend(b"\x89\xc3")  # save the CRT allocation in EBX
+        if failure == "guard":
+            code.extend(b"\xc6\x43\x28\x00")  # overwrite the first trailing guard byte
+        free(b"\x53")
+        if failure == "double":
+            free(b"\x53")
+    else:
+        free(b"\x6a\x00")
+        malloc(b"\x6a\x00")
+        nonzero()
+        code.extend(b"\x89\xc3")  # first live zero-sized allocation
+        malloc(b"\x6a\x00")
+        nonzero()
+        code.extend(b"\x39\xd8")  # compare against the first pointer
+        expect(0x75)
+        free(b"\x50")
+        free(b"\x53")
+
+        malloc(b"\x6a\x28")
+        nonzero()
+        code.extend(b"\x89\xc3\xa8\x07")  # 8-byte alignment
+        expect(0x74)
+        code.extend(b"\xc6\x03\x34\xc6\x43\x27\x92")  # write first and last payload bytes
+        malloc(b"\x6a\xff")  # SIZE_MAX must fail without altering a live allocation
+        code.extend(b"\x85\xc0")
+        expect(0x74)
+        process_alloc()
+        code.extend(b"\x39\xdf")  # the Win32 and CRT allocations use disjoint arenas
+        expect(0x75)
+        call(IDATA_RVA + kernel_iat + 8, b"\x53\x6a\x00\x55")  # HeapFree(ebp,0,ebx) rejects the CRT block
+        code.extend(b"\x85\xc0")
+        expect(0x74)
+        call(IDATA_RVA + kernel_iat + 8, b"\x57\x6a\x00\x55")  # HeapFree(ebp,0,edi) succeeds
+        nonzero()
+        for check_byte in (b"\x80\x3b\x34", b"\x80\x7b\x27\x92"):
+            code.extend(check_byte)
+            expect(0x74)
+        free(b"\x53")
+        malloc(b"\x6a\x28")
+        code.extend(b"\x39\xd8")
+        expect(0x74)  # the freed CRT block was reclaimed
+        free(b"\x50")
+        malloc(b"\x68" + struct.pack("<I", 4 * 1024 * 1024 - 16))  # fill the bounded CRT arena between both guards
+        nonzero()
+        code.extend(b"\x89\xc3")
+        malloc(b"\x6a\x01")
+        code.extend(b"\x85\xc0")
+        expect(0x74)
+        free(b"\x53")
+
+    code.extend(b"\x39\xf4")  # compare current ESP with saved entry ESP
+    expect(0x74)
+    code.extend(b"\x31\xc0\xc3")
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -636,6 +745,21 @@ def main():
             result = invoke(exe, command_target, command_report, "--strict-stubs", *explicit)
             assert result.returncode == 0 and report_rows(command_report) == [], result.stderr
         print("PASS: guest command-line quoting, stable storage and x86 stdcall return")
+
+        malloc_target = root / "crt-malloc.exe"
+        malloc_report = root / "malloc-stubs.hpp"
+        crt_heap_fixture(malloc_target)
+        result = invoke(exe, malloc_target, malloc_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(malloc_report) == [], result.stderr
+        for case, detail in (("foreign", "invalid allocation pointer"), ("double", "invalid allocation pointer"),
+                             ("guard", "corrupted allocation guard")):
+            crt_heap_fixture(malloc_target, failure=case)
+            result = invoke(exe, malloc_target, malloc_report, "--strict-stubs")
+            assert result.returncode == 1 and report_rows(malloc_report) == [], result.stderr
+            events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+            assert len(events) == 1 and events[0]["event"] == "invalid_guest_memory", events
+            assert events[0]["symbol"] == "free" and detail in events[0]["detail"], events
+        print("PASS: diagnostic CRT allocation, zero size, exhaustion, separate heaps, cdecl and guarded free")
 
 
 
