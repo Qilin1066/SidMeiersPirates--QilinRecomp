@@ -1811,6 +1811,87 @@ void tick_count_calls(const std::filesystem::path& root) {
     check(tick - before <= after - before, "Live guest GetTickCount did not match the host uptime counter");
 }
 
+void date_and_time_format_calls(const std::filesystem::path& root) {
+    Win32Thunks runtime(root);
+    Guest guest;
+    constexpr auto date_address = Guest::data + 1;
+    constexpr auto format_address = Guest::data + 32;
+    constexpr auto output = Guest::data + 65;
+    constexpr auto canary = std::byte{0xa5};
+    constexpr char text[] = "2004-11-23";
+    SYSTEMTIME date{2004, 11, 0, 23};
+    std::memcpy(guest.memory.write(date_address, sizeof(date)).data(), &date, sizeof(date));
+    guest.string(format_address, "yyyy'-'MM'-'dd");
+    const auto bytes = guest.memory.write(output - 1, sizeof(text) + 2);
+    std::ranges::fill(bytes, canary);
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call(runtime, "GetDateFormatA", {0, 0, date_address, format_address, Guest::read_only, 0}) == sizeof(text) &&
+          guest.cpu.last_error == ERROR_BUSY, "Date format sizing touched an unused output or changed LastError");
+    check(guest.call(runtime, "GetDateFormatA", {0, 0, date_address, format_address, output, sizeof(text)}) == sizeof(text) &&
+          guest.cpu.last_error == ERROR_BUSY && std::memcmp(bytes.data() + 1, text, sizeof(text)) == 0 &&
+          bytes.front() == canary && bytes.back() == canary, "Date format result, terminator or canary mismatch");
+    std::ranges::fill(bytes, canary);
+    check(guest.call(runtime, "GetDateFormatA", {0, 0, date_address, format_address, output, 4}) == 0 &&
+          guest.cpu.last_error == ERROR_INSUFFICIENT_BUFFER && std::memcmp(bytes.data() + 1, text, 4) == 0 &&
+          bytes[5] == canary && bytes.front() == canary, "Date format short buffer did not preserve native prefix writes");
+    check(guest.call(runtime, "GetDateFormatA", {0, DATE_LONGDATE, date_address, format_address, output, 4}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_FLAGS, "Date format accepted conflicting options");
+    check(guest.call(runtime, "GetDateFormatA", {0, 0, date_address, format_address, output, 0xffffffffu}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER, "Date format accepted a negative capacity");
+    check(guest.call(runtime, "GetDateFormatA", {0, 0, date_address, format_address, Guest::read_only, sizeof(text)}) == 0 &&
+          guest.cpu.last_error == ERROR_NOACCESS, "Date format accepted a read-only guest output");
+    date.wDay = 31;
+    std::memcpy(guest.memory.write(date_address, sizeof(date)).data(), &date, sizeof(date));
+    std::ranges::fill(bytes, canary);
+    check(guest.call(runtime, "GetDateFormatA", {0, 0, date_address, format_address, output, sizeof(text)}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER && std::ranges::all_of(bytes, [](auto byte) { return byte == canary; }),
+          "Date format wrote output for an invalid calendar date");
+
+    SYSTEMTIME time{};
+    time.wHour = 18;
+    time.wMinute = 5;
+    time.wSecond = 9;
+    constexpr char time_text[] = "18:05:09";
+    std::memcpy(guest.memory.write(date_address, sizeof(time)).data(), &time, sizeof(time));
+    guest.string(format_address, "HH':'mm':'ss");
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call(runtime, "GetTimeFormatA", {0, 0, date_address, format_address, 0, 0}) == sizeof(time_text) &&
+          guest.cpu.last_error == ERROR_BUSY, "Time format sizing did not preserve LastError");
+    check(guest.call(runtime, "GetTimeFormatA", {0, 0, date_address, format_address, output, sizeof(time_text)}) == sizeof(time_text) &&
+          std::memcmp(bytes.data() + 1, time_text, sizeof(time_text)) == 0 &&
+          bytes[sizeof(time_text) + 1] == canary && bytes.front() == canary, "Time format result, terminator or canary mismatch");
+    std::ranges::fill(bytes, canary);
+    check(guest.call(runtime, "GetTimeFormatA", {0, 0, date_address, format_address, output, 4}) == 0 &&
+          guest.cpu.last_error == ERROR_INSUFFICIENT_BUFFER && std::memcmp(bytes.data() + 1, time_text, 4) == 0 &&
+          bytes[5] == canary && bytes.front() == canary, "Time format short buffer did not preserve native prefix writes");
+    time.wHour = 24;
+    std::memcpy(guest.memory.write(date_address, sizeof(time)).data(), &time, sizeof(time));
+    std::ranges::fill(bytes, canary);
+    check(guest.call(runtime, "GetTimeFormatA", {0, 0, date_address, format_address, output, sizeof(time_text)}) == 0 &&
+          guest.cpu.last_error == ERROR_INVALID_PARAMETER && std::ranges::all_of(bytes, [](auto byte) { return byte == canary; }),
+          "Time format wrote output for an invalid time");
+
+    const auto clock = std::make_shared<pirates::ManualWin32Clock>();
+    Win32Thunks virtual_time(root, {}, {}, {.clock = clock});
+    constexpr SYSTEMTIME epoch{1970, 1, 4, 1};
+    SYSTEMTIME local{};
+    check(::SystemTimeToTzSpecificLocalTime(nullptr, &epoch, &local) != FALSE,
+          "Could not convert the clock fixture to local time");
+    std::array<char, 32> expected{};
+    const auto check_virtual_time = [&](std::string_view api, int count) {
+        check(count > 0 &&
+              guest.call(virtual_time, api, {0, 0, 0, format_address, output, static_cast<std::uint32_t>(expected.size())}) ==
+                  static_cast<std::uint32_t>(count) &&
+              std::memcmp(guest.memory.read(output, static_cast<std::size_t>(count)).data(), expected.data(),
+                          static_cast<std::size_t>(count)) == 0, "Null SYSTEMTIME did not use the injected clock");
+    };
+    check_virtual_time("GetTimeFormatA", ::GetTimeFormatA(0, 0, &local, "HH':'mm':'ss", expected.data(),
+                                                         static_cast<int>(expected.size())));
+    guest.string(format_address, "yyyy'-'MM'-'dd");
+    check_virtual_time("GetDateFormatA", ::GetDateFormatA(0, 0, &local, "yyyy'-'MM'-'dd", expected.data(),
+                                                         static_cast<int>(expected.size())));
+}
+
 void file_time_conversion_calls(const std::filesystem::path& root) {
     Win32Thunks runtime(root);
     Guest guest;
@@ -2176,6 +2257,7 @@ int main(int argc, char** argv) {
         tick_count_calls(data.path);
         version_info_calls(data.path);
         mouse_keys_calls(data.path);
+        date_and_time_format_calls(data.path);
         file_time_conversion_calls(data.path);
         file_time_calls(data.path);
         replay_calls(data.path);

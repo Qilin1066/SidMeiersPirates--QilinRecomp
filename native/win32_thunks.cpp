@@ -75,7 +75,8 @@ enum class Api : std::uint32_t {
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
-    SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem
+    SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
+    GetDateFormatAnsi, GetTimeFormatAnsi
 };
 
 struct Definition {
@@ -153,8 +154,10 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetFileTime", 4, FALSE},
     Definition{"kernel32.dll", "FileTimeToLocalFileTime", 2, FALSE},
     Definition{"kernel32.dll", "FileTimeToSystemTime", 2, FALSE},
+    Definition{"kernel32.dll", "GetDateFormatA", 6, 0},
+    Definition{"kernel32.dll", "GetTimeFormatA", 6, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::FileTimeToSystem) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetTimeFormatAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -1833,6 +1836,33 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         const auto output = memory.write(args[1], sizeof(system));
         std::memcpy(output.data(), &system, sizeof(system));
         return TRUE;
+    }
+    case Api::GetDateFormatAnsi:
+    case Api::GetTimeFormatAnsi: {
+        SYSTEMTIME time{};
+        static_assert(sizeof(time) == 16);
+        if (args[2]) {
+            const auto input = memory.read(args[2], sizeof(time));
+            std::memcpy(&time, input.data(), sizeof(time));
+        } else {
+            const auto ticks = timing_.system_file_time();
+            const FILETIME file_time{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+            SYSTEMTIME utc{};
+            if (!::FileTimeToSystemTime(&file_time, &utc) || !::SystemTimeToTzSpecificLocalTime(nullptr, &utc, &time)) {
+                api_error(GetLastError());
+            }
+        }
+        const auto format = args[3] ? std::string(memory.string(args[3])) : std::string{};
+        const auto capacity = std::bit_cast<std::int32_t>(args[5]);
+        const auto output = args[4] && capacity > 0 ? memory.write(args[4], static_cast<std::size_t>(capacity)) :
+                                                       std::span<std::byte>{};
+        const auto format_time = api == Api::GetDateFormatAnsi ? &::GetDateFormatA : &::GetTimeFormatA;
+        const auto count = format_time(args[0], args[1], &time, args[3] ? format.c_str() : nullptr,
+                                       reinterpret_cast<char*>(output.data()), capacity);
+        if (!count) {
+            api_error(GetLastError());
+        }
+        return static_cast<std::uint32_t>(count);
     }
     case Api::CloseHandle: {
         const std::lock_guard lock(mutex_);
