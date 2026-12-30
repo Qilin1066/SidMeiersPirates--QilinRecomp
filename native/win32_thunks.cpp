@@ -76,7 +76,8 @@ enum class Api : std::uint32_t {
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
-    GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi
+    GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
+    GetCurrentDirectoryAnsi
 };
 
 struct Definition {
@@ -159,8 +160,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "SetCurrentDirectoryA", 1, FALSE},
     Definition{"shell32.dll", "SHGetSpecialFolderPathA", 4, FALSE},
     Definition{"kernel32.dll", "CreateDirectoryA", 2, FALSE},
+    Definition{"kernel32.dll", "GetCurrentDirectoryA", 2, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::CreateDirectoryAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCurrentDirectoryAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -1828,6 +1830,23 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         const auto target = virtual_path(root_, std::move(name), current_directory_, PathPurpose::directory);
         current_directory_ = target.path == root_ ? std::wstring{} : target.path.lexically_relative(root_).native();
         return TRUE;
+    }
+    case Api::GetCurrentDirectoryAnsi: {
+        const std::lock_guard paths_lock(paths_);
+        const auto path = L"C:\\" + current_directory_;
+        const auto required = WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (required == 0) {
+            api_error(GetLastError());
+        }
+        if (args[0] < static_cast<std::uint32_t>(required)) {
+            return static_cast<std::uint32_t>(required);
+        }
+        const auto output = memory.write(args[1], static_cast<std::size_t>(required));
+        if (!WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, reinterpret_cast<char*>(output.data()), required,
+                                 nullptr, nullptr)) {
+            api_error(GetLastError());
+        }
+        return static_cast<std::uint32_t>(required - 1);
     }
     case Api::CreateDirectoryAnsi: {
         auto name = widen(memory.string(args[0]));

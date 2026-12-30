@@ -471,7 +471,10 @@ void file_search_calls(Win32Thunks& runtime, const std::filesystem::path& root) 
 void current_directory_calls(const std::filesystem::path& root) {
     constexpr auto path = Guest::data;
     constexpr auto output = Guest::data + 0x200;
+    constexpr auto cwd_output = Guest::data + 0x400;
     constexpr auto missing = 0xffffffffu;
+    constexpr char guest_root[] = "C:\\";
+    constexpr char guest_mixed[] = "C:\\MiXeD";
     const auto original_host_cwd = std::filesystem::current_path();
     const auto launch_path = root / L"cwd-launch.exe";
     {
@@ -487,10 +490,37 @@ void current_directory_calls(const std::filesystem::path& root) {
         guest.string(path, name);
         return guest.call(runtime, "SetCurrentDirectoryA", {path});
     };
+    const auto output_bytes = guest.memory.write(cwd_output - 1, sizeof(guest_mixed) + 3);
+    std::ranges::fill(output_bytes, std::byte{0xa5});
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call(runtime, "GetCurrentDirectoryA", {0, 0}) == sizeof(guest_root) &&
+          guest.call(runtime, "GetCurrentDirectoryA", {sizeof(guest_root) - 1, cwd_output}) == sizeof(guest_root) &&
+          guest.cpu.last_error == ERROR_BUSY &&
+          std::ranges::all_of(output_bytes, [](std::byte value) { return value == std::byte{0xa5}; }),
+          "Current-directory sizing modified output or LastError");
+    check(guest.call(runtime, "GetCurrentDirectoryA", {sizeof(guest_root), cwd_output}) == sizeof(guest_root) - 1 &&
+          guest.memory.string(cwd_output) == guest_root && guest.cpu.last_error == ERROR_BUSY &&
+          output_bytes.front() == std::byte{0xa5} && output_bytes[1 + sizeof(guest_root)] == std::byte{0xa5},
+          "Current-directory root was not a stable NUL-terminated guest DOS path");
     guest.cpu.last_error = ERROR_ALREADY_EXISTS;
     check(change("mIxEd/") == TRUE && guest.cpu.last_error == ERROR_ALREADY_EXISTS,
           "Could not set a case-insensitive guest directory or preserve LastError");
     check(change(".") == TRUE, "The guest could not retain its current directory");
+    std::ranges::fill(output_bytes, std::byte{0xa5});
+    check(guest.call(runtime, "GetCurrentDirectoryA", {0, 1}) == sizeof(guest_mixed) &&
+          guest.call(runtime, "GetCurrentDirectoryA", {1, Guest::read_only}) == sizeof(guest_mixed) &&
+          guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "A sizing call touched an invalid or read-only destination");
+    check(guest.call(runtime, "GetCurrentDirectoryA", {260, cwd_output}) == sizeof(guest_mixed) - 1 &&
+          guest.memory.string(cwd_output) == guest_mixed && guest.cpu.last_error == ERROR_ALREADY_EXISTS &&
+          output_bytes.front() == std::byte{0xa5} && output_bytes[1 + sizeof(guest_mixed)] == std::byte{0xa5},
+          "Current-directory output did not resolve the cased guest path or wrote beyond its terminator");
+    check(guest.call(runtime, "GetCurrentDirectoryA", {sizeof(guest_mixed), Guest::read_only}) == 0 &&
+          guest.cpu.last_error == ERROR_NOACCESS &&
+          guest.call(runtime, "GetCurrentDirectoryA", {sizeof(guest_mixed), Guest::last_byte - 1}) == 0 &&
+          guest.cpu.last_error == ERROR_NOACCESS, "Current-directory output accepted a read-only or short guest span");
+    check(guest.call(independent, "GetCurrentDirectoryA", {sizeof(guest_root), cwd_output}) == sizeof(guest_root) - 1 &&
+          guest.memory.string(cwd_output) == guest_root, "Current-directory state leaked to another guest instance");
 
     guest.string(path, "DEMO.bin");
     const auto read = guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, 0,
