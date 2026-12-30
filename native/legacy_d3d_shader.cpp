@@ -21,7 +21,8 @@ enum class Opcode : std::uint16_t {
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
     crs = 33, sgn = 34, abs = 35, nrm = 36, sincos = 37,
     texcoord = 64, texkill = 65, texld = 66, texreg2ar = 69, texreg2gb = 70, texm3x2pad = 71, texm3x2tex = 72,
-    expp = 78, logp = 79, cnd = 80, def = 81, texdp3tex = 83, texm3x2depth = 84, texdp3 = 85, cmp = 88,
+    texm3x3pad = 73, expp = 78, logp = 79, cnd = 80, def = 81, texdp3tex = 83, texm3x2depth = 84,
+    texdp3 = 85, texm3x3 = 86, cmp = 88,
     dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
@@ -32,7 +33,8 @@ enum class TextureControl : unsigned { none = 0, project = 1, bias = 2 };
 constexpr bool legacy_dependent_texture(Opcode opcode) noexcept {
     return opcode == Opcode::texreg2ar || opcode == Opcode::texreg2gb ||
            opcode == Opcode::texdp3 || opcode == Opcode::texdp3tex ||
-           opcode == Opcode::texm3x2pad || opcode == Opcode::texm3x2tex || opcode == Opcode::texm3x2depth;
+           opcode == Opcode::texm3x2pad || opcode == Opcode::texm3x2tex || opcode == Opcode::texm3x2depth ||
+           opcode == Opcode::texm3x3pad || opcode == Opcode::texm3x3;
 }
 
 enum class File : unsigned {
@@ -144,7 +146,13 @@ private:
     std::set<unsigned> used_samplers_;
     std::set<unsigned> legacy_coordinates_;
     std::set<unsigned> legacy_texture_writes_;
-    std::optional<std::pair<unsigned, Register>> legacy_matrix_row_;
+    struct LegacyMatrix {
+        Opcode pad;
+        unsigned first_row;
+        Register source;
+        bool second_row{};
+    };
+    std::optional<LegacyMatrix> legacy_matrix_;
     std::vector<Attribute> inputs_;
     std::vector<Attribute> outputs_;
     std::string body_;
@@ -328,8 +336,9 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
     std::string value;
     if (legacy_dependent_texture(opcode)) {
         const bool matrix_depth = opcode == Opcode::texm3x2depth;
-        const bool matrix = opcode == Opcode::texm3x2pad || opcode == Opcode::texm3x2tex || matrix_depth;
-        const bool dot_product = matrix || opcode == Opcode::texdp3 || opcode == Opcode::texdp3tex;
+        const bool matrix_3x2 = opcode == Opcode::texm3x2pad || opcode == Opcode::texm3x2tex || matrix_depth;
+        const bool dot_product = matrix_3x2 || opcode == Opcode::texm3x3pad || opcode == Opcode::texm3x3 ||
+                                 opcode == Opcode::texdp3 || opcode == Opcode::texdp3tex;
         const auto name = [&] {
             switch (opcode) {
             case Opcode::texdp3: return "TEXDP3";
@@ -337,12 +346,14 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
             case Opcode::texm3x2pad: return "TEXM3X2PAD";
             case Opcode::texm3x2tex: return "TEXM3X2TEX";
             case Opcode::texm3x2depth: return "TEXM3X2DEPTH";
+            case Opcode::texm3x3pad: return "TEXM3X3PAD";
+            case Opcode::texm3x3: return "TEXM3X3";
             case Opcode::texreg2gb: return "TEXREG2GB";
             default: return "TEXREG2AR";
             }
         }();
         if (matrix_depth && minor_ != 3) fail("TEXM3X2DEPTH requires pixel shader model 1.3");
-        if (!matrix && opcode != Opcode::texreg2ar && minor_ < 2) {
+        if (!matrix_3x2 && opcode != Opcode::texm3x3pad && opcode != Opcode::texreg2ar && minor_ < 2) {
             fail(std::format("{} requires pixel shader model 1.2 or 1.3", name));
         }
         const auto source_token = operands[1];
@@ -361,18 +372,40 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
             const auto dot = std::format("dot(d3d_input{}.xyz, ({}).xyz)", 2 + reg.index, source(source_token));
             switch (opcode) {
             case Opcode::texm3x2pad:
-                legacy_matrix_row_.emplace(reg.index, source_register);
+                legacy_matrix_.emplace(opcode, reg.index, source_register);
                 body_ += std::format("    float d3d_matrix_u{} = {};\n", reg.index, dot);
                 return;
+            case Opcode::texm3x3pad:
+                if (!legacy_matrix_) {
+                    legacy_matrix_.emplace(opcode, reg.index, source_register);
+                    body_ += std::format("    float d3d_matrix_u{} = {};\n", reg.index, dot);
+                } else {
+                    if (legacy_matrix_->first_row + 1 != reg.index || legacy_matrix_->source != source_register) {
+                        fail("second TEXM3X3PAD requires an adjacent destination and matching source");
+                    }
+                    legacy_matrix_->second_row = true;
+                    body_ += std::format("    float d3d_matrix_v{} = {};\n", legacy_matrix_->first_row, dot);
+                }
+                return;
+            case Opcode::texm3x3: {
+                if (!legacy_matrix_ || !legacy_matrix_->second_row ||
+                    legacy_matrix_->first_row + 2 != reg.index || legacy_matrix_->source != source_register) {
+                    fail("TEXM3X3 requires two preceding TEXM3X3PAD instructions with adjacent destinations and matching source");
+                }
+                const auto first_row = legacy_matrix_->first_row;
+                legacy_matrix_.reset();
+                value = std::format("vec4(d3d_matrix_u{}, d3d_matrix_v{}, {}, 1.0)", first_row, first_row, dot);
+                break;
+            }
             case Opcode::texm3x2tex:
             case Opcode::texm3x2depth: {
-                if (!legacy_matrix_row_ || legacy_matrix_row_->first + 1 != reg.index ||
-                    legacy_matrix_row_->second != source_register) {
+                if (!legacy_matrix_ || legacy_matrix_->first_row + 1 != reg.index ||
+                    legacy_matrix_->source != source_register) {
                     fail(std::format("{} requires a preceding TEXM3X2PAD with adjacent destination and matching source",
                                      name));
                 }
-                const auto first_row = legacy_matrix_row_->first;
-                legacy_matrix_row_.reset();
+                const auto first_row = legacy_matrix_->first_row;
+                legacy_matrix_.reset();
                 if (matrix_depth) {
                     body_ += std::format("    float d3d_matrix_w = {};\n"
                                          "    gl_FragDepth = d3d_matrix_w == 0.0 ? 1.0 : "
@@ -400,7 +433,9 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
             ? std::format("vec4(clamp(d3d_input{}.xyz, 0.0, 1.0), 1.0)", texcoord)
             : std::format("texture(d3d_s{}, d3d_input{}.xy)", reg.index, texcoord);
     }
-    if (opcode != Opcode::texcoord && opcode != Opcode::texdp3) used_samplers_.insert(reg.index);
+    if (opcode != Opcode::texcoord && opcode != Opcode::texdp3 && opcode != Opcode::texm3x3) {
+        used_samplers_.insert(reg.index);
+    }
     locals_.insert(reg);
     body_ += std::format("    {} = {};\n", reg_name(reg), value);
 }
@@ -590,7 +625,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::expp: case Opcode::logp:
     case Opcode::lit: case Opcode::dsx: case Opcode::dsy: case Opcode::texreg2ar: case Opcode::texreg2gb:
     case Opcode::texdp3: case Opcode::texdp3tex: case Opcode::texm3x2pad: case Opcode::texm3x2tex:
-    case Opcode::texm3x2depth:
+    case Opcode::texm3x2depth: case Opcode::texm3x3pad: case Opcode::texm3x3:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
     case Opcode::crs: case Opcode::dst: case Opcode::pow:
@@ -839,7 +874,10 @@ ShaderSource Translator::run() {
         const auto token = words_[cursor++];
         const auto opcode = static_cast<Opcode>(token & 0xffffu);
         if (opcode == Opcode::end) {
-            if (legacy_matrix_row_) fail("incomplete TEXM3X2PAD sequence");
+            if (legacy_matrix_) {
+                fail(legacy_matrix_->pad == Opcode::texm3x2pad ? "incomplete TEXM3X2PAD sequence"
+                                                             : "incomplete TEXM3X3PAD sequence");
+            }
             if (token != 0xffffu || cursor != words_.size()) fail("malformed END or trailing tokens");
             if (legacy_pixel() && legacy_color_written_) {
                 add_attribute(outputs_, {Register{File::temporary, 0}, 0, 15});
@@ -855,8 +893,14 @@ ShaderSource Translator::run() {
             cursor += count;
             continue;
         }
-        if (legacy_matrix_row_ && opcode != Opcode::texm3x2tex && opcode != Opcode::texm3x2depth) {
-            fail("TEXM3X2PAD must be followed by TEXM3X2TEX or TEXM3X2DEPTH");
+        if (legacy_matrix_) {
+            if (legacy_matrix_->pad == Opcode::texm3x2pad) {
+                if (opcode != Opcode::texm3x2tex && opcode != Opcode::texm3x2depth) {
+                    fail("TEXM3X2PAD must be followed by TEXM3X2TEX or TEXM3X2DEPTH");
+                }
+            } else if (opcode != (legacy_matrix_->second_row ? Opcode::texm3x3 : Opcode::texm3x3pad)) {
+                fail("TEXM3X3 requires two consecutive TEXM3X3PAD instructions before TEXM3X3");
+            }
         }
         if ((token & 0xf0000000u) != 0) fail("unsupported predication or coissue");
         const auto control = static_cast<TextureControl>((token >> 16) & 0xffu);

@@ -292,6 +292,42 @@ def check_legacy_texture_matrix_depth(tool, root):
         assert not output.exists()
 
 
+def check_legacy_texture_matrix_3x3(tool, root):
+    shader = root / "legacy-texm3x3.bin"
+    output = shader.with_suffix(".spv")
+    t0, t1, t2, t3 = (register(3, stage) for stage in range(4))
+    src0, src1, _, src3 = (register(3, stage, source=True) for stage in range(4))
+    head = (64, t0)
+    first = (73, t1, src0)
+    second = (73, t2, src0)
+    matrix = (86, t3, src0)
+    tail = (1, register(0), src3, 0xFFFF)
+    for minor, last_source in ((2, src0), (3, src0 | (4 << 24))):
+        binary(shader, (0xFFFF0100 | minor, *head, *first, *second, 86, t3, last_source, *tail))
+        run(tool, "d3d", shader, output)
+        module = spirv(output)
+        check_stage(module, 4)
+        assert locations(module, 1) == {2, 3, 4, 5}
+        assert sum(opcode == 148 for opcode, _ in module) == 3, "Missing 3×3 matrix row dot product"
+        assert all(opcode != 87 for opcode, _ in module), "TEXM3X3 consumed a sampler"
+        output.unlink()
+
+    for minor, code, offset, reason in (
+        (1, (*head, *first, *second, *matrix, *tail), 9, "requires pixel shader model 1.2 or 1.3"),
+        (3, (*head, *matrix, *tail), 3, "requires two preceding TEXM3X3PAD"),
+        (3, (*head, *first, *matrix, *tail), 6, "requires two consecutive TEXM3X3PAD"),
+        (3, (*head, *first, 0, *second, *matrix, *tail), 6, "requires two consecutive TEXM3X3PAD"),
+        (3, (*head, *first, 73, t3, src0, *matrix, *tail), 6, "adjacent destination"),
+        (3, (*head, *first, *second, 0xFFFF), 9, "incomplete TEXM3X3PAD"),
+        (3, (*head, 73, t1, src0 | (2 << 24), *second, *matrix, *tail), 3, "unmodified or _bx2"),
+        (3, (*head, *first, *second, *matrix, 1, register(0), src1, 0xFFFF), 12, "undeclared register"),
+    ):
+        binary(shader, (0xFFFF0100 | minor, *code))
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert f"D3D9 DWORD {offset}:" in result.stderr and reason in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check_texture_controls(tool, root):
     shader = root / "texture-control.bin"
     output = shader.with_suffix(".spv")
@@ -822,6 +858,7 @@ def check(tool, root):
     check_legacy_texture_dot(tool, root, 83, True)
     check_legacy_texture_matrix(tool, root)
     check_legacy_texture_matrix_depth(tool, root)
+    check_legacy_texture_matrix_3x3(tool, root)
     check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
     check_vector_math(tool, root)
