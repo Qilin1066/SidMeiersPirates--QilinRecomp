@@ -86,6 +86,7 @@ INTERPOLATION_FINAL_BINDINGS = {
     ("storage_image", 0, 129, 1),
     ("uniform_buffer", 0, 256, 1),
 }
+COARSE_BINDINGS = {("sampled_image", 0, 0, 1), ("storage_image", 0, 128, 1), ("uniform_buffer", 0, 256, 1)}
 
 
 def synchronize_divergence_reductions(data):
@@ -270,9 +271,26 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     return hashlib.sha256(data).hexdigest()
 
 
+def compile_coarse(dxc, validator, output):
+    source = Path(__file__).resolve().parent / "shaders" / "fsr3_weighted_coarse.hlsl"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".fsr3-coarse-", dir=output.parent) as work:
+        shader = Path(work) / "fsr3_weighted_coarse.spv"
+        subprocess.run([str(dxc), *DXC_FLAGS, "-Fo", str(shader), str(source)], check=True)
+        data = shader.read_bytes()
+        info = inspect_portable_spirv(data)
+        bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
+        if (info.entry_point != "CS" or info.workgroup_size != (8, 8, 1) or bindings != COARSE_BINDINGS or
+                info.capabilities != ("Shader", "StorageImageWriteWithoutFormat")):
+            raise ValueError("Unexpected portable coarse color reduction shader interface")
+        subprocess.run([str(validator), "--target-env", "vulkan1.3", str(shader)], check=True)
+        shader.replace(output)
+    return hashlib.sha256(data).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk-root", type=Path, required=True, help="Pinned Kits/FidelityFX directory")
+    parser.add_argument("--sdk-root", type=Path, help="Pinned Kits/FidelityFX directory for stock shader profiles")
     parser.add_argument("--dxc", type=Path, required=True)
     parser.add_argument("--spirv-val", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="Destination for the validated SPIR-V")
@@ -305,10 +323,20 @@ def main():
                               help="Build the no-wave frame-interpolation output color inpainting pyramid")
     pass_options.add_argument("--interpolation-final", action="store_true",
                               help="Build the stock final frame-interpolation inpainting and HUD composition pass")
+    pass_options.add_argument("--interpolation-coarse", action="store_true",
+                              help="Build the project-authored coarse color pyramid reducer without the AMD SDK")
     args = parser.parse_args()
+    if not args.interpolation_coarse and args.sdk_root is None:
+        parser.error("--sdk-root is required for stock shader profiles")
     try:
-        digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
-                              args.spirv_val.resolve(strict=True), args.output.resolve(),
+        dxc = args.dxc.resolve(strict=True)
+        validator = args.spirv_val.resolve(strict=True)
+        output = args.output.resolve()
+        if args.interpolation_coarse:
+            digest = compile_coarse(dxc, validator, output)
+            print(f"PASS: validated portable FSR coarse reduction shader (SHA-256 {digest})")
+            return 0
+        digest = compile_luma(args.sdk_root.resolve(strict=True), dxc, validator, output,
                               pyramid=args.pyramid, histogram=args.histogram, divergence=args.divergence,
                               portable_divergence=args.portable_divergence, flow_v5=args.flow_v5, filter_v5=args.filter_v5,
                               scale_v5=args.scale_v5, interpolation_setup=args.interpolation_setup,
