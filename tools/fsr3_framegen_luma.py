@@ -66,6 +66,12 @@ INTERPOLATION_FLOW_VECTOR_BINDINGS = {
     ("uniform_buffer", 0, 256, 1),
     ("sampler", 0, 320, 1),
 }
+INTERPOLATION_DISOCCLUSION_BINDINGS = {
+    *(("sampled_image", 0, binding, 1) for binding in range(7)),
+    ("storage_image", 0, 128, 1),
+    ("uniform_buffer", 0, 256, 1),
+    ("sampler", 0, 320, 1),
+}
 
 
 def synchronize_divergence_reductions(data):
@@ -85,7 +91,8 @@ def synchronize_divergence_reductions(data):
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
                  interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False,
-                 interpolation_game_vectors=False, interpolation_game_pyramid=False, interpolation_flow_vectors=False):
+                 interpolation_game_vectors=False, interpolation_game_pyramid=False, interpolation_flow_vectors=False,
+                 interpolation_disocclusion=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -138,7 +145,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
-    if interpolation_setup or interpolation_atomics or interpolation_game_pyramid:
+    if interpolation_setup or interpolation_atomics or interpolation_game_pyramid or interpolation_disocclusion:
         if interpolation_setup:
             name = "frameinterpolation_setup"
             pass_header = "setup"
@@ -167,11 +174,16 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             extra_sources = (GPU_ROOT / "spd/ffx_spd.h",)
             # The wave path emits a compute-derivative extension. AMD's shared-memory path keeps the stock sources.
             defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
-        else:
+        elif interpolation_flow_vectors:
             name = "frameinterpolation_optical_flow_vector_field"
             pass_header = "optical_flow_vector_field"
             digest = "10e82245ea95e90bfd6d2fe3dc127b6e49f9bee7f04139ccc9dc3f785af1912b"
             expected_bindings = INTERPOLATION_FLOW_VECTOR_BINDINGS
+        else:
+            name = "frameinterpolation_disocclusion_mask"
+            pass_header = "disocclusion_mask"
+            digest = "010533e686a5f38ed5ba52462617dd34597c7d6ce6b5eef6c90e2d595f1ff3e4"
+            expected_bindings = INTERPOLATION_DISOCCLUSION_BINDINGS
         shader_path = SHADER_ROOT / f"ffx_{name}_pass.hlsl"
         source_paths = (
             shader_path,
@@ -215,6 +227,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             "Shader", "StorageImageReadWithoutFormat", "StorageImageWriteWithoutFormat",
         }:
             raise ValueError("Expected formatless storage image access in the no-wave game-vector pyramid shader")
+        if interpolation_disocclusion and info.capabilities != ("Shader", "StorageImageWriteWithoutFormat"):
+            raise ValueError("Expected formatless storage image writes in the disocclusion mask shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
             raise ValueError(f"Unexpected {name} shader interface")
@@ -250,6 +264,8 @@ def main():
                               help="Build the no-wave frame-interpolation game-vector inpainting pyramid")
     pass_options.add_argument("--interpolation-flow-vectors", action="store_true",
                               help="Build the stock frame-interpolation optical-flow vector field")
+    pass_options.add_argument("--interpolation-disocclusion", action="store_true",
+                              help="Build the stock frame-interpolation disocclusion mask")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
@@ -261,7 +277,8 @@ def main():
                               interpolation_previous_depth=args.interpolation_previous_depth,
                               interpolation_game_vectors=args.interpolation_game_vectors,
                               interpolation_game_pyramid=args.interpolation_game_pyramid,
-                              interpolation_flow_vectors=args.interpolation_flow_vectors)
+                              interpolation_flow_vectors=args.interpolation_flow_vectors,
+                              interpolation_disocclusion=args.interpolation_disocclusion)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -291,6 +308,8 @@ def main():
         label = "no-wave frame-interpolation game-vector inpainting pyramid"
     if args.interpolation_flow_vectors:
         label = "stock frame-interpolation optical-flow vector field"
+    if args.interpolation_disocclusion:
+        label = "stock frame-interpolation disocclusion mask"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 

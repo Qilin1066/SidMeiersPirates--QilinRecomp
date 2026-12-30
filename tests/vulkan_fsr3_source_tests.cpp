@@ -1647,10 +1647,159 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
                 mip_texels);
 }
 
+void check_interpolation_disocclusion_gpu(const std::filesystem::path& shader_path,
+                                          const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
+    constexpr std::uint32_t side = 8;
+    constexpr auto pixels = side * side;
+    constexpr vk::Extent3D extent{side, side, 1};
+    constexpr float priority = 1.f;
+    const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceFeatures features{.shaderStorageImageWriteWithoutFormat = VK_TRUE};
+    const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
+    const auto queue = device.getQueue(family, 0);
+    const auto sampler = device.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge, .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge});
+    constexpr auto sampled = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+    constexpr auto storage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
+                             vk::ImageUsageFlagBits::eTransferDst;
+    std::array<std::uint32_t, 48> params{}; // 192-byte DX-layout cbFI
+    std::fill_n(params.begin(), 4, side);
+    params[52 / 4] = std::bit_cast<std::uint32_t>(0.5f); // view depth = 0.5 / device depth
+    params[56 / 4] = params[60 / 4] = std::bit_cast<std::uint32_t>(1.f);
+    const auto constants = make_buffer(physical, device, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer);
+    using Mask = std::array<std::uint8_t, 2>;
+    std::array<Mask, pixels> result{};
+    const auto readback = make_buffer(physical, device, sizeof(result), vk::BufferUsageFlagBits::eTransferDst);
+    std::memcpy(constants.memory.mapMemory(0, sizeof(params)), params.data(), sizeof(params));
+    constants.memory.unmapMemory();
+
+    using Descriptor = vk::DescriptorType;
+    constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+    constexpr std::size_t input_count = 7;
+    std::array<vk::DescriptorSetLayoutBinding, input_count + 3> bindings{};
+    for (std::uint32_t i = 0; i < input_count; ++i) {
+        bindings[i] = {i, Descriptor::eSampledImage, 1, stage, nullptr};
+    }
+    bindings[input_count] = {128, Descriptor::eStorageImage, 1, stage, nullptr};
+    bindings[input_count + 1] = {256, Descriptor::eUniformBuffer, 1, stage, nullptr};
+    bindings[input_count + 2] = {320, Descriptor::eSampler, 1, stage, nullptr};
+    constexpr std::array sizes{vk::DescriptorPoolSize{Descriptor::eSampledImage, input_count},
+        vk::DescriptorPoolSize{Descriptor::eStorageImage, 1}, vk::DescriptorPoolSize{Descriptor::eUniformBuffer, 1},
+        vk::DescriptorPoolSize{Descriptor::eSampler, 1}};
+    const auto layout = device.createDescriptorSetLayout({.bindingCount = static_cast<std::uint32_t>(bindings.size()),
+                                                           .pBindings = bindings.data()});
+    const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = static_cast<std::uint32_t>(sizes.size()), .pPoolSizes = sizes.data()});
+    const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1, .pSetLayouts = &*layout});
+    const auto set = *sets.front();
+    const vk::DescriptorBufferInfo cb{.buffer = *constants.buffer, .range = sizeof(params)};
+    const vk::DescriptorImageInfo linear_clamp{.sampler = *sampler};
+    const auto pipeline_layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*layout});
+    const auto shader = create_shader_module(device, read_shader(shader_path));
+    const auto pipeline = device.createComputePipeline(nullptr,
+        {.stage = {.stage = stage, .module = *shader, .pName = "CS"}, .layout = *pipeline_layout});
+    const auto command_pool = device.createCommandPool({.queueFamilyIndex = family});
+    constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+    struct Case {
+        const char* name;
+        float previous_depth, current_depth;
+        bool use_inpainting;
+        Mask expected;
+    };
+    constexpr std::array cases{
+        Case{"equal depths", 0.5f, 0.5f, false, {255, 255}},
+        Case{"closer previous depth", 0.75f, 0.5f, false, {0, 255}},
+        Case{"closer current depth", 0.5f, 0.75f, false, {255, 0}},
+        Case{"inpainted motion at the edge", 0.75f, 0.5f, true, {0, 255}},
+    };
+    constexpr auto primary_stationary = 0xffff0000u;
+    for (const auto& [name, previous_depth, current_depth, use_inpainting, expected] : cases) {
+        const std::array images{
+            make_image(physical, device, extent, vk::Format::eR32Uint, sampled),
+            make_image(physical, device, extent, vk::Format::eR32Uint, sampled),
+            make_image(physical, device, extent, vk::Format::eR32Uint, sampled),
+            make_image(physical, device, extent, vk::Format::eR32Sfloat, sampled),
+            make_image(physical, device, extent, vk::Format::eR32Uint, sampled),
+            make_image(physical, device, {side / 2, side / 2, 1}, vk::Format::eR16G16B16A16Sfloat, sampled),
+            make_image(physical, device, extent, vk::Format::eR32G32Sfloat, sampled),
+            make_image(physical, device, extent, vk::Format::eR8G8Unorm, storage),
+        };
+        std::array<vk::DescriptorImageInfo, images.size()> infos{};
+        std::array<vk::WriteDescriptorSet, bindings.size()> writes{};
+        for (std::size_t i = 0; i < images.size(); ++i) {
+            infos[i] = {.imageView = *images[i].view,
+                        .imageLayout = i < input_count ? Layout::eShaderReadOnlyOptimal : Layout::eGeneral};
+            writes[i] = {.dstSet = set, .dstBinding = bindings[i].binding, .descriptorCount = 1,
+                         .descriptorType = bindings[i].descriptorType, .pImageInfo = &infos[i]};
+        }
+        writes[images.size()] = {.dstSet = set, .dstBinding = 256, .descriptorCount = 1,
+                                  .descriptorType = Descriptor::eUniformBuffer, .pBufferInfo = &cb};
+        writes.back() = {.dstSet = set, .dstBinding = 320, .descriptorCount = 1,
+                         .descriptorType = Descriptor::eSampler, .pImageInfo = &linear_clamp};
+        device.updateDescriptorSets(writes, {});
+        const auto commands = device.allocateCommandBuffers({.commandPool = *command_pool, .commandBufferCount = 1});
+        const auto& command = commands.front();
+        const vk::ClearColorValue game_mv{.uint32 = std::array{use_inpainting ? 0u : primary_stationary, 0u, 0u, 0u}};
+        const std::array values{
+            game_mv, game_mv,
+            vk::ClearColorValue{.uint32 = std::array{std::bit_cast<std::uint32_t>(previous_depth), 0u, 0u, 0u}},
+            vk::ClearColorValue{.float32 = std::array{current_depth, 0.f, 0.f, 0.f}},
+            vk::ClearColorValue{.uint32 = std::array{std::bit_cast<std::uint32_t>(0.5f), 0u, 0u, 0u}},
+            vk::ClearColorValue{.float32 = std::array{0.25f, 0.f, 1.f, 1.f}},
+            vk::ClearColorValue{.float32 = {}},
+            vk::ClearColorValue{.float32 = std::array{0.5f, 0.5f, 0.f, 0.f}},
+        };
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        for (std::size_t i = 0; i < images.size(); ++i) {
+            const auto image = *images[i].image;
+            transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal,
+                       Stage::eNone, Access::eNone, Stage::eClear, Access::eTransferWrite);
+            command.clearColorImage(image, Layout::eTransferDstOptimal, values[i], color_range);
+            transition(command, image, Layout::eTransferDstOptimal, infos[i].imageLayout,
+                       Stage::eClear, Access::eTransferWrite, Stage::eComputeShader,
+                       i < input_count ? Access::eShaderSampledRead : Access::eShaderStorageWrite);
+        }
+        command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+        command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
+        command.dispatch(1, 1, 1);
+        const auto output = *images.back().image;
+        transition(command, output, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                   Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
+        constexpr vk::BufferImageCopy2 region{.imageSubresource = layers, .imageExtent = extent};
+        command.copyImageToBuffer2({.srcImage = output, .srcImageLayout = Layout::eTransferSrcOptimal,
+            .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &region});
+        constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+            .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
+        command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+        command.end();
+        const auto fence = device.createFence({});
+        const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
+        queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
+        if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
+            device.waitIdle();
+            throw std::runtime_error("FSR disocclusion mask readback timed out");
+        }
+        std::memcpy(result.data(), readback.memory.mapMemory(0, sizeof(result)), sizeof(result));
+        readback.memory.unmapMemory();
+        for (std::uint32_t i = 0; i < pixels; ++i) {
+            // The inpainted +0.25 half-motion doubles to +0.5 for the previous source bounds check.
+            const auto oracle = use_inpainting && i % side >= side / 2 ? Mask{255, 255} : expected;
+            if (result[i] != oracle) {
+                throw std::runtime_error(std::string("FSR disocclusion mask mismatch for ") + name +
+                                         " at pixel " + std::to_string(i));
+            }
+        }
+        std::printf("PASS: FSR disocclusion mask %s matched %u RG8 pixels\n", name, pixels);
+    }
+}
+
 bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid,
          bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5, bool interpolation_setup,
          bool interpolation_reconstruct, bool interpolation_previous_depth, bool interpolation_game_vectors,
-         bool interpolation_game_pyramid, bool interpolation_flow_vectors) {
+         bool interpolation_game_pyramid, bool interpolation_flow_vectors, bool interpolation_disocclusion) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -1659,6 +1808,19 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
         if (!adapter || !(physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags &
                           vk::QueueFlagBits::eCompute)) {
             continue;
+        }
+        if (interpolation_disocclusion) {
+            const auto mask = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(vk::Format::eR8G8Unorm);
+            const auto vectors = physical.getFormatProperties(vk::Format::eR32G32Sfloat).optimalTilingFeatures;
+            constexpr auto filterable = vk::FormatFeatureFlagBits::eSampledImage |
+                                        vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+            if (!physical.getFeatures().shaderStorageImageWriteWithoutFormat ||
+                !(mask.get<vk::FormatProperties3>().optimalTilingFeatures & vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat) ||
+                (vectors & filterable) != filterable) {
+                continue;
+            }
+            check_interpolation_disocclusion_gpu(shader, physical, adapter->queue_family);
+            return true;
         }
         if (interpolation_game_pyramid) {
             const auto features = physical.getFeatures();
@@ -1840,15 +2002,18 @@ int main(int argc, char** argv) {
         const bool interpolation_game_vectors = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-game-vectors";
         const bool interpolation_game_pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-game-pyramid";
         const bool interpolation_flow_vectors = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-flow-vectors";
+        const bool interpolation_disocclusion = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-disocclusion";
         if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5 &&
             !scale_v5 && !interpolation_setup && !interpolation_reconstruct && !interpolation_previous_depth &&
-            !interpolation_game_vectors && !interpolation_game_pyramid && !interpolation_flow_vectors) {
+            !interpolation_game_vectors && !interpolation_game_pyramid && !interpolation_flow_vectors &&
+            !interpolation_disocclusion) {
             throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
         const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5, scale_v5,
                              interpolation_setup, interpolation_reconstruct, interpolation_previous_depth,
-                             interpolation_game_vectors, interpolation_game_pyramid, interpolation_flow_vectors);
+                             interpolation_game_vectors, interpolation_game_pyramid, interpolation_flow_vectors,
+                             interpolation_disocclusion);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");
@@ -1867,7 +2032,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (divergence || interpolation_setup || interpolation_reconstruct || interpolation_previous_depth ||
-            interpolation_game_vectors || interpolation_game_pyramid || interpolation_flow_vectors) {
+            interpolation_game_vectors || interpolation_game_pyramid || interpolation_flow_vectors ||
+            interpolation_disocclusion) {
             return 0;
         }
         if (histogram) {
