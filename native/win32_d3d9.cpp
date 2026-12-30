@@ -58,6 +58,7 @@ constexpr auto adapter_identifier = offsetof(IDirect3D9Vtbl, GetAdapterIdentifie
 constexpr auto adapter_mode_count = offsetof(IDirect3D9Vtbl, GetAdapterModeCount) / sizeof(void*);
 constexpr auto enum_adapter_modes = offsetof(IDirect3D9Vtbl, EnumAdapterModes) / sizeof(void*);
 constexpr auto adapter_display_mode = offsetof(IDirect3D9Vtbl, GetAdapterDisplayMode) / sizeof(void*);
+constexpr auto check_device_type = offsetof(IDirect3D9Vtbl, CheckDeviceType) / sizeof(void*);
 constexpr auto device_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
@@ -81,7 +82,8 @@ constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}
                                      Method{adapter_identifier, 4, "GetAdapterIdentifier"},
                                      Method{adapter_mode_count, 3, "GetAdapterModeCount"},
                                      Method{enum_adapter_modes, 5, "EnumAdapterModes"},
-                                     Method{adapter_display_mode, 3, "GetAdapterDisplayMode"}, Method{device_caps, 4, "GetDeviceCaps"},
+                                     Method{adapter_display_mode, 3, "GetAdapterDisplayMode"},
+                                     Method{check_device_type, 6, "CheckDeviceType"}, Method{device_caps, 4, "GetDeviceCaps"},
                                      Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
     Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
@@ -418,6 +420,27 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             write_display_mode(result, *current_display_mode_);
             return S_OK;
+        }
+        if (thunk.slot == check_device_type) {
+            if (args[1] != D3DADAPTER_DEFAULT || args[3] == D3DFMT_UNKNOWN) {
+                return invalid_call;
+            }
+            constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+            switch (args[2]) {
+            case D3DDEVTYPE_HAL:
+                // The windowed surface bridge exposes explicit BGRA8 color targets on the reported desktop.
+                if (args[5] && current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
+                    args[3] == current_display_mode_->format && args[4] == D3DFMT_A8R8G8B8) {
+                    return S_OK;
+                }
+                return unavailable;
+            case D3DDEVTYPE_REF:
+            case D3DDEVTYPE_SW:
+            case D3DDEVTYPE_NULLREF:
+                return unavailable;
+            default:
+                return invalid_call;
+            }
         }
         if (thunk.slot == device_caps) {
             if (args[1] != D3DADAPTER_DEFAULT) {

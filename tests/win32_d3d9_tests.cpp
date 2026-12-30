@@ -160,16 +160,21 @@ public:
 private:
     std::uint32_t invoke(std::uint32_t thunk, std::span<const std::uint32_t> args) {
         constexpr std::uint32_t continuation = 0x401000;
+        constexpr std::uint32_t canary = 0x5a5aa5a5;
+        put(stack - 4, canary);
         put(stack, continuation);
         auto cursor = stack + 4;
         for (const auto argument : args) {
             put(cursor, argument);
             cursor += 4;
         }
+        put(cursor, canary);
         X86ThreadState state{0, stack, thunk, 0x4321};
         check(thunks.invoke(state, memory), "D3D9 thunk rejected a supported entry");
         check(state.eip == continuation && state.esp == cursor && state.last_error == 0x4321,
               "Incorrect x86 stdcall return, stack cleanup or LastError");
+        check(get(stack - 4) == canary && get(stack) == continuation && get(cursor) == canary,
+              "D3D9 thunk changed stack canaries or the return address");
         return state.eax;
     }
 
@@ -429,6 +434,59 @@ void verify_current_adapter_mode() {
           "A missing current mode changed the enumerated selection");
 }
 
+void verify_device_type() {
+    constexpr std::uint32_t slot = 9;
+    constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
+    constexpr std::uint32_t target = D3DFMT_A8R8G8B8;
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
+    Fixture guest({desktop}, desktop);
+    const auto factory = guest.factory();
+    const auto description = guest.thunks.describe(guest.entry(factory, slot));
+    check(description && description->interface_name == "IDirect3D9" &&
+              description->symbol == Pe32ImportSymbol{std::string_view{"CheckDeviceType"}},
+          "CheckDeviceType was not published in the guest IDirect3D9 vtable");
+    const auto query = [&](std::uint32_t adapter, std::uint32_t type, std::uint32_t screen,
+                           std::uint32_t backbuffer, std::uint32_t windowed) {
+        return guest.method(factory, slot, {adapter, type, screen, backbuffer, windowed});
+    };
+    for (const auto windowed : {1u, 2u, UINT32_MAX}) {
+        check(query(0, D3DDEVTYPE_HAL, display, target, windowed) == 0,
+              "CheckDeviceType rejected the supported windowed color target");
+    }
+    check(query(0, D3DDEVTYPE_HAL, display, target, 0) == not_available &&
+              query(0, D3DDEVTYPE_HAL, display, display, 0) == not_available,
+          "CheckDeviceType advertised unsupported fullscreen presentation");
+    for (const auto format : {D3DFMT_X8R8G8B8, D3DFMT_UNKNOWN, D3DFMT_R5G6B5, D3DFMT_D24S8}) {
+        check(query(0, D3DDEVTYPE_HAL, display, static_cast<std::uint32_t>(format), 1) == not_available,
+              "CheckDeviceType advertised an unsupported backbuffer format");
+    }
+    check(query(0, D3DDEVTYPE_HAL, target, target, 1) == not_available &&
+              query(0, D3DDEVTYPE_HAL, D3DFMT_UNKNOWN, target, 1) == invalid_call,
+          "CheckDeviceType accepted a mismatched or unspecified display format");
+    check(query(1, D3DDEVTYPE_HAL, display, target, 1) == invalid_call &&
+              query(UINT32_MAX, D3DDEVTYPE_HAL, display, target, 0) == invalid_call,
+          "CheckDeviceType accepted an invalid adapter");
+    for (const auto type : {D3DDEVTYPE_REF, D3DDEVTYPE_SW, D3DDEVTYPE_NULLREF}) {
+        check(query(0, static_cast<std::uint32_t>(type), display, target, 1) == not_available,
+              "CheckDeviceType advertised an unsupported non-HAL device");
+    }
+    check(query(0, 0, display, target, 1) == invalid_call && query(0, 99, display, target, 1) == invalid_call,
+          "CheckDeviceType accepted an unknown device type");
+    check(guest.backend->live == 0 && guest.backend->calls == 0 && guest.method(factory, 2, {}) == 0,
+          "CheckDeviceType allocated resources or retained the factory");
+
+    Fixture missing(std::vector{desktop});
+    const auto missing_factory = missing.factory();
+    check(missing.method(missing_factory, slot, {0, D3DDEVTYPE_HAL, display, target, 1}) == not_available,
+          "CheckDeviceType used an enumerated mode without a current desktop mode");
+
+    constexpr Win32D3d9DisplayMode legacy_desktop{800, 600, 60, D3DFMT_R5G6B5};
+    Fixture incompatible({desktop, legacy_desktop}, legacy_desktop);
+    const auto incompatible_factory = incompatible.factory();
+    check(incompatible.method(incompatible_factory, slot, {0, D3DDEVTYPE_HAL, display, target, 1}) == not_available,
+          "CheckDeviceType used a matching enumerated format instead of the current desktop format");
+}
+
 void verify_factory_caps() {
     constexpr std::uint32_t slot = 14;
     constexpr std::uint32_t output = Fixture::out;
@@ -620,12 +678,13 @@ int main() {
         verify_adapter_identifier();
         verify_adapter_modes();
         verify_current_adapter_mode();
+        verify_device_type();
         verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall adapter identity, enumeration, current mode, capabilities, lifetime, color and depth");
+        std::puts("PASS: guest D3D9 stdcall adapter identity, modes, device-type checks, capabilities, lifetime, color and depth");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
