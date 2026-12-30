@@ -1,6 +1,8 @@
 #include "vulkan_smoke.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -402,7 +404,118 @@ void check_pyramid_gpu(const std::filesystem::path& shader_path, const vk::raii:
     }
 }
 
-bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid, bool histogram) {
+void check_divergence_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
+                          std::uint32_t family) {
+    constexpr std::uint32_t strata = 9;
+    constexpr std::uint32_t shifts = 3;
+    constexpr std::uint32_t histogram_bins = 256 * strata;
+    constexpr std::array widths{histogram_bins, histogram_bins, shifts, 3u};
+    constexpr std::array formats{vk::Format::eR32Uint, vk::Format::eR32Sfloat,
+                                 vk::Format::eR32Uint, vk::Format::eR32Uint};
+    constexpr auto usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
+                           vk::ImageUsageFlagBits::eTransferDst;
+    constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+    constexpr auto storage = vk::DescriptorType::eStorageImage;
+    constexpr float probability = 1.f / 256.f;
+    constexpr std::array<std::uint32_t, 3> seeded_output{0x3f800000, 6, 0};
+    constexpr auto words = 2u * histogram_bins + shifts + 3u;
+
+    const float priority = 1.f;
+    const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info});
+    const auto queue = device.getQueue(family, 0);
+    std::vector<Image> images;
+    std::array<vk::DescriptorSetLayoutBinding, widths.size()> bindings{};
+    for (std::uint32_t i = 0; i < widths.size(); ++i) {
+        images.push_back(make_image(physical, device, {widths[i], 1, 1}, formats[i], usage));
+        bindings[i] = vk::DescriptorSetLayoutBinding{128 + i, storage, 1, stage, nullptr};
+    }
+    const auto upload = make_buffer(physical, device, sizeof(seeded_output), vk::BufferUsageFlagBits::eTransferSrc);
+    std::memcpy(upload.memory.mapMemory(0, sizeof(seeded_output)), seeded_output.data(), sizeof(seeded_output));
+    upload.memory.unmapMemory();
+    const auto readback = make_buffer(physical, device, words * sizeof(std::uint32_t), vk::BufferUsageFlagBits::eTransferDst);
+    constexpr vk::DescriptorPoolSize size{storage, static_cast<std::uint32_t>(widths.size())};
+    const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size});
+    const auto layout = device.createDescriptorSetLayout({.bindingCount = static_cast<std::uint32_t>(bindings.size()),
+                                                           .pBindings = bindings.data()});
+    const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1, .pSetLayouts = &*layout});
+    const auto set = *sets.front();
+    std::array<vk::DescriptorImageInfo, widths.size()> infos{};
+    std::array<vk::WriteDescriptorSet, widths.size()> writes{};
+    for (std::uint32_t i = 0; i < widths.size(); ++i) {
+        infos[i] = {.imageView = *images[i].view, .imageLayout = Layout::eGeneral};
+        writes[i] = {.dstSet = set, .dstBinding = 128 + i, .descriptorCount = 1,
+                     .descriptorType = storage, .pImageInfo = &infos[i]};
+    }
+    device.updateDescriptorSets(writes, {});
+    const auto pipeline_layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*layout});
+    const auto shader = create_shader_module(device, read_shader(shader_path));
+    const auto pipeline = device.createComputePipeline(nullptr,
+        {.stage = {.stage = stage, .module = *shader, .pName = "CS"}, .layout = *pipeline_layout});
+    const auto command_pool = device.createCommandPool({.queueFamilyIndex = family});
+    const auto commands = device.allocateCommandBuffers({.commandPool = *command_pool, .commandBufferCount = 1});
+    const auto& command = commands.front();
+    command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+    for (std::uint32_t i = 0; i < widths.size(); ++i) {
+        const bool output = i == widths.size() - 1;
+        const auto transfer_stage = output ? Stage::eCopy : Stage::eClear;
+        const auto image = *images[i].image;
+        transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal,
+                   Stage::eNone, Access::eNone, transfer_stage, Access::eTransferWrite);
+        if (output) {
+            const vk::BufferImageCopy2 region{.imageSubresource = layers, .imageExtent = {widths[i], 1, 1}};
+            command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = image,
+                .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
+        } else {
+            const auto clear = formats[i] == vk::Format::eR32Sfloat ? vk::ClearColorValue{.float32 = std::array{probability, 0.f, 0.f, 0.f}}
+                                                                   : vk::ClearColorValue{.uint32 = {}};
+            command.clearColorImage(image, Layout::eTransferDstOptimal, clear, color_range);
+        }
+        transition(command, image, Layout::eTransferDstOptimal, Layout::eGeneral, transfer_stage,
+                   Access::eTransferWrite, Stage::eComputeShader, Access::eShaderStorageRead | Access::eShaderStorageWrite);
+    }
+    command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+    command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
+    command.dispatch(strata, shifts, 1);
+    vk::DeviceSize offset = 0;
+    for (std::uint32_t i = 0; i < widths.size(); ++i) {
+        const auto image = *images[i].image;
+        transition(command, image, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                   Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
+        const vk::BufferImageCopy2 region{.bufferOffset = offset, .imageSubresource = layers, .imageExtent = {widths[i], 1, 1}};
+        command.copyImageToBuffer2({.srcImage = image, .srcImageLayout = Layout::eTransferSrcOptimal,
+                                   .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &region});
+        offset += widths[i] * sizeof(std::uint32_t);
+    }
+    constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+                                     .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
+    command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+    command.end();
+    const auto fence = device.createFence({});
+    const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
+    queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
+    if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
+        device.waitIdle();
+        throw std::runtime_error("FSR scene-change divergence readback timed out");
+    }
+    std::array<std::uint32_t, words> result{};
+    std::memcpy(result.data(), readback.memory.mapMemory(0, sizeof(result)), sizeof(result));
+    readback.memory.unmapMemory();
+    for (std::uint32_t i = 0; i < histogram_bins; ++i) {
+        if (result[i] != 0 || result[histogram_bins + i] != std::bit_cast<std::uint32_t>(probability)) {
+            throw std::runtime_error("FSR scene-change divergence changed an identical histogram");
+        }
+    }
+    constexpr std::array expected_state{0u, 0u, 0u, 0u, seeded_output[1] << 1u, 0u};
+    if (!std::equal(expected_state.begin(), expected_state.end(), result.begin() + 2 * histogram_bins)) {
+        throw std::runtime_error("FSR scene-change divergence did not advance history or reset the counters");
+    }
+}
+
+bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid, bool histogram, bool divergence) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -411,6 +524,16 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
         if (!adapter || !(physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags &
                           vk::QueueFlagBits::eCompute)) {
             continue;
+        }
+        if (divergence) {
+            const auto integer = physical.getFormatProperties(vk::Format::eR32Uint).optimalTilingFeatures;
+            const auto floating = physical.getFormatProperties(vk::Format::eR32Sfloat).optimalTilingFeatures;
+            if (!(integer & vk::FormatFeatureFlagBits::eStorageImageAtomic) ||
+                !(floating & vk::FormatFeatureFlagBits::eStorageImage)) {
+                continue;
+            }
+            check_divergence_gpu(shader, physical, adapter->queue_family);
+            return true;
         }
         if (histogram) {
             const auto input = physical.getFormatProperties(vk::Format::eR8Uint).optimalTilingFeatures;
@@ -453,15 +576,20 @@ int main(int argc, char** argv) {
         const bool luma = argc == 3 && std::string_view(argv[2]) == "--framegen-luma";
         const bool pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-pyramid";
         const bool histogram = argc == 3 && std::string_view(argv[2]) == "--framegen-histogram";
-        if (argc != 2 && !luma && !pyramid && !histogram) {
+        const bool divergence = argc == 3 && std::string_view(argv[2]) == "--framegen-divergence";
+        if (argc != 2 && !luma && !pyramid && !histogram && !divergence) {
             throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
-        const auto ran = run(argv[1], validation, luma, pyramid, histogram);
+        const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");
             return 77;
+        }
+        if (divergence) {
+            std::puts("PASS: source-built FSR 3.1.6 scene divergence preserved 2304 normalized bins, shifted history and reset counters");
+            return 0;
         }
         if (histogram) {
             std::puts("PASS: source-built FSR 3.1.6 scene-change histogram matched all 2304 R32_UINT bins");

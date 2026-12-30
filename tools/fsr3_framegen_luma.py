@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -21,7 +22,22 @@ LUMA_BINDINGS = {("sampled_image", 0, 0, 1), ("storage_image", 0, 128, 1), ("uni
 PYRAMID_BINDINGS = {("storage_image", 0, binding, 1) for binding in range(128, 135)}
 
 
-def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False, divergence=False):
+def synchronize_divergence_reductions(data):
+    # The stock final reduction steps depend on subgroup lockstep. Synchronize
+    # the shared-memory writes before the next step reads them.
+    step = (
+        rb"^(    if \(iLocalIndex < (?P<lanes>32|16|8|4|2) *\) "
+        rb"(?P<buffer>tempBuffer2?)\[iLocalIndex\] \+= "
+        rb"(?P=buffer)\[iLocalIndex \+ (?P=lanes)\];)(\r?\n)"
+    )
+    patched, count = re.subn(step, rb"\1\4    FFX_GROUP_MEMORY_BARRIER;\4", data, flags=re.MULTILINE)
+    if count != 10:
+        raise ValueError("Expected five final shared-memory reduction steps in each divergence buffer")
+    return patched
+
+
+def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
+                 divergence=False, portable_divergence=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -36,14 +52,14 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         expected_bindings = PYRAMID_BINDINGS
         extra_sources = (GPU_ROOT / "spd/ffx_spd.h",)
         defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
-    if histogram or divergence:
+    if histogram or divergence or portable_divergence:
         # Vulkan image atomics require a concrete format. The stock host uses R32_UINT for these.
         flags = tuple(flag for flag in DXC_FLAGS if flag != "-fspv-use-unknown-image-format")
     if histogram:
         name = "generate_scd_histogram"
         digest = "7fb1a950bce6940533e248528df09e68855110d0ef02f207e0ffdb7db339eff9"
         expected_workgroup = (32, 8, 1)
-    if divergence:
+    if divergence or portable_divergence:
         name = "compute_scd_divergence"
         digest = "0e817869b80bcbbfc2d2d9d03cb78ea06d8051b53d2b04b411aad6a44fe3151d"
         expected_workgroup = (256, 1, 1)
@@ -57,6 +73,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         closure.update(path.as_posix().encode("ascii") + b"\0" + hashlib.sha256(data).digest())
     if closure.hexdigest() != digest:
         raise ValueError(f"Optical-flow shader sources do not match FidelityFX SDK v2.4.0 ({SDK_COMMIT})")
+    if portable_divergence:
+        sources[shader_header] = synchronize_divergence_reductions(sources[shader_header])
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".fsr3-luma-", dir=output.parent) as work:
@@ -89,12 +107,15 @@ def main():
     pass_options = parser.add_mutually_exclusive_group()
     pass_options.add_argument("--pyramid", action="store_true", help="Build the six-level luminance pyramid pass")
     pass_options.add_argument("--histogram", action="store_true", help="Build the scene-change histogram pass")
-    pass_options.add_argument("--divergence", action="store_true", help="Build the scene-change divergence pass")
+    pass_options.add_argument("--divergence", action="store_true", help="Build the stock scene-change divergence pass")
+    pass_options.add_argument("--portable-divergence", action="store_true",
+                              help="Build divergence with synchronized shared-memory reductions")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
                               args.spirv_val.resolve(strict=True), args.output.resolve(),
-                              pyramid=args.pyramid, histogram=args.histogram, divergence=args.divergence)
+                              pyramid=args.pyramid, histogram=args.histogram, divergence=args.divergence,
+                              portable_divergence=args.portable_divergence)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -102,7 +123,9 @@ def main():
     if args.histogram:
         name = "scene-change histogram"
     if args.divergence:
-        name = "scene-change divergence"
+        name = "stock scene-change divergence"
+    if args.portable_divergence:
+        name = "scene-change divergence with workgroup barriers"
     print(f"PASS: validated FSR 3.1.6 optical-flow {name} shader (SHA-256 {digest})")
     return 0
 

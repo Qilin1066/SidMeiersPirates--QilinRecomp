@@ -166,10 +166,13 @@ if(BUILD_TESTING)
     set(PIRATES_FSR_FRAMEGEN_LUMA_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 optical-flow luma SPIR-V")
     set(PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 optical-flow pyramid SPIR-V")
     set(PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 scene-change histogram SPIR-V")
+    set(PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV "" CACHE FILEPATH "Validated FSR 3.1.6 portable scene-change divergence SPIR-V")
     if(PIRATES_ENABLE_GPU_TEST AND (PIRATES_FSR_REACTIVE_SPIRV OR PIRATES_FSR_FRAMEGEN_LUMA_SPIRV OR
-                                    PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV OR PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV))
+                                    PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV OR PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV OR
+                                    PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV))
         foreach(shader_path IN ITEMS PIRATES_FSR_REACTIVE_SPIRV PIRATES_FSR_FRAMEGEN_LUMA_SPIRV
-                                     PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV)
+                                     PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV
+                                     PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV)
             if(${shader_path} AND (NOT IS_ABSOLUTE "${${shader_path}}" OR NOT EXISTS "${${shader_path}}"))
                 message(FATAL_ERROR "${shader_path} must name an existing absolute path")
             endif()
@@ -197,6 +200,11 @@ if(BUILD_TESTING)
             add_test(NAME pirates-vulkan-fsr3-source-framegen-histogram
                 COMMAND PiratesVulkanFsr3SourceTests "${PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV}" --framegen-histogram)
             set_tests_properties(pirates-vulkan-fsr3-source-framegen-histogram PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
+        endif()
+        if(PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV)
+            add_test(NAME pirates-vulkan-fsr3-source-framegen-divergence
+                COMMAND PiratesVulkanFsr3SourceTests "${PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV}" --framegen-divergence)
+            set_tests_properties(pirates-vulkan-fsr3-source-framegen-divergence PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()
 
