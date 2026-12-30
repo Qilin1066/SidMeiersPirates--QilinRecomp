@@ -80,6 +80,12 @@ INTERPOLATION_MAIN_BINDINGS = {
     ("uniform_buffer", 0, 256, 1),
     ("sampler", 0, 320, 1),
 }
+INTERPOLATION_FINAL_BINDINGS = {
+    *(("sampled_image", 0, binding, 1) for binding in range(4)),
+    ("storage_image", 0, 128, 1),  # Read and write the same RGB view as main interpolation.
+    ("storage_image", 0, 129, 1),
+    ("uniform_buffer", 0, 256, 1),
+}
 
 
 def synchronize_divergence_reductions(data):
@@ -100,7 +106,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
                  interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False,
                  interpolation_game_vectors=False, interpolation_game_pyramid=False, interpolation_flow_vectors=False,
-                 interpolation_disocclusion=False, interpolation_main=False, interpolation_output_pyramid=False):
+                 interpolation_disocclusion=False, interpolation_main=False, interpolation_output_pyramid=False,
+                 interpolation_final=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -155,7 +162,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
     if (interpolation_setup or interpolation_atomics or interpolation_pyramid or
-            interpolation_disocclusion or interpolation_main):
+            interpolation_disocclusion or interpolation_main or interpolation_final):
         if interpolation_setup:
             name = "frameinterpolation_setup"
             pass_header = "setup"
@@ -199,6 +206,11 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             pass_header = "disocclusion_mask"
             digest = "010533e686a5f38ed5ba52462617dd34597c7d6ce6b5eef6c90e2d595f1ff3e4"
             expected_bindings = INTERPOLATION_DISOCCLUSION_BINDINGS
+        elif interpolation_final:
+            name = "frameinterpolation_inpainting"
+            pass_header = "inpainting"
+            digest = "18e3b375a807532bdc3b2a5456540e0f4038f063f746f0870d1543b24788058f"
+            expected_bindings = INTERPOLATION_FINAL_BINDINGS
         else:
             name = "frameinterpolation"
             digest = "406e3a80cea88a3c9f3b2cab723e2b9d915965589ca45cdef84a313ef484a2d9"
@@ -244,10 +256,10 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             raise ValueError("Expected typed RG32F storage in the frame-interpolation reconstruction shader")
         if interpolation_atomics and not interpolation_reconstruct and info.capabilities != ("Shader",):
             raise ValueError(f"Expected only the core Shader capability in the {name} shader")
-        if interpolation_pyramid and set(info.capabilities) != {
+        if (interpolation_pyramid or interpolation_final) and set(info.capabilities) != {
             "Shader", "StorageImageReadWithoutFormat", "StorageImageWriteWithoutFormat",
         }:
-            raise ValueError(f"Expected formatless storage image access in the no-wave {name} shader")
+            raise ValueError(f"Expected formatless storage image access in the {name} shader")
         if (interpolation_disocclusion or interpolation_main) and info.capabilities != ("Shader", "StorageImageWriteWithoutFormat"):
             raise ValueError(f"Expected formatless storage image writes in the {name} shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
@@ -291,6 +303,8 @@ def main():
                               help="Build the stock main frame-interpolation pass")
     pass_options.add_argument("--interpolation-output-pyramid", action="store_true",
                               help="Build the no-wave frame-interpolation output color inpainting pyramid")
+    pass_options.add_argument("--interpolation-final", action="store_true",
+                              help="Build the stock final frame-interpolation inpainting and HUD composition pass")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
@@ -305,7 +319,8 @@ def main():
                               interpolation_flow_vectors=args.interpolation_flow_vectors,
                               interpolation_disocclusion=args.interpolation_disocclusion,
                               interpolation_main=args.interpolation_main,
-                              interpolation_output_pyramid=args.interpolation_output_pyramid)
+                              interpolation_output_pyramid=args.interpolation_output_pyramid,
+                              interpolation_final=args.interpolation_final)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -341,6 +356,8 @@ def main():
         label = "stock main frame-interpolation"
     if args.interpolation_output_pyramid:
         label = "no-wave frame-interpolation output color inpainting pyramid"
+    if args.interpolation_final:
+        label = "stock final frame-interpolation inpainting and HUD composition"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 

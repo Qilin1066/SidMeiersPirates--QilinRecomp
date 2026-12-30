@@ -209,7 +209,7 @@ next pass with two motion regions and one isolated outlier. Vulkan robust image
 access covers the shader's neighbor reads at the image edges. The stock V5 scale
 fixture compares coarse predictions against the known luma translation and checks
 that the winning vector doubles at the finer level.
-Frame interpolation still needs the remaining optical-flow and interpolation passes.
+The source-built interpolation fixtures exercise individual passes.
 
 ```powershell
 $luma = "$out/prepare_luma.spv"
@@ -248,6 +248,29 @@ python -B tools/fsr3_framegen_luma.py --scale-v5 --sdk-root $sdk --dxc 'C:/Tools
 cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_SCALE_V5_SPIRV=$scale" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
 ctest --preset windows-x64 -R 'fsr3-source-framegen-scale-v5' --output-on-failure
 ```
+
+### Source-built frame interpolation readback
+
+The main interpolation fixture writes packed RGB and a separate R8 mask.
+The output color pyramid uses these inputs to write weighted RGBA16F mip
+levels. The final inpainting fixture fills holes from the pyramid and checks
+HUD composition with separate present and HUD-less images. Its Vulkan device
+needs formatless storage reads and writes for the RGB and mask formats.
+
+```powershell
+$main = "$out/frameinterpolation_interpolate.spv"
+$outputPyramid = "$out/frameinterpolation_output_pyramid.spv"
+$final = "$out/frameinterpolation_final.spv"
+python -B tools/fsr3_framegen_luma.py --interpolation-main --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $main
+python -B tools/fsr3_framegen_luma.py --interpolation-output-pyramid --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $outputPyramid
+python -B tools/fsr3_framegen_luma.py --interpolation-final --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $final
+cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_MAIN_SPIRV=$main" "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_OUTPUT_PYRAMID_SPIRV=$outputPyramid" "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_FINAL_SPIRV=$final" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
+ctest --preset windows-x64 -R 'fsr3-source-framegen-interpolation-(main|output-pyramid|final)$' --output-on-failure --no-tests=error
+```
+
+These tests use authored input textures. Linked frame generation still needs
+game scene inputs, pass scheduling and presentation of the generated frame.
 
 ### Source-built Vulkan upscaler
 
