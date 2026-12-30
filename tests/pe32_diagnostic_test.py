@@ -956,6 +956,78 @@ def dynamic_library_fixture(path, *, mode="lifecycle"):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def atoi_fixture(path, *, invalid=None):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"MSVCR71.dll\0"
+    for offset, value in ((0xD0, b"\0\0atoi\0"), (0xE0, b"\0\0setlocale\0"), (0x110, b"\0\0CloseHandle\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, IDATA_RVA + 0xE0, 0, 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xF0, IDATA_RVA + 0x110, 0)
+    code = bytearray(bytes.fromhex("89e5"))
+    relocations = []
+    cursor = 0x140
+
+    def push_text(value):
+        nonlocal cursor
+        code.append(0x68)
+        if isinstance(value, int):
+            code.extend(struct.pack("<I", value))
+            return
+        text = value + b"\0"
+        assert IDATA_RAW + cursor + len(text) <= RELOC_RAW
+        image[IDATA_RAW + cursor:IDATA_RAW + cursor + len(text)] = text
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + cursor))
+        cursor += len(text)
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect_eax(value):
+        code.extend(b"\x3d" + struct.pack("<I", value) + bytes.fromhex("74020f0b"))
+
+    def parse(text, value):
+        push_text(text)
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c404"))
+        expect_eax(value)
+
+    if invalid is not None:
+        parse(invalid, 0)
+    else:
+        code.extend(bytes.fromhex("6a00"))
+        call(KERNEL_IAT + 4)  # Seeds guest LastError with ERROR_INVALID_HANDLE.
+        expect_eax(0)
+        for text, value in ((b"", 0), (b" \t\n\v\f\r+0042trailing", 42), (b"-27", 0xFFFFFFE5),
+                            (b"--3", 0), (b"+ 3", 0), (b"0x42", 0), (b"letters", 0),
+                            (b"2147483647", 0x7FFFFFFF), (b"2147483648", 0x80000000),
+                            (b"-2147483649", 0x7FFFFFFF), (b"4294967295", 0xFFFFFFFF),
+                            (b"4294967296", 0), (b"9223372036854775809x", 1),
+                            (b"\xa0+42", 0), (b"\x85+42", 0)):
+            parse(text, value)
+        kernel = ctypes.windll.kernel32
+        locale_code_page = ctypes.create_unicode_buffer(16)
+        if (kernel.GetACP() == 1252 and
+                kernel.GetLocaleInfoW(kernel.GetUserDefaultLCID(), 0x1004, locale_code_page,
+                                      len(locale_code_page)) and locale_code_page.value == "1252"):
+            push_text(b"")
+            code.extend(bytes.fromhex("6a02"))  # LC_CTYPE.
+            call(FIXTURE_IAT + 4)
+            code.extend(bytes.fromhex("83c40885c075020f0b"))
+            parse(b"\xa0+42", 42)
+            parse(b"\x85+42", 0)
+        call(KERNEL_IAT)
+        expect_eax(6)
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # Cdecl stack remains caller-owned.
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def module_filename_fixture(path, *, invalid_output=None):
     image = single_module_fixture(path, ("GetModuleFileNameA", "GetLastError"))
     expected = str(path.absolute()).encode("mbcs", errors="replace")
@@ -1974,6 +2046,19 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == address and event["access"] == "read_string", event
         print("PASS: diagnostic CRT _stricmp byte ordering, LC_CTYPE modes, LastError, checked inputs and cdecl stack")
+
+        atoi_target = root / "atoi.exe"
+        atoi_report = root / "atoi-stubs.hpp"
+        atoi_fixture(atoi_target)
+        result = invoke(exe, atoi_target, atoi_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(atoi_report) == [], result.stderr
+        for address in (0, 0x10000):
+            atoi_fixture(atoi_target, invalid=address)
+            result = invoke(exe, atoi_target, atoi_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == f"0x{address:08x}" and event["access"] == "read_string", event
+        print("PASS: diagnostic CRT atoi decimal prefix, modulo overflow, LC_CTYPE, LastError and guest bounds")
 
         library_target = root / "dynamic-library.exe"
         library_report = root / "dynamic-library-stubs.hpp"

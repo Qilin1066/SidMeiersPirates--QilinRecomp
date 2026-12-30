@@ -226,6 +226,25 @@ public:
         return 0;
     }
 
+    std::uint32_t parse_decimal_integer(std::string_view text) const {
+        while (!text.empty() && is_space(static_cast<unsigned char>(text.front()))) {
+            text.remove_prefix(1);
+        }
+        const bool negative = text.starts_with('-');
+        if (negative || text.starts_with('+')) {
+            text.remove_prefix(1);
+        }
+        std::uint32_t value = 0;
+        for (const auto character : text) {
+            if (character < '0' || character > '9') {
+                break;
+            }
+            // MSVCR71 performs 32-bit arithmetic even for strings beyond the int range.
+            value = value * 10u + static_cast<std::uint32_t>(character - '0');
+        }
+        return negative ? 0u - value : value;
+    }
+
 private:
     using Categories = std::array<bool, 5>;
     static_assert(LC_ALL == 0 && LC_COLLATE == 1 && LC_CTYPE == 2 && LC_MONETARY == 3 &&
@@ -233,6 +252,18 @@ private:
 
     static unsigned char ascii_lower(unsigned char byte) noexcept {
         return byte >= 'A' && byte <= 'Z' ? static_cast<unsigned char>(byte + ('a' - 'A')) : byte;
+    }
+
+    bool is_space(unsigned char character) const {
+        if (character < 0x80 || !categories_[LC_CTYPE - 1]) {
+            return character == ' ' || (character >= '\t' && character <= '\r');
+        }
+        const auto input = static_cast<char>(character);
+        const auto saved_error = GetLastError();
+        WORD type{};
+        const bool classified = GetStringTypeA(user_locale_, CT_CTYPE1, &input, 1, &type) != FALSE;
+        SetLastError(saved_error);
+        return classified && (type & C1_SPACE) != 0;
     }
 
     std::string format(std::uint32_t category, const Categories& selection) const {
@@ -471,6 +502,7 @@ constexpr Pe32ImportThunk get_file_version_info_size{"version.dll", std::string_
                                                     0xf1100200};
 constexpr Pe32ImportThunk get_file_version_info{"version.dll", std::string_view("GetFileVersionInfoA"), 0xf1100210};
 constexpr Pe32ImportThunk query_version_value{"version.dll", std::string_view("VerQueryValueA"), 0xf1100220};
+constexpr Pe32ImportThunk crt_atoi{"msvcr71.dll", std::string_view("atoi"), 0xf1100230};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -978,6 +1010,7 @@ int wmain(int argc, wchar_t** argv) {
             get_file_version_info_size,
             get_file_version_info,
             query_version_value,
+            crt_atoi,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1150,6 +1183,12 @@ int wmain(int argc, wchar_t** argv) {
                         const auto left = guest.string(args[0]);
                         const auto right = guest.string(args[1]);
                         return static_cast<std::uint32_t>(locale.compare_case_insensitive(left, right));
+                    });
+                    return true;
+                }
+                if (current.eip == crt_atoi.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
+                        return locale.parse_decimal_integer(guest.string(args[0]));
                     });
                     return true;
                 }
