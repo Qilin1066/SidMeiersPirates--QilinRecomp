@@ -771,6 +771,34 @@ def legacy_array_delete_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def startup_info_fixture(path, *, invalid=False):
+    image = single_module_fixture(path, ("GetStartupInfoA",))
+    code = bytearray(bytes.fromhex("89e583ec4889e7b912000000b8a5a5a5a5fcf3ab"))
+    # Prefill 72 bytes, then place the 68-byte output at an unaligned address.
+    code.extend(bytes.fromhex("6a01" if invalid else "8d74240256"))
+    code.extend(bytes.fromhex("ff15"))
+    relocations = [0x3000 | len(code)]
+    code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+    code.extend(bytes.fromhex("8d44240239c674020f0b"))  # output is two bytes above restored ESP
+    code.extend(bytes.fromhex("66817efea5a574020f0b"))  # prefix canary
+    code.extend(bytes.fromhex("833e4474020f0b"))  # cb == sizeof(STARTUPINFOA) on x86
+    for offset in (4, 8):
+        code.extend(bytes((0x8B, 0x46, offset)) + bytes.fromhex("80380074020f0b"))  # empty guest string
+    code.extend(bytes.fromhex("8d7e1031c0b90a000000f3af74020f0b"))  # window fields are zero
+    code.extend(bytes.fromhex("b8ffffffffb903000000f3af74020f0b"))  # invalid standard handles
+    code.extend(bytes.fromhex("66817e44a5a574020f0b"))  # suffix canary
+    title = str(path.resolve()).encode("mbcs", errors="replace") + b"\0"
+    title_offset = 0x100
+    assert IDATA_RAW + title_offset + len(title) <= RELOC_RAW
+    image[IDATA_RAW + title_offset:IDATA_RAW + title_offset + len(title)] = title
+    code.extend(bytes.fromhex("8b760cbf"))  # compare guest title to the executable path
+    relocations.append(0x3000 | len(code))
+    code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + title_offset))
+    code.extend(b"\xb9" + struct.pack("<I", len(title)))
+    code.extend(bytes.fromhex("f3a674020f0b89ec31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def legacy_mb_lead_fixture(path):
     image = single_module_fixture(path, ("_ismbblead", "setlocale", "_setmbcp"), b"MSVCR71.dll")
     code = bytearray(bytes.fromhex("89e5"))  # save ESP
@@ -1030,6 +1058,16 @@ def main():
         assert result.returncode == 1, result.stderr
         assert report_rows(mb_report) == [("msvcr71.dll", "_setmbcp", 1)], result.stderr
         print("PASS: legacy CRT default multibyte classification, locale independence and cdecl stack")
+
+        startup_target = root / "startup-info.exe"
+        startup_report = root / "startup-info-stubs.hpp"
+        startup_info_fixture(startup_target)
+        result = invoke(exe, startup_target, startup_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(startup_report) == [], result.stderr
+        startup_info_fixture(startup_target, invalid=True)
+        result = invoke(exe, startup_target, startup_report, "--strict-stubs")
+        assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
+        print("PASS: default x86 STARTUPINFOA bytes, stdcall cleanup, canaries and invalid buffer")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"

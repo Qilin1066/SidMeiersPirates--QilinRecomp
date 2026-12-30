@@ -250,6 +250,8 @@ struct MainArguments {
     std::uint32_t argv;
     std::uint32_t environment;
     std::uint32_t command_line;
+    std::uint32_t executable_path;
+    std::uint32_t empty_string;
 };
 
 MainArguments prepare_main_arguments(const Options& options, const fs::path& target, std::uint32_t base,
@@ -277,7 +279,8 @@ MainArguments prepare_main_arguments(const Options& options, const fs::path& tar
         const auto address = put_string(value);
         write32(bytes, slot, address);
     };
-    put(0, target.native());
+    const auto executable_path = put_string(target.native());
+    write32(bytes, 0, executable_path);
     for (std::size_t index = 0; index < options.guest_arguments.size(); ++index) {
         put((index + 1) * word, options.guest_arguments[index]);
     }
@@ -293,7 +296,7 @@ MainArguments prepare_main_arguments(const Options& options, const fs::path& tar
         append_command_argument(command_line, argument);
     }
     return {static_cast<std::uint32_t>(count), base, base + static_cast<std::uint32_t>(env_slot),
-            put_string(command_line)};
+            put_string(command_line), executable_path, put_string(L"")};
 }
 
 std::string normalized_module(std::string name) {
@@ -399,6 +402,8 @@ constexpr Pe32ImportThunk crt_string_construct{
     0xf1100110};
 constexpr Pe32ImportThunk crt_delete_array{"msvcr71.dll", std::string_view("??_V@YAXPAX@Z"), 0xf1100120};
 constexpr Pe32ImportThunk crt_is_mb_lead{"msvcr71.dll", std::string_view("_ismbblead"), 0xf1100130};
+constexpr Pe32ImportThunk get_startup_info{"kernel32.dll", std::string_view("GetStartupInfoA"), 0xf1100140};
+constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 constexpr std::uint32_t crt_locale_offset = 8;
@@ -564,6 +569,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_string_construct,
             crt_delete_array,
             crt_is_mb_lead,
+            get_startup_info,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -704,6 +710,24 @@ int wmain(int argc, wchar_t** argv) {
                     // Model the measured MSVCR71 single-byte startup mode, independent of setlocale.
                     // A guest _setmbcp call still stops at the unresolved import.
                     pirates::x86_abi::cdecl_call(current, guest, 1, [](auto) { return std::uint32_t{0}; });
+                    return true;
+                }
+                if (current.eip == get_startup_info.guest_address) {
+                    const auto saved_eax = current.eax;
+                    pirates::x86_abi::stdcall(current, guest, 1, [&](auto args) {
+                        // Default diagnostic process startup carries no inherited handles or window settings.
+                        const auto info = guest.write(args[0], guest_startup_info_size);
+                        std::ranges::fill(info, std::byte{});
+                        pirates::x86_abi::write32(info, 0, guest_startup_info_size);
+                        pirates::x86_abi::write32(info, 4, main_arguments.empty_string);
+                        pirates::x86_abi::write32(info, 8, main_arguments.empty_string);
+                        pirates::x86_abi::write32(info, 12, main_arguments.executable_path);
+                        constexpr auto guest_invalid_handle = 0xffffffffu;
+                        pirates::x86_abi::write32(info, 56, guest_invalid_handle);
+                        pirates::x86_abi::write32(info, 60, guest_invalid_handle);
+                        pirates::x86_abi::write32(info, 64, guest_invalid_handle);
+                        return saved_eax;
+                    });
                     return true;
                 }
                 if (current.eip == crt_string_construct.guest_address) {
