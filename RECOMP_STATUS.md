@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The display-mode enumeration snapshot 5466f29 completed a full Windows x64 Release build and passed 64 CTests in 37.69 seconds with one signed-FSR hardware skip. Win32 media, diagnostic D3D9, Vulkan readback and desktop presentation passed with Khronos core and synchronization validation enabled. Logs are d3d9-modes-full-build.log and d3d9-modes-full-ctest.log.
+
 - G39 / F33. The exact 5466f29 Clang x64 Release diagnostic passed display-mode count and enumeration on the installed-data probe, then reached IDirect3D9 slot 8 GetAdapterDisplayMode at guest return 0x005CCA24. The source executable SHA-256 stayed unchanged. The private Clang mode suite passed 3/3 in 0.93 seconds with Khronos core and synchronization validation. Logs are pc2004-d3d9-modes-clang-diagnostic.jsonl and d3d9-c20734c-clang/modes-5466f29-ctest.log.
 
 - F33. Commit 5466f29 implements GetAdapterModeCount and EnumAdapterModes using an immutable mode snapshot and exact 16-byte guest records. The headless Vulkan bridge keeps adapter identity from Vulkan and captures the primary Windows display's 32-bit modes separately. A live read-only GPU fixture matched all 151 unique modes against an independent GDI query, and the authored CPU fixture verified ordered filtering, bounds and unchanged guards. Windows x64 Release CTest passed 2/2 in 0.56 seconds under Khronos core and synchronization validation. The diff records 4 files changed, 181 insertions(+), 7 deletions(-). Logs are d3d9-display-mode-source/ctest.log and d3d9-display-mode-source/gpu-mode.log.
