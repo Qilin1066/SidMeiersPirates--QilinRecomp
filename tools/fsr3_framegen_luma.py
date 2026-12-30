@@ -49,6 +49,14 @@ INTERPOLATION_GAME_VECTOR_BINDINGS = {
     ("uniform_buffer", 0, 256, 1),
     ("sampler", 0, 320, 1),
 }
+INTERPOLATION_GAME_PYRAMID_BINDINGS = {
+    ("sampled_image", 0, 0, 1),
+    ("sampled_image", 0, 1, 1),
+    ("storage_buffer", 0, 128, 1),
+    *(("storage_image", 0, binding, 1) for binding in range(129, 141)),
+    ("uniform_buffer", 0, 256, 1),
+    ("uniform_buffer", 0, 257, 1),
+}
 
 
 def synchronize_divergence_reductions(data):
@@ -68,7 +76,7 @@ def synchronize_divergence_reductions(data):
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
                  interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False,
-                 interpolation_game_vectors=False):
+                 interpolation_game_vectors=False, interpolation_game_pyramid=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -120,7 +128,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
-    if interpolation_setup or interpolation_atomics:
+    if interpolation_setup or interpolation_atomics or interpolation_game_pyramid:
         if interpolation_setup:
             name = "frameinterpolation_setup"
             pass_header = "setup"
@@ -136,19 +144,28 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             pass_header = "reconstruct_previous_depth"
             digest = "d9e706880a4daab547b18f9d43f278e3be65a53a02068117d68d54776a81fbe4"
             expected_bindings = INTERPOLATION_PREVIOUS_DEPTH_BINDINGS
-        else:
+        elif interpolation_game_vectors:
             name = "frameinterpolation_game_motion_vector_field"
             pass_header = "game_motion_vector_field"
             digest = "d81ac16a4270aad379d78a553eae9b53eb8e15d86448c6682b984b43f4c6c786"
             expected_bindings = INTERPOLATION_GAME_VECTOR_BINDINGS
+        else:
+            name = "frameinterpolation_compute_game_vector_field_inpainting_pyramid"
+            pass_header = "compute_game_vector_field_inpainting_pyramid"
+            digest = "c63295ad6aec1119d988f58afd1c2cd9ac707962d5a861ada2809edabc0a8600"
+            expected_bindings = INTERPOLATION_GAME_PYRAMID_BINDINGS
+            extra_sources = (GPU_ROOT / "spd/ffx_spd.h",)
+            # The wave path emits a compute-derivative extension. AMD's shared-memory path keeps the stock sources.
+            defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
         shader_path = SHADER_ROOT / f"ffx_{name}_pass.hlsl"
         source_paths = (
             shader_path,
             *(GPU_ROOT / "frameinterpolation" / f"ffx_frameinterpolation_{header}.h"
               for header in ("callbacks_hlsl", "common", "resources", pass_header)),
             *(Path("api/internal/gpu") / f"{header}.h" for header in COMMON_HEADERS),
+            *extra_sources,
         )
-        expected_workgroup = (8, 8, 1)
+        expected_workgroup = (256, 1, 1) if interpolation_game_pyramid else (8, 8, 1)
     sources = {path: (sdk / path).read_bytes() for path in source_paths}
     closure = hashlib.sha256()
     for path, data in sorted(sources.items(), key=lambda item: item[0].as_posix()):
@@ -179,6 +196,10 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             raise ValueError("Expected typed RG32F storage in the frame-interpolation reconstruction shader")
         if (interpolation_previous_depth or interpolation_game_vectors) and info.capabilities != ("Shader",):
             raise ValueError(f"Expected only the core Shader capability in the {name} shader")
+        if interpolation_game_pyramid and set(info.capabilities) != {
+            "Shader", "StorageImageReadWithoutFormat", "StorageImageWriteWithoutFormat",
+        }:
+            raise ValueError("Expected formatless storage image access in the no-wave game-vector pyramid shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
             raise ValueError(f"Unexpected {name} shader interface")
@@ -210,6 +231,8 @@ def main():
                               help="Build stock half-motion depth reprojection for frame interpolation")
     pass_options.add_argument("--interpolation-game-vectors", action="store_true",
                               help="Build the stock frame-interpolation game-motion-vector field")
+    pass_options.add_argument("--interpolation-game-pyramid", action="store_true",
+                              help="Build the no-wave frame-interpolation game-vector inpainting pyramid")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
@@ -219,7 +242,8 @@ def main():
                               scale_v5=args.scale_v5, interpolation_setup=args.interpolation_setup,
                               interpolation_reconstruct=args.interpolation_reconstruct,
                               interpolation_previous_depth=args.interpolation_previous_depth,
-                              interpolation_game_vectors=args.interpolation_game_vectors)
+                              interpolation_game_vectors=args.interpolation_game_vectors,
+                              interpolation_game_pyramid=args.interpolation_game_pyramid)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -245,6 +269,8 @@ def main():
         label = "stock frame-interpolation half-motion depth reprojection"
     if args.interpolation_game_vectors:
         label = "stock frame-interpolation game-motion-vector field"
+    if args.interpolation_game_pyramid:
+        label = "no-wave frame-interpolation game-vector inpainting pyramid"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 
