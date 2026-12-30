@@ -578,14 +578,21 @@ constexpr Texel dependent_source{159, 13, 219, 95};
 constexpr Texel dependent_texel{237, 117, 43, 187};
 constexpr Texel reversed_texel{97, 47, 233, 211};
 constexpr Texel coordinate_texel{181, 217, 67, 101};
+constexpr Texel green_blue_texel{231, 105, 127, 191};
+constexpr Texel green_blue_coordinate_texel{53, 241, 163, 131};
 using TexturePixels = std::array<Texel, 20>;
 constexpr vk::ImageSubresourceRange texture_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 2, .layerCount = 1,
 };
 
 enum class SampleOpcode : std::uint32_t {
-    projected = 0x03010042u, biased = 0x03020042u, gradient = 0x0500005Du, lod = 0x0300005Fu, dependent = 0x45u,
+    projected = 0x03010042u, biased = 0x03020042u, gradient = 0x0500005Du, lod = 0x0300005Fu,
+    dependent_ar = 0x45u, dependent_gb = 0x46u,
 };
+
+constexpr bool is_dependent(SampleOpcode opcode) {
+    return opcode == SampleOpcode::dependent_ar || opcode == SampleOpcode::dependent_gb;
+}
 
 struct TextureSample {
     SampleOpcode opcode;
@@ -593,6 +600,15 @@ struct TextureSample {
     const char* label;
     std::uint32_t legacy_minor{};
     bool from_coordinate{};
+
+    const Texel& expected_texel() const {
+        switch (opcode) {
+        case SampleOpcode::projected: return projected_texel;
+        case SampleOpcode::dependent_ar: return from_coordinate ? coordinate_texel : dependent_texel;
+        case SampleOpcode::dependent_gb: return from_coordinate ? green_blue_coordinate_texel : green_blue_texel;
+        default: return mip_one_texel;
+        }
+    }
 };
 
 void upload_texture(const vk::raii::CommandBuffer& command, vk::Image image, const BoundBuffer& upload,
@@ -638,11 +654,11 @@ GraphicsPipelineCache texture_cache(const vk::raii::Device& device, const DebugU
         dcl, 0x80000000u, 0xE00F0000u, dcl, 0x80000005u, 0xE00F0001u,
         mov, 0xE00F0000u, 0x90E40000u, mov, 0xE00F0001u, 0x90E40001u, 0x0000FFFFu,
     };
-    if (sample.opcode == SampleOpcode::dependent) {
+    if (is_dependent(sample.opcode)) {
         const std::array pixel{
             0xFFFF0100u | sample.legacy_minor,
             sample.from_coordinate ? 0x40u : 0x42u, 0xB00F0000u, // TEXCOORD/TEX t0.
-            0x45u, 0xB00F0001u, 0xB0E40000u,                   // TEXREG2AR t1, t0.
+            static_cast<std::uint32_t>(sample.opcode), 0xB00F0001u, 0xB0E40000u, // TEXREG2AR/GB t1, t0.
             0x01u, 0x800F0000u, 0xB0E40001u, 0x0000FFFFu,     // MOV r0, t1.
         };
         return create_cache(device, pass, layout, create_d3d_shader(device, vs2, debug, "Texture test vertex shader"),
@@ -720,7 +736,7 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     for (std::size_t pixel = 0; pixel < 16; ++pixel) {
         source_pixels[pixel] = pixel % 4 < 2 ? projected_texel : other_base_texel;
     }
-    if (samples.front().opcode == SampleOpcode::dependent) {
+    if (is_dependent(samples.front().opcode)) {
         source_pixels[3 * 4] = dependent_source;
     }
     TexturePixels lookup_pixels;
@@ -728,6 +744,8 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     lookup_pixels[2 * 4 + 1] = dependent_texel;  // .ar selects (1,2).
     lookup_pixels[1 * 4 + 2] = reversed_texel;   // .ra would select (2,1).
     lookup_pixels[3] = coordinate_texel;        // TEXCOORD gives A = 1, R = .125.
+    lookup_pixels[3 * 4] = green_blue_texel;                  // .gb selects (0,3).
+    lookup_pixels[2 * 4 + 3] = green_blue_coordinate_texel;   // TEXCOORD gives G = .875, B = .625.
     upload_texture(command, *texture.image, upload, source_pixels);
     upload_texture(command, *lookup.image, lookup_upload, lookup_pixels);
     const auto projected_vertices = make_triangle(0.5f, {0.75f, 0.25f, 1.0f, 2.0f});
@@ -735,7 +753,7 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     // Ordinary sampling selects mip 0. The coordinate's w requests bias or an explicit LOD of 1.
     varying_vertices[4].color[0] = 2.0f;
     varying_vertices[5].color[1] = 2.0f;
-    const auto dependent_vertices = make_triangle(0.5f, {0.125f, 0.75f, 0.0f, 1.0f});
+    const auto dependent_vertices = make_triangle(0.5f, {0.125f, 0.875f, 0.625f, 1.0f});
     const auto index_bytes = std::as_bytes(std::span(indices));
     const std::array geometry{staging.upload(std::as_bytes(std::span(projected_vertices)), index_bytes),
                               staging.upload(std::as_bytes(std::span(varying_vertices)), index_bytes),
@@ -763,8 +781,7 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
             .width = static_cast<float>(width), .height = static_cast<float>(height), .maxDepth = 1.0f});
         command.setScissor(0, vk::Rect2D{.offset = {static_cast<int>(column * width), static_cast<int>(row * height)},
                                         .extent = {width, height}});
-        const auto& mesh = geometry[sample.opcode == SampleOpcode::projected ? 0 :
-                                    sample.opcode == SampleOpcode::dependent ? 2 : 1];
+        const auto& mesh = geometry[sample.opcode == SampleOpcode::projected ? 0 : is_dependent(sample.opcode) ? 2 : 1];
         command.bindVertexBuffers(0, mesh.buffer, mesh.vertex_offset);
         command.bindIndexBuffer(mesh.buffer, mesh.index_offset, vk::IndexType::eUint16);
         command.drawIndexed(3, 1, 0, 0, 0);
@@ -786,10 +803,7 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     for (std::uint32_t y = 0; y < target_size.height; ++y) {
         for (std::uint32_t x = 0; x < target_size.width; ++x) {
             const auto& sample = samples[(y / height) * 2 + x / width];
-            const auto& expected = sample.opcode == SampleOpcode::projected ? projected_texel :
-                sample.opcode == SampleOpcode::dependent ?
-                    (sample.from_coordinate ? coordinate_texel : dependent_texel) : mip_one_texel;
-            if (pixels[y * target_size.width + x] != expected) {
+            if (pixels[y * target_size.width + x] != sample.expected_texel()) {
                 throw std::runtime_error(std::format("{} produced the wrong texel at ({}, {})", sample.label, x, y));
             }
         }
@@ -984,18 +998,26 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
     constexpr std::array explicit_samples{
         TextureSample{SampleOpcode::gradient, true, "PS 3 TEXLDD"}, TextureSample{SampleOpcode::lod, true, "PS 3 TEXLDL"},
     };
-    constexpr std::array dependent_samples{
-        TextureSample{SampleOpcode::dependent, false, "PS 1.1 TEXREG2AR", 1},
-        TextureSample{SampleOpcode::dependent, false, "PS 1.2 TEXREG2AR", 2},
-        TextureSample{SampleOpcode::dependent, false, "PS 1.3 TEXREG2AR", 3},
-        TextureSample{SampleOpcode::dependent, false, "PS 1.3 TEXCOORD/TEXREG2AR", 3, true},
+    constexpr std::array dependent_ar_samples{
+        TextureSample{SampleOpcode::dependent_ar, false, "PS 1.1 TEXREG2AR", 1},
+        TextureSample{SampleOpcode::dependent_ar, false, "PS 1.2 TEXREG2AR", 2},
+        TextureSample{SampleOpcode::dependent_ar, false, "PS 1.3 TEXREG2AR", 3},
+        TextureSample{SampleOpcode::dependent_ar, false, "PS 1.3 TEXCOORD/TEXREG2AR", 3, true},
+    };
+    constexpr std::array dependent_gb_samples{
+        TextureSample{SampleOpcode::dependent_gb, false, "PS 1.2 TEXREG2GB", 2},
+        TextureSample{SampleOpcode::dependent_gb, false, "PS 1.3 TEXREG2GB", 3},
+        TextureSample{SampleOpcode::dependent_gb, false, "PS 1.2 TEXCOORD/TEXREG2GB", 2, true},
+        TextureSample{SampleOpcode::dependent_gb, false, "PS 1.3 TEXCOORD/TEXREG2GB", 3, true},
     };
     verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
                             implicit_samples);
     verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
                             explicit_samples);
     verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
-                            dependent_samples);
+                            dependent_ar_samples);
+    verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
+                            dependent_gb_samples);
 }
 
 std::string verify_adapter(VulkanValidationLog& validation) {

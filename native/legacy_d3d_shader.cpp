@@ -19,13 +19,18 @@ enum class Opcode : std::uint16_t {
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
     crs = 33, sgn = 34, abs = 35, nrm = 36, sincos = 37,
-    texcoord = 64, texkill = 65, texld = 66, texreg2ar = 69, expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88,
+    texcoord = 64, texkill = 65, texld = 66, texreg2ar = 69, texreg2gb = 70,
+    expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88,
     dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
 };
 
 enum class TextureControl : unsigned { none = 0, project = 1, bias = 2 };
+
+constexpr bool legacy_dependent_sample(Opcode opcode) noexcept {
+    return opcode == Opcode::texreg2ar || opcode == Opcode::texreg2gb;
+}
 
 enum class File : unsigned {
     temporary = 0, input = 1, constant = 2, texture = 3, raster = 4, color = 5,
@@ -116,6 +121,7 @@ private:
     std::size_t offset_{};
     Stage stage_ = Stage::vertex;
     unsigned model_{};
+    unsigned minor_{};
     unsigned runtime_constants_{};
     bool executable_ = false;
     bool uses_nrm_ = false;
@@ -316,16 +322,19 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
     }
     if (!legacy_texture_writes_.insert(reg.index).second) fail("repeated texture instruction for one stage");
     std::string value;
-    if (opcode == Opcode::texreg2ar) {
+    if (legacy_dependent_sample(opcode)) {
+        const bool green_blue = opcode == Opcode::texreg2gb;
+        if (green_blue && minor_ < 2) fail("TEXREG2GB requires pixel shader model 1.2 or 1.3");
         const auto source_token = operands[1];
         check_parameter(source_token);
         const auto source_register = reg_of(source_token);
         if (source_register.file != File::texture || source_register.index >= reg.index ||
             !legacy_texture_writes_.contains(source_register.index) ||
             ((source_token >> 16) & 0xfffu) != identity_swizzle) {
-            fail("TEXREG2AR requires an earlier initialized, unmodified texture register");
+            fail(green_blue ? "TEXREG2GB requires an earlier initialized, unmodified texture register"
+                            : "TEXREG2AR requires an earlier initialized, unmodified texture register");
         }
-        value = std::format("texture(d3d_s{}, {}.wx)", reg.index, reg_name(source_register));
+        value = std::format("texture(d3d_s{}, {}.{})", reg.index, reg_name(source_register), green_blue ? "yz" : "wx");
     } else {
         legacy_coordinates_.insert(reg.index);
         const auto texcoord = 2 + reg.index;
@@ -520,7 +529,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
     case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::expp: case Opcode::logp:
-    case Opcode::lit: case Opcode::dsx: case Opcode::dsy: case Opcode::texreg2ar:
+    case Opcode::lit: case Opcode::dsx: case Opcode::dsy: case Opcode::texreg2ar: case Opcode::texreg2gb:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
     case Opcode::crs: case Opcode::dst: case Opcode::pow:
@@ -548,7 +557,7 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
         texture_kill(token);
         return;
     }
-    if (opcode == Opcode::texcoord || opcode == Opcode::texreg2ar || (opcode == Opcode::texld && legacy_pixel())) {
+    if (opcode == Opcode::texcoord || legacy_dependent_sample(opcode) || (opcode == Opcode::texld && legacy_pixel())) {
         legacy_texture(opcode, operands);
         return;
     }
@@ -758,9 +767,9 @@ ShaderSource Translator::run() {
     const auto kind = version >> 16;
     model_ = (version >> 8) & 0xffu;
     stage_ = kind == 0xfffe ? Stage::vertex : Stage::fragment;
-    const auto minor = version & 0xffu;
-    const bool modern = (model_ == 2 || model_ == 3) && minor == 0;
-    const bool legacy = model_ == 1 && minor >= 1 && minor <= (vertex() ? 1u : 3u);
+    minor_ = version & 0xffu;
+    const bool modern = (model_ == 2 || model_ == 3) && minor_ == 0;
+    const bool legacy = model_ == 1 && minor_ >= 1 && minor_ <= (vertex() ? 1u : 3u);
     if ((kind != 0xfffe && kind != 0xffff) || (!modern && !legacy)) {
         fail("expected VS 1.1, PS 1.1–1.3, or D3D9 vertex/pixel shader model 2.0 or 3.0");
     }
