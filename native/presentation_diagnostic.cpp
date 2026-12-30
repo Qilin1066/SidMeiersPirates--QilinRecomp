@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -47,15 +48,31 @@ void exercise_window_transitions(Win32Presenter& presenter, Clock::time_point st
     };
     const auto initial = wait_for_state(presenter, deadline, first, "Initial presentation did not complete");
 
-    presenter.resize(640, 420);
+    constexpr auto maximum = std::numeric_limits<std::uint32_t>::max();
+    for (const auto invalid : {PresentationExtent{0, 363}, PresentationExtent{709, 0},
+                               PresentationExtent{65536, 363}, PresentationExtent{709, 65536},
+                               PresentationExtent{maximum, 363}, PresentationExtent{709, maximum}}) {
+        bool rejected = false;
+        try {
+            presenter.resize(invalid.width, invalid.height);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            throw std::runtime_error("Presenter accepted a client extent outside the WM_SIZE range");
+        }
+    }
+    const auto requested = initial.width == 709 && initial.height == 363 ? PresentationExtent{713, 367}
+                                                                        : PresentationExtent{709, 363};
+    presenter.resize(requested.width, requested.height);
     const auto recreated = wait_for_state(presenter, deadline, [&](const PresenterStats& stats) {
         if (stats.recreations > initial.recreations && stats.drawable &&
-            (stats.width != initial.width || stats.height != initial.height)) {
+            stats.width == requested.width && stats.height == requested.height) {
             return true;
         }
         presenter.present(diagnostic_frame(start));
         return false;
-    }, "Resize did not recreate the swapchain at a new extent");
+    }, "Resize did not recreate the swapchain at the requested client extent");
     const auto resized = wait_for_state(presenter, deadline, [&](const PresenterStats& stats) {
         if (stats.presented > recreated.presented) {
             return true;

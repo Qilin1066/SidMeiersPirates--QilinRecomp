@@ -51,11 +51,11 @@ struct WindowRequest {
     std::uint32_t height{};
 };
 
-PresentationExtent checked_initial_extent(PresentationExtent extent) {
+PresentationExtent checked_client_extent(PresentationExtent extent) {
     // The guest WM_SIZE payload carries two unsigned 16-bit client dimensions.
     constexpr auto maximum = std::numeric_limits<std::uint16_t>::max();
     if (!extent.width || !extent.height || extent.width > maximum || extent.height > maximum) {
-        throw std::invalid_argument("Initial Win32 client dimensions must be between 1 and 65535");
+        throw std::invalid_argument("Win32 client dimensions must be between 1 and 65535");
     }
     return extent;
 }
@@ -736,17 +736,14 @@ Win32Presenter::Win32Presenter(PresentationOptions options) {
     impl_ = std::make_unique<Impl>(std::move(options), initial_client);
 }
 Win32Presenter::Win32Presenter(PresentationOptions options, PresentationExtent initial_client)
-    : impl_(std::make_unique<Impl>(std::move(options), checked_initial_extent(initial_client))) {}
+    : impl_(std::make_unique<Impl>(std::move(options), checked_client_extent(initial_client))) {}
 Win32Presenter::~Win32Presenter() = default;
 
 bool Win32Presenter::present(PresentationFrame frame) { return impl_->present(std::move(frame)); }
 
 void Win32Presenter::resize(std::uint32_t width, std::uint32_t height) {
-    constexpr auto maximum = static_cast<std::uint32_t>(std::numeric_limits<LONG>::max() / 2);
-    if (!width || !height || width > maximum || height > maximum) {
-        throw std::invalid_argument("Invalid Win32 presentation size");
-    }
-    impl_->request({WindowAction::resize, width, height});
+    const auto extent = checked_client_extent({width, height});
+    impl_->request({WindowAction::resize, extent.width, extent.height});
 }
 
 void Win32Presenter::minimize() { impl_->request({WindowAction::minimize}); }
