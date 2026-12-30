@@ -1,4 +1,4 @@
-"""Compile AMD FSR 3.1.6 optical-flow shaders for Vulkan 1.3."""
+"""Compile AMD FSR 3.1.6 optical-flow and frame-interpolation passes for Vulkan 1.3."""
 
 import argparse
 import hashlib
@@ -20,6 +20,12 @@ SHARED_SOURCES = (
 )
 LUMA_BINDINGS = {("sampled_image", 0, 0, 1), ("storage_image", 0, 128, 1), ("uniform_buffer", 0, 256, 1)}
 PYRAMID_BINDINGS = {("storage_image", 0, binding, 1) for binding in range(128, 135)}
+INTERPOLATION_SETUP_BINDINGS = {
+    ("sampled_image", 0, 0, 1),
+    ("storage_image", 0, 132, 1),
+    ("storage_buffer", 0, 133, 1),
+    ("uniform_buffer", 0, 256, 1),
+}
 
 
 def synchronize_divergence_reductions(data):
@@ -37,7 +43,8 @@ def synchronize_divergence_reductions(data):
 
 
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
-                 divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False):
+                 divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
+                 interpolation_setup=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -88,12 +95,24 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
+    if interpolation_setup:
+        name = "frameinterpolation_setup"
+        shader_path = SHADER_ROOT / "ffx_frameinterpolation_setup_pass.hlsl"
+        source_paths = (
+            shader_path,
+            *(GPU_ROOT / "frameinterpolation" / f"ffx_frameinterpolation_{header}.h"
+              for header in ("callbacks_hlsl", "common", "resources", "setup")),
+            *(Path("api/internal/gpu") / f"{header}.h" for header in COMMON_HEADERS),
+        )
+        digest = "31bf355622d6f56be304989f5d4a36367f8b51c3286e61669050b5e5934d5432"
+        expected_workgroup = (8, 8, 1)
+        expected_bindings = INTERPOLATION_SETUP_BINDINGS
     sources = {path: (sdk / path).read_bytes() for path in source_paths}
     closure = hashlib.sha256()
     for path, data in sorted(sources.items(), key=lambda item: item[0].as_posix()):
         closure.update(path.as_posix().encode("ascii") + b"\0" + hashlib.sha256(data).digest())
     if closure.hexdigest() != digest:
-        raise ValueError(f"Optical-flow shader sources do not match FidelityFX SDK v2.4.0 ({SDK_COMMIT})")
+        raise ValueError(f"{name} shader sources do not match FidelityFX SDK v2.4.0 ({SDK_COMMIT})")
     if portable_divergence:
         sources[shader_header] = synchronize_divergence_reductions(sources[shader_header])
 
@@ -115,7 +134,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             raise ValueError("Expected subgroup arithmetic in the stock optical-flow V5 shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
-            raise ValueError("Unexpected optical-flow shader interface")
+            raise ValueError(f"Unexpected {name} shader interface")
         subprocess.run([str(validator), "--target-env", "vulkan1.3", str(shader)], check=True)
         shader.replace(output)
     return hashlib.sha256(data).hexdigest()
@@ -136,13 +155,15 @@ def main():
     pass_options.add_argument("--flow-v5", action="store_true", help="Build the stock subgroup optical-flow V5 search pass")
     pass_options.add_argument("--filter-v5", action="store_true", help="Build the stock optical-flow V5 motion filter")
     pass_options.add_argument("--scale-v5", action="store_true", help="Build the stock optical-flow V5 prediction scale pass")
+    pass_options.add_argument("--interpolation-setup", action="store_true",
+                              help="Build the stock frame-interpolation setup pass")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
                               args.spirv_val.resolve(strict=True), args.output.resolve(),
                               pyramid=args.pyramid, histogram=args.histogram, divergence=args.divergence,
                               portable_divergence=args.portable_divergence, flow_v5=args.flow_v5, filter_v5=args.filter_v5,
-                              scale_v5=args.scale_v5)
+                              scale_v5=args.scale_v5, interpolation_setup=args.interpolation_setup)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -159,7 +180,10 @@ def main():
         name = "stock V5 filter"
     if args.scale_v5:
         name = "stock V5 prediction scale"
-    print(f"PASS: validated FSR 3.1.6 optical-flow {name} shader (SHA-256 {digest})")
+    label = f"optical-flow {name}"
+    if args.interpolation_setup:
+        label = "stock frame-interpolation setup"
+    print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 
 
