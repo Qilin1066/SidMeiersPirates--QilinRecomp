@@ -49,7 +49,7 @@ INTERPOLATION_GAME_VECTOR_BINDINGS = {
     ("uniform_buffer", 0, 256, 1),
     ("sampler", 0, 320, 1),
 }
-INTERPOLATION_GAME_PYRAMID_BINDINGS = {
+INTERPOLATION_PYRAMID_BINDINGS = {
     ("sampled_image", 0, 0, 1),
     ("sampled_image", 0, 1, 1),
     ("storage_buffer", 0, 128, 1),
@@ -100,7 +100,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
                  interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False,
                  interpolation_game_vectors=False, interpolation_game_pyramid=False, interpolation_flow_vectors=False,
-                 interpolation_disocclusion=False, interpolation_main=False):
+                 interpolation_disocclusion=False, interpolation_main=False, interpolation_output_pyramid=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -117,6 +117,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
     interpolation_atomics = (interpolation_reconstruct or interpolation_previous_depth or
                              interpolation_game_vectors or interpolation_flow_vectors)
+    interpolation_pyramid = interpolation_game_pyramid or interpolation_output_pyramid
     if histogram or divergence or portable_divergence or interpolation_atomics:
         # Vulkan image atomics require a concrete format. The stock host uses R32_UINT for these.
         flags = tuple(flag for flag in DXC_FLAGS if flag != "-fspv-use-unknown-image-format")
@@ -153,7 +154,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
-    if interpolation_setup or interpolation_atomics or interpolation_game_pyramid or interpolation_disocclusion or interpolation_main:
+    if (interpolation_setup or interpolation_atomics or interpolation_pyramid or
+            interpolation_disocclusion or interpolation_main):
         if interpolation_setup:
             name = "frameinterpolation_setup"
             pass_header = "setup"
@@ -174,11 +176,16 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             pass_header = "game_motion_vector_field"
             digest = "d81ac16a4270aad379d78a553eae9b53eb8e15d86448c6682b984b43f4c6c786"
             expected_bindings = INTERPOLATION_GAME_VECTOR_BINDINGS
-        elif interpolation_game_pyramid:
-            name = "frameinterpolation_compute_game_vector_field_inpainting_pyramid"
-            pass_header = "compute_game_vector_field_inpainting_pyramid"
-            digest = "c63295ad6aec1119d988f58afd1c2cd9ac707962d5a861ada2809edabc0a8600"
-            expected_bindings = INTERPOLATION_GAME_PYRAMID_BINDINGS
+        elif interpolation_pyramid:
+            if interpolation_game_pyramid:
+                pass_header = "compute_game_vector_field_inpainting_pyramid"
+                digest = "c63295ad6aec1119d988f58afd1c2cd9ac707962d5a861ada2809edabc0a8600"
+            else:
+                # The color pyramid consumes the split RGB output and R8 hole mask from main interpolation.
+                pass_header = "compute_inpainting_pyramid"
+                digest = "7ac008f7754c1d1ddf7e5506f3d7540bd277c381c69c6b4215c4a15845f3d578"
+            name = f"frameinterpolation_{pass_header}"
+            expected_bindings = INTERPOLATION_PYRAMID_BINDINGS
             extra_sources = (GPU_ROOT / "spd/ffx_spd.h",)
             # The wave path emits a compute-derivative extension. AMD's shared-memory path keeps the stock sources.
             defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
@@ -206,7 +213,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             *(Path("api/internal/gpu") / f"{header}.h" for header in COMMON_HEADERS),
             *extra_sources,
         )
-        expected_workgroup = (256, 1, 1) if interpolation_game_pyramid else (8, 8, 1)
+        expected_workgroup = (256, 1, 1) if interpolation_pyramid else (8, 8, 1)
     sources = {path: (sdk / path).read_bytes() for path in source_paths}
     closure = hashlib.sha256()
     for path, data in sorted(sources.items(), key=lambda item: item[0].as_posix()):
@@ -237,10 +244,10 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             raise ValueError("Expected typed RG32F storage in the frame-interpolation reconstruction shader")
         if interpolation_atomics and not interpolation_reconstruct and info.capabilities != ("Shader",):
             raise ValueError(f"Expected only the core Shader capability in the {name} shader")
-        if interpolation_game_pyramid and set(info.capabilities) != {
+        if interpolation_pyramid and set(info.capabilities) != {
             "Shader", "StorageImageReadWithoutFormat", "StorageImageWriteWithoutFormat",
         }:
-            raise ValueError("Expected formatless storage image access in the no-wave game-vector pyramid shader")
+            raise ValueError(f"Expected formatless storage image access in the no-wave {name} shader")
         if (interpolation_disocclusion or interpolation_main) and info.capabilities != ("Shader", "StorageImageWriteWithoutFormat"):
             raise ValueError(f"Expected formatless storage image writes in the {name} shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
@@ -282,6 +289,8 @@ def main():
                               help="Build the stock frame-interpolation disocclusion mask")
     pass_options.add_argument("--interpolation-main", action="store_true",
                               help="Build the stock main frame-interpolation pass")
+    pass_options.add_argument("--interpolation-output-pyramid", action="store_true",
+                              help="Build the no-wave frame-interpolation output color inpainting pyramid")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
@@ -295,7 +304,8 @@ def main():
                               interpolation_game_pyramid=args.interpolation_game_pyramid,
                               interpolation_flow_vectors=args.interpolation_flow_vectors,
                               interpolation_disocclusion=args.interpolation_disocclusion,
-                              interpolation_main=args.interpolation_main)
+                              interpolation_main=args.interpolation_main,
+                              interpolation_output_pyramid=args.interpolation_output_pyramid)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -329,6 +339,8 @@ def main():
         label = "stock frame-interpolation disocclusion mask"
     if args.interpolation_main:
         label = "stock main frame-interpolation"
+    if args.interpolation_output_pyramid:
+        label = "no-wave frame-interpolation output color inpainting pyramid"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 
