@@ -6,6 +6,7 @@
 #include <compare>
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -19,7 +20,7 @@ enum class Opcode : std::uint16_t {
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
     crs = 33, sgn = 34, abs = 35, nrm = 36, sincos = 37,
-    texcoord = 64, texkill = 65, texld = 66, texreg2ar = 69, texreg2gb = 70,
+    texcoord = 64, texkill = 65, texld = 66, texreg2ar = 69, texreg2gb = 70, texm3x2pad = 71, texm3x2tex = 72,
     expp = 78, logp = 79, cnd = 80, def = 81, texdp3tex = 83, texdp3 = 85, cmp = 88,
     dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
@@ -30,7 +31,8 @@ enum class TextureControl : unsigned { none = 0, project = 1, bias = 2 };
 
 constexpr bool legacy_dependent_texture(Opcode opcode) noexcept {
     return opcode == Opcode::texreg2ar || opcode == Opcode::texreg2gb ||
-           opcode == Opcode::texdp3 || opcode == Opcode::texdp3tex;
+           opcode == Opcode::texdp3 || opcode == Opcode::texdp3tex ||
+           opcode == Opcode::texm3x2pad || opcode == Opcode::texm3x2tex;
 }
 
 enum class File : unsigned {
@@ -142,6 +144,7 @@ private:
     std::set<unsigned> used_samplers_;
     std::set<unsigned> legacy_coordinates_;
     std::set<unsigned> legacy_texture_writes_;
+    std::optional<std::pair<unsigned, Register>> legacy_matrix_row_;
     std::vector<Attribute> inputs_;
     std::vector<Attribute> outputs_;
     std::string body_;
@@ -284,8 +287,8 @@ std::string Translator::source(std::uint32_t token) {
         }
     } else if (reg.file == File::temporary && reg.index < temporary_limit()) {
         locals_.insert(reg);
-    } else if (legacy_pixel() && reg.file == File::texture && legacy_texture_writes_.contains(reg.index)) {
-        // A SM1 texture instruction has already populated this register.
+    } else if (legacy_pixel() && reg.file == File::texture && locals_.contains(reg)) {
+        // A SM1 texture instruction has already populated this register. Matrix padding is internal.
     } else if (!std::ranges::any_of(inputs_, [&](const auto& input) { return input.reg == reg; })) {
         if (model_ == 1 && reg.file == File::input && reg.index < (vertex() ? 16u : 2u)) {
             // VS1.1 input registers may be supplied by the separate vertex declaration.
@@ -324,16 +327,19 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
     if (!legacy_texture_writes_.insert(reg.index).second) fail("repeated texture instruction for one stage");
     std::string value;
     if (legacy_dependent_texture(opcode)) {
-        const bool dot_product = opcode == Opcode::texdp3 || opcode == Opcode::texdp3tex;
+        const bool matrix = opcode == Opcode::texm3x2pad || opcode == Opcode::texm3x2tex;
+        const bool dot_product = matrix || opcode == Opcode::texdp3 || opcode == Opcode::texdp3tex;
         const auto name = [&] {
             switch (opcode) {
             case Opcode::texdp3: return "TEXDP3";
             case Opcode::texdp3tex: return "TEXDP3TEX";
+            case Opcode::texm3x2pad: return "TEXM3X2PAD";
+            case Opcode::texm3x2tex: return "TEXM3X2TEX";
             case Opcode::texreg2gb: return "TEXREG2GB";
             default: return "TEXREG2AR";
             }
         }();
-        if (opcode != Opcode::texreg2ar && minor_ < 2) {
+        if (!matrix && opcode != Opcode::texreg2ar && minor_ < 2) {
             fail(std::format("{} requires pixel shader model 1.2 or 1.3", name));
         }
         const auto source_token = operands[1];
@@ -341,7 +347,7 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
         const auto source_register = reg_of(source_token);
         const auto source_modifier = (source_token >> 24) & 15u;
         if (source_register.file != File::texture || source_register.index >= reg.index ||
-            !legacy_texture_writes_.contains(source_register.index) ||
+            !locals_.contains(source_register) ||
             ((source_token >> 16) & 0xffu) != identity_swizzle ||
             (source_modifier != 0 && !(dot_product && source_modifier == 4))) {
             fail(std::format("{} requires an earlier initialized, {} texture register", name,
@@ -350,8 +356,27 @@ void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> op
         if (dot_product) {
             legacy_coordinates_.insert(reg.index);
             const auto dot = std::format("dot(d3d_input{}.xyz, ({}).xyz)", 2 + reg.index, source(source_token));
-            value = opcode == Opcode::texdp3tex ? std::format("texture(d3d_s{}, vec2({}, 0.0))", reg.index, dot)
-                                                : "vec4(" + dot + ')';
+            switch (opcode) {
+            case Opcode::texm3x2pad:
+                legacy_matrix_row_.emplace(reg.index, source_register);
+                body_ += std::format("    float d3d_matrix_u{} = {};\n", reg.index, dot);
+                return;
+            case Opcode::texm3x2tex:
+                if (!legacy_matrix_row_ || legacy_matrix_row_->first + 1 != reg.index ||
+                    legacy_matrix_row_->second != source_register) {
+                    fail("TEXM3X2TEX requires a preceding TEXM3X2PAD with adjacent destination and matching source");
+                }
+                value = std::format("texture(d3d_s{}, vec2(d3d_matrix_u{}, {}))",
+                                    reg.index, legacy_matrix_row_->first, dot);
+                legacy_matrix_row_.reset();
+                break;
+            case Opcode::texdp3tex:
+                value = std::format("texture(d3d_s{}, vec2({}, 0.0))", reg.index, dot);
+                break;
+            default:
+                value = "vec4(" + dot + ')';
+                break;
+            }
         } else {
             value = std::format("texture(d3d_s{}, {}.{})", reg.index, reg_name(source_register),
                                 opcode == Opcode::texreg2gb ? "yz" : "wx");
@@ -551,7 +576,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
     case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::expp: case Opcode::logp:
     case Opcode::lit: case Opcode::dsx: case Opcode::dsy: case Opcode::texreg2ar: case Opcode::texreg2gb:
-    case Opcode::texdp3: case Opcode::texdp3tex:
+    case Opcode::texdp3: case Opcode::texdp3tex: case Opcode::texm3x2pad: case Opcode::texm3x2tex:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
     case Opcode::crs: case Opcode::dst: case Opcode::pow:
@@ -800,6 +825,7 @@ ShaderSource Translator::run() {
         const auto token = words_[cursor++];
         const auto opcode = static_cast<Opcode>(token & 0xffffu);
         if (opcode == Opcode::end) {
+            if (legacy_matrix_row_) fail("incomplete TEXM3X2PAD sequence");
             if (token != 0xffffu || cursor != words_.size()) fail("malformed END or trailing tokens");
             if (legacy_pixel() && legacy_color_written_) {
                 add_attribute(outputs_, {Register{File::temporary, 0}, 0, 15});
@@ -814,6 +840,9 @@ ShaderSource Translator::run() {
             if ((token & 0x80000000u) != 0 || count > words_.size() - cursor) fail("malformed COMMENT payload");
             cursor += count;
             continue;
+        }
+        if (legacy_matrix_row_ && opcode != Opcode::texm3x2tex) {
+            fail("TEXM3X2PAD must be followed by TEXM3X2TEX");
         }
         if ((token & 0xf0000000u) != 0) fail("unsupported predication or coissue");
         const auto control = static_cast<TextureControl>((token >> 16) & 0xffu);

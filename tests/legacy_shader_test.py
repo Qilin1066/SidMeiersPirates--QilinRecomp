@@ -212,6 +212,48 @@ def check_legacy_texture_dot(tool, root, dot_opcode, sample_dot):
         assert not output.exists()
 
 
+def check_legacy_texture_matrix(tool, root):
+    shader = root / "legacy-texm3x2.bin"
+    output = shader.with_suffix(".spv")
+    t0, t1, t2, t3 = (register(3, stage) for stage in range(4))
+    src0, src1, src2 = (register(3, stage, source=True) for stage in range(3))
+    tail = (1, register(0), src2, 0xFFFF)
+    pad = (71, t1, src0)
+    sample = (72, t2, src0)
+    for minor, initializer, second_source in ((1, 66, src0), (2, 64, src0), (3, 66, src0 | (4 << 24))):
+        binary(shader, (0xFFFF0100 | minor, initializer, t0, *pad, 72, t2, second_source, *tail))
+        run(tool, "d3d", shader, output)
+        module = spirv(output)
+        check_stage(module, 4)
+        assert locations(module, 1) == {2, 3, 4}
+        samples = [args for opcode, args in module if opcode == 87]
+        assert len(samples) == (2 if initializer == 66 else 1), "Matrix padding consumed a sampler"
+        loads = {args[1]: args[2] for opcode, args in module if opcode == 61}
+        bindings = {args[0]: args[2] for opcode, args in module if opcode == 71 and args[1] == 33}
+        assert bindings[loads[samples[-1][2]]] == 2
+        dots = [args[1] for opcode, args in module if opcode == 148]
+        assert len(dots) == 2
+        coordinates, = [args[2:] for opcode, args in module if opcode == 80 and args[1] == samples[-1][3]]
+        assert all(component == dot or loads.get(component) in
+                   {args[0] for opcode, args in module if opcode == 62 and args[1] == dot}
+                   for component, dot in zip(coordinates, dots, strict=True)), "Matrix row order changed"
+        output.unlink()
+
+    for code, offset, reason in (
+        ((66, t0, *sample, *tail), 3, "preceding TEXM3X2PAD"),
+        ((66, t0, *pad, 0xFFFF), 6, "incomplete TEXM3X2PAD"),
+        ((66, t0, *pad, 0, *sample, *tail), 6, "must be followed"),
+        ((66, t0, *pad, 72, t3, src0, *tail), 6, "adjacent destination"),
+        ((66, t0, 66, t1, 71, t2, src0, 72, t3, src1, *tail), 8, "matching source"),
+        ((66, t0, 71, t1, src0 | (2 << 24), *sample, *tail), 3, "unmodified or _bx2"),
+        ((66, t0, *pad, *sample, 1, register(0), src1, 0xFFFF), 9, "undeclared register"),
+    ):
+        binary(shader, (0xFFFF0103, *code))
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert f"D3D9 DWORD {offset}:" in result.stderr and reason in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check_texture_controls(tool, root):
     shader = root / "texture-control.bin"
     output = shader.with_suffix(".spv")
@@ -740,6 +782,7 @@ def check(tool, root):
     check_legacy_dependent_sampling(tool, root, 70, [1, 2], ((2, 66), (3, 66), (2, 64), (3, 64)))
     check_legacy_texture_dot(tool, root, 85, False)
     check_legacy_texture_dot(tool, root, 83, True)
+    check_legacy_texture_matrix(tool, root)
     check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
     check_vector_math(tool, root)

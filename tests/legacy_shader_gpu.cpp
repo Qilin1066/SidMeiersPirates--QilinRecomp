@@ -602,6 +602,9 @@ constexpr Texel green_blue_texel{231, 105, 127, 191};
 constexpr Texel green_blue_coordinate_texel{53, 241, 163, 131};
 constexpr Texel dot_texel{35, 161, 243, 145};
 constexpr Texel signed_dot_texel{213, 89, 169, 75};
+constexpr Texel matrix_texel{119, 57, 177, 249};
+constexpr Texel matrix_coordinate_texel{61, 173, 203, 83};
+constexpr Texel signed_matrix_texel{249, 89, 71, 123};
 using TexturePixels = std::array<Texel, 20>;
 constexpr vk::ImageSubresourceRange texture_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 2, .layerCount = 1,
@@ -609,12 +612,12 @@ constexpr vk::ImageSubresourceRange texture_range{
 
 enum class SampleOpcode : std::uint32_t {
     projected = 0x03010042u, biased = 0x03020042u, gradient = 0x0500005Du, lod = 0x0300005Fu,
-    dependent_ar = 0x45u, dependent_gb = 0x46u, dependent_dot = 0x53u,
+    dependent_ar = 0x45u, dependent_gb = 0x46u, dependent_matrix = 0x48u, dependent_dot = 0x53u,
 };
 
 constexpr bool is_dependent(SampleOpcode opcode) {
     return opcode == SampleOpcode::dependent_ar || opcode == SampleOpcode::dependent_gb ||
-           opcode == SampleOpcode::dependent_dot;
+           opcode == SampleOpcode::dependent_dot || opcode == SampleOpcode::dependent_matrix;
 }
 
 struct TextureSample {
@@ -631,6 +634,9 @@ struct TextureSample {
         case SampleOpcode::dependent_ar: return from_coordinate ? coordinate_texel : dependent_texel;
         case SampleOpcode::dependent_gb: return from_coordinate ? green_blue_coordinate_texel : green_blue_texel;
         case SampleOpcode::dependent_dot: return bx2 ? signed_dot_texel : dot_texel;
+        case SampleOpcode::dependent_matrix:
+            if (bx2) return from_coordinate ? signed_dot_texel : signed_matrix_texel;
+            return from_coordinate ? matrix_coordinate_texel : matrix_texel;
         default: return mip_one_texel;
         }
     }
@@ -680,6 +686,25 @@ GraphicsPipelineCache texture_cache(const vk::raii::Device& device, const DebugU
         mov, 0xE00F0000u, 0x90E40000u, mov, 0xE00F0001u, 0x90E40001u, 0x0000FFFFu,
     };
     if (is_dependent(sample.opcode)) {
+        constexpr std::array matrix_vertex{
+            0xFFFE0200u, dcl, 0x80000000u, 0x900F0000u, dcl, 0x80000005u, 0x900F0001u,
+            0x05000051u, 0xA00F0000u, 0x3E800000u, 0x3EC00000u, 0x3F000000u, 0x3F400000u, // Row U
+            0x05000051u, 0xA00F0001u, 0x00000000u, 0x00000000u, 0x3F600000u, 0x3F800000u, // Row V
+            mov, 0xC00F0000u, 0x90E40000u, mov, 0xE00F0000u, 0x90E40001u,
+            mov, 0xE00F0001u, 0xA0E40000u, mov, 0xE00F0002u, 0xA0E40001u, 0x0000FFFFu,
+        };
+        if (sample.opcode == SampleOpcode::dependent_matrix) {
+            const auto source = sample.bx2 ? 0xB4E40000u : 0xB0E40000u;
+            const std::array pixel{
+                0xFFFF0100u | sample.legacy_minor,
+                sample.from_coordinate ? 0x40u : 0x42u, 0xB00F0000u,
+                0x47u, 0xB00F0001u, source, 0x48u, 0xB00F0002u, source,
+                0x01u, 0x800F0000u, 0xB0E40002u, 0x0000FFFFu,
+            };
+            return create_cache(device, pass, layout,
+                                create_d3d_shader(device, matrix_vertex, debug, "Matrix texture vertex shader"),
+                                create_d3d_shader(device, pixel, debug, sample.label));
+        }
         constexpr std::array dot_vertex{
             0xFFFE0200u, dcl, 0x80000000u, 0x900F0000u, dcl, 0x80000005u, 0x900F0001u,
             0x05000051u, 0xA00F0000u, 0x3E800000u, 0x3EC00000u, 0x3F000000u, 0x3F400000u, // c0 = (.25,.375,.5,.75).
@@ -741,11 +766,13 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
                                        .stageFlags = vk::ShaderStageFlagBits::eFragment},
         vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = combined, .descriptorCount = 1,
                                        .stageFlags = vk::ShaderStageFlagBits::eFragment},
+        vk::DescriptorSetLayoutBinding{.binding = 2, .descriptorType = combined, .descriptorCount = 1,
+                                       .stageFlags = vk::ShaderStageFlagBits::eFragment},
     };
-    const auto set_layout = device.createDescriptorSetLayout({.bindingCount = 2, .pBindings = bindings.data()});
+    const auto set_layout = device.createDescriptorSetLayout({.bindingCount = 3, .pBindings = bindings.data()});
     const auto set_layouts = std::array{*set_layout};
     const auto layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = set_layouts.data()});
-    const vk::DescriptorPoolSize pool_size{.type = combined, .descriptorCount = 2};
+    const vk::DescriptorPoolSize pool_size{.type = combined, .descriptorCount = 3};
     const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size});
     const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1,
@@ -754,11 +781,15 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     const std::array image_infos{
         vk::DescriptorImageInfo{.sampler = *sampler, .imageView = *texture.view,
                                 .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        vk::DescriptorImageInfo{.sampler = *sampler,
+                                .imageView = samples.front().opcode == SampleOpcode::dependent_matrix
+                                    ? *texture.view : *lookup.view,
+                                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
         vk::DescriptorImageInfo{.sampler = *sampler, .imageView = *lookup.view,
                                 .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
     };
     device.updateDescriptorSets(vk::WriteDescriptorSet{
-        .dstSet = descriptor, .descriptorCount = 2, .descriptorType = combined, .pImageInfo = image_infos.data(),
+        .dstSet = descriptor, .descriptorCount = 3, .descriptorType = combined, .pImageInfo = image_infos.data(),
     }, {});
 
     const auto slot = staging.begin_frame();
@@ -781,6 +812,9 @@ void verify_texture_controls(const vk::raii::PhysicalDevice& physical, const vk:
     lookup_pixels[2 * 4 + 3] = green_blue_coordinate_texel;   // TEXCOORD gives G = .875, B = .625.
     lookup_pixels[2] = dot_texel;                            // Unsigned dot selects (2,0).
     lookup_pixels[0] = signed_dot_texel;                     // _bx2 dot selects (0,0).
+    lookup_pixels[3 * 4 + 2] = matrix_texel;                 // Matrix on a sample selects (2,3).
+    lookup_pixels[2 * 4 + 2] = matrix_coordinate_texel;      // Matrix on initial coordinates selects (2,2).
+    lookup_pixels[2 * 4] = signed_matrix_texel;              // _bx2 matrix on a sample selects (0,2).
     upload_texture(command, *texture.image, upload, source_pixels);
     upload_texture(command, *lookup.image, lookup_upload, lookup_pixels);
     const auto projected_vertices = make_triangle(0.5f, {0.75f, 0.25f, 1.0f, 2.0f});
@@ -1051,6 +1085,12 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
         TextureSample{SampleOpcode::dependent_dot, false, "PS 1.2 TEXCOORD/TEXDP3TEX", 2, true},
         TextureSample{SampleOpcode::dependent_dot, false, "PS 1.3 TEXCOORD/TEXDP3TEX _bx2", 3, true, true},
     };
+    constexpr std::array dependent_matrix_samples{
+        TextureSample{SampleOpcode::dependent_matrix, false, "PS 1.1 TEXM3X2TEX", 1},
+        TextureSample{SampleOpcode::dependent_matrix, false, "PS 1.3 TEXM3X2TEX _bx2", 3, false, true},
+        TextureSample{SampleOpcode::dependent_matrix, false, "PS 1.2 TEXCOORD/TEXM3X2TEX", 2, true},
+        TextureSample{SampleOpcode::dependent_matrix, false, "PS 1.3 TEXCOORD/TEXM3X2TEX _bx2", 3, true, true},
+    };
     verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
                             implicit_samples);
     verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
@@ -1061,6 +1101,8 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
                             dependent_gb_samples);
     verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
                             dependent_dot_samples);
+    verify_texture_controls(physical, device, debug, staging, *pass, *framebuffer, *color.image, readback,
+                            dependent_matrix_samples);
 }
 
 std::string verify_adapter(VulkanValidationLog& validation) {
