@@ -22,6 +22,7 @@
 #include <sstream>
 #include <system_error>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -246,8 +247,7 @@ void append_command_argument(std::wstring& line, std::wstring_view argument) {
 }
 
 struct MainArguments {
-    std::uint32_t count;
-    std::uint32_t argv;
+    std::vector<std::string> argv;
     std::uint32_t environment;
     std::uint32_t command_line;
     std::uint32_t executable_path;
@@ -259,9 +259,7 @@ MainArguments prepare_main_arguments(const Options& options, const fs::path& tar
     using pirates::x86_abi::write32;
     constexpr auto word = sizeof(std::uint32_t);
     auto bytes = memory.write(base, DiagnosticCpu::crt_arguments_size);
-    const auto count = options.guest_arguments.size() + 1;
-    const auto env_slot = (count + 1) * word;
-    std::size_t cursor = env_slot + (options.guest_environment.size() + 1) * word;
+    std::size_t cursor = (options.guest_environment.size() + 1) * word;
     if (cursor > bytes.size()) {
         throw std::invalid_argument("Guest CRT argument vectors exceed the arena");
     }
@@ -275,28 +273,46 @@ MainArguments prepare_main_arguments(const Options& options, const fs::path& tar
         cursor += encoded.size() + 1;
         return address;
     };
-    const auto put = [&](std::size_t slot, std::wstring_view value) {
-        const auto address = put_string(value);
-        write32(bytes, slot, address);
-    };
     const auto executable_path = put_string(target.native());
-    write32(bytes, 0, executable_path);
-    for (std::size_t index = 0; index < options.guest_arguments.size(); ++index) {
-        put((index + 1) * word, options.guest_arguments[index]);
-    }
+    std::vector<std::string> argv{guest_ansi(target.native())};
+    argv.reserve(options.guest_arguments.size() + 1);
     for (std::size_t index = 0; index < options.guest_environment.size(); ++index) {
-        put(env_slot + index * word, options.guest_environment[index]);
+        write32(bytes, index * word, put_string(options.guest_environment[index]));
     }
-    write32(bytes, count * word, 0);
-    write32(bytes, env_slot + options.guest_environment.size() * word, 0);
+    write32(bytes, options.guest_environment.size() * word, 0);
     std::wstring command_line;
     append_command_argument(command_line, target.native());
     for (const auto& argument : options.guest_arguments) {
+        argv.push_back(guest_ansi(argument));
         command_line.push_back(L' ');
         append_command_argument(command_line, argument);
     }
-    return {static_cast<std::uint32_t>(count), base, base + static_cast<std::uint32_t>(env_slot),
-            put_string(command_line), executable_path, put_string(L"")};
+    return {std::move(argv), base, put_string(command_line), executable_path, put_string(L"")};
+}
+
+std::uint32_t copy_argument_vector(const std::vector<std::string>& argv, pirates::GuestHeap& heap,
+                                   const X86Memory& memory) {
+    constexpr auto word = sizeof(std::uint32_t);
+    auto cursor = (argv.size() + 1) * word;
+    auto size = cursor;
+    for (const auto& arg : argv) {
+        size += arg.size() + 1;
+    }
+    if (size > DiagnosticCpu::crt_heap_size) {
+        return 0;
+    }
+    const auto allocation = heap.allocate(static_cast<std::uint32_t>(size));
+    if (!allocation.address) {
+        return 0;
+    }
+    const auto bytes = memory.write(allocation.address, size);
+    for (std::size_t i = 0; i < argv.size(); ++i) {
+        pirates::x86_abi::write32(bytes, i * word, allocation.address + static_cast<std::uint32_t>(cursor));
+        std::memcpy(bytes.data() + cursor, argv[i].c_str(), argv[i].size() + 1);
+        cursor += argv[i].size() + 1;
+    }
+    pirates::x86_abi::write32(bytes, argv.size() * word, 0);
+    return allocation.address;
 }
 
 std::string normalized_module(std::string name) {
@@ -404,11 +420,13 @@ constexpr Pe32ImportThunk crt_delete_array{"msvcr71.dll", std::string_view("??_V
 constexpr Pe32ImportThunk crt_is_mb_lead{"msvcr71.dll", std::string_view("_ismbblead"), 0xf1100130};
 constexpr Pe32ImportThunk get_startup_info{"kernel32.dll", std::string_view("GetStartupInfoA"), 0xf1100140};
 constexpr Pe32ImportThunk get_key_state{"user32.dll", std::string_view("GetKeyState"), 0xf1100150};
+constexpr Pe32ImportThunk get_crt_argv{"msvcr71.dll", std::string_view("__p___argv"), 0xf1100160};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 constexpr std::uint32_t crt_locale_offset = 8;
 constexpr std::size_t crt_locale_capacity = 2048;
+constexpr std::uint32_t crt_argv_offset = crt_locale_offset + crt_locale_capacity;
 
 struct Observation {
     std::uint64_t count{};
@@ -572,6 +590,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_is_mb_lead,
             get_startup_info,
             get_key_state,
+            get_crt_argv,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -584,7 +603,9 @@ int wmain(int argc, wchar_t** argv) {
         pirates::x86_abi::write32(memory.write(pirates::diagnostic_crt_data_exports, 4), 0,
                                  main_arguments.command_line);
         const auto crt_data = cpu.crt_data_address();
+        const auto crt_argv = crt_data + crt_argv_offset;
         pirates::x86_abi::write32(memory.write(crt_data + crt_fmode_offset, 4), 0, _O_TEXT);
+        pirates::x86_abi::write32(memory.write(crt_argv, 4), 0, 0);
         const auto locale_address = crt_data + crt_locale_offset;
         DiagnosticLocale locale(locale_address, memory.write(locale_address, crt_locale_capacity));
         const auto media = std::make_shared<Win32Media>(Win32MediaConfig{cpu.media_address(),
@@ -647,11 +668,21 @@ int wmain(int argc, wchar_t** argv) {
                         const auto argc_out = guest.write(args[0], 4);
                         const auto argv_out = guest.write(args[1], 4);
                         const auto env_out = guest.write(args[2], 4);
-                        write32(argc_out, 0, main_arguments.count);
-                        write32(argv_out, 0, main_arguments.argv);
+                        // Diagnostic arguments come from explicit launch options, including on repeated calls.
+                        const auto argv = copy_argument_vector(main_arguments.argv, crt_heap, guest);
+                        if (!argv) {
+                            return std::uint32_t{0xffffffff};
+                        }
+                        write32(guest.write(crt_argv, 4), 0, argv);
+                        write32(argc_out, 0, static_cast<std::uint32_t>(main_arguments.argv.size()));
+                        write32(argv_out, 0, argv);
                         write32(env_out, 0, main_arguments.environment);
                         return 0u;
                     });
+                    return true;
+                }
+                if (current.eip == get_crt_argv.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 0, [crt_argv](auto) { return crt_argv; });
                     return true;
                 }
                 if (current.eip == crt_memset.guest_address) {

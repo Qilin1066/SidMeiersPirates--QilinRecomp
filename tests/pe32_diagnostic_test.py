@@ -431,6 +431,36 @@ def main_arguments_fixture(path, arguments=(), environment=(), failure=None):
     write_kernel_fixture(path, image, code, [relocation])
 
 
+def argv_accessor_fixture(path):
+    image = single_module_fixture(path, ("__p___argv", "__getmainargs"), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e583ec14c745f000000000"))  # reserve CRT output slots, zero startup mode
+    relocations = []
+
+    def call(index):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+
+    def getmainargs():
+        code.extend(bytes.fromhex("8d45f0506a008d45f4508d45f8508d45fc50"))
+        call(1)
+        code.extend(bytes.fromhex("83c41485c074020f0b"))  # cdecl cleanup and success
+        code.extend(bytes.fromhex("837dfc0274020f0b"))  # argc == 2
+        code.extend(bytes.fromhex("8b55f8391774020f0b"))  # argv out equals *cell
+
+    call(0)
+    code.extend(bytes.fromhex("89c7833f0074020f0b893f"))  # stable cell initially null, then writable
+    call(0)
+    code.extend(bytes.fromhex("39f874020f0b393874020f0b"))
+    getmainargs()
+    code.extend(bytes.fromhex("89d68b5e04803b6f74020f0bc60358"))  # retain and change old argv[1]
+    code.extend(bytes.fromhex("8b45f48945ec"))  # save envp
+    getmainargs()
+    code.extend(bytes.fromhex("39f275020f0b8b420439d875020f0b80386f74020f0b803b5874020f0b"))
+    code.extend(bytes.fromhex("8b45f43945ec74020f0b8d45ec39c474020f0b89ec31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def memset_fixture(path, *, invalid=False):
     image = single_module_fixture(path, ("memset",), b"MSVCR71.dll")
     code = bytearray(bytes.fromhex("89e56811223344"))  # guest local DWORD with guard bytes
@@ -1015,6 +1045,13 @@ def main():
             result = invoke(exe, args_target, args_report, "--strict-stubs")
             assert result.returncode == 1 and message in result.stderr, result.stderr
         print("PASS: CRT argument and environment vectors, empty defaults, cdecl frame and invalid setup")
+
+        argv_target = root / "crt-argv-cell.exe"
+        argv_report = root / "argv-cell-stubs.hpp"
+        argv_accessor_fixture(argv_target)
+        result = invoke(exe, argv_target, argv_report, "--strict-stubs", "--guest-arg", "original")
+        assert result.returncode == 0 and report_rows(argv_report) == [], result.stderr
+        print("PASS: legacy CRT writable argv cell, fresh allocations and stable environment")
 
         memset_target = root / "crt-memset.exe"
         memset_report = root / "memset-stubs.hpp"
