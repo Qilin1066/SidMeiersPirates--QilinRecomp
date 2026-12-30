@@ -143,10 +143,32 @@ std::string guest_ansi(std::wstring_view value) {
     return result;
 }
 
+void append_command_argument(std::wstring& line, std::wstring_view argument) {
+    const bool quoted = argument.empty() || argument.find_first_of(L" \t") != std::wstring_view::npos;
+    if (quoted) {
+        line.push_back(L'"');
+    }
+    std::size_t slashes = 0;
+    for (const auto character : argument) {
+        if (character == L'\\') {
+            ++slashes;
+            continue;
+        }
+        line.append(character == L'"' ? 2 * slashes + 1 : slashes, L'\\');
+        line.push_back(character);
+        slashes = 0;
+    }
+    line.append(quoted ? 2 * slashes : slashes, L'\\');
+    if (quoted) {
+        line.push_back(L'"');
+    }
+}
+
 struct MainArguments {
     std::uint32_t count;
     std::uint32_t argv;
     std::uint32_t environment;
+    std::uint32_t command_line;
 };
 
 MainArguments prepare_main_arguments(const Options& options, const fs::path& target, std::uint32_t base,
@@ -160,14 +182,19 @@ MainArguments prepare_main_arguments(const Options& options, const fs::path& tar
     if (cursor > bytes.size()) {
         throw std::invalid_argument("Guest CRT argument vectors exceed the arena");
     }
-    const auto put = [&](std::size_t slot, std::wstring_view value) {
+    const auto put_string = [&](std::wstring_view value) {
         const auto encoded = guest_ansi(value);
         if (encoded.size() >= bytes.size() - cursor) {
             throw std::invalid_argument("Guest CRT arguments and environment exceed the arena");
         }
-        write32(bytes, slot, base + static_cast<std::uint32_t>(cursor));
+        const auto address = base + static_cast<std::uint32_t>(cursor);
         std::memcpy(bytes.data() + cursor, encoded.c_str(), encoded.size() + 1);
         cursor += encoded.size() + 1;
+        return address;
+    };
+    const auto put = [&](std::size_t slot, std::wstring_view value) {
+        const auto address = put_string(value);
+        write32(bytes, slot, address);
     };
     put(0, target.native());
     for (std::size_t index = 0; index < options.guest_arguments.size(); ++index) {
@@ -178,7 +205,14 @@ MainArguments prepare_main_arguments(const Options& options, const fs::path& tar
     }
     write32(bytes, count * word, 0);
     write32(bytes, env_slot + options.guest_environment.size() * word, 0);
-    return {static_cast<std::uint32_t>(count), base, base + static_cast<std::uint32_t>(env_slot)};
+    std::wstring command_line;
+    append_command_argument(command_line, target.native());
+    for (const auto& argument : options.guest_arguments) {
+        command_line.push_back(L' ');
+        append_command_argument(command_line, argument);
+    }
+    return {static_cast<std::uint32_t>(count), base, base + static_cast<std::uint32_t>(env_slot),
+            put_string(command_line)};
 }
 
 std::string normalized_module(std::string name) {
@@ -274,6 +308,7 @@ constexpr Pe32ImportThunk register_crt_exit{"msvcr71.dll", std::string_view("_on
 constexpr Pe32ImportThunk run_crt_exit{"msvcr71.dll", std::string_view("_cexit"), 0xf1100090};
 constexpr Pe32ImportThunk get_crt_main_arguments{"msvcr71.dll", std::string_view("__getmainargs"), 0xf11000a0};
 constexpr Pe32ImportThunk crt_memset{"msvcr71.dll", std::string_view("memset"), 0xf11000b0};
+constexpr Pe32ImportThunk get_command_line{"kernel32.dll", std::string_view("GetCommandLineA"), 0xf11000c0};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 
@@ -429,6 +464,7 @@ int wmain(int argc, wchar_t** argv) {
             run_crt_exit,
             get_crt_main_arguments,
             crt_memset,
+            get_command_line,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -510,6 +546,10 @@ int wmain(int argc, wchar_t** argv) {
                         }
                         return args[0];
                     });
+                    return true;
+                }
+                if (current.eip == get_command_line.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 0, [&](auto) { return main_arguments.command_line; });
                     return true;
                 }
                 return trace.missing_call(current, guest);

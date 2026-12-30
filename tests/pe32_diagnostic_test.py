@@ -452,6 +452,32 @@ def memset_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def command_line_fixture(path, arguments):
+    image = single_module_fixture(path, ("GetCommandLineA",))
+    expected = subprocess.list2cmdline([str(path.resolve()), *arguments]).encode("mbcs", errors="replace") + b"\0"
+    code = bytearray(bytes.fromhex("89e5"))  # preserve the original ESP for a zero-argument stdcall check
+    relocations = []
+
+    def call():
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+
+    call()
+    code.extend(bytes.fromhex("89c389c6bf"))  # EBX = stable pointer, ESI = actual, EDI = expected
+    expected_offset = len(code)
+    relocations.append(0x3000 | expected_offset)
+    code.extend(bytes(4))
+    code.extend(bytes.fromhex("b9") + struct.pack("<I", len(expected)))
+    code.extend(bytes.fromhex("fcf3a674020f0b"))  # CLD / REPE CMPSB / assert equal
+    call()
+    code.extend(bytes.fromhex("39d874020f0b39ec74020f0b31c0c3"))  # pointer lifetime, ESP, successful return
+    struct.pack_into("<I", code, expected_offset, IMAGE_BASE + TEXT_RVA + len(code))
+    code.extend(expected)
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -601,6 +627,15 @@ def main():
         result = invoke(exe, memset_target, memset_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: diagnostic CRT memset pointer, low byte, untouched guards and zero size")
+
+        command_target = root / "x86 command line.exe"
+        command_report = root / "command-line-stubs.hpp"
+        for arguments in ((), ("space here", 'quote"inside', "", "path with trailing" + "\\")):
+            command_line_fixture(command_target, arguments)
+            explicit = [argument for value in arguments for argument in ("--guest-arg", value)]
+            result = invoke(exe, command_target, command_report, "--strict-stubs", *explicit)
+            assert result.returncode == 0 and report_rows(command_report) == [], result.stderr
+        print("PASS: guest command-line quoting, stable storage and x86 stdcall return")
 
 
 

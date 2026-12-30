@@ -370,6 +370,8 @@ an empty guest environment by default. Repeat `--guest-arg TEXT` and
 `--guest-env NAME=VALUE` to supply explicit guest startup inputs. These are
 stored in guest memory and do not modify or inherit the host environment.
 This startup path supports the observed non-wildcard ANSI CRT mode.
+The diagnostic `GetCommandLineA` returns the same target and arguments as
+a stable, quoted guest string.
 
 Use `--data-dir DIR` to select the guest file root and `--max-instructions N` to set the execution budget. Diagnostic file calls open existing files read-only. The runtime uses an in-memory registry, headless audio, polling waits and a manual clock. It supplies a small guest TEB and maps through the PE32 loader. Binaries that need unsupported Windows loader services or thunks can stop before reaching their later imports.
 
