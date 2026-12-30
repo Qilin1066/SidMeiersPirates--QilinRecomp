@@ -76,7 +76,7 @@ enum class Api : std::uint32_t {
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
-    GetDateFormatAnsi, GetTimeFormatAnsi
+    GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi
 };
 
 struct Definition {
@@ -156,8 +156,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "FileTimeToSystemTime", 2, FALSE},
     Definition{"kernel32.dll", "GetDateFormatA", 6, 0},
     Definition{"kernel32.dll", "GetTimeFormatA", 6, 0},
+    Definition{"kernel32.dll", "SetCurrentDirectoryA", 1, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetTimeFormatAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::SetCurrentDirectoryAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -377,7 +378,7 @@ bool invalid_component(std::wstring_view component) {
            std::wstring_view(L"123456789\u00b9\u00b2\u00b3").find(stem.back()) != std::wstring_view::npos;
 }
 
-NativeHandle pin_directory(const std::filesystem::path& path) {
+NativeHandle pin_directory(const std::filesystem::path& path, DWORD not_directory = ERROR_ACCESS_DENIED) {
     auto handle = checked_handle(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
                                              nullptr, OPEN_EXISTING,
                                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -385,8 +386,11 @@ NativeHandle pin_directory(const std::filesystem::path& path) {
     if (!GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &info, sizeof(info))) {
         api_error(GetLastError());
     }
-    if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
         api_error(ERROR_ACCESS_DENIED);
+    }
+    if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        api_error(not_directory);
     }
     return handle;
 }
@@ -425,12 +429,13 @@ struct VirtualPath {
     std::vector<NativeHandle> parents;
 };
 
-enum class PathPurpose { access, search };
+enum class PathPurpose { access, search, directory };
 
 VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
-                         PathPurpose purpose = PathPurpose::access) {
+                         std::wstring_view current_directory, PathPurpose purpose = PathPurpose::access) {
     std::ranges::replace(name, L'/', L'\\');
-    if (name.empty() || name.starts_with(L"\\\\") || name.back() == L'\\') {
+    const bool directory = purpose == PathPurpose::directory;
+    if (name.empty() || name.starts_with(L"\\\\") || (!directory && name.back() == L'\\')) {
         api_error(ERROR_INVALID_NAME);
     }
     // A rooted DOS path selects the same virtual root regardless of the guest drive letter.
@@ -439,10 +444,19 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
         name.erase(0, 3);
     } else if (name.front() == L'\\') {
         name.erase(0, 1);
+    } else if (!current_directory.empty()) {
+        name.insert(0, 1, L'\\');
+        name.insert(0, current_directory);
+    }
+    if (directory && !name.empty() && name.back() == L'\\') {
+        name.pop_back();
     }
 
     VirtualPath result{root, {}};
     result.parents.push_back(pin_directory(root));
+    if (directory && name.empty()) {
+        return result;
+    }
     for (std::size_t offset = 0;;) {
         const auto separator = name.find(L'\\', offset);
         const auto last = separator == std::wstring::npos;
@@ -456,7 +470,7 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
             result.path /= std::wstring(component);
             return result;
         }
-        if (component != L"." || last) {
+        if (component != L"." || (last && !directory)) {
             if (invalid_component(component)) {
                 api_error(ERROR_INVALID_NAME);
             }
@@ -464,12 +478,13 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
             if (!matched && !last) {
                 api_error(ERROR_PATH_NOT_FOUND);
             }
-            if (!matched && purpose == PathPurpose::search) {
+            if (!matched && (purpose == PathPurpose::search || directory)) {
                 api_error(ERROR_FILE_NOT_FOUND);
             }
             result.path /= matched ? *matched : std::wstring(component);
-            if (!last) {
-                result.parents.push_back(pin_directory(result.path));
+            if (!last || directory) {
+                const DWORD not_directory = directory ? (last ? ERROR_DIRECTORY : ERROR_PATH_NOT_FOUND) : ERROR_ACCESS_DENIED;
+                result.parents.push_back(pin_directory(result.path, not_directory));
             }
         }
         if (last) {
@@ -850,6 +865,7 @@ private:
     std::uint32_t random_state_ = 1;
     std::mutex mutex_;
     std::mutex paths_;
+    std::wstring current_directory_; // Relative to root_ and shared by this guest's threads.
     std::uint32_t next_token_ = 1;
     std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
     std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
@@ -1037,10 +1053,10 @@ std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint3
     if (main_module_ && !main_module_->launch_path.empty()) {
         std::ranges::replace(name, L'/', L'\\');
         if (equal_ordinal(name, main_module_->launch_path)) {
-            name = main_module_->basename;
+            name = L"\\" + main_module_->basename;
         }
     }
-    const auto target = virtual_path(root_, std::move(name));
+    const auto target = virtual_path(root_, std::move(name), current_directory_);
     const auto host_disposition = disposition == CREATE_ALWAYS ? OPEN_ALWAYS : disposition;
     if (disposition == CREATE_ALWAYS && !(args[1] & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA))) {
         api_error(ERROR_ACCESS_DENIED);
@@ -1074,7 +1090,7 @@ std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint3
 std::uint32_t Win32Thunks::Impl::find_first(std::uint32_t pattern, std::uint32_t address, const X86Memory& memory) {
     const auto output = memory.write(address, guest_find_data_size);
     const std::lock_guard paths_lock(paths_);
-    auto search = virtual_path(root_, widen(memory.string(pattern)), PathPurpose::search);
+    auto search = virtual_path(root_, widen(memory.string(pattern)), current_directory_, PathPurpose::search);
     WIN32_FIND_DATAW entry{};
     const auto first = FindFirstFileW(search.path.c_str(), &entry);
     if (first == INVALID_HANDLE_VALUE) {
@@ -1765,7 +1781,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::GetFileAttributes: {
         const auto name = widen(memory.string(args[0]));
         const std::lock_guard paths_lock(paths_);
-        const auto target = virtual_path(root_, name);
+        const auto target = virtual_path(root_, name, current_directory_);
         const auto handle = checked_handle(CreateFileW(target.path.c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -1777,6 +1793,25 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
             api_error(ERROR_ACCESS_DENIED);
         }
         return info.FileAttributes;
+    }
+    case Api::SetCurrentDirectoryAnsi: {
+        auto name = widen(memory.string(args[0]));
+        const std::lock_guard paths_lock(paths_);
+        const auto host_root = std::wstring_view(root_.native()).substr(4);
+        // The diagnostic receives the absolute path of its input image. Alias only the configured directory.
+        if (headless_diagnostics_) {
+            std::ranges::replace(name, L'/', L'\\');
+            auto requested = std::wstring_view(name);
+            if (requested.size() > host_root.size() && requested.back() == L'\\') {
+                requested.remove_suffix(1);
+            }
+            if (equal_ordinal(requested, host_root)) {
+                name = L"\\";
+            }
+        }
+        const auto target = virtual_path(root_, std::move(name), current_directory_, PathPurpose::directory);
+        current_directory_ = target.path == root_ ? std::wstring{} : target.path.lexically_relative(root_).native();
+        return TRUE;
     }
     case Api::FindFirst:
         return find_first(args[0], args[1], memory);

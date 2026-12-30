@@ -65,6 +65,7 @@ public:
         std::filesystem::remove(path / L"MiXeD" / L"\u00c9crit.BIN", error);
         std::filesystem::remove(path / L"MiXeD" / L"Link.BIN", error);
         std::filesystem::remove(path / L"MiXeD", error);
+        std::filesystem::remove(path / L"cwd-launch.exe", error);
         std::filesystem::remove(path / L"registry.json", error);
         std::filesystem::remove(path, error);
     }
@@ -464,6 +465,90 @@ void file_search_calls(Win32Thunks& runtime, const std::filesystem::path& root) 
         check(guest.call(runtime, "FindFirstFileA", {path, output}) == 0xffffffffu &&
               guest.cpu.last_error == ERROR_ACCESS_DENIED, "Search exposed a junction name or traversed it");
     }
+}
+
+void current_directory_calls(const std::filesystem::path& root) {
+    constexpr auto path = Guest::data;
+    constexpr auto output = Guest::data + 0x200;
+    constexpr auto missing = 0xffffffffu;
+    const auto original_host_cwd = std::filesystem::current_path();
+    const auto launch_path = root / L"cwd-launch.exe";
+    {
+        std::ofstream launch_file(launch_path, std::ios::binary);
+        launch_file << "synthetic executable";
+        check(launch_file.good(), "Could not write the synthetic launch path");
+    }
+    Win32Thunks runtime(root, {}, {}, {.headless_diagnostics = true});
+    runtime.configure_main_module(0x400000, launch_path.native());
+    Win32Thunks independent(root);
+    Guest guest;
+    const auto change = [&](std::string_view name) {
+        guest.string(path, name);
+        return guest.call(runtime, "SetCurrentDirectoryA", {path});
+    };
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    check(change("mIxEd/") == TRUE && guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "Could not set a case-insensitive guest directory or preserve LastError");
+    check(change(".") == TRUE, "The guest could not retain its current directory");
+
+    guest.string(path, "DEMO.bin");
+    const auto read = guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, 0,
+                                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+    check(read != missing && guest.call(runtime, "CloseHandle", {read}) == TRUE,
+          "CreateFileA ignored the guest current directory");
+    check(guest.call(independent, "GetFileAttributesA", {path}) == INVALID_FILE_ATTRIBUTES,
+          "Changing the guest directory affected an independent Win32 process");
+    guest.wide_string(path, L"DEMO.bin");
+    const auto wide = guest.call(runtime, "CreateFileW", {path, GENERIC_READ, FILE_SHARE_READ, 0,
+                                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+    check(wide != missing && guest.call(runtime, "CloseHandle", {wide}) == TRUE,
+          "CreateFileW ignored the guest current directory");
+    guest.string(path, "Demo.BIN");
+    check(guest.call(runtime, "GetFileAttributesA", {path}) != INVALID_FILE_ATTRIBUTES,
+          "GetFileAttributesA ignored the guest current directory");
+
+    guest.string(path, "?e*.b?n");
+    const auto find = guest.call(runtime, "FindFirstFileA", {path, output});
+    check(find != missing, "FindFirstFileA ignored the guest current directory");
+    const std::string first(guest.memory.string(output + 44));
+    check(first == "Demo.BIN" || first == "new.bin", "Relative find returned an unexpected match");
+    guest.string(path, launch_path.string());
+    const auto launch = guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, 0,
+                                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+    check(launch != missing && guest.call(runtime, "CloseHandle", {launch}) == TRUE,
+          "The exact launch-image alias moved into the guest current directory");
+
+    check(change("absent") == FALSE && guest.cpu.last_error == ERROR_FILE_NOT_FOUND,
+          "SetCurrentDirectoryA accepted a missing directory");
+    check(change("absent\\child") == FALSE && guest.cpu.last_error == ERROR_PATH_NOT_FOUND &&
+          change("Demo.BIN\\child") == FALSE && guest.cpu.last_error == ERROR_PATH_NOT_FOUND,
+          "SetCurrentDirectoryA accepted a missing or non-directory parent");
+    check(change("Demo.BIN") == FALSE && guest.cpu.last_error == ERROR_DIRECTORY,
+          "SetCurrentDirectoryA accepted a regular file");
+    check(change("Link.BIN") == FALSE && guest.cpu.last_error == ERROR_ACCESS_DENIED,
+          "SetCurrentDirectoryA traversed a junction");
+    for (auto invalid : {"", "..", "\\\\host\\share", "\\\\?\\C:\\Windows", "C:relative", "NUL", "*"}) {
+        check(change(invalid) == FALSE && guest.cpu.last_error == ERROR_INVALID_NAME,
+              "SetCurrentDirectoryA accepted an invalid or escaping path");
+    }
+    check(guest.call(runtime, "SetCurrentDirectoryA", {1}) == FALSE && guest.cpu.last_error == ERROR_NOACCESS,
+          "SetCurrentDirectoryA accepted an invalid guest pointer");
+    guest.string(path, "Demo.BIN");
+    check(guest.call(runtime, "GetFileAttributesA", {path}) != INVALID_FILE_ATTRIBUTES,
+          "An unsuccessful change corrupted the guest current directory");
+
+    check(change(std::filesystem::canonical(root).string() + "\\") == TRUE,
+          "The configured headless launch directory did not alias the guest root");
+    check(guest.call(runtime, "FindNextFileA", {find, output}) == TRUE &&
+          guest.memory.string(output + 44) != first && guest.call(runtime, "FindClose", {find}) == TRUE,
+          "Changing the directory moved an in-progress guest enumeration");
+    guest.string(path, "Demo.BIN");
+    check(guest.call(runtime, "GetFileAttributesA", {path}) == INVALID_FILE_ATTRIBUTES,
+          "The guest directory did not return to its configured root");
+    guest.string(path, "\\MiXeD\\Demo.BIN");
+    check(guest.call(runtime, "GetFileAttributesA", {path}) != INVALID_FILE_ATTRIBUTES &&
+          std::filesystem::current_path() == original_host_cwd,
+          "Rooted guest lookup or host current-directory isolation failed");
 }
 
 void event_calls(Win32Thunks& runtime) {
@@ -2239,6 +2324,7 @@ int main(int argc, char** argv) {
         file_calls(runtime, data.path);
         file_search_calls(runtime, data.path);
         wide_file_calls(runtime, data.path);
+        current_directory_calls(data.path);
         event_calls(runtime);
         semaphore_calls(runtime, data.path);
         wait_timeout_reports(data.path);
