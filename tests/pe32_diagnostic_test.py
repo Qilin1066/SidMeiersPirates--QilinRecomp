@@ -1297,6 +1297,82 @@ def tolower_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def strlwr_fixture(path, mode, *, native_cp1252=False):
+    stricmp_fixture(path, invalid="left")
+    image = bytearray(path.read_bytes())
+    for offset, value in ((0xD0, b"\0\0_strlwr\0"), (0x140, b"\0"), (0x148, b"abc-9\0"), (0x150, b"A\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    code = bytearray(bytes.fromhex("89e583ec208d742404"))
+    relocations = []
+
+    def push_image_string(offset):
+        code.append(0x68)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + offset))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def select_native_locale():
+        push_image_string(0x140)
+        code.extend(bytes.fromhex("6a02"))  # LC_CTYPE.
+        call(FIXTURE_IAT + 4)
+        code.extend(bytes.fromhex("83c40885c075020f0b"))
+
+    def convert_readonly(offset):
+        push_image_string(offset)
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c4043d"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + offset))
+        code.extend(bytes.fromhex("74020f0b"))
+
+    def convert_writable(before, after):
+        assert len(before) == len(after) and len(before) % 4 == 0
+        code.extend(bytes.fromhex("c746fca5a5a5a5"))
+        for offset in range(0, len(before), 4):
+            code.extend(bytes((0xC7, 0x46, offset)) + before[offset:offset + 4])
+        code.append(0x56)
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c404"))
+        expect(bytes.fromhex("39f0"))
+        expect(bytes.fromhex("817efca5a5a5a5"))
+        for offset in range(0, len(after), 4):
+            expect(bytes((0x81, 0x7E, offset)) + after[offset:offset + 4])
+
+    if mode == "valid":
+        code.extend(bytes.fromhex("6a00"))
+        call(KERNEL_IAT + 4)  # CloseHandle(NULL) seeds guest LastError.
+        expect(bytes.fromhex("83f800"))
+        convert_readonly(0x140)
+        convert_readonly(0x148)
+        convert_writable(b"Az-B9\0Q\xa5", b"az-b9\0Q\xa5")
+        high_bytes = b"\x8a\x9f\xc9\xe9\xffO\0Q"
+        convert_writable(high_bytes, b"\x8a\x9f\xc9\xe9\xffo\0Q")
+        if native_cp1252:
+            select_native_locale()
+            convert_writable(high_bytes, b"\x9a\xff\xe9\xe9\xffo\0Q")
+            convert_writable(b"\0Q\xa5\xa5", b"\0Q\xa5\xa5")
+        call(KERNEL_IAT)
+        expect(bytes.fromhex("83f806"))
+    elif mode == "unmapped":
+        code.extend(bytes.fromhex("6800000100"))
+        call(FIXTURE_IAT)
+    else:
+        if mode.startswith("native-"):
+            select_native_locale()
+        convert_readonly({"readonly-uppercase": 0x150, "native-empty": 0x140, "native-lowercase": 0x148}[mode])
+    expect(bytes.fromhex("8d45e039c4"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def vsprintf_fixture(path, mode):
     stricmp_fixture(path, invalid="left")
     image = bytearray(path.read_bytes())
@@ -2629,6 +2705,31 @@ def main():
         result = invoke(exe, tolower_target, tolower_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(tolower_report) == [], result.stderr
         print("PASS: diagnostic CRT tolower unsigned bytes, signed inputs, EOF, LC_CTYPE and cdecl stack")
+
+        strlwr_target = root / "strlwr.exe"
+        strlwr_report = root / "strlwr-stubs.hpp"
+        kernel = ctypes.windll.kernel32
+        locale_code_page = ctypes.create_unicode_buffer(16)
+        native_cp1252 = (kernel.GetACP() == 1252 and
+                         kernel.GetLocaleInfoW(kernel.GetUserDefaultLCID(), 0x1004, locale_code_page,
+                                               len(locale_code_page)) and locale_code_page.value == "1252")
+        strlwr_fixture(strlwr_target, "valid", native_cp1252=native_cp1252)
+        result = invoke(exe, strlwr_target, strlwr_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(strlwr_report) == [], result.stderr
+        strlwr_faults = [
+            ("unmapped", 0x10000, "read_string"),
+            ("readonly-uppercase", IMAGE_BASE + IDATA_RVA + 0x150, "write"),
+        ]
+        if native_cp1252:
+            strlwr_faults.extend((("native-empty", IMAGE_BASE + IDATA_RVA + 0x140, "write"),
+                                   ("native-lowercase", IMAGE_BASE + IDATA_RVA + 0x148, "write")))
+        for mode, address, access in strlwr_faults:
+            strlwr_fixture(strlwr_target, mode)
+            result = invoke(exe, strlwr_target, strlwr_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
+        print("PASS: diagnostic CRT _strlwr in-place casing, LC_CTYPE, read-only behavior and cdecl stack")
 
         vsprintf_target = root / "vsprintf.exe"
         vsprintf_report = root / "vsprintf-stubs.hpp"

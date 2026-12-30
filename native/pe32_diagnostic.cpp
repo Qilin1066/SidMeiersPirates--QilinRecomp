@@ -230,6 +230,26 @@ public:
         return value <= UINT8_MAX ? ascii_lower(byte) : value;
     }
 
+    void lowercase_string(const X86Memory& memory, std::uint32_t address) {
+        const auto input = memory.string(address);
+        const auto* native = categories_[LC_CTYPE - 1] ? &native_lowercase() : nullptr;
+        const auto lower = [native](unsigned char byte) { return native ? (*native)[byte] : ascii_lower(byte); };
+        if (!native && std::ranges::none_of(input, [&](char character) {
+                const auto byte = static_cast<unsigned char>(character);
+                return lower(byte) != byte;
+            })) {
+            return;
+        }
+        // The legacy ANSI-locale path writes back the whole string, including its terminator.
+        const auto output = memory.write(address, input.size() + (native ? 1u : 0u));
+        std::ranges::transform(input, output.begin(), [&](char character) {
+            return std::byte{lower(static_cast<unsigned char>(character))};
+        });
+        if (native) {
+            output.back() = std::byte{};
+        }
+    }
+
     std::uint32_t parse_decimal_integer(std::string_view text) const {
         while (!text.empty() && is_space(static_cast<unsigned char>(text.front()))) {
             text.remove_prefix(1);
@@ -543,6 +563,7 @@ constexpr Pe32ImportThunk crt_strncmp{"msvcr71.dll", std::string_view("strncmp")
 constexpr Pe32ImportThunk crt_vsprintf{"msvcr71.dll", std::string_view("vsprintf"), 0xf1100260};
 constexpr Pe32ImportThunk crt_tolower{"msvcr71.dll", std::string_view("tolower"), 0xf1100270};
 constexpr Pe32ImportThunk crt_delete_scalar{"msvcr71.dll", std::string_view("??3@YAXPAX@Z"), 0xf1100280};
+constexpr Pe32ImportThunk crt_strlwr{"msvcr71.dll", std::string_view("_strlwr"), 0xf1100290};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1279,6 +1300,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_vsprintf,
             crt_tolower,
             crt_delete_scalar,
+            crt_strlwr,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -1462,6 +1484,13 @@ int wmain(int argc, wchar_t** argv) {
                         const auto left = guest.string(args[0]);
                         const auto right = guest.string(args[1]);
                         return static_cast<std::uint32_t>(locale.compare_case_insensitive(left, right));
+                    });
+                    return true;
+                }
+                if (current.eip == crt_strlwr.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
+                        locale.lowercase_string(guest, args[0]);
+                        return args[0];
                     });
                     return true;
                 }
