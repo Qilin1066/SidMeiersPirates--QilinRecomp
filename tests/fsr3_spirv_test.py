@@ -21,7 +21,7 @@ def text(value: str) -> tuple[int, ...]:
 
 def sample_module(*, storage_format=33, name="rw_spd_global_atomic", binding=128,
                   capability=1, extension=None, local_size=(256, 1, 1),
-                  atomic=True, atomic_signed=False) -> bytes:
+                  atomic=True, atomic_signed=False, float_storage=False) -> bytes:
     """Small declared compute module with separate sampled, storage and sampler slots."""
     words = [0x07230203, 0x00010300, 0, 32, 0]
     words.extend(instruction(17, capability))
@@ -44,7 +44,7 @@ def sample_module(*, storage_format=33, name="rw_spd_global_atomic", binding=128
         instruction(33, 2, 1),                                      # void()
         instruction(21, 3, 32, int(atomic_signed)),                   # uint32
         instruction(22, 4, 32),                                     # float32
-        instruction(25, 5, 3, 1, 0, 0, 0, 2, storage_format),         # storage image
+        instruction(25, 5, 4 if float_storage else 3, 1, 0, 0, 0, 2, storage_format),         # storage image
         instruction(25, 6, 4, 1, 0, 0, 0, 1, 0),                      # sampled image
         instruction(43, 3, 23, 3),
         instruction(28, 24, 6, 23),                                  # sampled image array
@@ -86,6 +86,14 @@ class SpirvContractTest(unittest.TestCase):
 
     def test_formatless_nonatomic_storage_is_allowed(self):
         self.assertEqual(inspect_portable_spirv(sample_module(storage_format=0, atomic=False)).entry_point, "CS")
+
+    def test_requires_float_samples_for_read_write_r32f_images(self):
+        self.assertEqual(inspect_portable_spirv(
+            sample_module(storage_format=3, atomic=False, float_storage=True)).entry_point, "CS")
+        with self.assertRaisesRegex(ValueError, "must use 32-bit float"):
+            inspect_portable_spirv(sample_module(storage_format=3, atomic=False))
+        with self.assertRaisesRegex(ValueError, "unsigned 32-bit"):
+            inspect_portable_spirv(sample_module(storage_format=3, float_storage=True))
 
     def test_rejects_formatless_texel_atomics(self):
         with self.assertRaisesRegex(ValueError, "atomics require an R32ui"):

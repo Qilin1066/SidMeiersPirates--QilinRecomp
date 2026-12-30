@@ -59,6 +59,7 @@ TYPE_OPERATIONS = {
     Op.TYPE_STRUCT, Op.TYPE_POINTER,
 }
 IMAGE_FORMAT_UNKNOWN = 0
+IMAGE_FORMAT_R32F = 3
 IMAGE_FORMAT_R32UI = 33
 EXECUTION_MODEL_COMPUTE = 5
 MODE_LOCAL_SIZE = 17
@@ -217,10 +218,12 @@ class _Declarations:
         for type_id, (kind, arguments) in self.types.items():
             if kind == Op.TYPE_IMAGE and arguments[5] == 2:
                 image_format = arguments[6]
-                if image_format not in (IMAGE_FORMAT_UNKNOWN, IMAGE_FORMAT_R32UI):
+                if image_format not in (IMAGE_FORMAT_UNKNOWN, IMAGE_FORMAT_R32F, IMAGE_FORMAT_R32UI):
                     raise ValueError(f"Nonportable FSR storage image format {image_format} (type %{type_id})")
                 if image_format == IMAGE_FORMAT_R32UI and self.types[arguments[0]] != (Op.TYPE_INT, (32, 0)):
                     raise ValueError("R32ui FSR storage images must use unsigned 32-bit samples")
+                if image_format == IMAGE_FORMAT_R32F and self.types[arguments[0]] != (Op.TYPE_FLOAT, (32,)):
+                    raise ValueError("R32f FSR storage images must use 32-bit float samples")
 
         for image in self.atomic_images:
             _, arguments = self.types[self.atomic_image_type(image)]
