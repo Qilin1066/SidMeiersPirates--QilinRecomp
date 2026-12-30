@@ -42,6 +42,13 @@ INTERPOLATION_PREVIOUS_DEPTH_BINDINGS = {
     ("uniform_buffer", 0, 256, 1),
     ("sampler", 0, 320, 1),
 }
+INTERPOLATION_GAME_VECTOR_BINDINGS = {
+    *(("sampled_image", 0, binding, 1) for binding in range(5)),
+    ("storage_image", 0, 128, 1),
+    ("storage_image", 0, 129, 1),
+    ("uniform_buffer", 0, 256, 1),
+    ("sampler", 0, 320, 1),
+}
 
 
 def synchronize_divergence_reductions(data):
@@ -60,7 +67,8 @@ def synchronize_divergence_reductions(data):
 
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
-                 interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False):
+                 interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False,
+                 interpolation_game_vectors=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -75,7 +83,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         expected_bindings = PYRAMID_BINDINGS
         extra_sources = (GPU_ROOT / "spd/ffx_spd.h",)
         defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
-    if histogram or divergence or portable_divergence or interpolation_reconstruct or interpolation_previous_depth:
+    interpolation_atomics = interpolation_reconstruct or interpolation_previous_depth or interpolation_game_vectors
+    if histogram or divergence or portable_divergence or interpolation_atomics:
         # Vulkan image atomics require a concrete format. The stock host uses R32_UINT for these.
         flags = tuple(flag for flag in DXC_FLAGS if flag != "-fspv-use-unknown-image-format")
     if histogram:
@@ -111,7 +120,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
-    if interpolation_setup or interpolation_reconstruct or interpolation_previous_depth:
+    if interpolation_setup or interpolation_atomics:
         if interpolation_setup:
             name = "frameinterpolation_setup"
             pass_header = "setup"
@@ -122,11 +131,16 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             pass_header = "reconstruct_dilated_velocity_and_previous_depth"
             digest = "5681ce06446bcb13dc11ef74f1f140a84c3f4d290430a91b77d3a267dbe88684"
             expected_bindings = INTERPOLATION_RECONSTRUCT_BINDINGS
-        else:
+        elif interpolation_previous_depth:
             name = "frameinterpolation_reconstruct_previous_depth"
             pass_header = "reconstruct_previous_depth"
             digest = "d9e706880a4daab547b18f9d43f278e3be65a53a02068117d68d54776a81fbe4"
             expected_bindings = INTERPOLATION_PREVIOUS_DEPTH_BINDINGS
+        else:
+            name = "frameinterpolation_game_motion_vector_field"
+            pass_header = "game_motion_vector_field"
+            digest = "d81ac16a4270aad379d78a553eae9b53eb8e15d86448c6682b984b43f4c6c786"
+            expected_bindings = INTERPOLATION_GAME_VECTOR_BINDINGS
         shader_path = SHADER_ROOT / f"ffx_{name}_pass.hlsl"
         source_paths = (
             shader_path,
@@ -163,8 +177,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             raise ValueError("Expected subgroup arithmetic in the stock optical-flow V5 shader")
         if interpolation_reconstruct and "StorageImageExtendedFormats" not in info.capabilities:
             raise ValueError("Expected typed RG32F storage in the frame-interpolation reconstruction shader")
-        if interpolation_previous_depth and info.capabilities != ("Shader",):
-            raise ValueError("Expected only the core Shader capability in the half-motion depth reprojection shader")
+        if (interpolation_previous_depth or interpolation_game_vectors) and info.capabilities != ("Shader",):
+            raise ValueError(f"Expected only the core Shader capability in the {name} shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
             raise ValueError(f"Unexpected {name} shader interface")
@@ -194,6 +208,8 @@ def main():
                               help="Build stock frame-interpolation depth and motion-vector reconstruction")
     pass_options.add_argument("--interpolation-previous-depth", action="store_true",
                               help="Build stock half-motion depth reprojection for frame interpolation")
+    pass_options.add_argument("--interpolation-game-vectors", action="store_true",
+                              help="Build the stock frame-interpolation game-motion-vector field")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
@@ -202,7 +218,8 @@ def main():
                               portable_divergence=args.portable_divergence, flow_v5=args.flow_v5, filter_v5=args.filter_v5,
                               scale_v5=args.scale_v5, interpolation_setup=args.interpolation_setup,
                               interpolation_reconstruct=args.interpolation_reconstruct,
-                              interpolation_previous_depth=args.interpolation_previous_depth)
+                              interpolation_previous_depth=args.interpolation_previous_depth,
+                              interpolation_game_vectors=args.interpolation_game_vectors)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -226,6 +243,8 @@ def main():
         label = "stock frame-interpolation depth and motion-vector reconstruction"
     if args.interpolation_previous_depth:
         label = "stock frame-interpolation half-motion depth reprojection"
+    if args.interpolation_game_vectors:
+        label = "stock frame-interpolation game-motion-vector field"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 
