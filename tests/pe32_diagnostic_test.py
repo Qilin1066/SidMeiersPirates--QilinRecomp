@@ -771,6 +771,37 @@ def legacy_array_delete_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def headless_key_state_fixture(path):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"USER32.dll\0\0"
+    image[IDATA_RAW + 0xD0:IDATA_RAW + 0xDE] = b"\0\0GetKeyState\0"
+    for offset in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + offset, IDATA_RVA + 0xD0, 0, 0, 0)
+    code = bytearray(bytes.fromhex("89e5"))  # save ESP
+    relocations = []
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def query(key, last_error):
+        code.append(0x68)
+        code.extend(struct.pack("<I", key))
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("6685c074020f0b39ec74020f0b"))  # AX == 0, callee popped argument
+        call(KERNEL_IAT)
+        code.extend(bytes((0x83, 0xF8, last_error)) + bytes.fromhex("74020f0b"))
+
+    query(0x90, 0)
+    query(0x100, 87)
+    for key in (0x91, 0x14, 0x41, 0xFFFFFFFF):  # Scroll Lock, Caps Lock, A, invalid negative key
+        query(key, 87)
+    code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def startup_info_fixture(path, *, invalid=False):
     image = single_module_fixture(path, ("GetStartupInfoA",))
     code = bytearray(bytes.fromhex("89e583ec4889e7b912000000b8a5a5a5a5fcf3ab"))
@@ -1068,6 +1099,13 @@ def main():
         result = invoke(exe, startup_target, startup_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: default x86 STARTUPINFOA bytes, stdcall cleanup, canaries and invalid buffer")
+
+        keys_target = root / "headless-key-state.exe"
+        keys_report = root / "headless-key-state-stubs.hpp"
+        headless_key_state_fixture(keys_target)
+        result = invoke(exe, keys_target, keys_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(keys_report) == [], result.stderr
+        print("PASS: deterministic headless GetKeyState for toggle and ordinary keys")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"

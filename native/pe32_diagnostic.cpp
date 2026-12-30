@@ -403,6 +403,7 @@ constexpr Pe32ImportThunk crt_string_construct{
 constexpr Pe32ImportThunk crt_delete_array{"msvcr71.dll", std::string_view("??_V@YAXPAX@Z"), 0xf1100120};
 constexpr Pe32ImportThunk crt_is_mb_lead{"msvcr71.dll", std::string_view("_ismbblead"), 0xf1100130};
 constexpr Pe32ImportThunk get_startup_info{"kernel32.dll", std::string_view("GetStartupInfoA"), 0xf1100140};
+constexpr Pe32ImportThunk get_key_state{"user32.dll", std::string_view("GetKeyState"), 0xf1100150};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
@@ -570,6 +571,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_delete_array,
             crt_is_mb_lead,
             get_startup_info,
+            get_key_state,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -727,6 +729,16 @@ int wmain(int argc, wchar_t** argv) {
                         pirates::x86_abi::write32(info, 60, guest_invalid_handle);
                         pirates::x86_abi::write32(info, 64, guest_invalid_handle);
                         return saved_eax;
+                    });
+                    return true;
+                }
+                if (current.eip == get_key_state.guest_address) {
+                    // The headless process begins with no keyboard events and no toggled keys.
+                    pirates::x86_abi::stdcall(current, guest, 1, [&](auto args) {
+                        if (args[0] > 0xffu) {
+                            current.last_error = ERROR_INVALID_PARAMETER;
+                        }
+                        return std::uint32_t{0};
                     });
                     return true;
                 }
