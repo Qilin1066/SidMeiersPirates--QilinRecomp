@@ -31,6 +31,8 @@ using x86_abi::read32;
 using x86_abi::write32;
 using Json = nlohmann::json;
 constexpr std::uint32_t page_size = 4096;
+constexpr std::uint32_t file_view_alignment = 64 * 1024;
+constexpr std::size_t max_file_views = 64;
 constexpr std::uint32_t stack_size = 256 * 1024;
 constexpr std::uint32_t first_thunk_page = 0xf1000000;
 constexpr std::uint32_t media_thunk_base = 0xf2000000;
@@ -87,7 +89,9 @@ public:
     Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
          bool vulkan_d3d9);
 
-    X86Memory memory() const { return X86Memory(regions_); }
+    X86Memory memory() const { return X86Memory(regions_, file_views_); }
+    std::uint32_t map_read_only_file(std::span<const std::byte> contents);
+    bool unmap_file_view(std::uint32_t address);
     X86ThreadState initial_state() const noexcept { return initial_; }
     std::uint32_t media_address() const noexcept { return media_address_; }
     std::uint32_t graphics_address() const noexcept { return graphics_address_; }
@@ -118,6 +122,8 @@ private:
     std::vector<std::unique_ptr<std::byte, FreePages>> allocations_;
     std::unique_ptr<uc_engine, CloseCpu> engine_;
     std::vector<X86MemoryRegion> regions_;
+    std::vector<X86MemoryRegion> file_views_;
+    std::uint32_t file_view_base_{};
     struct ExecutableRange {
         std::uint32_t base;
         std::size_t size;
@@ -158,6 +164,15 @@ DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThun
     map_environment(image, vulkan_d3d9);
     map_traps(imports, image.unimplemented_imports());
     std::ranges::sort(regions_, {}, &X86MemoryRegion::address);
+    constexpr std::array file_view_bases{0x10000000u, 0xa0000000u, 0xc0000000u};
+    const auto file_view_base = std::ranges::find_if(file_view_bases, [&](std::uint32_t base) {
+        return base + Win32Thunks::file_view_limit <= image.base() ||
+               base >= std::uint64_t{image.base()} + image.size();
+    });
+    if (file_view_base != file_view_bases.end()) {
+        file_view_base_ = *file_view_base;
+        file_views_.reserve(max_file_views);
+    }
 
     uc_hook code_hook{}, memory_hook{};
     checked(uc_hook_add(raw, &code_hook, UC_HOOK_CODE, reinterpret_cast<void*>(instruction), this, 1, 0),
@@ -177,6 +192,63 @@ std::span<std::byte> DiagnosticCpu::Impl::map(std::uint32_t address, std::size_t
     checked(uc_mem_map_ptr(engine_.get(), address, size, flags, bytes.data()), "Map guest pages");
     regions_.push_back({address, bytes, (flags & UC_PROT_WRITE) != 0});
     return bytes;
+}
+
+std::uint32_t DiagnosticCpu::Impl::map_read_only_file(std::span<const std::byte> contents) {
+    if (!file_view_base_ || contents.empty() || contents.size() > Win32Thunks::file_view_limit ||
+        file_views_.size() == max_file_views) {
+        return 0;
+    }
+    const auto rounded_size = (contents.size() + page_size - 1) / page_size * page_size;
+    std::uint32_t address = file_view_base_;
+    auto position = file_views_.begin();
+    for (; position != file_views_.end(); ++position) {
+        if (address + rounded_size <= position->address) {
+            break;
+        }
+        const auto end = position->address + static_cast<std::uint32_t>(position->bytes.size());
+        address = (end + file_view_alignment - 1) / file_view_alignment * file_view_alignment;
+    }
+    if (address + rounded_size > file_view_base_ + Win32Thunks::file_view_limit) {
+        return 0;
+    }
+
+    auto allocation = std::unique_ptr<std::byte, FreePages>(static_cast<std::byte*>(
+        VirtualAlloc(nullptr, rounded_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    if (!allocation) {
+        return 0;
+    }
+    // VirtualAlloc leaves zero padding beyond the logical view. Only checked file bytes are copied.
+    std::ranges::copy(contents, allocation.get());
+    const std::span bytes(allocation.get(), rounded_size);
+    allocations_.push_back(std::move(allocation));
+    const auto error = uc_mem_map_ptr(engine_.get(), address, bytes.size(), UC_PROT_READ, bytes.data());
+    if (error != UC_ERR_OK) {
+        allocations_.pop_back();
+        if (error == UC_ERR_NOMEM) {
+            return 0;
+        }
+        checked(error, "Map guest read-only file view");
+    }
+    file_views_.insert(position, X86MemoryRegion{address, bytes, false});
+    return address;
+}
+
+bool DiagnosticCpu::Impl::unmap_file_view(std::uint32_t address) {
+    const auto view = std::ranges::lower_bound(file_views_, address, {}, &X86MemoryRegion::address);
+    if (view == file_views_.end() || view->address != address) {
+        return false;
+    }
+    const auto allocation = std::ranges::find_if(allocations_, [&](const auto& entry) {
+        return entry.get() == view->bytes.data();
+    });
+    if (allocation == allocations_.end()) {
+        throw std::logic_error("Guest file view has no backing allocation");
+    }
+    checked(uc_mem_unmap(engine_.get(), address, view->bytes.size()), "Unmap guest file view");
+    allocations_.erase(allocation);
+    file_views_.erase(view);
+    return true;
 }
 
 void DiagnosticCpu::Impl::map_image(const Pe32Image& image) {
@@ -552,6 +624,12 @@ DiagnosticCpu::DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportT
 
 DiagnosticCpu::~DiagnosticCpu() = default;
 X86Memory DiagnosticCpu::memory() const { return impl_->memory(); }
+
+std::uint32_t DiagnosticCpu::map_read_only_file(std::span<const std::byte> contents) {
+    return impl_->map_read_only_file(contents);
+}
+
+bool DiagnosticCpu::unmap_file_view(std::uint32_t address) { return impl_->unmap_file_view(address); }
 X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->initial_state(); }
 std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
 std::uint32_t DiagnosticCpu::graphics_address() const noexcept { return impl_->graphics_address(); }

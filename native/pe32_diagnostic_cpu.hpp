@@ -17,6 +17,8 @@ public:
     ~DiagnosticCpu();
 
     [[nodiscard]] X86Memory memory() const;
+    [[nodiscard]] std::uint32_t map_read_only_file(std::span<const std::byte> contents);
+    [[nodiscard]] bool unmap_file_view(std::uint32_t address);
     [[nodiscard]] X86ThreadState initial_state() const noexcept;
     [[nodiscard]] std::uint32_t media_address() const noexcept;
     [[nodiscard]] std::uint32_t graphics_address() const noexcept;

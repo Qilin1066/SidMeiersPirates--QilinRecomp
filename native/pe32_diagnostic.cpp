@@ -1275,6 +1275,8 @@ int wmain(int argc, wchar_t** argv) {
         imports.insert(imports.end(), heap_imports.begin(), heap_imports.end());
         const auto module_imports = Win32Thunks::main_module_imports();
         imports.insert(imports.end(), module_imports.begin(), module_imports.end());
+        const auto file_mapping_imports = Win32Thunks::file_mapping_imports();
+        imports.insert(imports.end(), file_mapping_imports.begin(), file_mapping_imports.end());
         constexpr std::array diagnostic_imports{
             Pe32ImportThunk{"kernel32.dll", std::string_view("ExitProcess"), pirates::diagnostic_exit_thunk},
             set_crt_app_type,
@@ -1352,6 +1354,9 @@ int wmain(int argc, wchar_t** argv) {
             options.data_directory.empty() ? target.parent_path() : options.data_directory, Win32Thunks::MessageHandler{},
             media, pirates::Win32ThunkOptions{.clock = clock, .headless_diagnostics = true, .d3d9 = std::move(d3d9)});
         thunks->configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
+        thunks->configure_file_mappings(
+            [&](std::span<const std::byte> contents) { return cpu.map_read_only_file(contents); },
+            [&](std::uint32_t address) { return cpu.unmap_file_view(address); });
         thunks->configure_main_module(image.base(), target.native());
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), DiagnosticCpu::crt_heap_size),
                                     cpu.crt_heap_address());

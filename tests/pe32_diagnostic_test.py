@@ -1095,6 +1095,130 @@ def strncmp_fixture(path, mode):
     path.write_bytes(image)
 
 
+def file_mapping_fixture(path, mode):
+    names = ("CreateFileA", "CreateFileMappingA", "MapViewOfFile", "UnmapViewOfFile", "CloseHandle",
+             "GetLastError", "ReadFile")
+    image = single_module_fixture(path, names)
+    filename = b"mapping-data.bin\0"
+    image[IDATA_RAW + 0x180:IDATA_RAW + 0x180 + len(filename)] = filename
+    code = bytearray(bytes.fromhex("89e5"))
+    relocations = []
+
+    def push(value, *, relocated=False):
+        code.append(0x68)
+        if relocated:
+            relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", value))
+
+    def call(index):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+
+    def expect(comparison, *, equal=True):
+        code.extend(comparison + bytes((0x74 if equal else 0x75, 2, 0x0F, 0x0B)))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def seed_error():
+        code.extend(bytes.fromhex("6a00"))
+        call(4)  # CloseHandle(NULL) seeds ERROR_INVALID_HANDLE.
+        expect_eax(0)
+
+    def expect_error(value):
+        call(5)
+        expect_eax(value)
+
+    def map_view(offset, length, *, succeeds=True):
+        push(length)
+        push(offset)
+        code.extend(bytes.fromhex("6a006a0453"))  # High offset zero, FILE_MAP_READ, EBX mapping handle.
+        call(2)
+        expect(bytes.fromhex("85c0"), equal=not succeeds)
+        if succeeds:
+            expect(bytes.fromhex("a9ffff0000"))  # A mapped guest view starts at an allocation-granularity boundary.
+
+    code.extend(bytes.fromhex("6a0068800000006a036a006a01"))
+    push(0x80000000)  # GENERIC_READ.
+    push(IMAGE_BASE + IDATA_RVA + 0x180, relocated=True)
+    call(0)
+    expect(bytes.fromhex("83f8ff"), equal=False)
+    code.extend(bytes.fromhex("89c3"))  # EBX holds the file handle until it is closed.
+    seed_error()
+    code.extend(bytes.fromhex("6a006a006a006a026a0053"))  # Anonymous PAGE_READONLY mapping over the whole file.
+    call(1)
+    expect(bytes.fromhex("85c0"), equal=False)
+    code.extend(bytes.fromhex("89c6"))
+    expect_error(0)
+    if mode == "thunk-write":
+        code.extend(bytes.fromhex("89df"))  # Retain the source handle in EDI for the ReadFile check.
+    else:
+        code.append(0x53)
+        call(4)
+        expect_eax(1)
+    code.extend(bytes.fromhex("89f3"))  # The mapping remains usable after its file handle closes.
+
+    seed_error()
+    map_view(0, 4)
+    code.extend(bytes.fromhex("89c6"))  # ESI holds the first guest view.
+    expect(bytes.fromhex("813e48454144"))
+    expect(bytes.fromhex("837e0400"))  # The backing page exposes no file bytes after the requested view.
+    expect_error(6)
+    if mode == "readonly-write":
+        code.extend(bytes.fromhex("c60641"))
+    elif mode == "nonexecutable":
+        code.extend(bytes.fromhex("ffd6"))
+    elif mode == "unmapped-read":
+        code.append(0x56)
+        call(3)
+        expect_eax(1)
+        code.extend(bytes.fromhex("8b06"))
+    elif mode == "thunk-write":
+        code.extend(bytes.fromhex("6a0089e06a00506a015657"))  # ReadFile(EDI, ESI, 1, count, NULL).
+        call(6)
+        expect_eax(0)
+        expect(bytes.fromhex("833c2400"))
+        code.extend(bytes.fromhex("83c404"))
+        expect_error(998)
+        expect(bytes.fromhex("813e48454144"))
+        for handle in (0x57, 0x53):
+            code.append(handle)
+            call(4)
+            expect_eax(1)
+        code.append(0x56)
+        call(3)
+        expect_eax(1)
+    else:
+        assert mode == "valid"
+        map_view(0x10000, 0)
+        code.extend(bytes.fromhex("89c7"))  # EDI holds the view of the aligned file tail.
+        expect(bytes.fromhex("39f7"), equal=False)
+        expect(bytes.fromhex("813f5441494c"))
+        expect(bytes.fromhex("817f042d454e44"))
+        code.append(0x53)
+        call(4)
+        expect_eax(1)
+        expect(bytes.fromhex("813e48454144"))
+        expect(bytes.fromhex("817f042d454e44"))
+        map_view(0, 4, succeeds=False)
+        expect_error(6)
+        seed_error()
+        for register in (0x56, 0x57):
+            code.append(register)
+            call(3)
+            expect_eax(1)
+            expect_error(6)
+        code.append(0x57)
+        call(3)
+        expect_eax(0)
+        expect_error(487)
+    expect(bytes.fromhex("39ec"))
+    code.extend(bytes.fromhex("31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def atoi_fixture(path, *, invalid=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -2843,6 +2967,27 @@ def main():
         assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
         assert event["guest_address"] == "0x00010000" and event["access"] == "write", event
         print("PASS: diagnostic GetFileVersionInfoA payload, truncation, native errors and guest bounds")
+
+        mapping_target = root / "file-mapping.exe"
+        mapping_report = root / "file-mapping-stubs.hpp"
+        (root / "mapping-data.bin").write_bytes(b"HEADNEXT" + bytes(0x10000 - 8) + b"TAIL-END")
+        file_mapping_fixture(mapping_target, "valid")
+        result = invoke(exe, mapping_target, mapping_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(mapping_report) == [], result.stderr
+        for mode, access in (("readonly-write", "write"), ("unmapped-read", "read"), ("nonexecutable", "execute")):
+            file_mapping_fixture(mapping_target, mode)
+            result = invoke(exe, mapping_target, mapping_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["access"] == access and int(event["guest_address"], 16) % 0x10000 == 0, event
+        file_mapping_fixture(mapping_target, "thunk-write")
+        result = invoke(exe, mapping_target, mapping_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(mapping_report) == [], result.stderr
+        event, completed = map(json.loads, result.stderr.splitlines())
+        assert event["event"] == "invalid_guest_memory" and event["severity"] == "warning", event
+        assert event["access"] == "write" and int(event["guest_address"], 16) % 0x10000 == 0, event
+        assert completed == {"event": "execution_complete", "guest_exit_code": 0}, completed
+        print("PASS: diagnostic file mapping view bytes, aligned offsets, read-only permissions and lifetime")
 
         for mode in ("root", "malformed", "truncated"):
             file_version_query_fixture(version_target, mode)

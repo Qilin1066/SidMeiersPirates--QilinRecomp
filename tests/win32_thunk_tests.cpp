@@ -21,6 +21,7 @@
 #include <fstream>
 #include <future>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -71,6 +72,8 @@ public:
         std::filesystem::remove(path / L"cwd-launch.exe", error);
         std::filesystem::remove(path / L"Documents", error);
         std::filesystem::remove(path / L"registry.json", error);
+        std::filesystem::remove(path / L"mapping-data.bin", error);
+        std::filesystem::remove(path / L"mapping-empty.bin", error);
         std::filesystem::remove(path, error);
     }
 
@@ -376,6 +379,116 @@ void file_size_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
           "GetFileSize accepted a stale guest file token");
     owned.reset();
     check(std::filesystem::remove(native_path), "Could not remove the synthetic GetFileSize fixture");
+}
+
+void file_mapping_calls(const std::filesystem::path& root) {
+    constexpr std::uint32_t granularity = 0x10000;
+    constexpr std::uint32_t file_size = granularity + 8;
+    constexpr DWORD previous_error = ERROR_ALREADY_EXISTS;
+    {
+        std::ofstream bytes(root / L"mapping-data.bin", std::ios::binary);
+        bytes << "HEAD";
+        bytes.seekp(granularity);
+        bytes << "TAIL-END";
+        check(bytes.good(), "Could not write the synthetic mapped file");
+        const std::ofstream empty(root / L"mapping-empty.bin", std::ios::binary);
+        check(empty.good(), "Could not create the empty synthetic mapped file");
+    }
+
+    std::map<std::uint32_t, std::vector<std::byte>> mapped;
+    std::uint32_t next_view = 0x300000;
+    Win32Thunks runtime(root);
+    runtime.configure_file_mappings(
+        [&](std::span<const std::byte> bytes) {
+            const auto address = next_view;
+            next_view += granularity;
+            mapped.emplace(address, std::vector<std::byte>(bytes.begin(), bytes.end()));
+            return address;
+        },
+        [&](std::uint32_t address) { return mapped.erase(address) == 1; });
+    Guest guest;
+    const auto imports = Win32Thunks::file_mapping_imports();
+    const auto open_file = [&](std::string_view name) {
+        guest.string(Guest::data, name);
+        const auto handle = guest.call(runtime, "CreateFileA", {Guest::data, GENERIC_READ, FILE_SHARE_READ,
+                                                              0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+        check(handle != 0xffffffffu, "Could not open an authored mapping fixture through the sandbox");
+        return handle;
+    };
+    const auto section = [&](std::uint32_t file, std::uint32_t size, std::uint32_t protection = PAGE_READONLY,
+                             std::uint32_t security = 0, std::uint32_t name = 0) {
+        guest.cpu.last_error = previous_error;
+        return guest.call_import(runtime, imports, "CreateFileMappingA", {file, security, protection, 0, size, name});
+    };
+    const auto view = [&](std::uint32_t mapping, std::uint32_t low, std::uint32_t size,
+                          std::uint32_t access = FILE_MAP_READ, std::uint32_t high = 0) {
+        guest.cpu.last_error = previous_error;
+        return guest.call_import(runtime, imports, "MapViewOfFile", {mapping, access, high, low, size});
+    };
+    const auto unmap = [&](std::uint32_t address) {
+        guest.cpu.last_error = previous_error;
+        return guest.call_import(runtime, imports, "UnmapViewOfFile", {address});
+    };
+    const auto file = open_file("mapping-data.bin");
+    const auto whole = section(file, 0);
+    check(whole != 0 && guest.cpu.last_error == ERROR_SUCCESS, "Could not create a read-only file mapping");
+    const auto prefix = section(file, 4);
+    check(prefix != 0 && prefix != whole && guest.cpu.last_error == ERROR_SUCCESS,
+          "Could not create a separate prefix mapping");
+
+    check(!section(0, 0) && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "CreateFileMappingA accepted an invalid guest file handle");
+    check(!section(file, file_size + 1) && guest.cpu.last_error == ERROR_NOT_ENOUGH_MEMORY,
+          "CreateFileMappingA accepted an extension of a read-only file");
+    check(!section(file, 0, PAGE_READWRITE) && guest.cpu.last_error == ERROR_NOT_SUPPORTED &&
+              !section(file, 0, PAGE_READONLY, Guest::data) && guest.cpu.last_error == ERROR_NOT_SUPPORTED &&
+              !section(file, 0, PAGE_READONLY, 0, Guest::data) && guest.cpu.last_error == ERROR_NOT_SUPPORTED,
+          "CreateFileMappingA accepted unsupported protection, security attributes, or a name");
+    const auto empty = open_file("mapping-empty.bin");
+    check(!section(empty, 0) && guest.cpu.last_error == ERROR_FILE_INVALID,
+          "CreateFileMappingA accepted an empty mapping");
+    check(guest.call(runtime, "CloseHandle", {empty}) == TRUE && guest.call(runtime, "CloseHandle", {file}) == TRUE,
+          "Could not close the authored mapping source files");
+
+    const auto beginning = view(whole, 0, 4);
+    check(beginning && mapped.at(beginning).size() == 4 &&
+              std::memcmp(mapped.at(beginning).data(), "HEAD", 4) == 0 && guest.cpu.last_error == previous_error,
+          "MapViewOfFile failed to expose the exact explicit prefix");
+    const auto end = view(whole, granularity, 0);
+    check(end && end != beginning && mapped.at(end).size() == 8 &&
+              std::memcmp(mapped.at(end).data(), "TAIL-END", 8) == 0 && guest.cpu.last_error == previous_error,
+          "MapViewOfFile failed to expose the exact aligned tail");
+    const auto bounded = view(prefix, 0, 0);
+    check(bounded && bounded != beginning && bounded != end && mapped.at(bounded).size() == 4 &&
+              std::memcmp(mapped.at(bounded).data(), "HEAD", 4) == 0 && guest.cpu.last_error == previous_error,
+          "MapViewOfFile ignored the mapping object's explicit maximum size");
+
+    check(!view(whole, 1, 1) && guest.cpu.last_error == ERROR_MAPPED_ALIGNMENT &&
+              !view(whole, granularity, 9) && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+              !view(whole, 0, 1, FILE_MAP_READ, 1) && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+              !view(whole, 0, 1, FILE_MAP_WRITE) && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+              !view(0, 1, 1) && guest.cpu.last_error == ERROR_INVALID_HANDLE && mapped.size() == 3,
+          "MapViewOfFile accepted an invalid offset, size, access, or handle");
+    check(guest.call(runtime, "CloseHandle", {whole}) == TRUE && guest.call(runtime, "CloseHandle", {prefix}) == TRUE &&
+              mapped.size() == 3 && !view(whole, 0, 4) && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "Closing a mapping object retained its handle or retired live views");
+    check(!unmap(end + 1) && guest.cpu.last_error == ERROR_INVALID_ADDRESS && mapped.size() == 3,
+          "UnmapViewOfFile accepted an address inside a view");
+    for (const auto address : {beginning, bounded, end}) {
+        check(unmap(address) && guest.cpu.last_error == previous_error && !mapped.contains(address),
+              "UnmapViewOfFile failed to retire an exact view base");
+    }
+    check(mapped.empty() && !unmap(end) && guest.cpu.last_error == ERROR_INVALID_ADDRESS &&
+              !unmap(0) && guest.cpu.last_error == ERROR_INVALID_ADDRESS,
+          "UnmapViewOfFile accepted a stale or null base");
+    guest.string(Guest::data, "mapping-data.bin");
+    const auto writable = guest.call(runtime, "CreateFileA", {Guest::data, GENERIC_READ | GENERIC_WRITE,
+                                                               0, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+    check(writable != 0xffffffffu && !section(writable, 0) && guest.cpu.last_error == ERROR_ACCESS_DENIED,
+          "CreateFileMappingA accepted a writable sandbox file handle");
+    check(guest.call(runtime, "CloseHandle", {writable}) == TRUE &&
+              std::filesystem::file_size(root / L"mapping-data.bin") == file_size,
+          "Read-only mapping changed the fixture length or retained the underlying file");
 }
 
 void wide_file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
@@ -2852,6 +2965,7 @@ int main(int argc, char** argv) {
         check_dispatch_frame(runtime, guest);
         file_calls(runtime, data.path);
         file_size_calls(runtime, data.path);
+        file_mapping_calls(data.path);
         file_search_calls(runtime, data.path);
         wide_file_calls(runtime, data.path);
         current_directory_calls(data.path);

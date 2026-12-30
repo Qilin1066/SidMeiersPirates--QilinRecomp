@@ -41,6 +41,8 @@ constexpr std::size_t guest_window_class_size = 48;
 constexpr std::uint32_t first_string_atom = 0xc000;
 constexpr std::size_t guest_find_data_size = 320;
 constexpr std::uint32_t guest_mouse_keys_size = 28;
+constexpr DWORD file_open_read_access = GENERIC_READ | FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES |
+                                        READ_CONTROL | SYNCHRONIZE;
 static_assert(sizeof(MOUSEKEYS) == guest_mouse_keys_size);
 constexpr std::uint32_t thunk_base = 0xf1000000;
 constexpr std::uint32_t thunk_stride = 16;
@@ -80,7 +82,8 @@ enum class Api : std::uint32_t {
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
-    RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize
+    RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
+    CreateFileMappingAnsi, MapFileView, UnmapFileView
 };
 
 struct Definition {
@@ -173,8 +176,12 @@ constexpr std::array definitions{
     Definition{"msvcr71.dll", "rand", 0, 0, true},
     Definition{"msvcr71.dll", "srand", 1, 0, true},
     Definition{"kernel32.dll", "GetFileSize", 2, INVALID_FILE_SIZE},
+    Definition{"kernel32.dll", "CreateFileMappingA", 6, 0},
+    Definition{"kernel32.dll", "MapViewOfFile", 5, 0},
+    Definition{"kernel32.dll", "UnmapViewOfFile", 1, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetFileSize) + 1);
+constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::UnmapFileView) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -362,6 +369,10 @@ struct CloseNative {
     void operator()(void* handle) const noexcept { CloseHandle(handle); }
 };
 using NativeHandle = std::unique_ptr<void, CloseNative>;
+
+struct UnmapNativeView {
+    void operator()(const std::byte* view) const noexcept { ::UnmapViewOfFile(view); }
+};
 
 NativeHandle checked_handle(HANDLE handle) {
     if (handle == INVALID_HANDLE_VALUE || handle == nullptr) {
@@ -560,11 +571,13 @@ void write_find_data(std::span<std::byte> output, const WIN32_FIND_DATAW& entry)
     std::ranges::copy(record, output.begin());
 }
 
-enum class HandleType { file, event, semaphore, mutex, thread };
+enum class HandleType { file, event, semaphore, mutex, thread, file_mapping };
 
 struct Object {
     HandleType type;
     NativeHandle handle;
+    std::uint64_t mapping_size{};
+    bool file_read_only{};
 };
 
 struct GuestTlsValue {
@@ -635,13 +648,26 @@ X86Memory::X86Memory(std::span<const X86MemoryRegion> regions) : regions_(region
     }
 }
 
+X86Memory::X86Memory(std::span<const X86MemoryRegion> regions, const std::vector<X86MemoryRegion>& file_views)
+    : X86Memory(regions) {
+    file_views_ = &file_views;
+}
+
 const X86MemoryRegion& X86Memory::region_at(X86FaultAccess access) const {
     const auto address = access.address;
-    const auto after = std::ranges::upper_bound(regions_, address, {}, &X86MemoryRegion::address);
-    if (after != regions_.begin()) {
-        const auto& region = *(after - 1);
-        if (address - region.address < region.bytes.size()) {
-            return region;
+    const auto lookup = [address](std::span<const X86MemoryRegion> regions) -> const X86MemoryRegion* {
+        const auto after = std::ranges::upper_bound(regions, address, {}, &X86MemoryRegion::address);
+        if (after == regions.begin() || address - (after - 1)->address >= (after - 1)->bytes.size()) {
+            return nullptr;
+        }
+        return &*(after - 1);
+    };
+    if (const auto* region = lookup(regions_)) {
+        return *region;
+    }
+    if (file_views_) {
+        if (const auto* region = lookup(*file_views_)) {
+            return *region;
         }
     }
     throw X86MemoryFault("Unmapped guest pointer", access);
@@ -729,6 +755,16 @@ public:
         }
         heap_ = std::make_unique<Win32ProcessHeap>(arena, guest_base);
     }
+
+    void configure_file_mappings(ReadOnlyFileMapper map, FileViewUnmapper unmap) {
+        if (map_file_view_ || !map || !unmap) {
+            throw std::invalid_argument("File views require a map and unmap callback configured once");
+        }
+        map_file_view_ = std::move(map);
+        unmap_file_view_ = std::move(unmap);
+    }
+
+    bool file_mappings_configured() const noexcept { return static_cast<bool>(map_file_view_); }
 
     void configure_main_module(std::uint32_t guest_base, std::wstring name) {
         if (main_module_) {
@@ -854,6 +890,7 @@ private:
     std::uint32_t tls_call(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread);
     std::uint32_t file_io(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                           const X86Memory& memory);
+    std::uint32_t file_mapping(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread);
     std::uint32_t critical_section(Api api, std::uint32_t address, const X86Memory& memory);
     std::uint32_t window_call(Api api, std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t register_window_class(std::uint32_t address, const X86Memory& memory);
@@ -874,6 +911,8 @@ private:
     std::shared_ptr<Win32Media> media_;
     std::shared_ptr<Win32D3d9> d3d9_;
     std::unique_ptr<Win32ProcessHeap> heap_;
+    ReadOnlyFileMapper map_file_view_;
+    FileViewUnmapper unmap_file_view_;
     struct MainModule {
         std::uint32_t base;
         std::wstring basename;
@@ -1080,9 +1119,8 @@ std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint3
     auto name = api == Api::CreateFileWide ? memory.wide_string(args[0]) : widen(memory.string(args[0]));
     auto attributes = read_security(memory, args[3]);
     const auto disposition = args[4];
-    constexpr DWORD read_access = GENERIC_READ | FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES |
-                                  READ_CONTROL | SYNCHRONIZE;
-    if (headless_diagnostics_ && (disposition != OPEN_EXISTING || (args[1] & ~read_access))) {
+    const bool read_only = (args[1] & ~file_open_read_access) == 0;
+    if (headless_diagnostics_ && (disposition != OPEN_EXISTING || !read_only)) {
         api_error(ERROR_ACCESS_DENIED);
     }
     const auto flags = args[5];
@@ -1125,7 +1163,8 @@ std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint3
     }
 
     const std::lock_guard lock(mutex_);
-    const auto token = insert(std::make_shared<Object>(Object{HandleType::file, std::move(handle)}));
+    const auto token = insert(std::make_shared<Object>(
+        Object{.type = HandleType::file, .handle = std::move(handle), .file_read_only = read_only}));
     if (disposition == CREATE_ALWAYS || disposition == OPEN_ALWAYS) {
         thread.last_error = open_error;
     }
@@ -1308,7 +1347,7 @@ std::uint32_t Win32Thunks::Impl::wait_for_multiple(std::span<const std::uint32_t
         }
         tokens[index] = token;
         objects[index] = object(token);
-        if (objects[index]->type == HandleType::file) {
+        if (objects[index]->type == HandleType::file || objects[index]->type == HandleType::file_mapping) {
             api_error(ERROR_INVALID_HANDLE);
         }
         auto handle = objects[index]->handle.get();
@@ -2026,6 +2065,10 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         }
         return low;
     }
+    case Api::CreateFileMappingAnsi:
+    case Api::MapFileView:
+    case Api::UnmapFileView:
+        return file_mapping(api, args, thread);
     case Api::GetFileTime: {
         const auto file = object(args[0], HandleType::file);
         std::array<FILETIME, 3> times{};
@@ -2359,12 +2402,87 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     throw std::logic_error("Unknown Win32 thunk");
 }
 
+std::uint32_t Win32Thunks::Impl::file_mapping(Api api, std::span<const std::uint32_t> args,
+                                             X86ThreadState& thread) try {
+    if (api == Api::CreateFileMappingAnsi) {
+        const auto file = object(args[0], HandleType::file);
+        if (args[1] || args[2] != PAGE_READONLY || args[5]) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+        // The section cannot extend a file if another process changes its size after our query.
+        if (!file->file_read_only) {
+            api_error(ERROR_ACCESS_DENIED);
+        }
+        LARGE_INTEGER file_size{};
+        if (!::GetFileSizeEx(file->handle.get(), &file_size)) {
+            api_error(GetLastError());
+        }
+        const auto maximum = (std::uint64_t{args[3]} << 32) | args[4];
+        const auto length = static_cast<std::uint64_t>(file_size.QuadPart);
+        if (maximum > length) {
+            api_error(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        auto handle = checked_handle(::CreateFileMappingW(file->handle.get(), nullptr, PAGE_READONLY,
+                                                          args[3], args[4], nullptr));
+        const auto token = insert(std::make_shared<Object>(
+            Object{HandleType::file_mapping, std::move(handle), maximum ? maximum : length}));
+        thread.last_error = ERROR_SUCCESS;
+        return token;
+    }
+    if (api == Api::UnmapFileView) {
+        if (!unmap_file_view_(args[0])) {
+            api_error(ERROR_INVALID_ADDRESS);
+        }
+        return TRUE;
+    }
+
+    const auto mapping = object(args[0], HandleType::file_mapping);
+    if (args[1] != FILE_MAP_READ) {
+        api_error(ERROR_ACCESS_DENIED);
+    }
+    const auto offset = (std::uint64_t{args[2]} << 32) | args[3];
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    if (offset % system.dwAllocationGranularity) {
+        api_error(ERROR_MAPPED_ALIGNMENT);
+    }
+    if (offset >= mapping->mapping_size || args[4] > mapping->mapping_size - offset) {
+        api_error(ERROR_ACCESS_DENIED);
+    }
+    const auto size = args[4] ? args[4] : mapping->mapping_size - offset;
+    if (size > file_view_limit) {
+        api_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    const auto size_bytes = static_cast<std::size_t>(size);
+    const std::unique_ptr<const std::byte, UnmapNativeView> native_view(
+        static_cast<const std::byte*>(::MapViewOfFile(mapping->handle.get(), FILE_MAP_READ, args[2], args[3],
+                                                     size_bytes)));
+    if (!native_view) {
+        api_error(GetLastError());
+    }
+    const auto address = map_file_view_({native_view.get(), size_bytes});
+    if (!address) {
+        api_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    return address;
+} catch (const std::bad_alloc&) {
+    api_error(ERROR_NOT_ENOUGH_MEMORY);
+}
+
 Win32Thunks::Win32Thunks(const std::filesystem::path& data_directory, MessageHandler handler,
                          std::shared_ptr<Win32Media> media, Win32ThunkOptions options)
     : impl_(std::make_unique<Impl>(data_directory, std::move(handler), std::move(media), std::move(options))) {}
 
 Win32Thunks::~Win32Thunks() {
     impl_->shutdown_guest_threads();
+}
+
+std::span<const Pe32ImportThunk> Win32Thunks::file_mapping_imports() noexcept {
+    return std::span(import_table).subspan(first_mapping_api);
+}
+
+void Win32Thunks::configure_file_mappings(ReadOnlyFileMapper map, FileViewUnmapper unmap) {
+    impl_->configure_file_mappings(std::move(map), std::move(unmap));
 }
 
 void Win32Thunks::configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena) {
@@ -2405,19 +2523,20 @@ void Win32Thunks::post_primary_host_window_message(const HostWindowMessage& mess
 
 std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {
     static const auto entries = [] {
-        std::array<Pe32ImportThunk, import_table.size() + Win32Media::import_count> result{};
+        std::array<Pe32ImportThunk, first_mapping_api + Win32Media::import_count> result{};
         // Keep the original public core/WinMM order and append newer core exports after it.
         constexpr auto appended = import_table.begin() + static_cast<std::size_t>(Api::GetSystemTimeAsFileTime);
         const auto media = std::copy(import_table.begin(), appended, result.begin());
         const auto next = std::ranges::copy(Win32Media::imports(), media).out;
-        std::copy(appended, import_table.end(), next);
+        std::copy(appended, import_table.begin() + first_mapping_api, next);
         return result;
     }();
     return entries;
 }
 
 std::optional<Win32ThunkDescription> Win32Thunks::describe(std::uint32_t guest_address) const noexcept {
-    if (const auto index = api_index(guest_address)) {
+    if (const auto index = api_index(guest_address);
+        index && (*index < first_mapping_api || impl_->file_mappings_configured())) {
         const auto& entry = import_table[*index];
         return Win32ThunkDescription{entry.module, entry.symbol};
     }
@@ -2429,7 +2548,7 @@ bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* 
         *unimplemented = false;
     }
     const auto index = api_index(thread.eip);
-    if (!index) {
+    if (!index || (*index >= first_mapping_api && !impl_->file_mappings_configured())) {
         return impl_->invoke_extension(thread, memory, unimplemented);
     }
 

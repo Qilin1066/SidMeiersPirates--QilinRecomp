@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pirates {
 
@@ -45,6 +46,7 @@ class X86Memory {
 public:
     // Region descriptors and backing bytes must outlive this view.
     explicit X86Memory(std::span<const X86MemoryRegion> regions);
+    X86Memory(std::span<const X86MemoryRegion> regions, const std::vector<X86MemoryRegion>& file_views);
     [[nodiscard]] std::span<const std::byte> read(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::span<std::byte> write(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::string_view string(std::uint32_t address) const;
@@ -53,6 +55,7 @@ public:
 private:
     const X86MemoryRegion& region_at(X86FaultAccess access) const;
     std::span<const X86MemoryRegion> regions_;
+    const std::vector<X86MemoryRegion>* file_views_{};
 };
 
 struct X86ThreadState {
@@ -112,6 +115,13 @@ public:
     Win32Thunks& operator=(const Win32Thunks&) = delete;
 
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
+    // Bind only with a mapper that copies the supplied bytes into guest read-only, non-executable pages.
+    // The caller owns the pages and keeps both callbacks alive until the thunk table is destroyed.
+    static constexpr std::size_t file_view_limit = 128 * 1024 * 1024;
+    using ReadOnlyFileMapper = std::function<std::uint32_t(std::span<const std::byte>)>;
+    using FileViewUnmapper = std::function<bool(std::uint32_t)>;
+    [[nodiscard]] static std::span<const Pe32ImportThunk> file_mapping_imports() noexcept;
+    void configure_file_mappings(ReadOnlyFileMapper map, FileViewUnmapper unmap);
     // Attach once before dispatch, with a dedicated, writable guest mapping that outlives the table.
     // Bind Win32ProcessHeap::imports() only when the caller supplies this arena.
     void configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena);
