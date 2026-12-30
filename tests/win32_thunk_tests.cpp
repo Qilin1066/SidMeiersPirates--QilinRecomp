@@ -1542,6 +1542,27 @@ void stock_cursor_calls(Win32Thunks& runtime) {
           guest.cpu.last_error == ERROR_NOT_SUPPORTED, "A named or application cursor unexpectedly returned a stock token");
 }
 
+void stock_gdi_calls(Win32Thunks& runtime) {
+    Guest guest;
+    constexpr std::uint32_t token_base = 0xf2d00000u;
+    const auto stock = [&](std::uint32_t index) { return guest.call(runtime, "GetStockObject", {index}); };
+    guest.cpu.last_error = ERROR_BUSY;
+    for (std::uint32_t index = WHITE_BRUSH; index <= DC_PEN; ++index) {
+        if (index == 9) {
+            check(stock(index) == 0 && guest.cpu.last_error == ERROR_BUSY, "The unused stock index did not fail");
+        } else {
+            check(stock(index) == token_base + index && guest.cpu.last_error == ERROR_BUSY,
+                  "The stock object was not a stable guest token or changed LastError");
+        }
+    }
+    check(stock(BLACK_BRUSH) == token_base + BLACK_BRUSH &&
+          stock(HOLLOW_BRUSH) == stock(NULL_BRUSH) &&
+          stock(0xffffffffu) == 0 && stock(0x10000u) == 0 && guest.cpu.last_error == ERROR_BUSY,
+          "The stock object alias, repeated token, or invalid index was mishandled");
+    check(guest.call(runtime, "CloseHandle", {token_base + BLACK_BRUSH}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "A stock GDI object was accepted as an ordinary handle");
+}
+
 void cursor_calls(Win32Thunks& runtime) {
     Guest guest;
     const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
@@ -2515,6 +2536,7 @@ int main(int argc, char** argv) {
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         stock_cursor_calls(runtime);
+        stock_gdi_calls(runtime);
         cursor_calls(runtime);
         quit_message(data.path);
         blocking_message(data.path);

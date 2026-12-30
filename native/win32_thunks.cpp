@@ -77,7 +77,7 @@ enum class Api : std::uint32_t {
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
-    GetCurrentDirectoryAnsi, LoadCursorAnsi
+    GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject
 };
 
 struct Definition {
@@ -162,8 +162,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "CreateDirectoryA", 2, FALSE},
     Definition{"kernel32.dll", "GetCurrentDirectoryA", 2, 0},
     Definition{"user32.dll", "LoadCursorA", 2, 0},
+    Definition{"gdi32.dll", "GetStockObject", 1, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::LoadCursorAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetStockObject) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -2069,6 +2070,22 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         // Keep only the ordinal in a guest handle, separate from the f2b00000 icon tokens.
         constexpr std::uint32_t stock_cursor_token_base = 0xf2c00000u;
         return stock_cursor_token_base + args[1];
+    }
+    case Api::GetStockObject: {
+        const auto index = std::bit_cast<std::int32_t>(args[0]);
+        if (index < WHITE_BRUSH || index > DC_PEN || (index > NULL_PEN && index < OEM_FIXED_FONT)) {
+            return 0;
+        }
+        SetLastError(ERROR_SUCCESS);
+        if (!::GetStockObject(index)) {
+            const auto error = GetLastError();
+            if (error != ERROR_SUCCESS) {
+                api_error(error);
+            }
+            return 0;
+        }
+        constexpr std::uint32_t stock_gdi_token_base = 0xf2d00000u;
+        return stock_gdi_token_base + args[0];
     }
     case Api::ClipCursor:
     case Api::GetClipCursor:
