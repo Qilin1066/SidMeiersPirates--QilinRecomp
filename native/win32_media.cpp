@@ -39,6 +39,7 @@ constexpr std::uint32_t max_audio_bytes = 8 * 1024 * 1024;
 // DirectInput passes these property identifiers as small integer GUID references.
 constexpr std::uint32_t buffer_size_property = 1;
 constexpr std::uint32_t axis_mode_property = 2;
+constexpr std::uint32_t force_feedback_gain_property = 7;
 constexpr std::uint32_t max_input_buffer_slots = 4096;
 
 enum class Interface : std::uint32_t { exports, sound, buffer, input, device };
@@ -496,6 +497,7 @@ struct Device {
     std::uint32_t cooperative_window{};
     std::uint32_t format_bytes{};
     std::uint32_t axis_mode{DIPROPAXISMODE_ABS};
+    std::uint32_t force_feedback_gain{DI_FFNOMINALMAX};
     std::array<std::int64_t, 3> cursor{};
     std::uint32_t buffer_size{};
     std::deque<BufferedInputEvent> events{};
@@ -1230,14 +1232,26 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
     case 5: case 6: { // GetProperty / SetProperty
         const auto property_id = args[1];
         const bool get = slot == 5;
-        if (property_id != buffer_size_property && property_id != axis_mode_property) {
+        const bool gain = property_id == force_feedback_gain_property;
+        if (property_id != buffer_size_property && property_id != axis_mode_property && !gain) {
             reject(DIERR_UNSUPPORTED);
         }
-        if (!get && device.acquired) { reject(DIERR_ACQUIRED); }
+        if (!get && device.acquired && !gain) { reject(DIERR_ACQUIRED); }
         const auto property = memory.read(args[2], 20);
         if (read32(property) != 20 || read32(property, 4) != 16 || read32(property, 8) ||
             read32(property, 12) != DIPH_DEVICE) {
             reject(DIERR_INVALIDPARAM);
+        }
+        if (gain) {
+            if (get) {
+                write32(memory.write(args[2], 20), 16, device.force_feedback_gain);
+            } else {
+                // Native non-force-feedback devices accept a 16-bit gain in a DIPROPDWORD, even while acquired.
+                const auto value = read32(property, 16);
+                if (value > std::numeric_limits<std::uint16_t>::max()) { reject(DIERR_INVALIDPARAM); }
+                device.force_feedback_gain = value;
+            }
+            return DI_OK;
         }
         if (get) {
             const auto value = property_id == buffer_size_property ? device.buffer_size : device.axis_mode;

@@ -1183,7 +1183,7 @@ void directinput_device_info() {
     std::puts("PASS: DirectInput ANSI device identity, DX3 and current capability sizes, and guest output bounds");
 }
 
-void directinput_axis_modes() {
+void directinput_device_properties() {
     Fixture guest(true, {}, [] { return std::optional{Win32GamepadState{}}; });
     const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
     guest.copy(format, std::span(&IID_IDirectInput8A, 1));
@@ -1217,6 +1217,33 @@ void directinput_axis_modes() {
     expect_mode(keyboard, DIPROPAXISMODE_REL);
     expect_mode(mouse, DIPROPAXISMODE_REL);
 
+    constexpr auto gain_property = 7u; // 32-bit DIPROP_FFGAIN special GUID reference.
+    const auto expect_gain = [&](std::uint32_t device, std::uint32_t gain) {
+        guest.put(property + 16, sentinel);
+        check(guest.method(device, 5, {gain_property, property}) == DI_OK && guest.get(property + 16) == gain &&
+              guest.get(property + 20) == sentinel, "Input gain query returned the wrong value or overwrote adjacent memory");
+    };
+    for (const auto device : {keyboard, mouse, gamepad}) { expect_gain(device, DI_FFNOMINALMAX); }
+    guest.put(property + 16, 2500);
+    check(guest.method(keyboard, 6, {gain_property, property}) == DI_OK, "An acquired keyboard rejected nominal gain");
+    guest.put(property + 16, 0xffff);
+    check(guest.method(mouse, 6, {gain_property, property}) == DI_OK, "An acquired mouse rejected maximum native gain");
+    expect_gain(keyboard, 2500);
+    expect_gain(mouse, 0xffff);
+    expect_gain(gamepad, DI_FFNOMINALMAX);
+    guest.put(property + 16, 0x10000);
+    check(guest.method(mouse, 6, {gain_property, property}) == static_cast<std::uint32_t>(DIERR_INVALIDPARAM),
+          "The mouse accepted gain above the native limit");
+    expect_gain(mouse, 0xffff);
+    guest.put(property + 16, 0);
+    check(guest.method(mouse, 6, {gain_property, property}) == DI_OK, "The mouse rejected zero gain");
+    expect_gain(mouse, 0);
+    guest.put(property + 8, 1);
+    guest.put(property + 16, sentinel);
+    check(guest.method(mouse, 5, {gain_property, property}) == static_cast<std::uint32_t>(DIERR_INVALIDPARAM) &&
+          guest.get(property + 16) == sentinel, "An invalid device gain header modified guest output");
+    guest.put(property + 8, 0);
+
     guest.put(property + 16, DIPROPAXISMODE_ABS);
     check(guest.method(keyboard, 6, {selector, property}) == static_cast<std::uint32_t>(DIERR_ACQUIRED),
           "An acquired keyboard accepted an axis mode write");
@@ -1240,6 +1267,7 @@ void directinput_axis_modes() {
         check(guest.method(device, 2, {}) == 0, "Could not release an axis property fixture device");
     }
     std::puts("PASS: DirectInput device axis modes, acquisition guards and validated guest queries");
+    std::puts("PASS: DirectInput per-device gain, acquired writes and native range checks");
 }
 
 void directinput_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) {
@@ -1780,7 +1808,7 @@ int main(int argc, char* argv[]) {
         replay_buffered_input();
         replay_legacy_buffered_input();
         directinput_device_info();
-        directinput_axis_modes();
+        directinput_device_properties();
         replay_gamepad();
         replay_custom_gamepad();
         replay_buffered_gamepad();
