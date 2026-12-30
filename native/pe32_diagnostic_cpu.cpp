@@ -127,6 +127,7 @@ private:
     std::uint32_t media_address_{};
     std::uint32_t teb_address_{};
     std::uint32_t exit_code_{};
+    std::uint32_t last_instruction_{};
     bool hit_trap_{};
     bool exhausted_{};
     std::optional<X86FaultAccess> memory_fault_;
@@ -284,6 +285,7 @@ void DiagnosticCpu::Impl::instruction(uc_engine* engine, std::uint64_t address, 
         self.exhausted_ = true;
         uc_emu_stop(engine);
     } else {
+        self.last_instruction_ = static_cast<std::uint32_t>(address);
         --self.remaining_;
     }
 }
@@ -439,6 +441,7 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
     write32(memory.write(teb_address_ + 0x34, 4), 0, thread.last_error);
     hit_trap_ = exhausted_ = false;
     memory_fault_.reset();
+    last_instruction_ = 0;
     const auto status = uc_emu_start(engine_.get(), thread.eip, 0, 5'000'000, 0);
     thread.eip = reg(UC_X86_REG_EIP);
     thread.eax = reg(UC_X86_REG_EAX);
@@ -458,6 +461,13 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
     if (!hit_trap_) {
         std::size_t timed_out{};
         checked(uc_query(engine_.get(), UC_QUERY_TIMEOUT, &timed_out), "Query guest execution timeout");
+        if (!timed_out && !thread.eip) {
+            // Unicorn treats its zero end address as a successful stop before fetching from null.
+            const auto detail = last_instruction_
+                ? std::format("Guest control flow reached address zero from guest PC {}", hex32(last_instruction_))
+                : "Guest control flow reached address zero";
+            throw X86MemoryFault(detail.c_str(), {X86MemoryAccess::execute, 0, 1});
+        }
         throw std::runtime_error(timed_out ? "Guest execution timed out" :
                                  "Guest execution stopped before an import or entry-point return");
     }

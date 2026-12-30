@@ -2270,6 +2270,13 @@ def legacy_mb_lead_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def null_function_fixture(path):
+    image = single_module_fixture(path, ("GetLastError",))
+    # A normal indirect call through EAX pushes a return address before the null instruction fetch.
+    code = bytes.fromhex("89e531c0ffd00f0b")
+    write_kernel_fixture(path, image, code, [])
+
+
 def legacy_crt_data_fixture(path, *, execute=False):
     image = single_module_fixture(path, ("_acmdln",), b"MSVCR71.dll")
     code = bytearray(b"\xa1" + struct.pack("<I", IMAGE_BASE + KERNEL_IAT))  # mov eax, [IAT]
@@ -2729,6 +2736,19 @@ def main():
         assert result.returncode == 1 and fault["event"] == "invalid_guest_memory", result.stderr
         assert fault["access"] == "execute" and fault["guest_address"] == "0xf1400000", result.stderr
         print("PASS: legacy CRT command-line export resolves to writable, non-executable guest data")
+
+        null_target = root / "null-function.exe"
+        null_report = root / "null-function-stubs.hpp"
+        null_function_fixture(null_target)
+        result = invoke(exe, null_target, null_report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(null_report) == [], result.stderr
+        assert event["event"] == "invalid_guest_memory" and event["severity"] == "fatal", event
+        assert event["source"] == "guest" and event["access"] == "execute", event
+        assert event["guest_address"] == "0x00000000" and event["eip"] == "0x00000000", event
+        call_pc = f"0x{IMAGE_BASE + TEXT_RVA + 4:08x}"
+        assert event["size"] == 1 and event["detail"].endswith(f"from guest PC {call_pc}"), event
+        print("PASS: diagnostic indirect null function call reports a guest execute fault")
 
         mb_target = root / "crt-mb-lead.exe"
         mb_report = root / "mb-lead-stubs.hpp"
