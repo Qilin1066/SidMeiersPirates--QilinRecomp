@@ -695,6 +695,96 @@ def substring_search_fixture(path, *, invalid=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def stricmp_fixture(path, *, invalid=None):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"MSVCR71.dll\0"
+    for offset, value in ((0xD0, b"\0\0_stricmp\0"), (0xE0, b"\0\0setlocale\0"),
+                          (0x110, b"\0\0CloseHandle\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, IDATA_RVA + 0xE0, 0, 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xF0, IDATA_RVA + 0x110, 0)
+    code = bytearray(bytes.fromhex("89e5"))  # Save ESP.
+    relocations = []
+    strings = {}
+    cursor = 0x140
+
+    def push_text(value):
+        nonlocal cursor
+        code.append(0x68)
+        if isinstance(value, int):
+            code.extend(struct.pack("<I", value))
+            return
+        if value not in strings:
+            text = value + b"\0"
+            assert IDATA_RAW + cursor + len(text) <= RELOC_RAW
+            image[IDATA_RAW + cursor:IDATA_RAW + cursor + len(text)] = text
+            strings[value] = cursor
+            cursor += len(text)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + strings[value]))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect_eax(value):
+        code.extend(b"\x3d" + struct.pack("<i", value) + bytes.fromhex("74020f0b"))
+
+    def compare(left, right, value):
+        push_text(right)
+        push_text(left)
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c408"))  # cdecl argument cleanup
+        expect_eax(value)
+
+    def select_locale(text):
+        push_text(text)
+        code.extend(bytes.fromhex("6a02"))  # LC_CTYPE
+        call(FIXTURE_IAT + 4)
+        code.extend(bytes.fromhex("83c40885c075020f0b"))  # cdecl cleanup and non-null locale result
+
+    if invalid == "left":
+        compare(1, b"valid", 0)
+    elif invalid == "right":
+        compare(b"valid", 0x10000, 0)
+    else:
+        kernel = ctypes.windll.kernel32
+        locale_code_page = ctypes.create_unicode_buffer(16)
+        cp1252 = (kernel.GetACP() == 1252 and
+                  kernel.GetLocaleInfoW(kernel.GetUserDefaultLCID(), 0x1004, locale_code_page,
+                                        len(locale_code_page)) and locale_code_page.value == "1252")
+        code.extend(bytes.fromhex("6a00"))
+        call(KERNEL_IAT + 4)  # CloseHandle(NULL) seeds guest LastError with ERROR_INVALID_HANDLE.
+        expect_eax(0)
+        compare(b"Alpha", b"aLPHa", 0)
+        compare(b"a", b"z", -1)
+        compare(b"z", b"a", 1)
+        compare(b"Z", b"[", 1)
+        if cp1252:
+            compare(b"\xc9", b"\xe9", -1)
+            compare(b"\xff", b"\x80", 1)
+        select_locale(b"")
+        compare(b"a", b"z", -25)
+        compare(b"z", b"a", 25)
+        compare(b"Z", b"[", 31)
+        compare(b"a", b"az", -122)
+        if cp1252:
+            compare(b"\xc9", b"\xe9", 0)
+            compare(b"\x9f", b"\xff", 0)
+            compare(b"\x80", b"\xff", -127)
+        select_locale(b"C")
+        compare(b"a", b"z", -1)
+        call(KERNEL_IAT)
+        expect_eax(6)
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # Check cdecl stack and return.
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def dynamic_library_fixture(path, *, mode="lifecycle"):
     image = single_module_fixture(path, ("LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetLastError"))
     code = bytearray(bytes.fromhex("89e5"))  # Save ESP to check stdcall cleanup.
@@ -1578,6 +1668,19 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == "0x00000001" and event["access"] == "read_string", event
         print("PASS: diagnostic CRT strstr first match, empty strings, high byte, invalid pointers and cdecl stack")
+
+        compare_target = root / "crt-stricmp.exe"
+        compare_report = root / "stricmp-stubs.hpp"
+        stricmp_fixture(compare_target)
+        result = invoke(exe, compare_target, compare_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(compare_report) == [], result.stderr
+        for invalid, address in (("left", "0x00000001"), ("right", "0x00010000")):
+            stricmp_fixture(compare_target, invalid=invalid)
+            result = invoke(exe, compare_target, compare_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == address and event["access"] == "read_string", event
+        print("PASS: diagnostic CRT _stricmp byte ordering, LC_CTYPE modes, LastError, checked inputs and cdecl stack")
 
         library_target = root / "dynamic-library.exe"
         library_report = root / "dynamic-library-stubs.hpp"

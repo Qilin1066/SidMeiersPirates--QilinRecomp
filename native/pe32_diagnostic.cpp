@@ -148,8 +148,7 @@ std::string guest_ansi(std::wstring_view value) {
     return result;
 }
 
-std::string default_legacy_locale_name() {
-    const auto user_locale = GetUserDefaultLCID();
+std::string default_legacy_locale_name(LCID user_locale) {
     const auto get_part = [user_locale](LCTYPE part) -> std::wstring {
         std::array<wchar_t, 128> text{};
         const int length = GetLocaleInfoW(user_locale, part, text.data(), static_cast<int>(text.size()));
@@ -170,7 +169,8 @@ std::string default_legacy_locale_name() {
 class DiagnosticLocale {
 public:
     DiagnosticLocale(std::uint32_t address, std::span<std::byte> storage)
-        : address_(address), storage_(storage), native_(default_legacy_locale_name()) {}
+        : address_(address), storage_(storage), user_locale_(GetUserDefaultLCID()),
+          native_(default_legacy_locale_name(user_locale_)) {}
 
     std::uint32_t set(std::uint32_t category, std::uint32_t request, const X86Memory& guest) {
         if (category > LC_TIME) {
@@ -197,10 +197,42 @@ public:
         return address_;
     }
 
+    int compare_case_insensitive(std::string_view left, std::string_view right) {
+        const bool native_ctype = categories_[LC_CTYPE - 1];
+        if (native_ctype && !native_lower_) {
+            auto& table = native_lower_.emplace();
+            const auto saved_error = GetLastError();
+            for (std::size_t index = 1; index < table.size(); ++index) {
+                const auto byte = static_cast<unsigned char>(index);
+                const auto input = static_cast<char>(byte);
+                char lower{};
+                const auto length = LCMapStringA(user_locale_, LCMAP_LOWERCASE, &input, 1, &lower, 1);
+                table[index] = length == 1 && lower ? static_cast<unsigned char>(lower) : ascii_lower(byte);
+            }
+            SetLastError(saved_error);
+        }
+        const auto lower_at = [&](std::string_view text, std::size_t index) -> int {
+            const auto byte = static_cast<unsigned char>(index < text.size() ? text[index] : '\0');
+            return native_ctype ? (*native_lower_)[byte] : ascii_lower(byte);
+        };
+        const auto common = std::min(left.size(), right.size());
+        for (std::size_t index = 0; index <= common; ++index) {
+            const auto difference = lower_at(left, index) - lower_at(right, index);
+            if (difference) {
+                return native_ctype ? difference : (difference < 0 ? -1 : 1);
+            }
+        }
+        return 0;
+    }
+
 private:
     using Categories = std::array<bool, 5>;
     static_assert(LC_ALL == 0 && LC_COLLATE == 1 && LC_CTYPE == 2 && LC_MONETARY == 3 &&
                   LC_NUMERIC == 4 && LC_TIME == 5);
+
+    static unsigned char ascii_lower(unsigned char byte) noexcept {
+        return byte >= 'A' && byte <= 'Z' ? static_cast<unsigned char>(byte + ('a' - 'A')) : byte;
+    }
 
     std::string format(std::uint32_t category, const Categories& selection) const {
         const auto label = [&](bool use_native) -> std::string_view {
@@ -223,8 +255,10 @@ private:
 
     std::uint32_t address_;
     std::span<std::byte> storage_;
+    LCID user_locale_;
     std::string native_;
     Categories categories_{};
+    std::optional<std::array<unsigned char, 256>> native_lower_;
 };
 
 void append_command_argument(std::wstring& line, std::wstring_view argument) {
@@ -431,6 +465,7 @@ constexpr Pe32ImportThunk load_library{"kernel32.dll", std::string_view("LoadLib
 constexpr Pe32ImportThunk get_proc_address{"kernel32.dll", std::string_view("GetProcAddress"), 0xf11001c0};
 constexpr Pe32ImportThunk free_library{"kernel32.dll", std::string_view("FreeLibrary"), 0xf11001d0};
 constexpr Pe32ImportThunk get_module_file_name{"kernel32.dll", std::string_view("GetModuleFileNameA"), 0xf11001e0};
+constexpr Pe32ImportThunk crt_stricmp{"msvcr71.dll", std::string_view("_stricmp"), 0xf11001f0};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
@@ -817,6 +852,7 @@ int wmain(int argc, wchar_t** argv) {
             get_proc_address,
             free_library,
             get_module_file_name,
+            crt_stricmp,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -981,6 +1017,14 @@ int wmain(int argc, wchar_t** argv) {
                         const auto needle = guest.string(args[1]);
                         const auto offset = text.find(needle);
                         return offset == std::string_view::npos ? 0u : args[0] + static_cast<std::uint32_t>(offset);
+                    });
+                    return true;
+                }
+                if (current.eip == crt_stricmp.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
+                        const auto left = guest.string(args[0]);
+                        const auto right = guest.string(args[1]);
+                        return static_cast<std::uint32_t>(locale.compare_case_insensitive(left, right));
                     });
                     return true;
                 }
