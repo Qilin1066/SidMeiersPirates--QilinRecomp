@@ -398,6 +398,7 @@ void verify_dpi_resize(PresentationWindow& window, VulkanValidationLog& validati
         throw std::runtime_error("DPI resize did not rebuild the swapchain exactly once");
     }
     std::puts("PASS: DPI-aware client sizing and Win32 WM_DPICHANGED swapchain recovery");
+    std::fflush(stdout);
 }
 
 } // namespace
@@ -426,6 +427,9 @@ void run_swapchain_recovery_diagnostic() {
         window.pump();
         const auto revision = window.revision();
         const auto verify = [&](std::uint32_t slots, const Case& scenario, bool allow_present_fences) {
+            std::printf("Starting injected %s recovery across %u frame slots (%s)\n", scenario.name, slots,
+                        allow_present_fences ? "present fences allowed" : "core WSI");
+            std::fflush(stdout);
             WindowSwapchain renderer(window.handle(), slots, validation, allow_present_fences);
             if (!allow_present_fences && renderer.uses_present_fences()) {
                 throw std::runtime_error("Core WSI recovery accidentally enabled present fences");
@@ -476,6 +480,7 @@ void run_swapchain_recovery_diagnostic() {
             }
             std::printf("Recovered from injected %s across %u frame slots using %s\n", scenario.name, slots,
                         renderer.uses_present_fences() ? "present fences" : "core WSI");
+            std::fflush(stdout);
         };
         for (const bool allow_present_fences : {true, false}) {
             for (const auto slots : {2u, 3u}) {
@@ -484,9 +489,13 @@ void run_swapchain_recovery_diagnostic() {
                 }
             }
         }
+        std::puts("Starting Win32 DPI resize recovery");
+        std::fflush(stdout);
         verify_dpi_resize(window, validation);
     }
     {
+        std::puts("Starting Win32 HWND input forwarding checks");
+        std::fflush(stdout);
         std::deque<HostWindowMessage> events;
         PresentationWindow window([&](const HostWindowMessage& event) { events.push_back(event); });
         window.pump();
@@ -537,6 +546,7 @@ void run_swapchain_recovery_diagnostic() {
             throw std::runtime_error("Host input forwarding missed a client move");
         }
         std::puts("PASS: real HWND keyboard, mouse, focus, move and resize forwarding");
+        std::fflush(stdout);
     }
     validation.require_clean();
     std::puts("PASS: all injected Vulkan swapchain results recovered with two and three frame slots");
