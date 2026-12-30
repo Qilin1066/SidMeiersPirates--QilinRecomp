@@ -643,12 +643,16 @@ def memmove_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def strchr_fixture(path, *, invalid=False):
-    image = single_module_fixture(path, ("strchr",), b"MSVCR71.dll")
+def byte_search_fixture(path, symbol, *, invalid=False):
+    image = single_module_fixture(path, (symbol,), b"MSVCR71.dll")
     code = bytearray(bytes.fromhex("89e5687a0000006841804180"))
     relocations = []
     # The stack string is 41 80 41 80 7a 00, so duplicates and the terminator have distinct positions.
-    for value, offset in ((0x41, 0), (0x80, 1), (0x180, 1), (0xFFFFFF80, 1), (0x100, 5), (0x42, None)):
+    ascii_offset = 2 if symbol == "strrchr" else 0
+    high_offset = ascii_offset + 1
+    cases = ((0x41, ascii_offset), (0x80, high_offset), (0x180, high_offset), (0xFFFFFF80, high_offset),
+             (0x100, 5), (0x42, None))
+    for value, offset in cases:
         code.append(0x68)
         code.extend(struct.pack("<I", value))
         code.extend(bytes.fromhex("6a01" if invalid else "8d4df851"))
@@ -1136,15 +1140,16 @@ def main():
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: diagnostic CRT memmove overlapping ranges, invalid source and zero size")
 
-        strchr_target = root / "crt-strchr.exe"
-        strchr_report = root / "strchr-stubs.hpp"
-        strchr_fixture(strchr_target)
-        result = invoke(exe, strchr_target, strchr_report, "--strict-stubs")
-        assert result.returncode == 0 and report_rows(strchr_report) == [], result.stderr
-        strchr_fixture(strchr_target, invalid=True)
-        result = invoke(exe, strchr_target, strchr_report, "--strict-stubs")
-        assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
-        print("PASS: diagnostic CRT strchr first match, terminator, byte truncation and invalid source")
+        for symbol in ("strchr", "strrchr"):
+            search_target = root / f"crt-{symbol}.exe"
+            search_report = root / f"{symbol}-stubs.hpp"
+            byte_search_fixture(search_target, symbol)
+            result = invoke(exe, search_target, search_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(search_report) == [], result.stderr
+            byte_search_fixture(search_target, symbol, invalid=True)
+            result = invoke(exe, search_target, search_report, "--strict-stubs")
+            assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
+        print("PASS: diagnostic CRT strchr/strrchr first and last match, terminator, byte truncation and invalid source")
 
         locale_target = root / "crt-locale.exe"
         locale_report = root / "locale-stubs.hpp"
