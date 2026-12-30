@@ -37,7 +37,7 @@ def synchronize_divergence_reductions(data):
 
 
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
-                 divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False):
+                 divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -77,6 +77,14 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         digest = "e43ec8d02fcdc04a7d51f47fc264f34eaaf5c2c9f6b5978f1d44f40c126c096e"
         expected_workgroup = (16, 4, 1)
         expected_bindings = {("sampled_image", 0, 0, 1), ("storage_image", 0, 128, 1)}
+    if scale_v5:
+        name = "scale_optical_flow_advanced_v5"
+        shader_file = "ffx_opticalflow_scale_optical_flow_advanced_pass_v5.hlsl"
+        digest = "9108453b19f8cd28ca9a101b8477607521e1344fc2e0815a3d156b3009c892de"
+        expected_workgroup = (4, 4, 4)
+        expected_bindings = LUMA_BINDINGS | {
+            ("sampled_image", 0, 1, 1), ("sampled_image", 0, 2, 1), ("storage_image", 0, 129, 1),
+        }
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
@@ -127,12 +135,14 @@ def main():
                               help="Build divergence with synchronized shared-memory reductions")
     pass_options.add_argument("--flow-v5", action="store_true", help="Build the stock subgroup optical-flow V5 search pass")
     pass_options.add_argument("--filter-v5", action="store_true", help="Build the stock optical-flow V5 motion filter")
+    pass_options.add_argument("--scale-v5", action="store_true", help="Build the stock optical-flow V5 prediction scale pass")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
                               args.spirv_val.resolve(strict=True), args.output.resolve(),
                               pyramid=args.pyramid, histogram=args.histogram, divergence=args.divergence,
-                              portable_divergence=args.portable_divergence, flow_v5=args.flow_v5, filter_v5=args.filter_v5)
+                              portable_divergence=args.portable_divergence, flow_v5=args.flow_v5, filter_v5=args.filter_v5,
+                              scale_v5=args.scale_v5)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -147,6 +157,8 @@ def main():
         name = "stock V5 search"
     if args.filter_v5:
         name = "stock V5 filter"
+    if args.scale_v5:
+        name = "stock V5 prediction scale"
     print(f"PASS: validated FSR 3.1.6 optical-flow {name} shader (SHA-256 {digest})")
     return 0
 

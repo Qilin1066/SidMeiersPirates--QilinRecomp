@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -516,11 +517,12 @@ void check_divergence_gpu(const std::filesystem::path& shader_path, const vk::ra
 }
 
 void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
-                       std::uint32_t family, bool scene_changed) {
-    constexpr std::uint32_t edge = 48;
-    constexpr std::uint32_t vectors = edge / 8;
-    constexpr vk::Extent3D luma_extent{edge, edge, 1};
-    constexpr vk::Extent3D flow_extent{vectors, vectors, 1};
+                       std::uint32_t family, bool scene_changed, bool scale = false) {
+    const std::uint32_t edge = scale ? 32 : 48;
+    const std::uint32_t vectors = edge / (scale ? 4u : 8u);
+    const vk::Extent3D luma_extent{edge, edge, 1};
+    const vk::Extent3D flow_extent{vectors, vectors, 1};
+    constexpr vk::Extent3D coarse_extent{4, 4, 1};
     constexpr vk::Extent3D scd_extent{3, 1, 1};
     constexpr std::int16_t dx = 3, dy = -2;
     constexpr auto luma_usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
@@ -528,33 +530,48 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
                                    vk::ImageUsageFlagBits::eTransferSrc;
     const float priority = 1.f;
     const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
-    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceVulkan13Features features13{
+        .robustImageAccess = scale ? VK_TRUE : VK_FALSE, .synchronization2 = VK_TRUE,
+    };
     const vk::PhysicalDeviceFeatures features{
         .shaderStorageImageReadWithoutFormat = VK_TRUE, .shaderStorageImageWriteWithoutFormat = VK_TRUE,
     };
     const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
                                                 .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
     const auto queue = device.getQueue(family, 0);
-    const std::array images{
+    const std::array main_images{
         make_image(physical, device, luma_extent, vk::Format::eR8Uint, luma_usage),
         make_image(physical, device, luma_extent, vk::Format::eR8Uint, luma_usage),
         make_image(physical, device, flow_extent, vk::Format::eR16G16Sint, storage_usage),
         make_image(physical, device, scd_extent, vk::Format::eR32Uint, storage_usage),
     };
+    const auto coarse = scale ? std::make_optional(make_image(physical, device, coarse_extent, vk::Format::eR16G16Sint, luma_usage))
+                              : std::nullopt;
+    std::vector<const Image*> images;
+    for (const auto& image : main_images) {
+        images.push_back(&image);
+    }
+    if (coarse) {
+        images.push_back(&*coarse);
+    }
+    const auto display_edge = static_cast<std::int32_t>(scale ? 2 * edge : edge);
     const struct {
         std::int32_t width, height;
         std::uint32_t pyramid_level, pyramid_levels, frame_index, transfer_function;
         float min_luminance, max_luminance;
-    } constants{edge, edge, 0, 1, 6, 0, 0.f, 100.f}; // The stock shader resets on frames 0 through 5.
+    } constants{display_edge, display_edge, scale ? 1u : 0u, scale ? 2u : 1u, 6, 0, 0.f, 100.f};
     const auto uniform = make_buffer(physical, device, sizeof(constants), vk::BufferUsageFlagBits::eUniformBuffer);
     std::memcpy(uniform.memory.mapMemory(0, sizeof(constants)), &constants, sizeof(constants));
     uniform.memory.unmapMemory();
 
     using Vector = std::array<std::int16_t, 2>;
-    constexpr auto pixels = edge * edge;
+    const auto pixels = edge * edge;
     const std::array<std::uint32_t, 3> scd{0, scene_changed ? 1u : 0u, 0};
-    const auto upload = make_buffer(physical, device, 2 * pixels + sizeof(scd), vk::BufferUsageFlagBits::eTransferSrc);
-    auto* const input = static_cast<std::uint8_t*>(upload.memory.mapMemory(0, 2 * pixels + sizeof(scd)));
+    const auto coarse_offset = 2 * pixels + sizeof(scd);
+    std::array<Vector, coarse_extent.width * coarse_extent.height> coarse_vectors{};
+    const auto upload_size = coarse_offset + (scale ? sizeof(coarse_vectors) : 0);
+    const auto upload = make_buffer(physical, device, upload_size, vk::BufferUsageFlagBits::eTransferSrc);
+    auto* const input = static_cast<std::uint8_t*>(upload.memory.mapMemory(0, upload_size));
     constexpr auto texel = [](std::uint32_t x, std::uint32_t y) {
         auto bits = x * 0x9e3779b9u ^ y * 0x85ebca6bu;
         bits ^= bits >> 16;
@@ -568,6 +585,17 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
         }
     }
     std::memcpy(input + 2 * pixels, scd.data(), sizeof(scd));
+    if (scale) {
+        // Each interior four-candidate search sees the exact translation
+        // alongside incorrect candidates. The checkerboard also exercises
+        // cases where the first candidate must lose.
+        for (std::uint32_t y = 0; y < coarse_extent.height; ++y) {
+            for (std::uint32_t x = 0; x < coarse_extent.width; ++x) {
+                coarse_vectors[y * coarse_extent.width + x] = (x + y) % 2 == 0 ? Vector{-1, 1} : Vector{dx, dy};
+            }
+        }
+        std::memcpy(input + coarse_offset, coarse_vectors.data(), sizeof(coarse_vectors));
+    }
     upload.memory.unmapMemory();
     const auto readback = make_buffer(physical, device, vectors * vectors * sizeof(Vector), vk::BufferUsageFlagBits::eTransferDst);
 
@@ -575,14 +603,17 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
     constexpr auto sampled = vk::DescriptorType::eSampledImage;
     constexpr auto storage = vk::DescriptorType::eStorageImage;
     constexpr auto buffer_descriptor = vk::DescriptorType::eUniformBuffer;
-    constexpr std::array bindings{
+    std::vector bindings{
         vk::DescriptorSetLayoutBinding{0, sampled, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{1, sampled, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{128, storage, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{129, storage, 1, stage, nullptr},
-        vk::DescriptorSetLayoutBinding{256, buffer_descriptor, 1, stage, nullptr},
     };
-    constexpr std::array sizes{vk::DescriptorPoolSize{sampled, 2}, vk::DescriptorPoolSize{storage, 2},
+    if (scale) {
+        bindings.push_back(vk::DescriptorSetLayoutBinding{2, sampled, 1, stage, nullptr});
+    }
+    bindings.push_back(vk::DescriptorSetLayoutBinding{256, buffer_descriptor, 1, stage, nullptr});
+    const std::array sizes{vk::DescriptorPoolSize{sampled, scale ? 3u : 2u}, vk::DescriptorPoolSize{storage, 2},
                                vk::DescriptorPoolSize{buffer_descriptor, 1}};
     const auto layout = device.createDescriptorSetLayout({.bindingCount = static_cast<std::uint32_t>(bindings.size()),
                                                            .pBindings = bindings.data()});
@@ -590,10 +621,11 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
         .maxSets = 1, .poolSizeCount = static_cast<std::uint32_t>(sizes.size()), .pPoolSizes = sizes.data()});
     const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1, .pSetLayouts = &*layout});
     const auto set = *sets.front();
-    std::array<vk::DescriptorImageInfo, images.size()> infos{};
-    std::array<vk::WriteDescriptorSet, bindings.size()> writes{};
+    std::vector<vk::DescriptorImageInfo> infos(images.size());
+    std::vector<vk::WriteDescriptorSet> writes(bindings.size());
     for (std::size_t i = 0; i < images.size(); ++i) {
-        infos[i] = {.imageView = *images[i].view, .imageLayout = i < 2 ? Layout::eShaderReadOnlyOptimal : Layout::eGeneral};
+        infos[i] = {.imageView = *images[i]->view,
+                    .imageLayout = bindings[i].descriptorType == sampled ? Layout::eShaderReadOnlyOptimal : Layout::eGeneral};
         writes[i] = {.dstSet = set, .dstBinding = bindings[i].binding, .descriptorCount = 1,
                      .descriptorType = bindings[i].descriptorType, .pImageInfo = &infos[i]};
     }
@@ -611,7 +643,7 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
     for (std::uint32_t i = 0; i < images.size(); ++i) {
-        const auto image = *images[i].image;
+        const auto image = *images[i]->image;
         const auto transfer_stage = i == 2 ? Stage::eClear : Stage::eCopy;
         transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal, Stage::eNone, Access::eNone,
                    transfer_stage, Access::eTransferWrite);
@@ -620,23 +652,24 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
                 vk::ClearColorValue{.int32 = std::array{9, -9, 0, 0}}, color_range);
         } else {
             const vk::BufferImageCopy2 region{
-                .bufferOffset = i < 2 ? i * pixels : 2 * pixels, .imageSubresource = layers,
-                .imageExtent = i < 2 ? luma_extent : scd_extent,
+                .bufferOffset = i < 2 ? i * pixels : (i == 3 ? 2 * pixels : coarse_offset), .imageSubresource = layers,
+                .imageExtent = i < 2 ? luma_extent : (i == 3 ? scd_extent : coarse_extent),
             };
             command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = image,
                 .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
         }
         const auto storage_access = Access::eShaderStorageRead | (i == 2 ? Access::eShaderStorageWrite : Access::eNone);
         transition(command, image, Layout::eTransferDstOptimal, infos[i].imageLayout, transfer_stage, Access::eTransferWrite,
-                   Stage::eComputeShader, i < 2 ? Access::eShaderSampledRead : storage_access);
+                   Stage::eComputeShader, bindings[i].descriptorType == sampled ? Access::eShaderSampledRead : storage_access);
     }
     command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
     command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
-    command.dispatch(edge / 16, edge / 16, 1);
-    transition(command, *images[2].image, Layout::eGeneral, Layout::eTransferSrcOptimal, Stage::eComputeShader,
+    const auto groups = scale ? vectors / 4 : edge / 16;
+    command.dispatch(groups, groups, 1);
+    transition(command, *images[2]->image, Layout::eGeneral, Layout::eTransferSrcOptimal, Stage::eComputeShader,
                Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
-    constexpr vk::BufferImageCopy2 region{.imageSubresource = layers, .imageExtent = flow_extent};
-    command.copyImageToBuffer2({.srcImage = *images[2].image, .srcImageLayout = Layout::eTransferSrcOptimal,
+    const vk::BufferImageCopy2 region{.imageSubresource = layers, .imageExtent = flow_extent};
+    command.copyImageToBuffer2({.srcImage = *images[2]->image, .srcImageLayout = Layout::eTransferSrcOptimal,
                                .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &region});
     constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
                                      .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
@@ -649,8 +682,9 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
         device.waitIdle();
         throw std::runtime_error("FSR optical-flow V5 readback timed out");
     }
-    std::array<Vector, vectors * vectors> result{};
-    std::memcpy(result.data(), readback.memory.mapMemory(0, sizeof(result)), sizeof(result));
+    std::vector<Vector> result(vectors * vectors);
+    const auto result_bytes = result.size() * sizeof(Vector);
+    std::memcpy(result.data(), readback.memory.mapMemory(0, result_bytes), result_bytes);
     readback.memory.unmapMemory();
     if (scene_changed) {
         if (!std::ranges::all_of(result, [](const auto& value) { return value == Vector{}; })) {
@@ -658,12 +692,13 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
         }
         return;
     }
+    const auto expected = scale ? Vector{2 * dx, 2 * dy} : Vector{dx, dy};
     for (std::uint32_t y = 1; y < vectors - 1; ++y) {
         for (std::uint32_t x = 1; x < vectors - 1; ++x) {
             const auto& value = result[y * vectors + x];
-            if (value != Vector{dx, dy}) {
+            if (value != expected) {
                 std::fprintf(stderr, "FSR optical-flow V5 (%u, %u) got (%d, %d), expected (%d, %d)\n",
-                             x, y, int{value[0]}, int{value[1]}, int{dx}, int{dy});
+                             x, y, int{value[0]}, int{value[1]}, int{expected[0]}, int{expected[1]});
                 throw std::runtime_error("FSR optical-flow V5 did not recover known interior motion");
             }
         }
@@ -772,7 +807,7 @@ void check_filter_v5_gpu(const std::filesystem::path& shader_path, const vk::rai
 }
 
 bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid,
-         bool histogram, bool divergence, bool flow_v5, bool filter_v5) {
+         bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -795,10 +830,11 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
             check_filter_v5_gpu(shader, physical, adapter->queue_family);
             return true;
         }
-        if (flow_v5) {
+        if (flow_v5 || scale_v5) {
             constexpr auto operations = vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eArithmetic;
-            constexpr auto access = vk::FormatFeatureFlagBits2::eStorageReadWithoutFormat |
-                                    vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat;
+            const auto access = (flow_v5 ? vk::FormatFeatureFlagBits2::eStorageReadWithoutFormat
+                                         : vk::FormatFeatureFlagBits2::eSampledImage) |
+                                vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat;
             const auto properties = physical.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupProperties>();
             const auto subgroup = properties.get<vk::PhysicalDeviceSubgroupProperties>();
             const auto flow_format = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(vk::Format::eR16G16Sint);
@@ -806,17 +842,22 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
             const auto scene_read = vk::FormatFeatureFlagBits2::eStorageReadWithoutFormat;
             const auto luma_format = physical.getFormatProperties(vk::Format::eR8Uint).optimalTilingFeatures;
             const auto features = physical.getFeatures();
-            if ((subgroup.subgroupSize != 32 && subgroup.subgroupSize != 64) ||
-                !(subgroup.supportedStages & vk::ShaderStageFlagBits::eCompute) ||
-                (subgroup.supportedOperations & operations) != operations ||
+            const bool subgroup_supported = (subgroup.subgroupSize == 32 || subgroup.subgroupSize == 64) &&
+                (subgroup.supportedStages & vk::ShaderStageFlagBits::eCompute) &&
+                (subgroup.supportedOperations & operations) == operations;
+            const auto features13 = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>()
+                .get<vk::PhysicalDeviceVulkan13Features>();
+            if ((flow_v5 && !subgroup_supported) || (scale_v5 && !features13.robustImageAccess) ||
                 !features.shaderStorageImageReadWithoutFormat || !features.shaderStorageImageWriteWithoutFormat ||
                 !(luma_format & vk::FormatFeatureFlagBits::eSampledImage) ||
                 (flow_format.get<vk::FormatProperties3>().optimalTilingFeatures & access) != access ||
                 !(scene_format.get<vk::FormatProperties3>().optimalTilingFeatures & scene_read)) {
                 continue;
             }
-            check_flow_v5_gpu(shader, physical, adapter->queue_family, false);
-            check_flow_v5_gpu(shader, physical, adapter->queue_family, true);
+            check_flow_v5_gpu(shader, physical, adapter->queue_family, false, scale_v5);
+            if (flow_v5) {
+                check_flow_v5_gpu(shader, physical, adapter->queue_family, true);
+            }
             return true;
         }
         if (divergence) {
@@ -873,15 +914,20 @@ int main(int argc, char** argv) {
         const bool divergence = argc == 3 && std::string_view(argv[2]) == "--framegen-divergence";
         const bool flow_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-flow-v5";
         const bool filter_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-filter-v5";
-        if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5) {
+        const bool scale_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-scale-v5";
+        if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5 && !scale_v5) {
             throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
-        const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5);
+        const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5, scale_v5);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");
             return 77;
+        }
+        if (scale_v5) {
+            std::puts("PASS: stock FSR 3.1.6 optical-flow V5 scale chose and doubled all 36 interior predictions");
+            return 0;
         }
         if (filter_v5) {
             std::puts("PASS: stock FSR 3.1.6 optical-flow V5 filter preserved 84 interior vectors and removed the outlier");

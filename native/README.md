@@ -206,7 +206,9 @@ checks a known luma translation and zeroed vectors after a scene cut. It require
 32- or 64-lane compute subgroup arithmetic and formatless storage access for
 the motion and scene-change images. The stock V5 filter fixture exercises the
 next pass with two motion regions and one isolated outlier. Vulkan robust image
-access covers the shader's neighbor reads at the image edges.
+access covers the shader's neighbor reads at the image edges. The stock V5 scale
+fixture compares coarse predictions against the known luma translation and checks
+that the winning vector doubles at the finer level.
 Frame interpolation still needs the remaining optical-flow and interpolation passes.
 
 ```powershell
@@ -240,6 +242,11 @@ $filter = "$out/filter_v5.spv"
 python -B tools/fsr3_framegen_luma.py --filter-v5 --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $filter
 cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_FILTER_V5_SPIRV=$filter" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
 ctest --preset windows-x64 -R 'fsr3-source-framegen-filter-v5' --output-on-failure
+
+$scale = "$out/scale_v5.spv"
+python -B tools/fsr3_framegen_luma.py --scale-v5 --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $scale
+cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_SCALE_V5_SPIRV=$scale" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+ctest --preset windows-x64 -R 'fsr3-source-framegen-scale-v5' --output-on-failure
 ```
 
 ### Source-built Vulkan upscaler
