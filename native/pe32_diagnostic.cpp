@@ -470,6 +470,7 @@ constexpr Pe32ImportThunk crt_stricmp{"msvcr71.dll", std::string_view("_stricmp"
 constexpr Pe32ImportThunk get_file_version_info_size{"version.dll", std::string_view("GetFileVersionInfoSizeA"),
                                                     0xf1100200};
 constexpr Pe32ImportThunk get_file_version_info{"version.dll", std::string_view("GetFileVersionInfoA"), 0xf1100210};
+constexpr Pe32ImportThunk query_version_value{"version.dll", std::string_view("VerQueryValueA"), 0xf1100220};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -513,6 +514,41 @@ void check_version_filename(const X86Memory& memory, std::uint32_t address, std:
     if (!same_diagnostic_image_path(filename, main_path)) {
         throw pirates::Win32ResourceError{ERROR_FILE_NOT_FOUND};
     }
+}
+
+std::uint32_t query_root_version_value(const X86Memory& memory, std::span<const std::uint32_t> args,
+                                       std::span<std::byte> length_output, X86ThreadState& thread) {
+    constexpr std::size_t key_offset = 6;
+    const auto header = memory.read(args[0], key_offset);
+    const auto lengths = pirates::x86_abi::read32(header);
+    const auto block_length = static_cast<std::uint16_t>(lengths);
+    const auto value_length = lengths >> 16;
+    if (block_length < key_offset + 2) {
+        thread.last_error = ERROR_INVALID_DATA;
+        return 0;
+    }
+    if (header[4] != std::byte{} || header[5] != std::byte{}) {
+        // Native ANSI root queries leave LastError unchanged for a nonbinary root.
+        return 0;
+    }
+    const auto block = memory.read(args[0], block_length);
+    std::size_t key_end = key_offset;
+    while (key_end + 2 <= block.size() && (block[key_end] != std::byte{} || block[key_end + 1] != std::byte{})) {
+        key_end += 2;
+    }
+    constexpr std::size_t alignment = 4;
+    const auto value_offset = value_length ? (key_end + 2 + alignment - 1) & ~(alignment - 1) : key_end;
+    if (key_end + 2 > block.size() || value_offset >= block.size() || value_length > block.size() - value_offset) {
+        thread.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
+        return 0;
+    }
+    pirates::x86_abi::write32(memory.write(args[2], sizeof(std::uint32_t)), 0,
+                              args[0] + static_cast<std::uint32_t>(value_offset));
+    if (!length_output.empty()) {
+        pirates::x86_abi::write32(length_output, 0, value_length);
+    }
+    thread.last_error = ERROR_SUCCESS;
+    return 1;
 }
 
 pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, std::uint32_t value,
@@ -941,6 +977,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_stricmp,
             get_file_version_info_size,
             get_file_version_info,
+            query_version_value,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1204,6 +1241,44 @@ int wmain(int argc, wchar_t** argv) {
                             return 0u;
                         }
                     });
+                    return true;
+                }
+                if (current.eip == query_version_value.guest_address) {
+                    auto result = current;
+                    bool unsupported = false;
+                    pirates::x86_abi::stdcall(result, guest, 4, [&](auto args) {
+                        const auto sub_block = args[1] ? guest.string(args[1]) : std::string_view{};
+                        unsupported = sub_block.find_first_not_of('\\') != std::string_view::npos;
+                        if (unsupported) {
+                            Json event{{"event", "unsupported_version_query"},
+                                       {"severity", options.strict ? "fatal" : "warning"},
+                                       {"module", query_version_value.module},
+                                       {"symbol", "VerQueryValueA"},
+                                       {"eip", hex32(current.eip)},
+                                       {"sub_block_address", hex32(args[1])}};
+                            if (options.strict) {
+                                event.update(cpu.snapshot());
+                            }
+                            print_trace(event);
+                            if (options.strict) {
+                                return 0u;
+                            }
+                        }
+                        auto length_output = args[3] ? guest.write(args[3], sizeof(std::uint32_t))
+                                                     : std::span<std::byte>{};
+                        if (!length_output.empty()) {
+                            pirates::x86_abi::write32(length_output, 0, 0);
+                        }
+                        if (unsupported) {
+                            result.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
+                            return 0u;
+                        }
+                        return query_root_version_value(guest, args, length_output, result);
+                    });
+                    if (unsupported && options.strict) {
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (current.eip == crt_setlocale.guest_address) {

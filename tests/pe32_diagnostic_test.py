@@ -1246,6 +1246,113 @@ def file_version_data_fixture(path, mode):
     path.write_bytes(image)
 
 
+def file_version_query_fixture(path, mode):
+    file_version_data_fixture(path, "full")
+    image = bytearray(path.read_bytes())
+    resource = image[RELOC_RAW + 0x80:]
+    for offset, value in ((0x128, b"\0\0VerQueryValueA\0"), (0x160, b"\\\\\0"), (0x170, b"\\Missing\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, IDATA_RVA + 0x128, 0)
+
+    # EBX points to the version block, EDI to the two output cells, ESI to the launch path.
+    code = bytearray(bytes.fromhex("89e581ece00100008d5c24048dbc24c80000008db424d0000000"))
+    relocations = []
+
+    def push(value, *, relocated=False):
+        code.append(0x68)
+        if relocated:
+            relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", value))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def query(alias, result, error, *, pointer=None, length=True, fault=None, value_len=52, shared_output=False):
+        code.extend(bytes.fromhex("c70768245713c7470478563412"))
+        if fault == "length":
+            push(0x10000)
+        elif shared_output:
+            code.append(0x57)
+        else:
+            code.extend(bytes.fromhex("8d470450" if length else "6a00"))
+        if fault == "pointer":
+            push(0x10000)
+        else:
+            code.append(0x57)
+        if alias == "null":
+            code.extend(bytes.fromhex("6a00"))
+        elif fault == "path":
+            push(0x10000)
+        else:
+            offset = {"root": 0x161, "double": 0x160, "empty": 0x140, "missing": 0x170}[alias]
+            push(IMAGE_BASE + IDATA_RVA + offset, relocated=True)
+        if fault == "block":
+            push(0x10000)
+        else:
+            code.append(0x53)
+        call(FIXTURE_IAT + 4)
+        if fault is not None:
+            return
+        expect_eax(result)
+        call(KERNEL_IAT + 4)
+        expect_eax(error)
+        if shared_output:
+            expect(bytes.fromhex("833f34"))  # Native writes the result pointer before the final byte length.
+            expect(bytes.fromhex("817f0478563412"))
+            return
+        if pointer is None:
+            expect(bytes.fromhex("813f68245713"))
+        else:
+            expect(bytes((0x8D, 0x43, pointer, 0x39, 0x07)))
+        expected_length = ((value_len if result else 0) if length else 0x12345678)
+        expect(bytes.fromhex("817f04") + struct.pack("<I", expected_length))
+
+    push(260)
+    code.extend(bytes.fromhex("566a00"))
+    call(KERNEL_IAT)
+    code.extend(bytes.fromhex("85c075020f0b53"))
+    push(96 if mode == "truncated" else 188)
+    code.extend(bytes.fromhex("6a0056"))
+    call(FIXTURE_IAT)
+    expect_eax(1)
+    if mode == "root":
+        query("root", 1, 0, pointer=40)
+        expect(bytes.fromhex("8b078138bd04effe"))  # Guest-owned pointer exposes VS_FIXEDFILEINFO.
+        query("double", 1, 0, pointer=40)
+        query("empty", 1, 0, pointer=40)
+        query("null", 1, 0, pointer=40, length=False)
+        query("root", 1, 0, shared_output=True)
+    elif mode == "malformed":
+        code.extend(bytes.fromhex("66c7030000"))  # Invalid zero root wLength.
+        query("root", 0, 13)
+        code.extend(bytes.fromhex("66c7035c0066c743020100"))  # Valid block with one value byte.
+        query("root", 1, 0, pointer=40, value_len=1)
+        code.extend(bytes.fromhex("66c743020000"))  # Zero length points to the end of the unaligned key.
+        query("root", 1, 0, pointer=36, value_len=0)
+    elif mode == "truncated":
+        query("root", 0, 1813)
+    elif mode == "unsupported":
+        query("missing", 0, 1813)
+    else:
+        query("root", None, None, fault=mode)
+    expect(bytes.fromhex("8d8520feffff39c4"))  # Verify stdcall cleanup.
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    image[RELOC_RAW + 0x80:] = resource
+    path.write_bytes(image)
+
+
 def icon_resource_fixture(path, *, mode="valid", split_offset=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -1932,6 +2039,27 @@ def main():
         assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
         assert event["guest_address"] == "0x00010000" and event["access"] == "write", event
         print("PASS: diagnostic GetFileVersionInfoA payload, truncation, native errors and guest bounds")
+
+        for mode in ("root", "malformed", "truncated"):
+            file_version_query_fixture(version_target, mode)
+            result = invoke(exe, version_target, version_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(version_report) == [], (mode, result.stderr)
+        file_version_query_fixture(version_target, "unsupported")
+        result = invoke(exe, version_target, version_report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and event["event"] == "unsupported_version_query", event
+        assert event["module"] == "version.dll" and event["symbol"] == "VerQueryValueA", event
+        result = invoke(exe, version_target, version_report)
+        assert result.returncode == 0 and report_rows(version_report) == [], result.stderr
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert [event["event"] for event in events] == ["unsupported_version_query", "execution_complete"], events
+        for mode in ("block", "path", "pointer", "length"):
+            file_version_query_fixture(version_target, mode)
+            result = invoke(exe, version_target, version_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == "0x00010000", event
+        print("PASS: diagnostic VerQueryValueA root aliases, value extents, unsupported paths and guest bounds")
 
         icon_target = root / "load-icon.exe"
         icon_report = root / "load-icon-stubs.hpp"
