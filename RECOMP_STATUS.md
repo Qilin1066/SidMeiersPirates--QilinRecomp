@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The full Windows x64 Release build and CTest run through GetDeviceCaps passed 64 tests in 36.86 seconds with one signed-FSR hardware skip. Vulkan core and synchronization validation were enabled. Logs are d3d9-caps-full-build.log and d3d9-caps-full-ctest.log. The exact caps commit also rebuilt cleanly with Clang 23.1.5 and passed 3/3 focused tests in 1.04 seconds under validation. Log is d3d9-c20734c-clang/caps-1ee2168.log.
+
 - G39 / F33. Commit 1ee2168 supports IDirect3D9 slot 14 GetDeviceCaps with an exact 304-byte x86 record. The bridge reports the single HAL adapter and no raster capabilities. Native x86 and authored tests verified return types, adapter and device errors, pointer handling, output guards and stdcall cleanup. Windows x64 Release factory and Vulkan surface CTests passed 2/2 in 0.54 seconds with Khronos core and synchronization validation. The installed diagnostic advanced to IDirect3D9 slot 5 GetAdapterIdentifier at guest return 0x00500A80. The diff records 2 files changed, 101 insertions(+), 3 deletions(-). Logs are d3d9-caps-source/ctest.log and pc2004-d3d9-caps-integrated-diagnostic.jsonl. [Microsoft GetDeviceCaps documentation](https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3d9-getdevicecaps).
 
 - H43 / F33. An isolated Windows x64 Clang 23.1.5 Release build of c20734c completed 108 steps. All four D3D9 focus tests passed in 24.26 seconds. Both Vulkan fixtures also passed a separate synchronization validation run in 0.93 seconds. The compile warnings came from vendored Unicorn only. Logs are d3d9-c20734c-clang/verify.log and validation-sync.log.
