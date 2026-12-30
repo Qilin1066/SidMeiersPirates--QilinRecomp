@@ -6,6 +6,7 @@
 #include "x86_abi.hpp"
 
 #include <windows.h>
+#include <winver.h>
 
 #include <nlohmann/json.hpp>
 
@@ -468,6 +469,10 @@ constexpr Pe32ImportThunk get_module_file_name{"kernel32.dll", std::string_view(
 constexpr Pe32ImportThunk crt_stricmp{"msvcr71.dll", std::string_view("_stricmp"), 0xf11001f0};
 constexpr Pe32ImportThunk get_file_version_info_size{"version.dll", std::string_view("GetFileVersionInfoSizeA"),
                                                     0xf1100200};
+constexpr Pe32ImportThunk get_file_version_info{"version.dll", std::string_view("GetFileVersionInfoA"), 0xf1100210};
+constexpr std::size_t version_fixed_offset = 40;
+constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
+constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
@@ -498,6 +503,16 @@ bool same_diagnostic_image_path(std::string_view path, std::string_view main_pat
     std::ranges::replace(expected, L'/', L'\\');
     return CompareStringOrdinal(actual.data(), static_cast<int>(actual.size()),
                                 expected.data(), static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+}
+
+void check_version_filename(const X86Memory& memory, std::uint32_t address, std::string_view main_path) {
+    const auto filename = address ? memory.string(address) : std::string_view{};
+    if (filename.empty()) {
+        throw pirates::Win32ResourceError{ERROR_RESOURCE_DATA_NOT_FOUND};
+    }
+    if (!same_diagnostic_image_path(filename, main_path)) {
+        throw pirates::Win32ResourceError{ERROR_FILE_NOT_FOUND};
+    }
 }
 
 pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, std::uint32_t value,
@@ -594,7 +609,7 @@ public:
         return handle;
     }
 
-    std::uint32_t version_info_size(const X86Memory& memory) {
+    std::span<const std::byte> version_info(const X86Memory& memory) {
         constexpr std::uint16_t version_type = 16;
         constexpr std::uint16_t version_id = 1;
         const auto directory = image_.resource_directory();
@@ -607,8 +622,40 @@ public:
             throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
         }
         read_pages(memory, resource.address, resource.size);
-        // Windows reserves a second copy of the bytes plus a DWORD for ANSI query data.
-        return resource.size * 2u + 4u;
+        // DiagnosticCpu copies the loaded image into separate backing pages. Version retrieval uses the
+        // original backing so a writable guest resource cannot alias the output or change retrieved bytes.
+        return std::span<const std::byte>(image_.data() + (resource.address - image_.base()), resource.size);
+    }
+
+    void copy_version_info(const X86Memory& memory, std::uint32_t address, std::uint32_t capacity) {
+        const auto bytes = version_info(memory);
+        constexpr wchar_t expected_key[] = L"VS_VERSION_INFO";
+        constexpr std::size_t key_offset = 6;
+        if (bytes.size() < version_fixed_end ||
+            std::memcmp(bytes.data() + key_offset, expected_key, sizeof(expected_key)) != 0 ||
+            pirates::x86_abi::read32(bytes, version_fixed_offset) != VS_FFI_SIGNATURE) {
+            throw pirates::Win32ResourceError{ERROR_INVALID_DATA};
+        }
+        const auto header = pirates::x86_abi::read32(bytes, 0);
+        const auto root_length = static_cast<std::uint16_t>(header);
+        if (root_length < version_fixed_end || root_length > bytes.size() ||
+            (header >> 16) != sizeof(VS_FIXEDFILEINFO)) {
+            throw pirates::Win32ResourceError{ERROR_INVALID_DATA};
+        }
+        // Windows reserves half the buffer for ANSI conversions and aligns the copied prefix to a DWORD.
+        const auto prefix = std::min<std::size_t>(root_length, ((capacity - 4u) / 8u) * 4u);
+        const bool copy_fixed = capacity >= version_fixed_end + 4 && prefix < version_fixed_end;
+        const auto output = memory.write(address, std::max(prefix + 4, copy_fixed ? version_fixed_end : 0));
+        std::memcpy(output.data(), bytes.data(), prefix);
+        pirates::x86_abi::write32(output, prefix, version_ansi_marker);
+        if (copy_fixed) {
+            std::memcpy(output.data() + version_fixed_offset, bytes.data() + version_fixed_offset,
+                        sizeof(VS_FIXEDFILEINFO));
+        }
+        pirates::x86_abi::write32(output, 0, (header & 0xffff0000u) | static_cast<std::uint32_t>(prefix));
+        if (capacity < version_fixed_end + 4) {
+            throw pirates::Win32ResourceError{ERROR_INVALID_DATA};
+        }
     }
 
 private:
@@ -893,6 +940,7 @@ int wmain(int argc, wchar_t** argv) {
             get_module_file_name,
             crt_stricmp,
             get_file_version_info_size,
+            get_file_version_info,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1127,19 +1175,30 @@ int wmain(int argc, wchar_t** argv) {
                         if (args[1]) {
                             pirates::x86_abi::write32(guest.write(args[1], sizeof(std::uint32_t)), 0, 0);
                         }
-                        const auto filename = args[0] ? guest.string(args[0]) : std::string_view{};
-                        if (filename.empty()) {
-                            current.last_error = ERROR_RESOURCE_DATA_NOT_FOUND;
+                        try {
+                            check_version_filename(guest, args[0], main_arguments.argv.front());
+                            // Windows reserves a second copy of the bytes plus a DWORD for ANSI query data.
+                            const auto size = resources.version_info(guest).size();
+                            current.last_error = ERROR_SUCCESS;
+                            return static_cast<std::uint32_t>(size) * 2u + 4u;
+                        } catch (const pirates::Win32ResourceError& fault) {
+                            current.last_error = fault.code;
+                            return 0u;
+                        }
+                    });
+                    return true;
+                }
+                if (current.eip == get_file_version_info.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 4, [&](auto args) {
+                        if (args[2] < version_fixed_end) {
+                            current.last_error = ERROR_INSUFFICIENT_BUFFER;
                             return 0u;
                         }
                         try {
-                            if (!same_diagnostic_image_path(filename, main_arguments.argv.front())) {
-                                current.last_error = ERROR_FILE_NOT_FOUND;
-                                return 0u;
-                            }
-                            const auto size = resources.version_info_size(guest);
+                            check_version_filename(guest, args[0], main_arguments.argv.front());
+                            resources.copy_version_info(guest, args[3], args[2]);
                             current.last_error = ERROR_SUCCESS;
-                            return size;
+                            return 1u;
                         } catch (const pirates::Win32ResourceError& fault) {
                             current.last_error = fault.code;
                             return 0u;

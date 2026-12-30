@@ -1150,6 +1150,102 @@ def file_version_size_fixture(path, *, mode="versioned"):
     path.write_bytes(image)
 
 
+def file_version_data_fixture(path, mode):
+    file_version_size_fixture(path, mode="no_version" if mode == "no_version" else "versioned")
+    image = bytearray(path.read_bytes())
+    resource = image[RELOC_RAW + 0x80:]
+    image[IDATA_RAW + 0xD0:IDATA_RAW + 0xD0 + 22] = b"\0\0GetFileVersionInfoA\0"
+
+    # Reserve 196 guarded output bytes at [ESP+4] and 260 path bytes at [ESP+208].
+    code = bytearray(bytes.fromhex("89e581ece00100008d5c24048db424d0000000"))
+    relocations = []
+
+    def immediate(value, *, relocated=False):
+        if relocated:
+            relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", value))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        immediate(IMAGE_BASE + slot, relocated=True)
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def expect_output(offset, value):
+        expect(bytes((0x81, 0x7B, offset & 0xFF)) + struct.pack("<I", value))
+
+    def fetch(capacity, result, error, *, filename="main", output="mapped"):
+        code.extend(bytes.fromhex("8d7bfcb932000000b8a5a5a5a5fcf3ab"))  # Reset output and guards.
+        if output == "mapped":
+            code.append(0x53)
+        else:
+            code.append(0x68)
+            immediate(0x10000)
+        code.append(0x68)
+        immediate(capacity)
+        code.extend(bytes.fromhex("6aff"))  # Native ignores the obsolete DWORD handle argument.
+        if filename == "main":
+            code.append(0x56)
+        elif filename == "null":
+            code.extend(bytes.fromhex("6a00"))
+        else:
+            code.append(0x68)
+            immediate(IMAGE_BASE + IDATA_RVA + (0x140 if filename == "empty" else 0x150), relocated=True)
+        call(FIXTURE_IAT)
+        if result is not None:
+            expect_eax(result)
+            call(KERNEL_IAT + 4)
+            expect_eax(error)
+            expect_output(-4, 0xA5A5A5A5)
+
+    code.extend(bytes.fromhex("6804010000566a00"))  # GetModuleFileNameA(NULL, ESI, 260).
+    call(KERNEL_IAT)
+    code.extend(bytes.fromhex("85c075020f0b"))
+    if mode == "full":
+        fetch(196, 1, 0)
+        code.extend(bytes.fromhex("5653be"))  # Compare the full authored raw payload against the output.
+        immediate(IMAGE_BASE + RELOC_RVA + 0xE0, relocated=True)
+        code.extend(bytes.fromhex("89dfb917000000"))
+        code.extend(bytes.fromhex("8b063b0774020f0b83c60483c7044975ef5b5e"))
+        expect_output(92, 0x58324546)  # FE2X marks the start of native ANSI conversion scratch.
+        expect_output(96, 0xA5A5A5A5)
+        expect(bytes.fromhex("81bb c0000000 a5a5a5a5"))
+    elif mode == "truncated":
+        fetch(91, 0, 122)
+        expect_output(0, 0xA5A5A5A5)
+        fetch(92, 0, 13)
+        expect_output(0, 0x0034002C)  # Root wLength is the copied prefix size, 44.
+        expect_output(44, 0x58324546)
+        expect_output(48, 0xA5A5A5A5)
+        fetch(96, 1, 0)
+        expect_output(0, 0x0034002C)
+        expect_output(44, 0x00010000)  # Full VS_FIXEDFILEINFO overwrites the early marker.
+        expect_output(92, 0xA5A5A5A5)
+    elif mode == "errors":
+        fetch(0, 0, 122, output="unmapped")
+        fetch(188, 0, 1812, filename="null")
+        fetch(188, 0, 1812, filename="empty")
+        fetch(188, 0, 2, filename="unknown")
+        expect_output(0, 0xA5A5A5A5)
+    elif mode == "no_version":
+        fetch(188, 0, 1813)
+        expect_output(0, 0xA5A5A5A5)
+    else:
+        assert mode == "bad_output"
+        fetch(188, None, None, output="unmapped")
+    expect(bytes.fromhex("8d8520feffff39c4"))  # Verify stdcall cleanup.
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    image[RELOC_RAW + 0x80:] = resource
+    path.write_bytes(image)
+
+
 def icon_resource_fixture(path, *, mode="valid", split_offset=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -1825,6 +1921,17 @@ def main():
         assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
         assert event["guest_address"] == "0x00010000" and event["access"] == "write", event
         print("PASS: diagnostic GetFileVersionInfoSizeA resource sizing, native errors, optional handle and guest bounds")
+
+        for mode in ("full", "truncated", "errors", "no_version"):
+            file_version_data_fixture(version_target, mode)
+            result = invoke(exe, version_target, version_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(version_report) == [], (mode, result.stderr)
+        file_version_data_fixture(version_target, "bad_output")
+        result = invoke(exe, version_target, version_report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+        assert event["guest_address"] == "0x00010000" and event["access"] == "write", event
+        print("PASS: diagnostic GetFileVersionInfoA payload, truncation, native errors and guest bounds")
 
         icon_target = root / "load-icon.exe"
         icon_report = root / "load-icon-stubs.hpp"
