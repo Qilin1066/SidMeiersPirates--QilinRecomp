@@ -1060,6 +1060,96 @@ def module_filename_fixture(path, *, invalid_output=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def file_version_size_fixture(path, *, mode="versioned"):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"version.dll\0"
+    for offset, value in ((0xD0, b"\0\0GetFileVersionInfoSizeA\0"), (0x110, b"\0\0GetModuleFileNameA\0"),
+                          (0x140, b"\0"), (0x150, b".\\qilin-authored-missing-version.exe\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0, 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0x110, IDATA_RVA + 0xF0, 0)
+
+    version = bytearray(struct.pack("<HHH", 0, 52, 0) + "VS_VERSION_INFO\0".encode("utf-16le"))
+    version.extend(bytes((-len(version)) % 4))
+    version.extend(struct.pack("<13I", 0xFEEF04BD, 0x10000, 0x10002, 0x30004, 0x10002, 0x30004,
+                               0x3f, 0, 0x40004, 1, 0, 0, 0))
+    struct.pack_into("<H", version, 0, len(version))
+
+    # Keep 260 filename bytes at [ESP+8], plus a guarded optional DWORD at [ESP+272].
+    code = bytearray(bytes.fromhex("89e581ec200100008d74240889e7b948000000b8a5a5a5a5fcf3ab8dbc2410010000"))
+    relocations = []
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def push_filename(filename):
+        if filename == "main":
+            code.append(0x56)
+        elif filename == "null":
+            code.extend(bytes.fromhex("6a00"))
+        else:
+            code.append(0x68)
+            relocations.append(0x3000 | len(code))
+            code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + (0x140 if filename == "empty" else 0x150)))
+
+    def version_size(filename, result, error, *, optional=False):
+        code.extend(bytes.fromhex("6a00" if optional else "c707a5a5a5a557"))
+        push_filename(filename)
+        call(FIXTURE_IAT)
+        expect_eax(result)
+        call(KERNEL_IAT + 4)
+        expect_eax(error)
+        if not optional:
+            expect(bytes.fromhex("833f00"))  # Optional handle DWORD was set to zero.
+            expect(bytes.fromhex("807fffa5"))
+            expect(bytes.fromhex("807f04a5"))
+
+    code.extend(bytes.fromhex("6804010000566a00"))  # GetModuleFileNameA(NULL, ESI, 260).
+    call(KERNEL_IAT)
+    code.extend(bytes.fromhex("85c075020f0b"))
+    if mode == "bad_output":
+        code.extend(bytes.fromhex("680000010056"))  # Optional DWORD points to unmapped 0x10000.
+        call(FIXTURE_IAT)
+    elif mode == "no_version":
+        version_size("main", 0, 1813)
+        version_size("main", 0, 1813, optional=True)
+    else:
+        version_size("null", 0, 1812)
+        version_size("empty", 0, 1812)
+        version_size("unknown", 0, 2)
+        version_size("main", 2 * len(version) + 4, 0)
+        version_size("main", 2 * len(version) + 4, 0, optional=True)
+    expect(bytes.fromhex("8d85e0feffff39c4"))  # Verify stdcall cleanup.
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+    image = bytearray(path.read_bytes())
+    resource_raw = RELOC_RAW + 0x80
+    resource_rva = RELOC_RVA + 0x80
+    directory = bytearray(0x60 + len(version))
+    # A single language-neutral resource, type 16 (or unrelated type 24) and name ID 1.
+    for offset, identifier, child in ((0, 24 if mode == "no_version" else 16, 0x80000018),
+                                     (0x18, 1, 0x80000030), (0x30, 0, 0x48)):
+        struct.pack_into("<HII", directory, offset + 14, 1, identifier, child)
+    struct.pack_into("<II", directory, 0x48, resource_rva + 0x60, len(version))
+    directory[0x60:] = version
+    image[resource_raw:resource_raw + len(directory)] = directory
+    struct.pack_into("<II", image, 0x80 + 24 + 112, resource_rva, len(directory))
+    path.write_bytes(image)
+
+
 def icon_resource_fixture(path, *, mode="valid", split_offset=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -1722,6 +1812,19 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == f"0x{pointer:08x}" and event["access"] == "write", event
         print("PASS: diagnostic GetModuleFileNameA path, native sizes and errors, guest output bounds and stdcall stack")
+
+        version_target = root / "file-version.exe"
+        version_report = root / "file-version-stubs.hpp"
+        for mode in ("versioned", "no_version"):
+            file_version_size_fixture(version_target, mode=mode)
+            result = invoke(exe, version_target, version_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(version_report) == [], result.stderr
+        file_version_size_fixture(version_target, mode="bad_output")
+        result = invoke(exe, version_target, version_report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+        assert event["guest_address"] == "0x00010000" and event["access"] == "write", event
+        print("PASS: diagnostic GetFileVersionInfoSizeA resource sizing, native errors, optional handle and guest bounds")
 
         icon_target = root / "load-icon.exe"
         icon_report = root / "load-icon-stubs.hpp"

@@ -466,6 +466,8 @@ constexpr Pe32ImportThunk get_proc_address{"kernel32.dll", std::string_view("Get
 constexpr Pe32ImportThunk free_library{"kernel32.dll", std::string_view("FreeLibrary"), 0xf11001d0};
 constexpr Pe32ImportThunk get_module_file_name{"kernel32.dll", std::string_view("GetModuleFileNameA"), 0xf11001e0};
 constexpr Pe32ImportThunk crt_stricmp{"msvcr71.dll", std::string_view("_stricmp"), 0xf11001f0};
+constexpr Pe32ImportThunk get_file_version_info_size{"version.dll", std::string_view("GetFileVersionInfoSizeA"),
+                                                    0xf1100200};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
@@ -473,8 +475,33 @@ constexpr std::uint32_t crt_locale_offset = 8;
 constexpr std::size_t crt_locale_capacity = 2048;
 constexpr std::uint32_t crt_argv_offset = crt_locale_offset + crt_locale_capacity;
 
+std::wstring diagnostic_ansi_name(std::string_view name) {
+    if (name.empty()) {
+        return {};
+    }
+    const auto length = static_cast<int>(name.size());
+    const auto chars = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), length, nullptr, 0);
+    if (!chars) {
+        throw pirates::Win32ResourceError{GetLastError()};
+    }
+    std::wstring result(static_cast<std::size_t>(chars), L'\0');
+    if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), length, result.data(), chars)) {
+        throw pirates::Win32ResourceError{GetLastError()};
+    }
+    return result;
+}
+
+bool same_diagnostic_image_path(std::string_view path, std::string_view main_path) {
+    auto actual = diagnostic_ansi_name(path);
+    auto expected = diagnostic_ansi_name(main_path);
+    std::ranges::replace(actual, L'/', L'\\');
+    std::ranges::replace(expected, L'/', L'\\');
+    return CompareStringOrdinal(actual.data(), static_cast<int>(actual.size()),
+                                expected.data(), static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+}
+
 pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, std::uint32_t value,
-                                                     std::wstring& storage) {
+                                                      std::wstring& storage) {
     if (value <= UINT16_MAX) {
         return static_cast<std::uint16_t>(value);
     }
@@ -496,44 +523,22 @@ pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, s
         }
         return static_cast<std::uint16_t>(ordinal);
     }
-    if (!name.empty()) {
-        const auto length = static_cast<int>(name.size());
-        const auto chars = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), length, nullptr, 0);
-        if (!chars) {
-            throw pirates::Win32ResourceError{GetLastError()};
-        }
-        storage.resize(static_cast<std::size_t>(chars));
-        if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.data(), length, storage.data(), chars)) {
-            throw pirates::Win32ResourceError{GetLastError()};
-        }
-    }
+    storage = diagnostic_ansi_name(name);
     return std::wstring_view(storage);
 }
 
-class DiagnosticIcons {
+class DiagnosticResources {
 public:
-    explicit DiagnosticIcons(const Pe32Image& image) : image_(image) {}
+    explicit DiagnosticResources(const Pe32Image& image) : image_(image) {}
 
-    std::uint32_t load(std::uint32_t module, std::uint32_t name, const X86Memory& memory) {
+    std::uint32_t load_icon(std::uint32_t module, std::uint32_t name, const X86Memory& memory) {
         if (!module) {
             throw pirates::Win32ResourceError{ERROR_NOT_SUPPORTED}; // Stock system icons have no diagnostic consumer.
         }
         if (module != image_.base()) {
             throw pirates::Win32ResourceError{ERROR_INVALID_HANDLE};
         }
-        if (!resources_) {
-            const auto directory = image_.resource_directory();
-            if (!directory.rva && !directory.size) {
-                throw pirates::Win32ResourceError{ERROR_RESOURCE_DATA_NOT_FOUND};
-            }
-            if (!directory.rva || directory.size < 16 || directory.rva > image_.size() ||
-                directory.size > image_.size() - directory.rva) {
-                throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
-            }
-            read_pages(memory, module + directory.rva, directory.size);
-            resources_.emplace(module, directory.rva, directory.size,
-                               std::span<const std::byte>(image_.data(), image_.size()));
-        }
+        auto& view = resources(memory);
 
         constexpr std::uint16_t group_type = 14;
         constexpr std::uint16_t icon_type = 3;
@@ -541,7 +546,7 @@ public:
         const auto identifier = diagnostic_icon_name(memory, name, storage);
         std::uint32_t group;
         try {
-            group = resources_->find(module, identifier, group_type);
+            group = view.find(module, identifier, group_type);
         } catch (const pirates::Win32ResourceError& fault) {
             if (fault.code == ERROR_RESOURCE_NAME_NOT_FOUND) {
                 throw pirates::Win32ResourceError{ERROR_RESOURCE_TYPE_NOT_FOUND};
@@ -551,7 +556,7 @@ public:
         if (const auto existing = handles_.find(group); existing != handles_.end()) {
             return existing->second;
         }
-        const auto group_data = resources_->get(module, group);
+        const auto group_data = view.get(module, group);
         constexpr std::size_t header_size = 6;
         constexpr std::size_t entry_size = 14;
         std::array<std::byte, header_size + entry_size> prefix{};
@@ -574,7 +579,7 @@ public:
         // An opaque shared token needs a valid image reference. It doesn't select or decode native pixels.
         const auto image_size = pirates::x86_abi::read32(prefix, header_size + 8);
         const auto ordinal = word(header_size + 12);
-        const auto icon = resources_->get(module, resources_->find(module, ordinal, icon_type));
+        const auto icon = view.get(module, view.find(module, ordinal, icon_type));
         if (!image_size || icon.size != image_size) {
             throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
         }
@@ -589,13 +594,47 @@ public:
         return handle;
     }
 
+    std::uint32_t version_info_size(const X86Memory& memory) {
+        constexpr std::uint16_t version_type = 16;
+        constexpr std::uint16_t version_id = 1;
+        const auto directory = image_.resource_directory();
+        if (!directory.rva && !directory.size) {
+            throw pirates::Win32ResourceError{ERROR_RESOURCE_TYPE_NOT_FOUND};
+        }
+        auto& view = resources(memory);
+        const auto resource = view.get(image_.base(), view.find(image_.base(), version_id, version_type));
+        if (!resource.size || resource.size > (UINT32_MAX - 4u) / 2u) {
+            throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
+        }
+        read_pages(memory, resource.address, resource.size);
+        // Windows reserves a second copy of the bytes plus a DWORD for ANSI query data.
+        return resource.size * 2u + 4u;
+    }
+
 private:
+    pirates::Win32Resources& resources(const X86Memory& memory) {
+        if (!resources_) {
+            const auto directory = image_.resource_directory();
+            if (!directory.rva && !directory.size) {
+                throw pirates::Win32ResourceError{ERROR_RESOURCE_DATA_NOT_FOUND};
+            }
+            if (!directory.rva || directory.size < 16 || directory.rva > image_.size() ||
+                directory.size > image_.size() - directory.rva) {
+                throw pirates::Win32ResourceError{ERROR_BAD_EXE_FORMAT};
+            }
+            read_pages(memory, image_.base() + directory.rva, directory.size);
+            resources_.emplace(image_.base(), directory.rva, directory.size,
+                               std::span<const std::byte>(image_.data(), image_.size()));
+        }
+        return *resources_;
+    }
+
     static void read_pages(const X86Memory& memory, std::uint32_t address, std::size_t size,
                            std::span<std::byte> prefix = {}) {
         constexpr std::size_t page_size = 4096; // DiagnosticCpu maps PE sections on page boundaries.
         constexpr auto address_limit = std::uint64_t{1} << 32;
         if (size > address_limit - address) {
-            throw pirates::X86MemoryFault("Icon resource crosses the x86 address limit",
+            throw pirates::X86MemoryFault("PE resource crosses the x86 address limit",
                                           {pirates::X86MemoryAccess::read, address, size});
         }
         for (std::size_t offset = 0; offset < size;) {
@@ -853,13 +892,14 @@ int wmain(int argc, wchar_t** argv) {
             free_library,
             get_module_file_name,
             crt_stricmp,
+            get_file_version_info_size,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
         imports.push_back({"msvcr71.dll", std::string_view("_acmdln"), pirates::diagnostic_crt_data_exports});
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
         DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit);
-        DiagnosticIcons icons(image);
+        DiagnosticResources resources(image);
         DiagnosticModules modules(std::span(imports).first(callable_import_count));
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
@@ -1031,7 +1071,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (current.eip == load_icon.guest_address) {
                     pirates::x86_abi::stdcall(current, guest, 2, [&](auto args) {
                         try {
-                            return icons.load(args[0], args[1], guest);
+                            return resources.load_icon(args[0], args[1], guest);
                         } catch (const pirates::Win32ResourceError& fault) {
                             current.last_error = fault.code;
                             return std::uint32_t{0};
@@ -1079,6 +1119,31 @@ int wmain(int argc, wchar_t** argv) {
                         }
                         current.last_error = ERROR_SUCCESS;
                         return static_cast<std::uint32_t>(length);
+                    });
+                    return true;
+                }
+                if (current.eip == get_file_version_info_size.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 2, [&](auto args) {
+                        if (args[1]) {
+                            pirates::x86_abi::write32(guest.write(args[1], sizeof(std::uint32_t)), 0, 0);
+                        }
+                        const auto filename = args[0] ? guest.string(args[0]) : std::string_view{};
+                        if (filename.empty()) {
+                            current.last_error = ERROR_RESOURCE_DATA_NOT_FOUND;
+                            return 0u;
+                        }
+                        try {
+                            if (!same_diagnostic_image_path(filename, main_arguments.argv.front())) {
+                                current.last_error = ERROR_FILE_NOT_FOUND;
+                                return 0u;
+                            }
+                            const auto size = resources.version_info_size(guest);
+                            current.last_error = ERROR_SUCCESS;
+                            return size;
+                        } catch (const pirates::Win32ResourceError& fault) {
+                            current.last_error = fault.code;
+                            return 0u;
+                        }
                     });
                     return true;
                 }
