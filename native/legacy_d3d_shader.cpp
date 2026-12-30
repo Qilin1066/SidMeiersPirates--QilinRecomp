@@ -19,7 +19,7 @@ enum class Opcode : std::uint16_t {
     min = 10, max = 11, slt = 12, sge = 13, exp = 14, log = 15, lit = 16, dst = 17, lrp = 18, frc = 19,
     m4x4 = 20, m4x3 = 21, m3x4 = 22, m3x3 = 23, m3x2 = 24, dcl = 31, pow = 32,
     crs = 33, sgn = 34, abs = 35, nrm = 36, sincos = 37,
-    texcoord = 64, texkill = 65, texld = 66, expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88,
+    texcoord = 64, texkill = 65, texld = 66, texreg2ar = 69, expp = 78, logp = 79, cnd = 80, def = 81, cmp = 88,
     dp2add = 90, dsx = 91, dsy = 92,
     texldd = 93, texldl = 95,
     comment = 0xfffe, end = 0xffff,
@@ -103,7 +103,7 @@ private:
     void declare(std::span<const std::uint32_t> operands);
     void define(std::span<const std::uint32_t> operands);
     std::size_t arity(Opcode opcode) const;
-    void legacy_texture(Opcode opcode, std::uint32_t token);
+    void legacy_texture(Opcode opcode, std::span<const std::uint32_t> operands);
     void texture_kill(std::uint32_t token);
     void select_output(Register reg, unsigned mask);
     std::string source(std::uint32_t token);
@@ -307,19 +307,33 @@ std::string Translator::source(std::uint32_t token) {
     fail("unsupported source modifier");
 }
 
-void Translator::legacy_texture(Opcode opcode, std::uint32_t token) {
+void Translator::legacy_texture(Opcode opcode, std::span<const std::uint32_t> operands) {
+    const auto token = operands[0];
     check_parameter(token);
     const auto reg = reg_of(token);
     if (!legacy_pixel() || reg.file != File::texture || reg.index >= 4 || (token & 0x0fff0000u) != 0x000f0000u) {
         fail("legacy texture instruction requires an unmodified t0–t3 destination");
     }
     if (!legacy_texture_writes_.insert(reg.index).second) fail("repeated texture instruction for one stage");
-    legacy_coordinates_.insert(reg.index);
-    const auto texcoord = 2 + reg.index;
-    const auto value = opcode == Opcode::texcoord
-        ? std::format("vec4(clamp(d3d_input{}.xyz, 0.0, 1.0), 1.0)", texcoord)
-        : std::format("texture(d3d_s{}, d3d_input{}.xy)", reg.index, texcoord);
-    if (opcode == Opcode::texld) used_samplers_.insert(reg.index);
+    std::string value;
+    if (opcode == Opcode::texreg2ar) {
+        const auto source_token = operands[1];
+        check_parameter(source_token);
+        const auto source_register = reg_of(source_token);
+        if (source_register.file != File::texture || source_register.index >= reg.index ||
+            !legacy_texture_writes_.contains(source_register.index) ||
+            ((source_token >> 16) & 0xfffu) != identity_swizzle) {
+            fail("TEXREG2AR requires an earlier initialized, unmodified texture register");
+        }
+        value = std::format("texture(d3d_s{}, {}.wx)", reg.index, reg_name(source_register));
+    } else {
+        legacy_coordinates_.insert(reg.index);
+        const auto texcoord = 2 + reg.index;
+        value = opcode == Opcode::texcoord
+            ? std::format("vec4(clamp(d3d_input{}.xyz, 0.0, 1.0), 1.0)", texcoord)
+            : std::format("texture(d3d_s{}, d3d_input{}.xy)", reg.index, texcoord);
+    }
+    if (opcode != Opcode::texcoord) used_samplers_.insert(reg.index);
     locals_.insert(reg);
     body_ += std::format("    {} = {};\n", reg_name(reg), value);
 }
@@ -506,7 +520,7 @@ std::size_t Translator::arity(Opcode opcode) const {
     case Opcode::texld: return legacy_pixel() ? 1 : 3;
     case Opcode::mov: case Opcode::rcp: case Opcode::rsq: case Opcode::abs: case Opcode::frc: case Opcode::dcl:
     case Opcode::nrm: case Opcode::exp: case Opcode::log: case Opcode::expp: case Opcode::logp:
-    case Opcode::lit: case Opcode::dsx: case Opcode::dsy:
+    case Opcode::lit: case Opcode::dsx: case Opcode::dsy: case Opcode::texreg2ar:
         return 2;
     case Opcode::add: case Opcode::sub: case Opcode::mul: case Opcode::dp3: case Opcode::dp4: case Opcode::min:
     case Opcode::crs: case Opcode::dst: case Opcode::pow:
@@ -534,8 +548,8 @@ void Translator::instruction(Opcode opcode, TextureControl control, std::span<co
         texture_kill(token);
         return;
     }
-    if (opcode == Opcode::texcoord || (opcode == Opcode::texld && legacy_pixel())) {
-        legacy_texture(opcode, token);
+    if (opcode == Opcode::texcoord || opcode == Opcode::texreg2ar || (opcode == Opcode::texld && legacy_pixel())) {
+        legacy_texture(opcode, operands);
         return;
     }
     check_parameter(token);

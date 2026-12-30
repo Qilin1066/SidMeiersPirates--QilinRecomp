@@ -126,6 +126,46 @@ def check_sample_w(instructions, sample):
                and args[3] in lane_constants for opcode, args in instructions), "Sampling must use the coordinate's .w"
 
 
+def check_legacy_dependent_sampling(tool, root):
+    shader = root / "legacy-texreg2ar.bin"
+    output = shader.with_suffix(".spv")
+    t0 = register(3)
+    t1 = register(3, 1)
+    src0 = register(3, source=True)
+    src1 = register(3, 1, source=True)
+    texreg2ar = (69, t1, src0)
+    mov = (1, register(0), src1)
+    for model, initializer in ((1, 66), (2, 66), (3, 66), (3, 64)):
+        binary(shader, (0xFFFF0100 | model, initializer, t0, *texreg2ar, *mov, 0xFFFF))
+        run(tool, "d3d", shader, output)
+        module = spirv(output)
+        check_stage(module, 4)
+        assert locations(module, 1) == {2}, "Dependent sample should not interpolate destination coordinates"
+        loads = {args[1]: args[2] for opcode, args in module if opcode == 61}
+        bindings = {args[0]: args[2] for opcode, args in module if opcode == 71 and args[1] == 33}
+        samples = [args for opcode, args in module if opcode == 87]
+        assert [bindings[loads[sample[2]]] for sample in samples] == ([0, 1] if initializer == 66 else [1])
+        ar = [args for opcode, args in module if opcode == 79 and args[1] == samples[-1][3]]
+        assert len(ar) == 1 and ar[0][2] == ar[0][3] and ar[0][4:] == [3, 0], "TEXREG2AR coordinate is not alpha/red"
+        if initializer == 66:
+            assert any(opcode == 62 and args == [loads[ar[0][2]], samples[0][1]] for opcode, args in module), \
+                "Dependent sample did not consume the first sample result"
+        output.unlink()
+
+    for model, code, offset, reason in (
+        (0xFFFF0101, (*texreg2ar, *mov), 1, "earlier initialized"),
+        (0xFFFF0103, (66, t1, 69, t0, src1, *mov), 3, "earlier initialized"),
+        (0xFFFF0102, (66, t0, 69, t1, register(3, source=True, swizzle=0xff), *mov), 3, "unmodified"),
+        (0xFFFF0103, (66, t0, 69, t1, src0 | (4 << 24), *mov), 3, "unmodified"),
+        (0xFFFF0103, (66, t0, 69, register(3, 1, mask=3), src0, *mov), 3, "unmodified t0"),
+        (0xFFFF0200, instruction(69, t1, src0), 1, "legacy texture instruction"),
+    ):
+        binary(shader, (model, *code, 0xFFFF))
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert f"D3D9 DWORD {offset}:" in result.stderr and reason in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check_texture_controls(tool, root):
     shader = root / "texture-control.bin"
     output = shader.with_suffix(".spv")
@@ -650,6 +690,7 @@ def check(tool, root):
     assert any(opcode == 87 for opcode, _ in instructions), "Missing texture sample"
     assert any(opcode == 71 and args[1:] == [33, 1] for opcode, args in instructions), "Missing sampler s1"
     check_texture_controls(tool, root)
+    check_legacy_dependent_sampling(tool, root)
     check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
     check_vector_math(tool, root)
