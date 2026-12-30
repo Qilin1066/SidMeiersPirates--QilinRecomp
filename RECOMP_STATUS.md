@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The focused Windows x64 Release run through isdigit passed 2/2 tests in 14.49 seconds. It includes the diagnostic suite in 14.22 seconds and the connected interpolation fixture in 0.26 seconds. Logs are isdigit-integrated-build.log and isdigit-integrated-ctest.log. The integrated installed-data probe reproduced strncmp as the first missing import. Log is pc2004-isdigit-integrated-diagnostic.jsonl.
+
 - The fresh linked bring-up harness exited successfully after the root-query and connected-interpolation checkpoint. Authored fixtures passed static TLS, process attach callbacks, PE resources, WinMain call chains and the TLS SEH return guard. Log is root-query-chain-bringup.log.
 
 - G39. Commit a53f10c implements MSVCR71 isdigit. Native x86 verified its exact mask for every byte, EOF and signed-byte aliases in the C and explicit CP1252 locales. Strict diagnostics report out-of-domain inputs, and relaxed mode records the same input and returns zero. All 32 strict authored PE32 fixture groups passed. The installed diagnostic advanced to MSVCR71.dll!strncmp at guest return 0x004F2748, comparing three bytes. The diff records 2 files changed, 136 insertions(+), 2 deletions(-). Logs are msvcr71-isdigit-standalone/probe-isdigit.log, msvcr71-isdigit-standalone/isdigit-tests.log and pc2004-msvcr71-isdigit-scratch-diagnostic.jsonl.
