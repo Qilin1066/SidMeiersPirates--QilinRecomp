@@ -60,6 +60,7 @@ constexpr auto enum_adapter_modes = offsetof(IDirect3D9Vtbl, EnumAdapterModes) /
 constexpr auto adapter_display_mode = offsetof(IDirect3D9Vtbl, GetAdapterDisplayMode) / sizeof(void*);
 constexpr auto check_device_type = offsetof(IDirect3D9Vtbl, CheckDeviceType) / sizeof(void*);
 constexpr auto check_device_format = offsetof(IDirect3D9Vtbl, CheckDeviceFormat) / sizeof(void*);
+constexpr auto check_depth_stencil_match = offsetof(IDirect3D9Vtbl, CheckDepthStencilMatch) / sizeof(void*);
 constexpr auto device_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
@@ -85,7 +86,9 @@ constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}
                                      Method{enum_adapter_modes, 5, "EnumAdapterModes"},
                                      Method{adapter_display_mode, 3, "GetAdapterDisplayMode"},
                                      Method{check_device_type, 6, "CheckDeviceType"},
-                                     Method{check_device_format, 7, "CheckDeviceFormat"}, Method{device_caps, 4, "GetDeviceCaps"},
+                                     Method{check_device_format, 7, "CheckDeviceFormat"},
+                                     Method{check_depth_stencil_match, 6, "CheckDepthStencilMatch"},
+                                     Method{device_caps, 4, "GetDeviceCaps"},
                                      Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
     Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
@@ -474,6 +477,22 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             return supports_format(format, depth_stencil) && backend_->supports_surface_format(format, depth_stencil)
                 ? S_OK : unavailable;
+        }
+        if (thunk.slot == check_depth_stencil_match) {
+            if (args[1] != D3DADAPTER_DEFAULT || args[3] == D3DFMT_UNKNOWN ||
+                !supports_format(args[4], false) || !supports_format(args[5], true)) {
+                return invalid_call;
+            }
+            switch (args[2]) {
+            case D3DDEVTYPE_HAL:
+            case D3DDEVTYPE_REF:
+            case D3DDEVTYPE_SW:
+            case D3DDEVTYPE_NULLREF:
+                // Pair compatibility requires a supported joint color and depth attachment binding.
+                return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+            default:
+                return invalid_call;
+            }
         }
         if (thunk.slot == device_caps) {
             if (args[1] != D3DADAPTER_DEFAULT) {

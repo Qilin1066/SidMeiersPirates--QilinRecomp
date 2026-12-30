@@ -40,6 +40,7 @@ struct ProbeSurface final : Win32D3d9Surface {
 
 struct ProbeBackend final : Win32D3d9Backend {
     bool supports_surface_format(std::uint32_t format, bool depth_stencil) const override {
+        ++format_queries;
         return format == (depth_stencil ? depth_format : color_format);
     }
 
@@ -82,6 +83,7 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t live{};
     std::size_t calls{};
     std::size_t creations{};
+    mutable std::size_t format_queries{};
     std::uint32_t color_format = D3DFMT_A8R8G8B8;
     std::uint32_t depth_format = D3DFMT_D24S8;
     ProbeSurface* last_surface{};
@@ -183,6 +185,11 @@ private:
               "Incorrect x86 stdcall return, stack cleanup or LastError");
         check(get(stack - 4) == canary && get(stack) == continuation && get(cursor) == canary,
               "D3D9 thunk changed stack canaries or the return address");
+        cursor = stack + 4;
+        for (const auto argument : args) {
+            check(get(cursor) == argument, "D3D9 thunk overwrote a caller argument");
+            cursor += 4;
+        }
         return state.eax;
     }
 
@@ -568,6 +575,57 @@ void verify_device_format() {
           "CheckDeviceFormat inferred support without a current desktop mode");
 }
 
+void verify_depth_stencil_match() {
+    constexpr std::uint32_t format_slot = 10;
+    constexpr std::uint32_t match_slot = 12;
+    constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
+    constexpr std::uint32_t color = D3DFMT_A8R8G8B8;
+    constexpr std::uint32_t depth = D3DFMT_D24S8;
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
+    Fixture guest({desktop}, desktop);
+    const auto factory = guest.factory();
+    const auto description = guest.thunks.describe(guest.entry(factory, match_slot));
+    check(description && description->interface_name == "IDirect3D9" &&
+              description->symbol == Pe32ImportSymbol{std::string_view{"CheckDepthStencilMatch"}},
+          "CheckDepthStencilMatch was not published in the guest IDirect3D9 vtable");
+    check(guest.method(factory, format_slot, {0, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, color}) == 0 &&
+              guest.method(factory, format_slot, {0, D3DDEVTYPE_HAL, display, D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE, depth}) == 0,
+          "The test backend does not support the two individual surface formats");
+    const auto format_queries = guest.backend->format_queries;
+    const auto match = [&](std::uint32_t adapter, std::uint32_t type, std::uint32_t screen,
+                           std::uint32_t target, std::uint32_t depth_stencil) {
+        return guest.method(factory, match_slot, {adapter, type, screen, target, depth_stencil});
+    };
+
+    for (const auto format : {D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D32}) {
+        check(match(0, D3DDEVTYPE_HAL, display, color, static_cast<std::uint32_t>(format)) == not_available,
+              "CheckDepthStencilMatch claimed unsupported joint color/depth binding");
+    }
+    check(match(0, D3DDEVTYPE_HAL, display, display, depth) == not_available &&
+              match(0, D3DDEVTYPE_HAL, 99, color, depth) == not_available,
+          "CheckDepthStencilMatch accepted a valid-shaped query outside the supported desktop or target profile");
+    for (const auto type : {D3DDEVTYPE_REF, D3DDEVTYPE_SW, D3DDEVTYPE_NULLREF}) {
+        check(match(0, static_cast<std::uint32_t>(type), display, color, depth) == not_available,
+              "CheckDepthStencilMatch advertised an unavailable device type");
+    }
+    check(match(1, D3DDEVTYPE_HAL, display, color, depth) == invalid_call &&
+              match(UINT32_MAX, D3DDEVTYPE_HAL, display, color, depth) == invalid_call &&
+              match(0, 99, display, color, depth) == invalid_call,
+          "CheckDepthStencilMatch accepted an invalid adapter or device type");
+    check(match(0, D3DDEVTYPE_HAL, D3DFMT_UNKNOWN, color, depth) == invalid_call &&
+              match(0, D3DDEVTYPE_HAL, display, D3DFMT_UNKNOWN, depth) == invalid_call &&
+              match(0, D3DDEVTYPE_HAL, display, color, D3DFMT_UNKNOWN) == invalid_call,
+          "CheckDepthStencilMatch accepted an unspecified format");
+    check(match(0, D3DDEVTYPE_HAL, display, depth, depth) == invalid_call &&
+              match(0, D3DDEVTYPE_HAL, display, color, color) == invalid_call &&
+              match(0, D3DDEVTYPE_HAL, display, D3DFMT_R8G8B8, depth) == invalid_call &&
+              match(0, D3DDEVTYPE_HAL, display, color, 99) == invalid_call,
+          "CheckDepthStencilMatch accepted an invalid target or depth format");
+    check(guest.backend->format_queries == format_queries && guest.backend->creations == 0 &&
+              guest.backend->live == 0 && guest.backend->calls == 0 && guest.method(factory, 2, {}) == 0,
+          "CheckDepthStencilMatch queried or allocated backend resources, submitted work or retained the factory");
+}
+
 void verify_factory_caps() {
     constexpr std::uint32_t slot = 14;
     constexpr std::uint32_t output = Fixture::out;
@@ -761,12 +819,13 @@ int main() {
         verify_current_adapter_mode();
         verify_device_type();
         verify_device_format();
+        verify_depth_stencil_match();
         verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall adapter modes, device type and format, capabilities, lifetime, color and depth");
+        std::puts("PASS: guest D3D9 stdcall adapter modes, device type, format and depth-match queries, capabilities and surfaces");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
