@@ -430,6 +430,7 @@ constexpr Pe32ImportThunk load_icon{"user32.dll", std::string_view("LoadIconA"),
 constexpr Pe32ImportThunk load_library{"kernel32.dll", std::string_view("LoadLibraryA"), 0xf11001b0};
 constexpr Pe32ImportThunk get_proc_address{"kernel32.dll", std::string_view("GetProcAddress"), 0xf11001c0};
 constexpr Pe32ImportThunk free_library{"kernel32.dll", std::string_view("FreeLibrary"), 0xf11001d0};
+constexpr Pe32ImportThunk get_module_file_name{"kernel32.dll", std::string_view("GetModuleFileNameA"), 0xf11001e0};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
@@ -815,6 +816,7 @@ int wmain(int argc, wchar_t** argv) {
             load_library,
             get_proc_address,
             free_library,
+            get_module_file_name,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1008,6 +1010,31 @@ int wmain(int argc, wchar_t** argv) {
                 if (current.eip == free_library.guest_address) {
                     pirates::x86_abi::stdcall(current, guest, 1, [&](auto args) {
                         return modules.release(args[0], current);
+                    });
+                    return true;
+                }
+                if (current.eip == get_module_file_name.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 3, [&](auto args) {
+                        const auto capacity = args[2];
+                        if (!capacity) {
+                            current.last_error = ERROR_INSUFFICIENT_BUFFER;
+                            return std::uint32_t{0};
+                        }
+                        if (args[0] && args[0] != image.base()) {
+                            current.last_error = ERROR_MOD_NOT_FOUND;
+                            return std::uint32_t{0};
+                        }
+                        const auto& path = main_arguments.argv.front();
+                        const auto length = std::min(path.size(), std::size_t{capacity - 1});
+                        const auto output = guest.write(args[1], length + 1);
+                        std::memcpy(output.data(), path.data(), length);
+                        output.back() = std::byte{};
+                        if (length < path.size()) {
+                            current.last_error = ERROR_INSUFFICIENT_BUFFER;
+                            return capacity;
+                        }
+                        current.last_error = ERROR_SUCCESS;
+                        return static_cast<std::uint32_t>(length);
                     });
                     return true;
                 }

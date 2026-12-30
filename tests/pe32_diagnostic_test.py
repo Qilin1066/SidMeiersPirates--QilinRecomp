@@ -866,6 +866,110 @@ def dynamic_library_fixture(path, *, mode="lifecycle"):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def module_filename_fixture(path, *, invalid_output=None):
+    image = single_module_fixture(path, ("GetModuleFileNameA", "GetLastError"))
+    expected = str(path.absolute()).encode("mbcs", errors="replace")
+    assert 4 < len(expected) < 260
+    code = bytearray(bytes.fromhex("89e581ec200100008d742408bb"))
+    # Reserve 288 stack bytes, point ESI eight bytes into the reservation, and bind EBX to the image base.
+    relocations = [0x3000 | len(code)]
+    path_checks = []
+    code.extend(struct.pack("<I", IMAGE_BASE))
+
+    def call(index):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def last_error(value):
+        call(1)
+        expect_eax(value)
+
+    def get_filename(capacity, *, module=None, output=None):
+        code.append(0x68)
+        code.extend(struct.pack("<I", capacity))
+        for argument, register in ((output, 0x56), (module, 0x53)):  # ESI then EBX.
+            if argument is None:
+                code.append(register)
+            else:
+                code.append(0x68)
+                code.extend(struct.pack("<I", argument))
+        call(0)
+
+    def canary_prepare():
+        code.extend(bytes.fromhex("89e7b948000000b8a5a5a5a5fc"))  # EDI=ESP, ECX=72 DWORDs, EAX=a5 fill.
+
+    def reset_output():
+        canary_prepare()
+        code.extend(bytes.fromhex("f3ab"))  # rep stosd
+
+    def check_output_untouched():
+        canary_prepare()
+        expect(bytes.fromhex("f3af"))  # repe scasd
+
+    def check_path(length):
+        # FNV-1a verifies all returned ANSI bytes without embedding the filesystem path in the image.
+        digest = 2166136261
+        for value in expected[:length]:
+            digest = ((digest ^ value) * 16777619) & 0xffffffff
+        code.extend(b"\xb9" + struct.pack("<I", length) + b"\xba" + struct.pack("<I", digest) + b"\xe8")
+        path_checks.append(len(code))
+        code.extend(bytes(4))
+
+    if invalid_output is not None:
+        get_filename(260, output=invalid_output)
+    else:
+        reset_output()
+        get_filename(0, module=0x12345678, output=0)  # Size validation precedes module or output lookup.
+        expect_eax(0)
+        last_error(122)
+        get_filename(260, module=0x12345678)
+        expect_eax(0)
+        last_error(126)
+        check_output_untouched()
+
+        get_filename(260)  # The explicit image base returns the entire ANSI path.
+        expect_eax(len(expected))
+        last_error(0)
+        check_path(len(expected))
+        reset_output()
+        get_filename(len(expected) + 1, module=0)  # NULL instance returns the same executable.
+        expect_eax(len(expected))
+        last_error(0)
+        check_path(len(expected))
+        reset_output()
+        get_filename(len(expected))  # No room for NUL after all path bytes.
+        expect_eax(len(expected))
+        last_error(122)
+        check_path(len(expected) - 1)
+        reset_output()
+        get_filename(1)
+        expect_eax(1)
+        last_error(122)
+        expect(bytes.fromhex("66813e00a5"))  # NUL at ESI, first trailing byte still canary.
+
+    expect(bytes.fromhex("8d85e0feffff39c4"))  # Check the stack after the stdcall imports.
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    if path_checks:
+        for offset in path_checks:
+            struct.pack_into("<i", code, offset, len(code) - offset - 4)
+        code.extend(bytes.fromhex("89f7b8") + struct.pack("<I", 2166136261))
+        code.extend(bytes.fromhex("320769c09301000147e2f5"))  # xor al,[edi]; imul eax; inc edi; loop
+        expect(bytes.fromhex("39d0"))  # EDX holds the expected hash.
+        expect(bytes.fromhex("807effa5"))  # Canary before the path.
+        expect(bytes.fromhex("803f00"))  # EDI points to the terminator after the loop.
+        expect(bytes.fromhex("807f01a5"))  # Canary after the written NUL.
+        code.append(0xc3)
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def icon_resource_fixture(path, *, mode="valid", split_offset=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -1502,6 +1606,19 @@ def main():
             assert result.returncode == 1 and events[-1]["event"] == "invalid_guest_memory", result.stderr
             assert events[-1]["guest_address"] == address and events[-1]["access"] == "read_string", events[-1]
         print("PASS: diagnostic dynamic-library identity, reference counts, callable WTS exports, denied paths and pointer bounds")
+
+        filename_target = root / "module filename.exe"
+        filename_report = root / "module-filename-stubs.hpp"
+        module_filename_fixture(filename_target)
+        result = invoke(exe, filename_target, filename_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(filename_report) == [], result.stderr
+        for pointer in (0, 0x10000):
+            module_filename_fixture(filename_target, invalid_output=pointer)
+            result = invoke(exe, filename_target, filename_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == f"0x{pointer:08x}" and event["access"] == "write", event
+        print("PASS: diagnostic GetModuleFileNameA path, native sizes and errors, guest output bounds and stdcall stack")
 
         icon_target = root / "load-icon.exe"
         icon_report = root / "load-icon-stubs.hpp"
