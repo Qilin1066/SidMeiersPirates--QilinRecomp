@@ -134,6 +134,12 @@ void Coverage::leave_block(std::uint32_t address, std::uint32_t function) {
 }
 
 void Coverage::lookup_miss(std::uint32_t address) {
+    if (current_ && current_->identity.address == address && current_->identity.resolved &&
+        current_->identity.module == "d3d9.dll" && !current_->identity.interface_name.empty()) {
+        mark_current_unimplemented(ThunkBlocker::unsupported_d3d9_method);
+        stop("unsupported_d3d9_method");
+        return;
+    }
     auto& count = misses_.try_emplace(address, Count{0, caller_}).first->second;
     ++count.hits;
     if (caller_.function) {
@@ -150,7 +156,8 @@ void Coverage::code_writes(std::span<const CodeWrite> events, std::uint64_t fall
 
 bool Coverage::begin_thunk(CoverageThunk identity) {
     const bool unimplemented = !identity.resolved;
-    Event event{std::move(identity), caller_, thunk_count_ + 1, unimplemented};
+    Event event{std::move(identity), caller_, thunk_count_ + 1,
+                unimplemented ? ThunkBlocker::unimplemented : ThunkBlocker::none};
     if (trap_limit_ && thunk_count_ >= *trap_limit_) {
         pending_ = std::move(event);
         note_blocker();
@@ -180,13 +187,20 @@ void Coverage::note_unimplemented(const Event& event) {
     }
 }
 
+void Coverage::mark_current_unimplemented(ThunkBlocker blocker) {
+    if (!current_ || current_->blocker != ThunkBlocker::none) {
+        return;
+    }
+    current_->blocker = blocker;
+    if (!events_.empty() && events_.back().sequence == current_->sequence) {
+        events_.back().blocker = blocker;
+    }
+    note_unimplemented(*current_);
+}
+
 void Coverage::finish_thunk(bool unimplemented) {
-    if (unimplemented && current_ && !current_->unimplemented) {
-        current_->unimplemented = true;
-        if (!events_.empty() && events_.back().sequence == current_->sequence) {
-            events_.back().unimplemented = true;
-        }
-        note_unimplemented(*current_);
+    if (unimplemented) {
+        mark_current_unimplemented(ThunkBlocker::unimplemented);
     }
     current_.reset();
 }
@@ -254,7 +268,10 @@ void Coverage::dump(int exit_code) const {
         const auto& id = event.identity;
         Json row{{"sequence", event.sequence}, {"address", id.address}, {"module", id.module},
                  {"symbol", id.symbol}, {"kind", id.d3d ? "d3d" : "thunk"}, {"resolved", id.resolved},
-                 {"unimplemented", event.unimplemented}};
+                 {"unimplemented", event.blocker != ThunkBlocker::none}};
+        if (event.blocker == ThunkBlocker::unsupported_d3d9_method) {
+            row["blocker_kind"] = "unsupported_d3d9_method";
+        }
         if (!id.interface_name.empty()) {
             row["interface"] = id.interface_name;
         }
@@ -296,7 +313,11 @@ void Coverage::dump(int exit_code) const {
     }
     for (const auto& [address, value] : unimplemented_) {
         auto row = thunk_row(value.first);
-        row["kind"] = value.first.identity.resolved ? "unimplemented_thunk" : "unimplemented_import";
+        if (value.first.blocker == ThunkBlocker::unsupported_d3d9_method) {
+            row["kind"] = "unsupported_d3d9_method";
+        } else {
+            row["kind"] = value.first.identity.resolved ? "unimplemented_thunk" : "unimplemented_import";
+        }
         row["bridge_kind"] = value.first.identity.d3d ? "d3d" : "thunk";
         row["hits"] = value.hits;
         queue.push_back({0, value.hits, 0, value.hits, address, std::move(row)});

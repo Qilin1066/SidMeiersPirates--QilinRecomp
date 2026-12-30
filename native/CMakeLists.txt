@@ -471,6 +471,15 @@ if(WIN32)
         add_test(NAME pirates-win32-d3d9 COMMAND PiratesWin32D3d9Tests)
         set_tests_properties(pirates-win32-d3d9 PROPERTIES TIMEOUT 30)
 
+        add_executable(PiratesX86RecompCoverageTests ../tests/x86_recomp_coverage_tests.cpp x86_recomp_coverage.cpp)
+        target_compile_definitions(PiratesX86RecompCoverageTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesX86RecompCoverageTests PRIVATE PiratesX86LiftRuntime nlohmann_json::nlohmann_json)
+        set_target_properties(PiratesX86RecompCoverageTests PROPERTIES CXX_EXTENSIONS OFF)
+        pirates_strict_warnings(PiratesX86RecompCoverageTests)
+        add_test(NAME pirates-x86recomp-coverage-report COMMAND PiratesX86RecompCoverageTests
+            "${CMAKE_CURRENT_BINARY_DIR}/coverage-report-$<CONFIG>.json")
+        set_tests_properties(pirates-x86recomp-coverage-report PROPERTIES TIMEOUT 30)
+
         add_executable(PiratesWin32MediaTests ../tests/win32_media_tests.cpp)
         target_compile_definitions(PiratesWin32MediaTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)
         target_link_libraries(PiratesWin32MediaTests PRIVATE PiratesPe32)

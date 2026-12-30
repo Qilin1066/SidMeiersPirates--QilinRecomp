@@ -67,11 +67,12 @@ private:
         std::uint64_t thunks{};
         std::uint64_t blockers{};
     };
+    enum class ThunkBlocker : std::uint8_t { none, unimplemented, unsupported_d3d9_method };
     struct Event {
         CoverageThunk identity;
         Site caller;
         std::uint64_t sequence;
-        bool unimplemented;
+        ThunkBlocker blocker;
     };
     struct Unimplemented {
         Event first;
@@ -85,6 +86,7 @@ private:
     };
 
     void note_unimplemented(const Event& event);
+    void mark_current_unimplemented(ThunkBlocker blocker);
     void note_blocker();
     void transfer(const x86::ControlTransfer& event);
     void complete_return(std::uint32_t esp, std::uint32_t address);
