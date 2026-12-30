@@ -14,6 +14,10 @@ struct NativeWindow {
     wl_display* display{};
     wl_surface* surface{};
 };
+#elif defined(VK_USE_PLATFORM_METAL_EXT)
+struct NativeWindow {
+    const CAMetalLayer* layer{};
+};
 #endif
 
 // Headless callers can use VulkanLoader::create_instance without WSI extensions.

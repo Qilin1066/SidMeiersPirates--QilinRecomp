@@ -31,6 +31,15 @@ bool portability_extensions_are_selected() {
            explicit_portable.size() == 2 && explicit_portable[0] == swapchain && explicit_portable[1] == subset;
 }
 
+bool rejects_surface(pirates::smoke::NativeWindow window, std::string_view reason = {}) {
+    try {
+        (void)pirates::smoke::create_window_surface(vk::raii::Instance{nullptr}, window);
+    } catch (const std::invalid_argument& error) {
+        return std::string_view(error.what()).contains(reason);
+    }
+    return false;
+}
+
 } // namespace
 
 int main() {
@@ -44,8 +53,16 @@ int main() {
     const auto extensions = native_surface_extensions();
 #ifdef VK_USE_PLATFORM_WIN32_KHR
     constexpr std::string_view platform_extension = "VK_KHR_win32_surface";
-#else
+#elif defined(VK_USE_PLATFORM_WAYLAND_KHR)
     constexpr std::string_view platform_extension = "VK_KHR_wayland_surface";
+#elif defined(VK_USE_PLATFORM_METAL_EXT)
+    constexpr std::string_view platform_extension = "VK_EXT_metal_surface";
+    // A borrowed handle must not reach the Vulkan entry point with an invalid instance.
+    const char layer{};
+    if (!rejects_surface({}, "CAMetalLayer") || !rejects_surface({.layer = &layer}, platform_extension)) {
+        std::fputs("Metal surface creation did not distinguish layer and instance validation\n", stderr);
+        return 1;
+    }
 #endif
     const auto includes = [extensions](std::string_view expected) {
         return std::ranges::any_of(extensions, [expected](const char* name) { return name == expected; });
@@ -54,11 +71,9 @@ int main() {
         std::fputs("Unexpected Vulkan window extension list\n", stderr);
         return 1;
     }
-    try {
-        (void)create_window_surface(vk::raii::Instance{nullptr}, NativeWindow{});
-    } catch (const std::invalid_argument&) {
-        return 0;
+    if (!rejects_surface({})) {
+        std::fputs("Vulkan surface creation accepted missing handles\n", stderr);
+        return 1;
     }
-    std::fputs("Vulkan surface creation accepted missing handles\n", stderr);
-    return 1;
+    return 0;
 }

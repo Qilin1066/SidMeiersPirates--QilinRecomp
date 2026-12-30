@@ -11,6 +11,8 @@ std::span<const char* const> native_surface_extensions() noexcept {
     static constexpr std::array extensions{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
 #elif defined(VK_USE_PLATFORM_WAYLAND_KHR)
     static constexpr std::array extensions{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+#elif defined(VK_USE_PLATFORM_METAL_EXT)
+    static constexpr std::array extensions{VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
 #endif
     return extensions;
 }
@@ -21,6 +23,12 @@ vk::raii::Instance create_window_instance(const VulkanLoader& loader,
     const auto required = native_surface_extensions();
     std::vector<const char*> extensions(required.begin(), required.end());
     extensions.insert(extensions.end(), extra_extensions.begin(), extra_extensions.end());
+#if defined(VK_USE_PLATFORM_METAL_EXT) && !defined(VK_USE_PLATFORM_WIN32_KHR) && !defined(VK_USE_PLATFORM_WAYLAND_KHR)
+    constexpr std::array portability{VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME};
+    if (loader.supports_extensions(portability)) {
+        extensions.push_back(portability.front());
+    }
+#endif
     return loader.create_instance(extensions, debug_utils_enabled, validation);
 }
 
@@ -47,6 +55,14 @@ vk::raii::SurfaceKHR create_window_surface(const vk::raii::Instance& instance, N
         .display = window.display,
         .surface = window.surface,
     });
+#elif defined(VK_USE_PLATFORM_METAL_EXT)
+    if (!window.layer) {
+        throw std::invalid_argument("Metal Vulkan surface requires a CAMetalLayer");
+    }
+    if (!*instance || !instance.getDispatcher()->vkCreateMetalSurfaceEXT) {
+        throw std::invalid_argument("Metal Vulkan surface requires VK_EXT_metal_surface");
+    }
+    return instance.createMetalSurfaceEXT(vk::MetalSurfaceCreateInfoEXT{.pLayer = window.layer});
 #endif
 }
 
