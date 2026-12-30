@@ -2073,27 +2073,64 @@ def legacy_string_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def legacy_array_delete_fixture(path, *, invalid=False):
-    image = single_module_fixture(path, ("malloc", "??_V@YAXPAX@Z", "free"), b"MSVCR71.dll")
-    code = bytearray(bytes.fromhex("89e5"))  # save ESP
+def legacy_delete_fixture(path, *, invalid=None):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"MSVCR71.dll\0"
+    for offset, value in ((0xD0, b"\0\0malloc\0"), (0x110, b"\0\0CloseHandle\0"),
+                          (0x120, b"\0\0??3@YAXPAX@Z\0"), (0x140, b"\0\0??_V@YAXPAX@Z\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, IDATA_RVA + 0x120, IDATA_RVA + 0x140, 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xF0, IDATA_RVA + 0x110, 0)
+    code = bytearray(bytes.fromhex("89e5"))
     relocations = []
 
-    def call(index):
+    def call(slot):
         code.extend(bytes.fromhex("ff15"))
         relocations.append(0x3000 | len(code))
-        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
-        code.extend(bytes.fromhex("83c404"))  # cdecl cleanup
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
 
-    code.extend(bytes.fromhex("6a01" if invalid else "6a00"))
-    call(1)  # delete[] on null returns without touching the heap
-    code.extend(bytes.fromhex("6a10"))
-    call(0)
-    code.extend(bytes.fromhex("85c075020f0b89c656"))  # preserve allocation address and pass it to delete[]
-    call(1)
-    code.extend(bytes.fromhex("6a10"))
-    call(0)
-    code.extend(bytes.fromhex("39f074020f0b50"))  # the previously released block is reusable
-    call(2)
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def allocate(size):
+        code.extend(bytes((0x6A, size)))
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c40485c075020f0b"))
+
+    def release(slot, argument):
+        code.extend(b"\xb8" + struct.pack("<I", REGISTER_MARKER) + argument)
+        call(slot)
+        code.extend(bytes.fromhex("83c404"))
+        expect(b"\x3d" + struct.pack("<I", REGISTER_MARKER))  # Void thunk preserves the guest's EAX.
+
+    scalar_delete = FIXTURE_IAT + 4
+    array_delete = FIXTURE_IAT + 8
+    if invalid is not None:
+        release({"scalar": scalar_delete, "array": array_delete}[invalid], b"\x6a\x01")
+    else:
+        code.extend(bytes.fromhex("6a00"))
+        call(KERNEL_IAT + 4)  # CloseHandle(NULL) seeds LastError.
+        expect(bytes.fromhex("83f800"))
+        release(scalar_delete, b"\x6a\x00")
+        release(array_delete, b"\x6a\x00")
+        allocate(16)
+        code.extend(bytes.fromhex("89c6"))  # ESI retains the scalar allocation.
+        allocate(32)
+        code.extend(bytes.fromhex("89c739fe75020f0bc707a5a5a5a5"))  # EDI holds a distinct live array allocation.
+        release(scalar_delete, b"\x56")
+        expect(bytes.fromhex("813fa5a5a5a5"))
+        allocate(16)
+        expect(bytes.fromhex("39f0"))  # Scalar delete returned the first region to the guest heap.
+        release(array_delete, b"\x57")
+        allocate(32)
+        expect(bytes.fromhex("39f8"))  # Array delete returned the second region to the guest heap.
+        release(array_delete, b"\x57")
+        release(scalar_delete, b"\x56")
+        call(KERNEL_IAT)
+        expect(bytes.fromhex("83f806"))
     code.extend(bytes.fromhex("39ec74020f0b31c0c3"))
     write_kernel_fixture(path, image, code, relocations)
 
@@ -2667,15 +2704,19 @@ def main():
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: legacy x86 thiscall string construction, exact write footprint and invalid object rejection")
 
-        delete_target = root / "crt-array-delete.exe"
-        delete_report = root / "array-delete-stubs.hpp"
-        legacy_array_delete_fixture(delete_target)
+        delete_target = root / "crt-delete.exe"
+        delete_report = root / "delete-stubs.hpp"
+        legacy_delete_fixture(delete_target)
         result = invoke(exe, delete_target, delete_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(delete_report) == [], result.stderr
-        legacy_array_delete_fixture(delete_target, invalid=True)
-        result = invoke(exe, delete_target, delete_report, "--strict-stubs")
-        assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
-        print("PASS: legacy x86 array delete null, guarded release, invalid pointer and cdecl stack")
+        for kind, symbol in (("scalar", "??3@YAXPAX@Z"), ("array", "??_V@YAXPAX@Z")):
+            legacy_delete_fixture(delete_target, invalid=kind)
+            result = invoke(exe, delete_target, delete_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["symbol"] == symbol and event["guest_address"] == "0x00000001", event
+            assert event["access"] == "write" and "invalid allocation pointer" in event["detail"], event
+        print("PASS: legacy x86 scalar and array delete null, guarded release, LastError and cdecl stack")
 
         data_target = root / "legacy CRT data.exe"
         data_report = root / "crt-data-stubs.hpp"

@@ -536,6 +536,7 @@ constexpr Pe32ImportThunk crt_isdigit{"msvcr71.dll", std::string_view("isdigit")
 constexpr Pe32ImportThunk crt_strncmp{"msvcr71.dll", std::string_view("strncmp"), 0xf1100250};
 constexpr Pe32ImportThunk crt_vsprintf{"msvcr71.dll", std::string_view("vsprintf"), 0xf1100260};
 constexpr Pe32ImportThunk crt_tolower{"msvcr71.dll", std::string_view("tolower"), 0xf1100270};
+constexpr Pe32ImportThunk crt_delete_scalar{"msvcr71.dll", std::string_view("??3@YAXPAX@Z"), 0xf1100280};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1259,6 +1260,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_strncmp,
             crt_vsprintf,
             crt_tolower,
+            crt_delete_scalar,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1374,7 +1376,8 @@ int wmain(int argc, wchar_t** argv) {
                     });
                     return true;
                 }
-                if (current.eip == crt_free.guest_address || current.eip == crt_delete_array.guest_address) {
+                if (current.eip == crt_free.guest_address || current.eip == crt_delete_array.guest_address ||
+                    current.eip == crt_delete_scalar.guest_address) {
                     const auto saved_eax = current.eax;
                     pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
                         const auto address = args[0];
