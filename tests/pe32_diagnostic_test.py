@@ -669,6 +669,32 @@ def byte_search_fixture(path, symbol, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def substring_search_fixture(path, *, invalid=None):
+    image = single_module_fixture(path, ("strstr",), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e583ec24"))  # Set up 36 bytes of stack strings.
+    relocations = []
+    for location, word in (
+        (-12, b"Zab\x80"), (-8, b"!ab\x80"), (-4, b"?\0\0\0"),
+        (-16, b"ab\0\0"), (-20, b"\0\0\0\0"), (-24, b"ac\0\0"), (-28, b"\x80?\0\0"),
+    ):
+        code.extend(bytes((0xC7, 0x45, location & 0xff)) + word)
+    for haystack, needle, expected in ((-12, -16, 1), (-12, -20, 0), (-12, -24, None),
+                                      (-12, -28, 7), (-3, -16, None), (-3, -20, 0)):
+        code.extend(bytes.fromhex("6a01") if invalid == "needle" else bytes((0x8D, 0x4D, needle & 0xff, 0x51)))
+        code.extend(bytes.fromhex("6a01") if invalid == "haystack" else bytes((0x8D, 0x4D, haystack & 0xff, 0x51)))
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+        code.extend(bytes.fromhex("83c408"))
+        if expected is None:
+            code.extend(bytes.fromhex("85c0"))
+        else:
+            code.extend(bytes((0x8D, 0x4D, (haystack + expected) & 0xff)) + bytes.fromhex("39c8"))
+        code.extend(bytes.fromhex("74020f0b"))
+    code.extend(bytes.fromhex("8d4ddc39cc74020f0b89ec31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def locale_fixture(path):
     image = single_module_fixture(path, ("setlocale",), b"MSVCR71.dll")
     kernel = ctypes.windll.kernel32
@@ -1150,6 +1176,19 @@ def main():
             result = invoke(exe, search_target, search_report, "--strict-stubs")
             assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: diagnostic CRT strchr/strrchr first and last match, terminator, byte truncation and invalid source")
+
+        substring_target = root / "crt-strstr.exe"
+        substring_report = root / "strstr-stubs.hpp"
+        substring_search_fixture(substring_target)
+        result = invoke(exe, substring_target, substring_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(substring_report) == [], result.stderr
+        for invalid in ("haystack", "needle"):
+            substring_search_fixture(substring_target, invalid=invalid)
+            result = invoke(exe, substring_target, substring_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == "0x00000001" and event["access"] == "read_string", event
+        print("PASS: diagnostic CRT strstr first match, empty strings, high byte, invalid pointers and cdecl stack")
 
         locale_target = root / "crt-locale.exe"
         locale_report = root / "locale-stubs.hpp"

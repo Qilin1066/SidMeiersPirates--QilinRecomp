@@ -423,6 +423,7 @@ constexpr Pe32ImportThunk get_key_state{"user32.dll", std::string_view("GetKeySt
 constexpr Pe32ImportThunk get_crt_argv{"msvcr71.dll", std::string_view("__p___argv"), 0xf1100160};
 constexpr Pe32ImportThunk crt_strchr{"msvcr71.dll", std::string_view("strchr"), 0xf1100170};
 constexpr Pe32ImportThunk crt_strrchr{"msvcr71.dll", std::string_view("strrchr"), 0xf1100180};
+constexpr Pe32ImportThunk crt_strstr{"msvcr71.dll", std::string_view("strstr"), 0xf1100190};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
@@ -595,6 +596,7 @@ int wmain(int argc, wchar_t** argv) {
             get_crt_argv,
             crt_strchr,
             crt_strrchr,
+            crt_strstr,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -747,6 +749,15 @@ int wmain(int argc, wchar_t** argv) {
                         }
                         const auto character = static_cast<char>(byte);
                         const auto offset = reverse ? text.rfind(character) : text.find(character);
+                        return offset == std::string_view::npos ? 0u : args[0] + static_cast<std::uint32_t>(offset);
+                    });
+                    return true;
+                }
+                if (current.eip == crt_strstr.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
+                        const auto text = guest.string(args[0]);
+                        const auto needle = guest.string(args[1]);
+                        const auto offset = text.find(needle);
                         return offset == std::string_view::npos ? 0u : args[0] + static_cast<std::uint32_t>(offset);
                     });
                     return true;
