@@ -66,6 +66,7 @@ public:
         std::filesystem::remove(path / L"MiXeD" / L"Link.BIN", error);
         std::filesystem::remove(path / L"MiXeD", error);
         std::filesystem::remove(path / L"cwd-launch.exe", error);
+        std::filesystem::remove(path / L"Documents", error);
         std::filesystem::remove(path / L"registry.json", error);
         std::filesystem::remove(path, error);
     }
@@ -549,6 +550,51 @@ void current_directory_calls(const std::filesystem::path& root) {
     check(guest.call(runtime, "GetFileAttributesA", {path}) != INVALID_FILE_ATTRIBUTES &&
           std::filesystem::current_path() == original_host_cwd,
           "Rooted guest lookup or host current-directory isolation failed");
+}
+
+void special_folder_calls() {
+    const DataDirectory data;
+    const DataDirectory outside;
+    const auto folder = data.path / L"Documents";
+    Win32Thunks runtime(data.path);
+    Win32Thunks diagnostics(data.path, {}, {}, {.headless_diagnostics = true});
+    Guest guest;
+    constexpr auto output = Guest::data + 1;
+    constexpr std::uint32_t csidl_personal = 5;
+    constexpr char documents[] = "C:\\Documents";
+    const auto bytes = guest.memory.write(output - 1, MAX_PATH + 2);
+    std::ranges::fill(bytes, std::byte{0xa5});
+    const auto get_documents = [&](Win32Thunks& instance, std::uint32_t dest, bool create) {
+        return guest.call(instance, "SHGetSpecialFolderPathA", {0, dest, csidl_personal, create});
+    };
+    check(get_documents(runtime, Guest::last_byte - (MAX_PATH - 2), true) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS && !std::filesystem::exists(folder),
+          "A truncated special-folder output created a directory");
+    check(guest.call(runtime, "SHGetSpecialFolderPathA", {0, output, 0, TRUE}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOT_SUPPORTED && !std::filesystem::exists(folder),
+          "An unsupported CSIDL was accepted");
+    check(get_documents(runtime, output, false) == FALSE && guest.cpu.last_error == ERROR_FILE_NOT_FOUND &&
+          get_documents(diagnostics, output, true) == FALSE && guest.cpu.last_error == ERROR_FILE_NOT_FOUND &&
+          !std::filesystem::exists(folder), "A non-creating special-folder request modified the data root");
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    check(get_documents(runtime, output, true) == TRUE && guest.cpu.last_error == ERROR_ALREADY_EXISTS &&
+          std::filesystem::is_directory(folder) && guest.memory.string(output) == documents &&
+          bytes.front() == std::byte{0xa5} && bytes[sizeof(documents) + 1] == std::byte{0xa5} &&
+          bytes.back() == std::byte{0xa5}, "Guest Documents creation, output or LastError mismatch");
+    check(get_documents(diagnostics, output, true) == TRUE && guest.memory.string(output) == documents,
+          "Headless diagnostic could not query an existing safe directory");
+    constexpr auto cwd = Guest::data + 0x200;
+    guest.string(cwd, "mixed");
+    check(guest.call(runtime, "SetCurrentDirectoryA", {cwd}) == TRUE &&
+          get_documents(runtime, output, false) == TRUE &&
+          (guest.call(runtime, "GetFileAttributesA", {output}) & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+          guest.cpu.eax != INVALID_FILE_ATTRIBUTES, "Guest Documents path was not rooted after changing directory");
+
+    check(std::filesystem::remove(folder), "Could not remove the synthetic Documents directory");
+    make_directory_junction(folder, outside.path);
+    check(get_documents(runtime, output, true) == FALSE && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+          get_documents(diagnostics, output, true) == FALSE && guest.cpu.last_error == ERROR_ACCESS_DENIED,
+          "Special-folder lookup accepted a junction outside the data root");
 }
 
 void event_calls(Win32Thunks& runtime) {
@@ -2325,6 +2371,7 @@ int main(int argc, char** argv) {
         file_search_calls(runtime, data.path);
         wide_file_calls(runtime, data.path);
         current_directory_calls(data.path);
+        special_folder_calls();
         event_calls(runtime);
         semaphore_calls(runtime, data.path);
         wait_timeout_reports(data.path);

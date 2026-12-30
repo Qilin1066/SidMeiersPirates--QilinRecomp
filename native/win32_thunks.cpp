@@ -76,7 +76,7 @@ enum class Api : std::uint32_t {
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
-    GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi
+    GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi
 };
 
 struct Definition {
@@ -157,8 +157,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetDateFormatA", 6, 0},
     Definition{"kernel32.dll", "GetTimeFormatA", 6, 0},
     Definition{"kernel32.dll", "SetCurrentDirectoryA", 1, FALSE},
+    Definition{"shell32.dll", "SHGetSpecialFolderPathA", 4, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::SetCurrentDirectoryAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetSpecialFolderPathAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -1811,6 +1812,36 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         }
         const auto target = virtual_path(root_, std::move(name), current_directory_, PathPurpose::directory);
         current_directory_ = target.path == root_ ? std::wstring{} : target.path.lexically_relative(root_).native();
+        return TRUE;
+    }
+    case Api::GetSpecialFolderPathAnsi: {
+        constexpr std::uint32_t csidl_personal = 5;
+        constexpr auto directory_name = L"Documents";
+        constexpr char guest_path[] = "C:\\Documents";
+        const auto output = memory.write(args[1], MAX_PATH);
+        if (args[2] != csidl_personal) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+        const std::lock_guard paths_lock(paths_);
+        const auto root_handle = pin_directory(root_);
+        auto folder = lookup_component(root_, directory_name);
+        if (!folder) {
+            if (!args[3] || headless_diagnostics_) {
+                api_error(ERROR_FILE_NOT_FOUND);
+            }
+            if (!::CreateDirectoryW((root_ / directory_name).c_str(), nullptr)) {
+                const auto error = GetLastError();
+                if (error != ERROR_ALREADY_EXISTS) {
+                    api_error(error);
+                }
+            }
+            folder = lookup_component(root_, directory_name);
+            if (!folder) {
+                api_error(ERROR_PATH_NOT_FOUND);
+            }
+        }
+        const auto directory = pin_directory(root_ / *folder, ERROR_DIRECTORY);
+        std::memcpy(output.data(), guest_path, sizeof(guest_path));
         return TRUE;
     }
     case Api::FindFirst:
