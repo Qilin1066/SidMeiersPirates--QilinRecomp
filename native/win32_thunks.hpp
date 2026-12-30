@@ -117,7 +117,8 @@ public:
     void configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena);
     // Bind this optional import list only after choosing a main guest image to configure before dispatch.
     [[nodiscard]] static std::span<const Pe32ImportThunk> main_module_imports() noexcept;
-    void configure_main_module(std::uint32_t guest_base, std::wstring basename);
+    // Headless diagnostics may supply an absolute launch path for an image directly in the data root.
+    void configure_main_module(std::uint32_t guest_base, std::wstring name);
     struct WaitTimeout {
         std::span<const std::uint32_t> handles;
         std::uint32_t milliseconds;

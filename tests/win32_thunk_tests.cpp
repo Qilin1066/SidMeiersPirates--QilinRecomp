@@ -194,6 +194,37 @@ void file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
         throw std::runtime_error("Case-insensitive virtual file open failed with " +
                                  std::to_string(guest.cpu.last_error));
     }
+    constexpr std::array times{buffer + 1, buffer + 11, buffer + 21};
+    constexpr auto canary = std::byte{0xa5};
+    std::ranges::fill(guest.memory.write(buffer, 30), canary);
+    const auto native = CreateFileW((root / L"MiXeD" / L"Demo.BIN").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(native != INVALID_HANDLE_VALUE, "Could not open native file timestamp fixture");
+    std::array<FILETIME, 3> native_times{};
+    const auto got_native_times = ::GetFileTime(native, &native_times[0], &native_times[1], &native_times[2]);
+    CloseHandle(native);
+    check(got_native_times != FALSE, "Could not read native file timestamps");
+    guest.cpu.last_error = ERROR_ALREADY_EXISTS;
+    check(guest.call(runtime, "GetFileTime", {file, times[0], times[1], times[2]}) == TRUE &&
+          guest.cpu.last_error == ERROR_ALREADY_EXISTS, "GetFileTime failed or overwrote LastError");
+    for (std::size_t i = 0; i < times.size(); ++i) {
+        check(guest.get(times[i]) == native_times[i].dwLowDateTime &&
+              guest.get(times[i] + 4) == native_times[i].dwHighDateTime &&
+              guest.memory.read(times[i] - 1, 1).front() == canary &&
+              guest.memory.read(times[i] + 8, 1).front() == canary, "GetFileTime output or canary mismatch");
+    }
+    check(guest.call(runtime, "GetFileTime", {file, 0, 0, 0}) == TRUE,
+          "GetFileTime rejected all-null outputs");
+    check(guest.call(runtime, "GetFileTime", {file, times[0], times[0], times[0]}) == TRUE &&
+          guest.get(times[0]) == native_times[2].dwLowDateTime &&
+          guest.get(times[0] + 4) == native_times[2].dwHighDateTime, "GetFileTime aliasing order differs");
+    guest.put(times[0], 0x13572468u);
+    check(guest.call(runtime, "GetFileTime", {file, times[0], Guest::read_only, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOACCESS && guest.get(times[0]) == 0x13572468u,
+          "GetFileTime modified output on a guest memory fault");
+    check(guest.call(runtime, "GetFileTime", {0xffffffffu, times[0], Guest::read_only, 0}) == FALSE &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE && guest.get(times[0]) == 0x13572468u,
+          "GetFileTime did not reject an invalid handle before accessing its outputs");
     check(guest.call(runtime, "ReadFile", {file, buffer, 3, bytes_read, 0}) == TRUE, "ReadFile failed");
     check(guest.get(bytes_read) == 3 && std::memcmp(guest.memory.read(buffer, 3).data(), "abc", 3) == 0,
           "ReadFile payload or 32-bit byte count mismatch");
@@ -674,12 +705,14 @@ void dynamic_tls_calls(const std::filesystem::path& root) {
     Guest guest;
     const auto imports = Win32Thunks::imports();
     constexpr std::array<std::string_view, 4> names{"TlsAlloc", "TlsGetValue", "TlsSetValue", "TlsFree"};
-    const auto appended = imports.last(names.size() + 1);
-    check(std::get<std::string_view>(appended.front().symbol) == "SystemParametersInfoA",
+    const auto predecessor = std::ranges::find(imports, 0xf10003a0u, &pirates::Pe32ImportThunk::guest_address);
+    check(predecessor != imports.end() && imports.end() - predecessor > std::ssize(names) &&
+          std::get<std::string_view>(predecessor->symbol) == "SystemParametersInfoA",
           "Dynamic TLS displaced an existing thunk-table entry");
     for (std::size_t i = 0; i < names.size(); ++i) {
-        check(appended[i + 1].module == "kernel32.dll" && std::get<std::string_view>(appended[i + 1].symbol) == names[i] &&
-              appended[i + 1].guest_address == appended[i].guest_address + 16,
+        const auto& entry = predecessor[i + 1];
+        check(entry.module == "kernel32.dll" && std::get<std::string_view>(entry.symbol) == names[i] &&
+              entry.guest_address == 0xf10003b0u + 16u * i,
               "Dynamic TLS import name or append-only token was incorrect");
     }
 

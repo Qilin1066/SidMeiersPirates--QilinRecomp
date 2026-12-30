@@ -614,7 +614,7 @@ int wmain(int argc, wchar_t** argv) {
         Win32Thunks thunks(options.data_directory.empty() ? target.parent_path() : options.data_directory,
                            {}, media, {.clock = clock, .headless_diagnostics = true});
         thunks.configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
-        thunks.configure_main_module(image.base(), target.filename().native());
+        thunks.configure_main_module(image.base(), target.native());
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), DiagnosticCpu::crt_heap_size),
                                     cpu.crt_heap_address());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);

@@ -801,6 +801,47 @@ def legacy_array_delete_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def reopen_main_image_fixture(path, *, outside_root=False):
+    image = single_module_fixture(path, ("CreateFileA", "GetFileTime", "CloseHandle"))
+    code = bytearray(bytes.fromhex("89e56a0068800000006a036a006a01680000008068"))
+    relocations = [0x3000 | len(code)]
+    name_offset = 0x140
+    name = str(path.resolve()).encode("mbcs", errors="replace") + b"\0"
+    assert IDATA_RAW + name_offset + len(name) <= RELOC_RAW
+    image[IDATA_RAW + name_offset:IDATA_RAW + name_offset + len(name)] = name
+    code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + name_offset))
+
+    def call(index):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + index * 4))
+
+    call(0)
+    if outside_root:
+        code.extend(bytes.fromhex("83f8ff74020f0b"))
+    else:
+        code.extend(bytes.fromhex("83f8ff75020f0b89c66a006a006a0056"))
+        call(1)
+        code.extend(bytes.fromhex("85c075020f0b56"))
+        call(2)
+        code.extend(bytes.fromhex("85c075020f0b"))
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def invalid_file_time_fixture(path):
+    image = single_module_fixture(path, ("GetFileTime", "GetLastError"))
+    code = bytearray(bytes.fromhex("89e56a006a006a006aff"))  # invalid handle, all outputs omitted
+    relocations = []
+    for index, expected in enumerate((0, 6)):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + index * 4))
+        code.extend(bytes((0x83, 0xF8, expected)) + bytes.fromhex("74020f0b"))
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # check stdcall frame and return
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def headless_key_state_fixture(path):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -1136,6 +1177,25 @@ def main():
         result = invoke(exe, startup_target, startup_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: default x86 STARTUPINFOA bytes, stdcall cleanup, canaries and invalid buffer")
+
+        file_time_target = root / "invalid-file-time.exe"
+        file_time_report = root / "file-time-stubs.hpp"
+        invalid_file_time_fixture(file_time_target)
+        result = invoke(exe, file_time_target, file_time_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(file_time_report) == [], result.stderr
+        print("PASS: GetFileTime binding, invalid handle error and x86 stdcall cleanup")
+
+        reopen_target = root / "reopen-main.exe"
+        reopen_report = root / "reopen-main-stubs.hpp"
+        reopen_main_image_fixture(reopen_target)
+        result = invoke(exe, reopen_target, reopen_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(reopen_report) == [], result.stderr
+        isolated_data = root / "isolated-data"
+        isolated_data.mkdir()
+        reopen_main_image_fixture(reopen_target, outside_root=True)
+        result = invoke(exe, reopen_target, reopen_report, "--strict-stubs", "--data-dir", isolated_data)
+        assert result.returncode == 0 and report_rows(reopen_report) == [], result.stderr
+        print("PASS: diagnostic reopens the absolute launch image inside the data root and denies outside access")
 
         keys_target = root / "headless-key-state.exe"
         keys_report = root / "headless-key-state-stubs.hpp"

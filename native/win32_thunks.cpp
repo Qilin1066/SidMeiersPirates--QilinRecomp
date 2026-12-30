@@ -75,7 +75,7 @@ enum class Api : std::uint32_t {
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
-    SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree
+    SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime
 };
 
 struct Definition {
@@ -150,8 +150,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "TlsGetValue", 1, 0},
     Definition{"kernel32.dll", "TlsSetValue", 2, FALSE},
     Definition{"kernel32.dll", "TlsFree", 1, FALSE},
+    Definition{"kernel32.dll", "GetFileTime", 4, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::TlsFree) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetFileTime) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -676,15 +677,30 @@ public:
         heap_ = std::make_unique<Win32ProcessHeap>(arena, guest_base);
     }
 
-    void configure_main_module(std::uint32_t guest_base, std::wstring basename) {
+    void configure_main_module(std::uint32_t guest_base, std::wstring name) {
         if (main_module_) {
             throw std::logic_error("The main guest module has already been configured");
+        }
+        std::wstring launch_path;
+        auto basename = name;
+        if (headless_diagnostics_) {
+            std::ranges::replace(name, L'/', L'\\');
+            const auto executable = std::filesystem::path(name);
+            if (executable.is_absolute()) {
+                basename = executable.filename().native();
+                const auto parent = executable.parent_path().native();
+                // root_ is already canonical and uses the Win32 extended-length prefix.
+                if (name.size() <= max_ansi_string && name.find(L'\0') == std::wstring::npos &&
+                    equal_ordinal(parent, std::wstring_view(root_.native()).substr(4))) {
+                    launch_path = std::move(name);
+                }
+            }
         }
         if (!guest_base || basename.empty() || basename.size() > max_ansi_string ||
             basename.find_first_of(L"\\/:") != std::wstring::npos || basename.find(L'\0') != std::wstring::npos) {
             throw std::invalid_argument("The main guest module requires a base and a basename");
         }
-        main_module_ = MainModule{guest_base, std::move(basename)};
+        main_module_ = MainModule{guest_base, std::move(basename), std::move(launch_path)};
     }
 
     void configure_wait_timeout_reporter(WaitTimeoutReporter reporter) {
@@ -807,6 +823,7 @@ private:
     struct MainModule {
         std::uint32_t base;
         std::wstring basename;
+        std::wstring launch_path;
     };
     std::optional<MainModule> main_module_;
     std::shared_ptr<const GuestThreadExecutor> thread_executor_;
@@ -1012,6 +1029,12 @@ std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint3
 
     // Serialize the lookup and open across guest callers to keep case-insensitive creation consistent.
     const std::lock_guard paths_lock(paths_);
+    if (main_module_ && !main_module_->launch_path.empty()) {
+        std::ranges::replace(name, L'/', L'\\');
+        if (equal_ordinal(name, main_module_->launch_path)) {
+            name = main_module_->basename;
+        }
+    }
     const auto target = virtual_path(root_, std::move(name));
     const auto host_disposition = disposition == CREATE_ALWAYS ? OPEN_ALWAYS : disposition;
     if (disposition == CREATE_ALWAYS && !(args[1] & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA))) {
@@ -1765,6 +1788,26 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::WriteFile:
     case Api::SetFilePointer:
         return file_io(api, args, thread, memory);
+    case Api::GetFileTime: {
+        const auto file = object(args[0], HandleType::file);
+        std::array<FILETIME, 3> times{};
+        if (!::GetFileTime(file->handle.get(), &times[0], &times[1], &times[2])) {
+            api_error(GetLastError());
+        }
+        std::array<std::span<std::byte>, times.size()> outputs{};
+        for (std::size_t i = 0; i < outputs.size(); ++i) {
+            if (args[i + 1]) {
+                outputs[i] = memory.write(args[i + 1], 8);
+            }
+        }
+        for (std::size_t i = 0; i < outputs.size(); ++i) {
+            if (!outputs[i].empty()) {
+                write32(outputs[i], 0, times[i].dwLowDateTime);
+                write32(outputs[i], 4, times[i].dwHighDateTime);
+            }
+        }
+        return TRUE;
+    }
     case Api::CloseHandle: {
         const std::lock_guard lock(mutex_);
         if (handles_.erase(args[0]) == 0) {
@@ -1946,8 +1989,8 @@ std::span<const Pe32ImportThunk> Win32Thunks::main_module_imports() noexcept {
     return module_imports;
 }
 
-void Win32Thunks::configure_main_module(std::uint32_t guest_base, std::wstring basename) {
-    impl_->configure_main_module(guest_base, std::move(basename));
+void Win32Thunks::configure_main_module(std::uint32_t guest_base, std::wstring name) {
+    impl_->configure_main_module(guest_base, std::move(name));
 }
 
 std::span<const Pe32ImportThunk> Win32Thunks::guest_thread_imports() noexcept {
