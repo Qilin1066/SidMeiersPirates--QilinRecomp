@@ -72,6 +72,14 @@ INTERPOLATION_DISOCCLUSION_BINDINGS = {
     ("uniform_buffer", 0, 256, 1),
     ("sampler", 0, 320, 1),
 }
+INTERPOLATION_MAIN_BINDINGS = {
+    *(("sampled_image", 0, binding, 1) for binding in range(8)),
+    ("storage_buffer", 0, 8, 1),
+    ("storage_image", 0, 128, 1),  # Three-component write. Use an RGB view, such as B10G11R11.
+    ("storage_image", 0, 129, 1),
+    ("uniform_buffer", 0, 256, 1),
+    ("sampler", 0, 320, 1),
+}
 
 
 def synchronize_divergence_reductions(data):
@@ -92,7 +100,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
                  interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False,
                  interpolation_game_vectors=False, interpolation_game_pyramid=False, interpolation_flow_vectors=False,
-                 interpolation_disocclusion=False):
+                 interpolation_disocclusion=False, interpolation_main=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -145,7 +153,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
-    if interpolation_setup or interpolation_atomics or interpolation_game_pyramid or interpolation_disocclusion:
+    if interpolation_setup or interpolation_atomics or interpolation_game_pyramid or interpolation_disocclusion or interpolation_main:
         if interpolation_setup:
             name = "frameinterpolation_setup"
             pass_header = "setup"
@@ -179,16 +187,22 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             pass_header = "optical_flow_vector_field"
             digest = "10e82245ea95e90bfd6d2fe3dc127b6e49f9bee7f04139ccc9dc3f785af1912b"
             expected_bindings = INTERPOLATION_FLOW_VECTOR_BINDINGS
-        else:
+        elif interpolation_disocclusion:
             name = "frameinterpolation_disocclusion_mask"
             pass_header = "disocclusion_mask"
             digest = "010533e686a5f38ed5ba52462617dd34597c7d6ce6b5eef6c90e2d595f1ff3e4"
             expected_bindings = INTERPOLATION_DISOCCLUSION_BINDINGS
+        else:
+            name = "frameinterpolation"
+            digest = "406e3a80cea88a3c9f3b2cab723e2b9d915965589ca45cdef84a313ef484a2d9"
+            expected_bindings = INTERPOLATION_MAIN_BINDINGS
         shader_path = SHADER_ROOT / f"ffx_{name}_pass.hlsl"
+        header_name = "ffx_frameinterpolation.h" if interpolation_main else f"ffx_frameinterpolation_{pass_header}.h"
         source_paths = (
             shader_path,
+            GPU_ROOT / "frameinterpolation" / header_name,
             *(GPU_ROOT / "frameinterpolation" / f"ffx_frameinterpolation_{header}.h"
-              for header in ("callbacks_hlsl", "common", "resources", pass_header)),
+              for header in ("callbacks_hlsl", "common", "resources")),
             *(Path("api/internal/gpu") / f"{header}.h" for header in COMMON_HEADERS),
             *extra_sources,
         )
@@ -227,8 +241,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             "Shader", "StorageImageReadWithoutFormat", "StorageImageWriteWithoutFormat",
         }:
             raise ValueError("Expected formatless storage image access in the no-wave game-vector pyramid shader")
-        if interpolation_disocclusion and info.capabilities != ("Shader", "StorageImageWriteWithoutFormat"):
-            raise ValueError("Expected formatless storage image writes in the disocclusion mask shader")
+        if (interpolation_disocclusion or interpolation_main) and info.capabilities != ("Shader", "StorageImageWriteWithoutFormat"):
+            raise ValueError(f"Expected formatless storage image writes in the {name} shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
             raise ValueError(f"Unexpected {name} shader interface")
@@ -266,6 +280,8 @@ def main():
                               help="Build the stock frame-interpolation optical-flow vector field")
     pass_options.add_argument("--interpolation-disocclusion", action="store_true",
                               help="Build the stock frame-interpolation disocclusion mask")
+    pass_options.add_argument("--interpolation-main", action="store_true",
+                              help="Build the stock main frame-interpolation pass")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
@@ -278,7 +294,8 @@ def main():
                               interpolation_game_vectors=args.interpolation_game_vectors,
                               interpolation_game_pyramid=args.interpolation_game_pyramid,
                               interpolation_flow_vectors=args.interpolation_flow_vectors,
-                              interpolation_disocclusion=args.interpolation_disocclusion)
+                              interpolation_disocclusion=args.interpolation_disocclusion,
+                              interpolation_main=args.interpolation_main)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -310,6 +327,8 @@ def main():
         label = "stock frame-interpolation optical-flow vector field"
     if args.interpolation_disocclusion:
         label = "stock frame-interpolation disocclusion mask"
+    if args.interpolation_main:
+        label = "stock main frame-interpolation"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 
