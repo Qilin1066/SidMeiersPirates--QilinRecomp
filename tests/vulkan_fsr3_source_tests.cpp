@@ -2154,6 +2154,312 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
     }
 }
 
+struct InterpolationResource {
+    std::uint32_t binding;
+    vk::DescriptorType type;
+    vk::DescriptorImageInfo image{};
+    vk::DescriptorBufferInfo buffer{};
+};
+
+struct InterpolationDispatch {
+    vk::raii::DescriptorSetLayout descriptor_layout;
+    vk::raii::DescriptorPool pool;
+    vk::raii::DescriptorSet set;
+    vk::raii::PipelineLayout pipeline_layout;
+    vk::raii::Pipeline pipeline;
+
+    void record(const vk::raii::CommandBuffer& command, std::uint32_t groups) const {
+        command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+        command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, *set, {});
+        command.dispatch(groups, groups, 1);
+    }
+};
+
+InterpolationDispatch make_interpolation_dispatch(const vk::raii::Device& device,
+                                                  const std::filesystem::path& path,
+                                                  std::span<const InterpolationResource> resources) {
+    constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+    std::vector<vk::DescriptorSetLayoutBinding> bindings;
+    std::vector<vk::DescriptorPoolSize> sizes;
+    for (const auto& resource : resources) {
+        bindings.push_back({resource.binding, resource.type, 1, stage, nullptr});
+        const auto size = std::ranges::find(sizes, resource.type, &vk::DescriptorPoolSize::type);
+        if (size == sizes.end()) {
+            sizes.push_back({resource.type, 1});
+        } else {
+            ++size->descriptorCount;
+        }
+    }
+    auto layout = device.createDescriptorSetLayout({.bindingCount = static_cast<std::uint32_t>(bindings.size()),
+                                                    .pBindings = bindings.data()});
+    auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = static_cast<std::uint32_t>(sizes.size()), .pPoolSizes = sizes.data()});
+    auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1, .pSetLayouts = &*layout});
+    std::vector<vk::WriteDescriptorSet> writes;
+    for (const auto& resource : resources) {
+        writes.push_back({.dstSet = *sets.front(), .dstBinding = resource.binding, .descriptorCount = 1,
+            .descriptorType = resource.type, .pImageInfo = &resource.image, .pBufferInfo = &resource.buffer});
+    }
+    device.updateDescriptorSets(writes, {});
+    auto pipeline_layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*layout});
+    const auto shader = create_shader_module(device, read_shader(path));
+    auto pipeline = device.createComputePipeline(nullptr,
+        {.stage = {.stage = stage, .module = *shader, .pName = "CS"}, .layout = *pipeline_layout});
+    return {std::move(layout), std::move(pool), std::move(sets.front()), std::move(pipeline_layout), std::move(pipeline)};
+}
+
+void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 3>& paths,
+                                   const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
+    constexpr std::uint32_t side = 64, pixels = side * side;
+    constexpr std::uint32_t levels = 6, mip_bindings = 12;
+    constexpr vk::Extent3D extent{side, side, 1};
+    constexpr auto rgb = vk::Format::eB10G11R11UfloatPack32;
+    constexpr auto mask = vk::Format::eR8Unorm;
+    constexpr auto rgba = vk::Format::eR8G8B8A8Unorm;
+    constexpr auto pyramid_format = vk::Format::eR16G16B16A16Sfloat;
+    constexpr auto vectors = vk::Format::eR32Uint;
+    constexpr auto sampled = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+    constexpr auto shared = sampled | vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
+    constexpr vk::ImageSubresourceRange pyramid_range{vk::ImageAspectFlagBits::eColor, 0, levels, 0, 1};
+    constexpr vk::ImageSubresourceRange top_range{vk::ImageAspectFlagBits::eColor, levels - 1, 1, 0, 1};
+    constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+    constexpr vk::ImageSubresourceLayers top_layers{vk::ImageAspectFlagBits::eColor, levels - 1, 0, 1};
+    constexpr std::uint32_t provisional_blue = 0x1c0u << 22;
+    // Black keeps the normalized fill bit-exact despite floating-point interpolation and packed RGB rounding.
+    constexpr std::array<std::uint16_t, 4> black_with_weight{0u, 0u, 0u, 0x3c00u};
+    constexpr float priority = 1.f;
+    const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceFeatures features{.shaderStorageImageReadWithoutFormat = VK_TRUE,
+                                               .shaderStorageImageWriteWithoutFormat = VK_TRUE};
+    const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
+    const auto queue = device.getQueue(family, 0);
+    const auto sampler = device.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge, .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge});
+    const auto stationary_x = make_image(physical, device, extent, vectors, sampled);
+    const auto stationary_y = make_image(physical, device, extent, vectors, sampled);
+    const auto unused_flow = make_image(physical, device, {1, 1, 1}, vectors, sampled);
+    const auto previous = make_image(physical, device, extent, rgba, sampled);
+    const auto current = make_image(physical, device, extent, rgba, sampled);
+    const auto occlusion = make_image(physical, device, extent, vk::Format::eR8G8Unorm, sampled);
+    const auto unused_game_pyramid = make_image(physical, device, {side / 2, side / 2, 1}, pyramid_format, sampled);
+    const auto output = make_image(physical, device, extent, rgb, shared);
+    const auto hole_mask = make_image(physical, device, extent, mask, shared);
+    const auto pyramid = make_image(physical, device, {side / 2, side / 2, 1}, pyramid_format, shared, levels);
+    std::vector<vk::raii::ImageView> mip_views;
+    for (std::uint32_t level = 0; level < levels; ++level) {
+        mip_views.push_back(device.createImageView({.image = *pyramid.image, .viewType = vk::ImageViewType::e2D,
+            .format = pyramid_format, .subresourceRange = {vk::ImageAspectFlagBits::eColor, level, 1, 0, 1}}));
+    }
+    std::vector<Image> inactive_mips;
+    for (std::uint32_t level = levels; level < mip_bindings; ++level) {
+        inactive_mips.push_back(make_image(physical, device, {1, 1, 1}, pyramid_format, vk::ImageUsageFlagBits::eStorage));
+    }
+    std::array<std::uint32_t, 48> params{};
+    std::fill_n(params.begin(), 4, side);
+    params[8] = params[9] = side; // colorRectSize
+    params[20] = params[21] = std::bit_cast<std::uint32_t>(1.f / side); // opticalFlowScale
+    params[22] = side; // opticalFlowBlockSize, one input vector covers the display
+    params[24] = params[25] = side; // maxRenderSize
+    params[30] = params[31] = side; // interpolationRectSize
+    constexpr std::array spd_params{levels, 1u, 0u, 0u};
+    constexpr std::array counter_seed{0u, 1u}; // Frame index 1 uses stationary game vectors.
+    std::array<std::uint8_t, 2 * pixels> occlusion_pixels{};
+    for (std::uint32_t i = 0; i < pixels; ++i) {
+        // Left accepts previous only. Right requests inpainting because both histories failed.
+        occlusion_pixels[2 * i] = i % side < side / 2 ? 255 : 0;
+    }
+    const auto upload = make_buffer(physical, device, sizeof(occlusion_pixels), vk::BufferUsageFlagBits::eTransferSrc);
+    const auto constants = make_buffer(physical, device, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer);
+    const auto spd = make_buffer(physical, device, sizeof(spd_params), vk::BufferUsageFlagBits::eUniformBuffer);
+    const auto counters = make_buffer(physical, device, sizeof(counter_seed), vk::BufferUsageFlagBits::eStorageBuffer);
+    constexpr vk::DeviceSize rgb_bytes = pixels * sizeof(std::uint32_t);
+    constexpr vk::DeviceSize main_offset = rgb_bytes + pixels;
+    constexpr vk::DeviceSize main_mask_offset = main_offset + rgb_bytes;
+    constexpr vk::DeviceSize top_offset = main_mask_offset + pixels;
+    const auto readback = make_buffer(physical, device, top_offset + sizeof(black_with_weight), vk::BufferUsageFlagBits::eTransferDst);
+    const auto write = [](const Buffer& buffer, const auto& data) {
+        std::memcpy(buffer.memory.mapMemory(0, sizeof(data)), data.data(), sizeof(data));
+        buffer.memory.unmapMemory();
+    };
+    write(upload, occlusion_pixels);
+    write(constants, params);
+    write(spd, spd_params);
+    write(counters, counter_seed);
+
+    using Descriptor = vk::DescriptorType;
+    const auto srv = [](std::uint32_t binding, const Image& image) {
+        return InterpolationResource{binding, Descriptor::eSampledImage,
+            {.imageView = *image.view, .imageLayout = Layout::eShaderReadOnlyOptimal}};
+    };
+    const auto uav = [](std::uint32_t binding, vk::ImageView view) {
+        return InterpolationResource{binding, Descriptor::eStorageImage, {.imageView = view, .imageLayout = Layout::eGeneral}};
+    };
+    const InterpolationResource cb{256, Descriptor::eUniformBuffer, {}, {.buffer = *constants.buffer, .range = sizeof(params)}};
+    const vk::DescriptorBufferInfo counter_buffer{.buffer = *counters.buffer, .range = sizeof(counter_seed)};
+    const std::array main_resources{
+        srv(0, stationary_x), srv(1, stationary_y), srv(2, unused_flow), srv(3, unused_flow), srv(4, previous),
+        srv(5, current), srv(6, occlusion), srv(7, unused_game_pyramid),
+        InterpolationResource{8, Descriptor::eStorageBuffer, {}, counter_buffer}, uav(128, *output.view),
+        uav(129, *hole_mask.view), cb, InterpolationResource{320, Descriptor::eSampler, {.sampler = *sampler}},
+    };
+    std::vector pyramid_resources{srv(0, output), srv(1, hole_mask),
+        InterpolationResource{128, Descriptor::eStorageBuffer, {}, counter_buffer}, cb,
+        InterpolationResource{257, Descriptor::eUniformBuffer, {}, {.buffer = *spd.buffer, .range = sizeof(spd_params)}}};
+    for (std::uint32_t level = 0; level < mip_bindings; ++level) {
+        pyramid_resources.push_back(uav(129 + level, level < levels ? *mip_views[level] : *inactive_mips[level - levels].view));
+    }
+    const std::array final_resources{srv(0, unused_flow), srv(1, pyramid), srv(2, current), srv(3, current),
+        uav(128, *output.view), uav(129, *hole_mask.view), cb};
+    const auto main = make_interpolation_dispatch(device, paths[0], main_resources);
+    const auto downsample = make_interpolation_dispatch(device, paths[1], pyramid_resources);
+    const auto final = make_interpolation_dispatch(device, paths[2], final_resources);
+
+    const auto command_pool = device.createCommandPool({.queueFamilyIndex = family});
+    const auto commands = device.allocateCommandBuffers({.commandPool = *command_pool, .commandBufferCount = 1});
+    const auto& command = commands.front();
+    command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    constexpr auto compute = Stage::eComputeShader;
+    constexpr auto storage_rw = Access::eShaderStorageRead | Access::eShaderStorageWrite;
+    const auto clear_uint = [&](const Image& image, std::uint32_t value) {
+        transition(command, *image.image, Layout::eUndefined, Layout::eTransferDstOptimal,
+                   Stage::eNone, Access::eNone, Stage::eClear, Access::eTransferWrite);
+        command.clearColorImage(*image.image, Layout::eTransferDstOptimal, vk::ClearColorValue{.uint32 = std::array{value, 0u, 0u, 0u}}, color_range);
+        transition(command, *image.image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
+                   Stage::eClear, Access::eTransferWrite, compute, Access::eShaderSampledRead);
+    };
+    clear_uint(stationary_x, 0xffff0000u);
+    clear_uint(stationary_y, 0xffff0000u);
+    clear_uint(unused_flow, 0u);
+    clear_input(command, *previous.image, {0.f, 0.f, 0.f, 1.f});
+    clear_input(command, *current.image, {0.f, 0.f, 1.f, 1.f});
+    clear_input(command, *unused_game_pyramid.image, {});
+    transition(command, *occlusion.image, Layout::eUndefined, Layout::eTransferDstOptimal,
+               Stage::eNone, Access::eNone, Stage::eCopy, Access::eTransferWrite);
+    const vk::BufferImageCopy2 upload_region{.imageSubresource = layers, .imageExtent = extent};
+    command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = *occlusion.image,
+        .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &upload_region});
+    transition(command, *occlusion.image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
+               Stage::eCopy, Access::eTransferWrite, compute, Access::eShaderSampledRead);
+    for (const auto image : {*output.image, *hole_mask.image}) {
+        transition(command, image, Layout::eUndefined, Layout::eGeneral,
+                   Stage::eNone, Access::eNone, compute, Access::eShaderStorageWrite);
+    }
+    transition(command, *pyramid.image, Layout::eUndefined, Layout::eGeneral,
+               Stage::eNone, Access::eNone, compute, storage_rw, pyramid_range);
+    for (const auto& image : inactive_mips) {
+        transition(command, *image.image, Layout::eUndefined, Layout::eGeneral,
+                   Stage::eNone, Access::eNone, compute, storage_rw);
+    }
+    const auto copy_result = [&](vk::Image image, Layout layout, vk::ImageSubresourceRange range,
+                                 vk::ImageSubresourceLayers copy_layers, vk::Extent3D copy_extent, vk::DeviceSize offset) {
+        transition(command, image, layout, Layout::eTransferSrcOptimal, compute,
+                   Access::eShaderStorageWrite | Access::eShaderSampledRead, Stage::eCopy, Access::eTransferRead, range);
+        const vk::BufferImageCopy2 copy{.bufferOffset = offset, .imageSubresource = copy_layers, .imageExtent = copy_extent};
+        command.copyImageToBuffer2({.srcImage = image, .srcImageLayout = Layout::eTransferSrcOptimal,
+            .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &copy});
+    };
+    main.record(command, side / 8);
+    copy_result(*output.image, Layout::eGeneral, color_range, layers, extent, main_offset);
+    copy_result(*hole_mask.image, Layout::eGeneral, color_range, layers, extent, main_mask_offset);
+    for (const auto image : {*output.image, *hole_mask.image}) {
+        transition(command, image, Layout::eTransferSrcOptimal, Layout::eShaderReadOnlyOptimal,
+                   Stage::eCopy, Access::eTransferRead, compute, Access::eShaderSampledRead);
+    }
+    const vk::BufferMemoryBarrier2 counter_barrier{.srcStageMask = compute, .srcAccessMask = Access::eShaderStorageRead,
+        .dstStageMask = compute, .dstAccessMask = storage_rw, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = *counters.buffer, .size = sizeof(counter_seed)};
+    command.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &counter_barrier});
+    downsample.record(command, 1);
+    for (const auto image : {*output.image, *hole_mask.image}) {
+        transition(command, image, Layout::eShaderReadOnlyOptimal, Layout::eGeneral,
+                   compute, Access::eShaderSampledRead | Access::eShaderStorageWrite, compute, storage_rw);
+    }
+    transition(command, *pyramid.image, Layout::eGeneral, Layout::eShaderReadOnlyOptimal,
+               compute, Access::eShaderStorageWrite, compute, Access::eShaderSampledRead, pyramid_range);
+    final.record(command, side / 8);
+
+    copy_result(*output.image, Layout::eGeneral, color_range, layers, extent, 0);
+    copy_result(*hole_mask.image, Layout::eGeneral, color_range, layers, extent, rgb_bytes);
+    copy_result(*pyramid.image, Layout::eShaderReadOnlyOptimal, top_range, top_layers, {1, 1, 1}, top_offset);
+    constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+        .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
+    command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+    command.end();
+    const auto fence = device.createFence({});
+    const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
+    queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
+    if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
+        device.waitIdle();
+        throw std::runtime_error("FSR frame-interpolation chain readback timed out");
+    }
+    std::array<std::uint32_t, pixels> colors{};
+    std::array<std::uint32_t, pixels> provisional_colors{};
+    std::array<std::uint8_t, pixels> masks{};
+    std::array<std::uint8_t, pixels> provisional_masks{};
+    std::array<std::uint16_t, 4> top{};
+    const auto* mapped = static_cast<const std::byte*>(readback.memory.mapMemory(0, top_offset + sizeof(top)));
+    std::memcpy(colors.data(), mapped, sizeof(colors));
+    std::memcpy(masks.data(), mapped + rgb_bytes, sizeof(masks));
+    std::memcpy(provisional_colors.data(), mapped + main_offset, sizeof(provisional_colors));
+    std::memcpy(provisional_masks.data(), mapped + main_mask_offset, sizeof(provisional_masks));
+    std::memcpy(top.data(), mapped + top_offset, sizeof(top));
+    readback.memory.unmapMemory();
+    if (top != black_with_weight) {
+        throw std::runtime_error("FSR output pyramid did not preserve the valid black contribution in its top mip");
+    }
+    for (std::uint32_t i = 0; i < pixels; ++i) {
+        const bool inpainted = i % side >= side / 2;
+        const auto expected_mask = inpainted ? 255 : 0;
+        if (provisional_colors[i] != (inpainted ? provisional_blue : 0u) || colors[i] != 0u ||
+            provisional_masks[i] != expected_mask || masks[i] != expected_mask) {
+            throw std::runtime_error("FSR interpolation chain mismatch at pixel " + std::to_string(i) +
+                " main color " + std::to_string(provisional_colors[i]) + " main mask " + std::to_string(provisional_masks[i]) +
+                " final color " + std::to_string(colors[i]) + " final mask " + std::to_string(masks[i]));
+        }
+    }
+    std::printf("PASS: FSR interpolation chain verified %u provisional and final RGB/R8 pixels and exact RGBA16F top mip\n", pixels);
+}
+
+bool run_interpolation_chain(const std::array<std::filesystem::path, 3>& paths, VulkanValidationLog& validation) {
+    VulkanLoader loader;
+    const auto instance = loader.create_instance({}, nullptr, &validation);
+    const auto messenger = validation.watch(instance);
+    for (const auto& physical : instance.enumeratePhysicalDevices()) {
+        const auto adapter = find_graphics_queue(physical);
+        if (!adapter || !(physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags & vk::QueueFlagBits::eCompute)) {
+            continue;
+        }
+        const auto feature_chain = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>();
+        const auto features = feature_chain.get<vk::PhysicalDeviceFeatures2>().features;
+        const auto properties = physical.getProperties();
+        const auto limits = properties.limits;
+        constexpr auto storage_formatless = vk::FormatFeatureFlagBits2::eSampledImage | vk::FormatFeatureFlagBits2::eStorageImage |
+            vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat | vk::FormatFeatureFlagBits2::eStorageReadWithoutFormat;
+        const auto supports_storage = [&](vk::Format format) {
+            const auto format_features = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format)
+                .get<vk::FormatProperties3>().optimalTilingFeatures;
+            return (format_features & storage_formatless) == storage_formatless;
+        };
+        constexpr auto filterable = vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+        const auto occlusion = physical.getFormatProperties(vk::Format::eR8G8Unorm).optimalTilingFeatures;
+        if (properties.apiVersion < VK_API_VERSION_1_3 || !feature_chain.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 ||
+            !features.shaderStorageImageReadWithoutFormat || !features.shaderStorageImageWriteWithoutFormat ||
+            limits.maxPerStageDescriptorStorageImages < 12 || limits.maxDescriptorSetStorageImages < 12 ||
+            limits.maxComputeWorkGroupInvocations < 256 || limits.maxComputeWorkGroupSize[0] < 256 ||
+            limits.maxComputeSharedMemorySize < 4100 || (occlusion & filterable) != filterable ||
+            !supports_storage(vk::Format::eB10G11R11UfloatPack32) || !supports_storage(vk::Format::eR8Unorm) ||
+            !supports_storage(vk::Format::eR16G16B16A16Sfloat)) {
+            continue;
+        }
+        check_interpolation_chain_gpu(paths, physical, adapter->queue_family);
+        return true;
+    }
+    return false;
+}
+
 bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid,
          bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5, bool interpolation_setup,
          bool interpolation_reconstruct, bool interpolation_previous_depth, bool interpolation_game_vectors,
@@ -2380,6 +2686,16 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 5 && std::string_view(argv[1]) == "--framegen-interpolation-chain") {
+            VulkanValidationLog validation;
+            const bool ran = run_interpolation_chain({argv[2], argv[3], argv[4]}, validation);
+            validation.require_clean();
+            if (!ran) {
+                std::puts("SKIP: no Vulkan device with the required features for the interpolation chain");
+                return 77;
+            }
+            return 0;
+        }
         const bool luma = argc == 3 && std::string_view(argv[2]) == "--framegen-luma";
         const bool pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-pyramid";
         const bool histogram = argc == 3 && std::string_view(argv[2]) == "--framegen-histogram";

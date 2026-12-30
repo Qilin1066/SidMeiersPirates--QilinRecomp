@@ -316,6 +316,17 @@ if(BUILD_TESTING)
             set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-final
                 PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
+        if(PIRATES_FSR_FRAMEGEN_INTERPOLATION_MAIN_SPIRV AND
+           PIRATES_FSR_FRAMEGEN_INTERPOLATION_OUTPUT_PYRAMID_SPIRV AND
+           PIRATES_FSR_FRAMEGEN_INTERPOLATION_FINAL_SPIRV)
+            add_test(NAME pirates-vulkan-fsr3-source-framegen-interpolation-chain
+                COMMAND PiratesVulkanFsr3SourceTests --framegen-interpolation-chain
+                    "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_MAIN_SPIRV}"
+                    "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_OUTPUT_PYRAMID_SPIRV}"
+                    "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_FINAL_SPIRV}")
+            set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-chain
+                PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
+        endif()
     endif()
 
     if(PIRATES_ENABLE_GPU_TEST)

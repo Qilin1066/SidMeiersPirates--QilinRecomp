@@ -266,11 +266,14 @@ python -B tools/fsr3_framegen_luma.py --interpolation-output-pyramid --sdk-root 
 python -B tools/fsr3_framegen_luma.py --interpolation-final --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $final
 cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_MAIN_SPIRV=$main" "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_OUTPUT_PYRAMID_SPIRV=$outputPyramid" "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_FINAL_SPIRV=$final" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
 cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
-ctest --preset windows-x64 -R 'fsr3-source-framegen-interpolation-(main|output-pyramid|final)$' --output-on-failure --no-tests=error
+ctest --preset windows-x64 -R 'fsr3-source-framegen-interpolation-(main|output-pyramid|final|chain)$' --output-on-failure --no-tests=error
 ```
 
-These tests use authored input textures. Linked frame generation still needs
-game scene inputs, pass scheduling and presentation of the generated frame.
+When all three shaders are configured, the chain test submits all three passes
+with shared images and explicit Vulkan synchronization. It reads back the
+provisional and final 64 by 64 frames and the pyramid's top mip. Linked frame
+generation still needs game scene inputs, pass scheduling and presentation of
+the generated frame.
 
 ### Source-built Vulkan upscaler
 
