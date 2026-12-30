@@ -171,16 +171,19 @@ if(BUILD_TESTING)
     set(PIRATES_FSR_FRAMEGEN_FILTER_V5_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 optical-flow V5 filter SPIR-V")
     set(PIRATES_FSR_FRAMEGEN_SCALE_V5_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 optical-flow V5 scale SPIR-V")
     set(PIRATES_FSR_FRAMEGEN_INTERPOLATION_SETUP_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 frame-interpolation setup SPIR-V")
+    set(PIRATES_FSR_FRAMEGEN_INTERPOLATION_RECONSTRUCT_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 frame-interpolation reconstruction SPIR-V")
     if(PIRATES_ENABLE_GPU_TEST AND (PIRATES_FSR_REACTIVE_SPIRV OR PIRATES_FSR_FRAMEGEN_LUMA_SPIRV OR
                                     PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV OR PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV OR
                                     PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV OR PIRATES_FSR_FRAMEGEN_FLOW_V5_SPIRV OR
                                     PIRATES_FSR_FRAMEGEN_FILTER_V5_SPIRV OR PIRATES_FSR_FRAMEGEN_SCALE_V5_SPIRV OR
-                                    PIRATES_FSR_FRAMEGEN_INTERPOLATION_SETUP_SPIRV))
+                                    PIRATES_FSR_FRAMEGEN_INTERPOLATION_SETUP_SPIRV OR
+                                    PIRATES_FSR_FRAMEGEN_INTERPOLATION_RECONSTRUCT_SPIRV))
         foreach(shader_path IN ITEMS PIRATES_FSR_REACTIVE_SPIRV PIRATES_FSR_FRAMEGEN_LUMA_SPIRV
                                      PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV
                                      PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV PIRATES_FSR_FRAMEGEN_FLOW_V5_SPIRV
                                      PIRATES_FSR_FRAMEGEN_FILTER_V5_SPIRV PIRATES_FSR_FRAMEGEN_SCALE_V5_SPIRV
-                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_SETUP_SPIRV)
+                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_SETUP_SPIRV
+                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_RECONSTRUCT_SPIRV)
             if(${shader_path} AND (NOT IS_ABSOLUTE "${${shader_path}}" OR NOT EXISTS "${${shader_path}}"))
                 message(FATAL_ERROR "${shader_path} must name an existing absolute path")
             endif()
@@ -233,6 +236,12 @@ if(BUILD_TESTING)
             add_test(NAME pirates-vulkan-fsr3-source-framegen-interpolation-setup
                 COMMAND PiratesVulkanFsr3SourceTests "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_SETUP_SPIRV}" --framegen-interpolation-setup)
             set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-setup
+                PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
+        endif()
+        if(PIRATES_FSR_FRAMEGEN_INTERPOLATION_RECONSTRUCT_SPIRV)
+            add_test(NAME pirates-vulkan-fsr3-source-framegen-interpolation-reconstruct
+                COMMAND PiratesVulkanFsr3SourceTests "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_RECONSTRUCT_SPIRV}" --framegen-interpolation-reconstruct)
+            set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-reconstruct
                 PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()

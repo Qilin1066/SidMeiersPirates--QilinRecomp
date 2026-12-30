@@ -52,6 +52,7 @@ PORTABLE_CAPABILITIES = {
     56: "StorageImageWriteWithoutFormat",
 }
 SUBGROUP_ARITHMETIC_CAPABILITIES = {61: "GroupNonUniform", 63: "GroupNonUniformArithmetic"}
+EXTENDED_STORAGE_FORMAT_CAPABILITY = {49: "StorageImageExtendedFormats"}
 DESCRIPTOR_DECORATIONS = set(Decoration)
 DESCRIPTOR_STORAGE_CLASSES = set(StorageClass)
 TYPE_OPERATIONS = {
@@ -61,6 +62,7 @@ TYPE_OPERATIONS = {
 }
 IMAGE_FORMAT_UNKNOWN = 0
 IMAGE_FORMAT_R32F = 3
+IMAGE_FORMAT_RG32F = 6
 IMAGE_FORMAT_R32UI = 33
 EXECUTION_MODEL_COMPUTE = 5
 MODE_LOCAL_SIZE = 17
@@ -112,8 +114,12 @@ def _literal_string(words: tuple[int, ...]) -> str:
 
 
 class _Declarations:
-    def __init__(self, subgroup_arithmetic):
+    def __init__(self, subgroup_arithmetic, extended_storage_formats):
         self.allowed_capabilities = PORTABLE_CAPABILITIES | (SUBGROUP_ARITHMETIC_CAPABILITIES if subgroup_arithmetic else {})
+        self.storage_formats = {IMAGE_FORMAT_UNKNOWN, IMAGE_FORMAT_R32F, IMAGE_FORMAT_R32UI}
+        if extended_storage_formats:
+            self.allowed_capabilities.update(EXTENDED_STORAGE_FORMAT_CAPABILITY)
+            self.storage_formats.add(IMAGE_FORMAT_RG32F)
         self.types = {}
         self.constants = {}
         self.names = {}
@@ -220,12 +226,14 @@ class _Declarations:
         for type_id, (kind, arguments) in self.types.items():
             if kind == Op.TYPE_IMAGE and arguments[5] == 2:
                 image_format = arguments[6]
-                if image_format not in (IMAGE_FORMAT_UNKNOWN, IMAGE_FORMAT_R32F, IMAGE_FORMAT_R32UI):
+                if image_format not in self.storage_formats:
                     raise ValueError(f"Nonportable FSR storage image format {image_format} (type %{type_id})")
                 if image_format == IMAGE_FORMAT_R32UI and self.types[arguments[0]] != (Op.TYPE_INT, (32, 0)):
                     raise ValueError("R32ui FSR storage images must use unsigned 32-bit samples")
                 if image_format == IMAGE_FORMAT_R32F and self.types[arguments[0]] != (Op.TYPE_FLOAT, (32,)):
                     raise ValueError("R32f FSR storage images must use 32-bit float samples")
+                if image_format == IMAGE_FORMAT_RG32F and self.types[arguments[0]] != (Op.TYPE_FLOAT, (32,)):
+                    raise ValueError("Rg32f FSR storage images must use 32-bit float samples")
 
         for image in self.atomic_images:
             _, arguments = self.types[self.atomic_image_type(image)]
@@ -260,9 +268,9 @@ class _Declarations:
         return SpirvInfo(name, size, self.descriptors(), capabilities)
 
 
-def inspect_portable_spirv(blob: bytes, *, subgroup_arithmetic=False) -> SpirvInfo:
+def inspect_portable_spirv(blob: bytes, *, subgroup_arithmetic=False, extended_storage_formats=False) -> SpirvInfo:
     """Check AMD's portable compute path and return metadata for a Vulkan host."""
-    declarations = _Declarations(subgroup_arithmetic)
+    declarations = _Declarations(subgroup_arithmetic, extended_storage_formats)
     try:
         for opcode, operands in _instructions(blob):
             declarations.read(opcode, operands)

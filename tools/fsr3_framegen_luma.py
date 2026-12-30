@@ -26,6 +26,14 @@ INTERPOLATION_SETUP_BINDINGS = {
     ("storage_buffer", 0, 133, 1),
     ("uniform_buffer", 0, 256, 1),
 }
+INTERPOLATION_RECONSTRUCT_BINDINGS = {
+    ("sampled_image", 0, 0, 1),
+    ("sampled_image", 0, 1, 1),
+    ("storage_image", 0, 128, 1),
+    ("storage_image", 0, 129, 1),
+    ("storage_image", 0, 130, 1),
+    ("uniform_buffer", 0, 256, 1),
+}
 
 
 def synchronize_divergence_reductions(data):
@@ -44,7 +52,7 @@ def synchronize_divergence_reductions(data):
 
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
-                 interpolation_setup=False):
+                 interpolation_setup=False, interpolation_reconstruct=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -59,7 +67,7 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         expected_bindings = PYRAMID_BINDINGS
         extra_sources = (GPU_ROOT / "spd/ffx_spd.h",)
         defines.append("-DFFX_SPD_NO_WAVE_OPERATIONS=1")
-    if histogram or divergence or portable_divergence:
+    if histogram or divergence or portable_divergence or interpolation_reconstruct:
         # Vulkan image atomics require a concrete format. The stock host uses R32_UINT for these.
         flags = tuple(flag for flag in DXC_FLAGS if flag != "-fspv-use-unknown-image-format")
     if histogram:
@@ -95,18 +103,23 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
     shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
-    if interpolation_setup:
-        name = "frameinterpolation_setup"
-        shader_path = SHADER_ROOT / "ffx_frameinterpolation_setup_pass.hlsl"
+    if interpolation_setup or interpolation_reconstruct:
+        name = "frameinterpolation_setup" if interpolation_setup else "frameinterpolation_reconstruct_and_dilate"
+        pass_header = "setup" if interpolation_setup else "reconstruct_dilated_velocity_and_previous_depth"
+        shader_path = SHADER_ROOT / f"ffx_{name}_pass.hlsl"
         source_paths = (
             shader_path,
             *(GPU_ROOT / "frameinterpolation" / f"ffx_frameinterpolation_{header}.h"
-              for header in ("callbacks_hlsl", "common", "resources", "setup")),
+              for header in ("callbacks_hlsl", "common", "resources", pass_header)),
             *(Path("api/internal/gpu") / f"{header}.h" for header in COMMON_HEADERS),
         )
-        digest = "31bf355622d6f56be304989f5d4a36367f8b51c3286e61669050b5e5934d5432"
         expected_workgroup = (8, 8, 1)
-        expected_bindings = INTERPOLATION_SETUP_BINDINGS
+        if interpolation_setup:
+            digest = "31bf355622d6f56be304989f5d4a36367f8b51c3286e61669050b5e5934d5432"
+            expected_bindings = INTERPOLATION_SETUP_BINDINGS
+        else:
+            digest = "5681ce06446bcb13dc11ef74f1f140a84c3f4d290430a91b77d3a267dbe88684"
+            expected_bindings = INTERPOLATION_RECONSTRUCT_BINDINGS
     sources = {path: (sdk / path).read_bytes() for path in source_paths}
     closure = hashlib.sha256()
     for path, data in sorted(sources.items(), key=lambda item: item[0].as_posix()):
@@ -129,9 +142,12 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             "-I", str(staging / GPU_ROOT), "-Fo", str(shader), str(staging / shader_path),
         ], check=True)
         data = shader.read_bytes()
-        info = inspect_portable_spirv(data, subgroup_arithmetic=flow_v5)
+        info = inspect_portable_spirv(data, subgroup_arithmetic=flow_v5,
+                                      extended_storage_formats=interpolation_reconstruct)
         if flow_v5 and not {"GroupNonUniform", "GroupNonUniformArithmetic"} <= set(info.capabilities):
             raise ValueError("Expected subgroup arithmetic in the stock optical-flow V5 shader")
+        if interpolation_reconstruct and "StorageImageExtendedFormats" not in info.capabilities:
+            raise ValueError("Expected typed RG32F storage in the frame-interpolation reconstruction shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
             raise ValueError(f"Unexpected {name} shader interface")
@@ -157,13 +173,16 @@ def main():
     pass_options.add_argument("--scale-v5", action="store_true", help="Build the stock optical-flow V5 prediction scale pass")
     pass_options.add_argument("--interpolation-setup", action="store_true",
                               help="Build the stock frame-interpolation setup pass")
+    pass_options.add_argument("--interpolation-reconstruct", action="store_true",
+                              help="Build stock frame-interpolation depth and motion-vector reconstruction")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
                               args.spirv_val.resolve(strict=True), args.output.resolve(),
                               pyramid=args.pyramid, histogram=args.histogram, divergence=args.divergence,
                               portable_divergence=args.portable_divergence, flow_v5=args.flow_v5, filter_v5=args.filter_v5,
-                              scale_v5=args.scale_v5, interpolation_setup=args.interpolation_setup)
+                              scale_v5=args.scale_v5, interpolation_setup=args.interpolation_setup,
+                              interpolation_reconstruct=args.interpolation_reconstruct)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -183,6 +202,8 @@ def main():
     label = f"optical-flow {name}"
     if args.interpolation_setup:
         label = "stock frame-interpolation setup"
+    if args.interpolation_reconstruct:
+        label = "stock frame-interpolation depth and motion-vector reconstruction"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 

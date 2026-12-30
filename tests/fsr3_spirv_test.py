@@ -99,6 +99,22 @@ class SpirvContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "atomics require an R32ui"):
             inspect_portable_spirv(sample_module(storage_format=0))
 
+    def test_extended_storage_profile_allows_only_float_rg32f(self):
+        rg32f = sample_module(storage_format=6, capability=49, atomic=False, float_storage=True)
+        with self.assertRaisesRegex(ValueError, "capability 49"):
+            inspect_portable_spirv(rg32f)
+        info = inspect_portable_spirv(rg32f, extended_storage_formats=True)
+        self.assertEqual(info.capabilities, ("StorageImageExtendedFormats",))
+        with self.assertRaisesRegex(ValueError, "must use 32-bit float"):
+            inspect_portable_spirv(sample_module(storage_format=6, capability=49, atomic=False),
+                                   extended_storage_formats=True)
+        with self.assertRaisesRegex(ValueError, "Nonportable FSR storage image format"):
+            inspect_portable_spirv(sample_module(storage_format=1, capability=49, atomic=False),
+                                   extended_storage_formats=True)
+        with self.assertRaisesRegex(ValueError, "unsigned 32-bit"):
+            inspect_portable_spirv(sample_module(storage_format=6, capability=49, float_storage=True),
+                                   extended_storage_formats=True)
+
     def test_rejects_unexpected_typed_storage_formats_and_signed_atomics(self):
         with self.assertRaisesRegex(ValueError, "Nonportable FSR storage image format"):
             inspect_portable_spirv(sample_module(storage_format=1, atomic=False))
