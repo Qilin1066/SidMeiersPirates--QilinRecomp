@@ -722,6 +722,30 @@ def dynamic_tls_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def legacy_string_fixture(path, *, invalid=False):
+    symbol = "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ"
+    image = single_module_fixture(path, (symbol,), b"MSVCP71.dll")
+    code = bytearray(bytes.fromhex("89e583ec2089e6"))  # save ESP, then reserve 32 canary bytes
+    relocations = []
+    for canary in (0xA5, 0x5A):
+        code.extend(bytes.fromhex("89f7b908000000b8"))
+        code.extend(bytes((canary,)) * 4)
+        code.extend(bytes.fromhex("fcf3ab"))  # cld; rep stosd
+        code.extend(bytes.fromhex("b901000000" if invalid else "89f1"))  # ECX = this
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+        code.extend(bytes.fromhex("39f074020f0b39f474020f0b"))  # returned this and unchanged ESP
+        expected = bytearray((canary,) * 32)
+        expected[4] = 0
+        struct.pack_into("<II", expected, 20, 0, 15)
+        for offset in range(0, len(expected), 4):
+            code.extend(bytes((0x81, 0x7E, offset)) + expected[offset:offset + 4])
+            code.extend(bytes.fromhex("74020f0b"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -895,6 +919,16 @@ def main():
         result = invoke(exe, tls_target, tls_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(tls_report) == [], result.stderr
         print("PASS: PE32 dynamic TLS import binding, slot reuse, values, LastError and stdcall return")
+
+        string_target = root / "crt-string.exe"
+        string_report = root / "string-stubs.hpp"
+        legacy_string_fixture(string_target)
+        result = invoke(exe, string_target, string_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(string_report) == [], result.stderr
+        legacy_string_fixture(string_target, invalid=True)
+        result = invoke(exe, string_target, string_report, "--strict-stubs")
+        assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
+        print("PASS: legacy x86 thiscall string construction, exact write footprint and invalid object rejection")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"

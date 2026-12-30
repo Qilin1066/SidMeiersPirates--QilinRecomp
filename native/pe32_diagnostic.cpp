@@ -394,6 +394,9 @@ constexpr Pe32ImportThunk crt_malloc{"msvcr71.dll", std::string_view("malloc"), 
 constexpr Pe32ImportThunk crt_free{"msvcr71.dll", std::string_view("free"), 0xf11000e0};
 constexpr Pe32ImportThunk crt_memmove{"msvcr71.dll", std::string_view("memmove"), 0xf11000f0};
 constexpr Pe32ImportThunk crt_setlocale{"msvcr71.dll", std::string_view("setlocale"), 0xf1100100};
+constexpr Pe32ImportThunk crt_string_construct{
+    "msvcp71.dll", std::string_view("??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ"),
+    0xf1100110};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 constexpr std::uint32_t crt_locale_offset = 8;
@@ -556,6 +559,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_free,
             crt_memmove,
             crt_setlocale,
+            crt_string_construct,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -685,6 +689,19 @@ int wmain(int argc, wchar_t** argv) {
                 if (current.eip == crt_setlocale.guest_address) {
                     pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
                         return locale.set(args[0], args[1], guest);
+                    });
+                    return true;
+                }
+                if (current.eip == crt_string_construct.guest_address) {
+                    // MSVCP71 x86 thiscall passes the object address in ECX.
+                    const auto address = cpu.guest_ecx();
+                    pirates::x86_abi::stdcall(current, guest, 0, [&](auto) {
+                        // This is the native-verified write footprint for an empty ANSI string.
+                        const auto object = guest.write(address, 28);
+                        object[4] = std::byte{};
+                        pirates::x86_abi::write32(object, 20, 0);
+                        pirates::x86_abi::write32(object, 24, 15);
+                        return address;
                     });
                     return true;
                 }

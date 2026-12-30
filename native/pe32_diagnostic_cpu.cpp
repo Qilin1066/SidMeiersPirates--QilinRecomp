@@ -89,6 +89,7 @@ public:
     X86ThreadState initial_state() const noexcept { return initial_; }
     std::uint32_t media_address() const noexcept { return media_address_; }
     std::uint32_t exit_code() const noexcept { return exit_code_; }
+    std::uint32_t guest_ecx() const { return reg(UC_X86_REG_ECX); }
     std::uint32_t crt_data_address() const noexcept { return teb_address_ + 3 * page_size; }
     std::uint32_t crt_arguments_address() const noexcept { return crt_data_address() + page_size; }
     std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
@@ -530,6 +531,7 @@ X86Memory DiagnosticCpu::memory() const { return impl_->memory(); }
 X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->initial_state(); }
 std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
 std::uint32_t DiagnosticCpu::exit_code() const noexcept { return impl_->exit_code(); }
+std::uint32_t DiagnosticCpu::guest_ecx() const { return impl_->guest_ecx(); }
 std::uint32_t DiagnosticCpu::crt_data_address() const noexcept { return impl_->crt_data_address(); }
 std::uint32_t DiagnosticCpu::crt_arguments_address() const noexcept { return impl_->crt_arguments_address(); }
 Json DiagnosticCpu::snapshot() const { return impl_->snapshot(); }

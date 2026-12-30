@@ -18,6 +18,7 @@ public:
     [[nodiscard]] X86ThreadState initial_state() const noexcept;
     [[nodiscard]] std::uint32_t media_address() const noexcept;
     [[nodiscard]] std::uint32_t exit_code() const noexcept;
+    [[nodiscard]] std::uint32_t guest_ecx() const;
     [[nodiscard]] std::uint32_t crt_data_address() const noexcept;
     [[nodiscard]] std::uint32_t crt_arguments_address() const noexcept;
     [[nodiscard]] std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
