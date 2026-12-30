@@ -427,6 +427,9 @@ constexpr Pe32ImportThunk crt_strchr{"msvcr71.dll", std::string_view("strchr"), 
 constexpr Pe32ImportThunk crt_strrchr{"msvcr71.dll", std::string_view("strrchr"), 0xf1100180};
 constexpr Pe32ImportThunk crt_strstr{"msvcr71.dll", std::string_view("strstr"), 0xf1100190};
 constexpr Pe32ImportThunk load_icon{"user32.dll", std::string_view("LoadIconA"), 0xf11001a0};
+constexpr Pe32ImportThunk load_library{"kernel32.dll", std::string_view("LoadLibraryA"), 0xf11001b0};
+constexpr Pe32ImportThunk get_proc_address{"kernel32.dll", std::string_view("GetProcAddress"), 0xf11001c0};
+constexpr Pe32ImportThunk free_library{"kernel32.dll", std::string_view("FreeLibrary"), 0xf11001d0};
 constexpr std::uint32_t guest_startup_info_size = 68;
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
@@ -575,6 +578,71 @@ private:
     const Pe32Image& image_;
     std::optional<pirates::Win32Resources> resources_;
     std::map<std::uint32_t, std::uint32_t> handles_;
+};
+
+class DiagnosticModules {
+public:
+    explicit DiagnosticModules(std::span<const Pe32ImportThunk> exports) : exports_(exports) {}
+
+    std::uint32_t load(std::string_view filename, X86ThreadState& thread) {
+        if (filename.size() != module_name.size() || normalized_module(std::string(filename)) != module_name) {
+            thread.last_error = ERROR_MOD_NOT_FOUND;
+            return 0;
+        }
+        if (references_ == UINT32_MAX || (!references_ && next_handle_ == end_handle)) {
+            thread.last_error = ERROR_NOT_ENOUGH_MEMORY;
+            return 0;
+        }
+        if (!references_) {
+            handle_ = next_handle_++;
+        }
+        ++references_;
+        return handle_;
+    }
+
+    std::uint32_t lookup(std::uint32_t module, std::uint32_t name, X86ThreadState& thread,
+                         const X86Memory& memory) const {
+        if (!module || !references_ || module != handle_) {
+            thread.last_error = module ? ERROR_MOD_NOT_FOUND : ERROR_PROC_NOT_FOUND;
+            return 0;
+        }
+        const auto symbol = name <= UINT16_MAX
+            ? pirates::Pe32ImportSymbol{static_cast<std::uint16_t>(name)}
+            : pirates::Pe32ImportSymbol{memory.string(name)};
+        const auto entry = std::ranges::find_if(exports_, [&](const Pe32ImportThunk& thunk) {
+            return thunk.module == module_name && thunk.symbol == symbol;
+        });
+        if (entry != exports_.end()) {
+            return entry->guest_address;
+        }
+        Json event{{"event", "missing_dynamic_export"}, {"module", module_name}};
+        if (const auto* ordinal = std::get_if<std::uint16_t>(&symbol)) {
+            event["ordinal"] = *ordinal;
+            thread.last_error = ERROR_INVALID_ORDINAL;
+        } else {
+            event["symbol"] = std::get<std::string_view>(symbol);
+            thread.last_error = ERROR_PROC_NOT_FOUND;
+        }
+        print_trace(event);
+        return 0;
+    }
+
+    std::uint32_t release(std::uint32_t module, X86ThreadState& thread) {
+        if (!references_ || module != handle_) {
+            thread.last_error = ERROR_MOD_NOT_FOUND;
+            return FALSE;
+        }
+        --references_;
+        return TRUE;
+    }
+
+private:
+    static constexpr std::string_view module_name = "wtsapi32.dll";
+    static constexpr std::uint32_t end_handle = 0xf2e01000;
+    std::span<const Pe32ImportThunk> exports_;
+    std::uint32_t next_handle_ = 0xf2e00000;
+    std::uint32_t handle_{};
+    std::uint32_t references_{};
 };
 
 struct Observation {
@@ -744,6 +812,9 @@ int wmain(int argc, wchar_t** argv) {
             crt_strrchr,
             crt_strstr,
             load_icon,
+            load_library,
+            get_proc_address,
+            free_library,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -751,6 +822,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
         DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit);
         DiagnosticIcons icons(image);
+        DiagnosticModules modules(std::span(imports).first(callable_import_count));
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
         const auto main_arguments = prepare_main_arguments(options, target, cpu.crt_arguments_address(), memory);
@@ -918,6 +990,24 @@ int wmain(int argc, wchar_t** argv) {
                             current.last_error = fault.code;
                             return std::uint32_t{0};
                         }
+                    });
+                    return true;
+                }
+                if (current.eip == load_library.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 1, [&](auto args) {
+                        return modules.load(guest.string(args[0]), current);
+                    });
+                    return true;
+                }
+                if (current.eip == get_proc_address.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 2, [&](auto args) {
+                        return modules.lookup(args[0], args[1], current, guest);
+                    });
+                    return true;
+                }
+                if (current.eip == free_library.guest_address) {
+                    pirates::x86_abi::stdcall(current, guest, 1, [&](auto args) {
+                        return modules.release(args[0], current);
                     });
                     return true;
                 }

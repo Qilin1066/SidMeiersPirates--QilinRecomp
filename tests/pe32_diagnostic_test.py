@@ -695,6 +695,177 @@ def substring_search_fixture(path, *, invalid=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def dynamic_library_fixture(path, *, mode="lifecycle"):
+    image = single_module_fixture(path, ("LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetLastError"))
+    code = bytearray(bytes.fromhex("89e5"))  # Save ESP to check stdcall cleanup.
+    relocations = []
+    strings = {}
+    cursor = 0x140
+    if mode == "registered_exports":
+        # Add one USER32 import so the diagnostic can create its own virtual HWND.
+        struct.pack_into("<I", image, 0x80 + 24 + 108, 60)
+        struct.pack_into("<5I", image, IDATA_RAW + 20, IDATA_RVA + 0x70, 0, 0, IDATA_RVA + 0xD0, FIXTURE_IAT)
+        for table in (0x70, 0x80):
+            struct.pack_into("<2I", image, IDATA_RAW + table, IDATA_RVA + 0x140, 0)
+        for offset, value in ((0xD0, b"user32.dll\0"), (0x140, b"\0\0CreateWindowExA\0")):
+            image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        cursor = 0x160
+
+    def push_text(value):
+        nonlocal cursor
+        if value not in strings:
+            text = value.encode("ascii") + b"\0"
+            assert IDATA_RAW + cursor + len(text) <= RELOC_RAW
+            image[IDATA_RAW + cursor:IDATA_RAW + cursor + len(text)] = text
+            strings[value] = cursor
+            cursor += len(text)
+        code.append(0x68)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + strings[value]))
+
+    def call(index, iat=KERNEL_IAT):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + iat + 4 * index))
+
+    def expect(comparison, *, equal=True):
+        code.extend(comparison)
+        code.extend(bytes((0x74 if equal else 0x75, 2, 0x0F, 0x0B)))
+
+    def last_error(value):
+        call(3)
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def get_proc(identifier):
+        if isinstance(identifier, str):
+            push_text(identifier)
+        else:
+            code.append(0x68)
+            code.extend(struct.pack("<I", identifier))
+        code.append(0x53)  # EBX holds the initial module token.
+        call(1)
+
+    def free(module_register, *, succeeds):
+        code.append(module_register)
+        call(2)
+        expect(bytes.fromhex("85c0"), equal=not succeeds)
+
+    missing = "QilinAuthoredMissingExport"
+    if mode == "denied":
+        for name in (r"C:\Windows\System32\Wtsapi32.dll", "../wtsapi32.dll", "kernel32.dll"):
+            push_text(name)
+            call(0)
+            expect(bytes.fromhex("85c0"))
+            last_error(126)  # ERROR_MOD_NOT_FOUND
+    elif mode == "bad_library_pointer":
+        code.extend(bytes.fromhex("6a01"))
+        call(0)
+    elif mode == "bad_export_pointer":
+        push_text("wtsapi32.dll")
+        call(0)
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.extend(bytes.fromhex("89c3"))  # mov ebx,eax
+        get_proc(0x10000)
+    elif mode == "registered_exports":
+        push_text("wtsapi32.dll")
+        call(0)
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.extend(bytes.fromhex("89c3"))  # EBX holds the module token.
+        register = "WTSRegisterSessionNotification"
+        get_proc(register)
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.extend(bytes.fromhex("89c6"))  # ESI holds the registration procedure.
+        get_proc(register)
+        expect(bytes.fromhex("39f0"))  # The callable token is stable.
+        get_proc("WTSUnRegisterSessionNotification")
+        expect(bytes.fromhex("85c0"), equal=False)
+        expect(bytes.fromhex("39f0"), equal=False)
+        code.extend(bytes.fromhex("89c7"))  # EDI holds the unregistration procedure.
+
+        # CreateWindowExA(0, MAKEINTATOM(1), NULL, 0, 0, 0, 100, 100, NULL, NULL, NULL, NULL).
+        code.extend(bytes.fromhex("6a00") * 4 + bytes.fromhex("6a64") * 2 +
+                    bytes.fromhex("6a00") * 4 + bytes.fromhex("6a016a00"))
+        call(0, FIXTURE_IAT)
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.append(0x50)  # Keep the guest HWND at [EBP-4].
+
+        def register_for(flags, *, succeeds, valid_window=True):
+            code.extend(bytes((0x6A, flags)))
+            code.extend(bytes.fromhex("ff75fc" if valid_window else "6a00"))
+            code.extend(bytes.fromhex("ffd6"))  # call esi
+            expect(bytes.fromhex("85c0"), equal=not succeeds)
+
+        def unregister(*, succeeds):
+            code.extend(bytes.fromhex("ff75fcffd7"))  # push [ebp-4]; call edi
+            expect(bytes.fromhex("85c0"), equal=not succeeds)
+
+        register_for(2, succeeds=False)
+        last_error(87)  # ERROR_INVALID_PARAMETER
+        register_for(0, succeeds=False, valid_window=False)
+        last_error(87)
+        register_for(0, succeeds=True)
+        last_error(0)
+        register_for(1, succeeds=True)
+        unregister(succeeds=True)
+        unregister(succeeds=True)
+        last_error(0)
+        unregister(succeeds=False)
+        last_error(2)  # ERROR_FILE_NOT_FOUND
+        free(0x53, succeeds=True)
+        last_error(2)  # The final module release leaves LastError alone.
+        code.extend(bytes.fromhex("83c404"))  # Release the saved HWND slot.
+    else:
+        for invalid_module, proc_error in ((0, 127), (0x12345678, 126)):
+            code.extend(b"\xbb" + struct.pack("<I", invalid_module))  # mov ebx,imm32
+            free(0x53, succeeds=False)
+            last_error(126)  # ERROR_MOD_NOT_FOUND for null or bogus FreeLibrary handles.
+            get_proc(missing)
+            expect(bytes.fromhex("85c0"))
+            last_error(proc_error)  # Null GetProcAddress uses ERROR_PROC_NOT_FOUND.
+        push_text("WTSAPI32.DLL")
+        call(0)
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.extend(bytes.fromhex("89c3"))  # mov ebx,eax
+        push_text("wtsapi32.dll")
+        call(0)
+        expect(bytes.fromhex("39d8"))  # cmp eax,ebx
+        last_error(126)  # Loading the recognized DLL preserves the prior LastError.
+
+        get_proc(missing)
+        expect(bytes.fromhex("85c0"))
+        last_error(127)  # ERROR_PROC_NOT_FOUND
+        get_proc(65535)
+        expect(bytes.fromhex("85c0"))
+        last_error(182)  # ERROR_INVALID_ORDINAL
+        free(0x53, succeeds=True)
+        last_error(182)
+        get_proc(missing)
+        expect(bytes.fromhex("85c0"))
+        last_error(127)  # The first release leaves one live reference.
+        free(0x53, succeeds=True)
+        last_error(127)
+        get_proc(missing)
+        expect(bytes.fromhex("85c0"))
+        last_error(126)
+        free(0x53, succeeds=False)
+        last_error(126)
+
+        push_text("wtsapi32.dll")
+        call(0)
+        expect(bytes.fromhex("85c0"), equal=False)
+        expect(bytes.fromhex("39d8"), equal=False)  # A reload cannot revive the stale handle.
+        code.extend(bytes.fromhex("89c6"))  # mov esi,eax
+        get_proc(missing)
+        expect(bytes.fromhex("85c0"))
+        last_error(126)
+        free(0x56, succeeds=True)
+
+    expect(bytes.fromhex("39ec"))  # cmp esp,ebp
+    code.extend(bytes.fromhex("31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def icon_resource_fixture(path, *, mode="valid", split_offset=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -1303,6 +1474,34 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == "0x00000001" and event["access"] == "read_string", event
         print("PASS: diagnostic CRT strstr first match, empty strings, high byte, invalid pointers and cdecl stack")
+
+        library_target = root / "dynamic-library.exe"
+        library_report = root / "dynamic-library-stubs.hpp"
+        dynamic_library_fixture(library_target)
+        result = invoke(exe, library_target, library_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(library_report) == [], result.stderr
+        events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+        misses = [event for event in events if event["event"] == "missing_dynamic_export"]
+        assert [(event["module"], event.get("symbol"), event.get("ordinal")) for event in misses] == [
+            ("wtsapi32.dll", "QilinAuthoredMissingExport", None),
+            ("wtsapi32.dll", None, 65535),
+            ("wtsapi32.dll", "QilinAuthoredMissingExport", None),
+        ], misses
+        dynamic_library_fixture(library_target, mode="denied")
+        result = invoke(exe, library_target, library_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(library_report) == [], result.stderr
+        dynamic_library_fixture(library_target, mode="registered_exports")
+        result = invoke(exe, library_target, library_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(library_report) == [], result.stderr
+        events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+        assert not any(event["event"] == "missing_dynamic_export" for event in events), events
+        for mode, address in (("bad_library_pointer", "0x00000001"), ("bad_export_pointer", "0x00010000")):
+            dynamic_library_fixture(library_target, mode=mode)
+            result = invoke(exe, library_target, library_report, "--strict-stubs")
+            events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+            assert result.returncode == 1 and events[-1]["event"] == "invalid_guest_memory", result.stderr
+            assert events[-1]["guest_address"] == address and events[-1]["access"] == "read_string", events[-1]
+        print("PASS: diagnostic dynamic-library identity, reference counts, callable WTS exports, denied paths and pointer bounds")
 
         icon_target = root / "load-icon.exe"
         icon_report = root / "load-icon-stubs.hpp"
