@@ -1552,8 +1552,44 @@ def file_version_query_fixture(path, mode):
     for table in (0x40, 0x80):
         struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, IDATA_RVA + 0x128, 0)
 
+    translation_paths = {
+        "translation": (0x180, b"\\VarFileInfo\\Translation\0"),
+        "mixed_case": (0x1A0, b"vArFiLeInFo\\tRaNsLaTiOn\0"),
+        "repeated_separator": (0x1C0, b"\\\\VarFileInfo\\\\Translation\\\0"),
+    }
+    version_capacity = 96 if mode == "truncated" else 188
+    if mode == "translation":
+        def version_node(name, value=b"", *, children=b"", value_type=0):
+            node = bytearray(struct.pack("<HHH", 0, len(value), value_type) + (name + "\0").encode("utf-16le"))
+            node.extend(bytes((-len(node)) % 4))
+            node.extend(value + children)
+            struct.pack_into("<H", node, 0, len(node))
+            return node
+
+        for offset, text in translation_paths.values():
+            image[IDATA_RAW + offset:IDATA_RAW + offset + len(text)] = text
+        close_handle = b"\0\0CloseHandle\0"
+        image[IDATA_RAW + 0x1E0:IDATA_RAW + 0x1E0 + len(close_handle)] = close_handle
+        for table in (0x60, 0xA0):
+            struct.pack_into("<4I", image, IDATA_RAW + table,
+                             IDATA_RVA + 0x110, IDATA_RVA + 0xF0, IDATA_RVA + 0x1E0, 0)
+        pairs = struct.pack("<4H", 0x0409, 1252, 0x0411, 932)
+        translation = version_node("Translation", pairs)
+        var_file = version_node("VarFileInfo", children=translation, value_type=1)
+        root_size, = struct.unpack_from("<H", resource, 0x60)
+        translation_value = root_size + len(var_file) - len(pairs)
+        resource[0x60 + root_size:0x60 + root_size + len(var_file)] = var_file
+        root_size += len(var_file)
+        struct.pack_into("<H", resource, 0x60, root_size)
+        struct.pack_into("<I", resource, 0x4C, root_size)
+        struct.pack_into("<I", image, 0x80 + 24 + 116, 0x60 + root_size)
+        version_capacity = 2 * root_size + 4
+
     # EBX points to the version block, EDI to the two output cells, ESI to the launch path.
-    code = bytearray(bytes.fromhex("89e581ece00100008d5c24048dbc24c80000008db424d0000000"))
+    if mode == "translation":
+        code = bytearray(bytes.fromhex("89e581ec800200008d5c24048dbc24700100008db42478010000"))
+    else:
+        code = bytearray(bytes.fromhex("89e581ece00100008d5c24048dbc24c80000008db424d0000000"))
     relocations = []
 
     def push(value, *, relocated=False):
@@ -1590,7 +1626,10 @@ def file_version_query_fixture(path, mode):
         elif fault == "path":
             push(0x10000)
         else:
-            offset = {"root": 0x161, "double": 0x160, "empty": 0x140, "missing": 0x170}[alias]
+            if alias in translation_paths:
+                offset = translation_paths[alias][0]
+            else:
+                offset = {"root": 0x161, "double": 0x160, "empty": 0x140, "missing": 0x170}[alias]
             push(IMAGE_BASE + IDATA_RVA + offset, relocated=True)
         if fault == "block":
             push(0x10000)
@@ -1609,7 +1648,7 @@ def file_version_query_fixture(path, mode):
         if pointer is None:
             expect(bytes.fromhex("813f68245713"))
         else:
-            expect(bytes((0x8D, 0x43, pointer, 0x39, 0x07)))
+            expect(bytes.fromhex("8d83") + struct.pack("<I", pointer) + bytes.fromhex("3907"))
         expected_length = ((value_len if result else 0) if length else 0x12345678)
         expect(bytes.fromhex("817f04") + struct.pack("<I", expected_length))
 
@@ -1617,7 +1656,7 @@ def file_version_query_fixture(path, mode):
     code.extend(bytes.fromhex("566a00"))
     call(KERNEL_IAT)
     code.extend(bytes.fromhex("85c075020f0b53"))
-    push(96 if mode == "truncated" else 188)
+    push(version_capacity)
     code.extend(bytes.fromhex("6a0056"))
     call(FIXTURE_IAT)
     expect_eax(1)
@@ -1639,9 +1678,17 @@ def file_version_query_fixture(path, mode):
         query("root", 0, 1813)
     elif mode == "unsupported":
         query("missing", 0, 1813)
+    elif mode == "translation":
+        for alias in translation_paths:
+            code.extend(bytes.fromhex("6a00"))
+            call(KERNEL_IAT + 8)  # CloseHandle(NULL) leaves a nonzero LastError for the query to clear.
+            expect_eax(0)
+            query(alias, 1, 0, pointer=translation_value, value_len=len(pairs), length=alias != "mixed_case")
+            expect(bytes.fromhex("8b0781380904e404"))
+            expect(bytes.fromhex("8178041104a403"))
     else:
         query("root", None, None, fault=mode)
-    expect(bytes.fromhex("8d8520feffff39c4"))  # Verify stdcall cleanup.
+    expect(bytes.fromhex("8d8580fdffff39c4" if mode == "translation" else "8d8520feffff39c4"))
     code.extend(bytes.fromhex("89ec31c0c3"))
     assert len(code) <= IDATA_RAW - TEXT_RAW
     write_kernel_fixture(path, image, code, relocations)
@@ -2430,6 +2477,11 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == "0x00010000", event
         print("PASS: diagnostic VerQueryValueA root aliases, value extents, unsupported paths and guest bounds")
+
+        file_version_query_fixture(version_target, "translation")
+        result = invoke(exe, version_target, version_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(version_report) == [], result.stderr
+        print("PASS: diagnostic VerQueryValueA translation aliases, language and code-page pairs and LastError")
 
         icon_target = root / "load-icon.exe"
         icon_report = root / "load-icon-stubs.hpp"

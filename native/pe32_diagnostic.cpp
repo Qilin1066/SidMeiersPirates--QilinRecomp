@@ -589,14 +589,39 @@ void check_version_filename(const X86Memory& memory, std::uint32_t address, std:
     }
 }
 
+constexpr std::size_t version_key_offset = 6;
+
+std::size_t align_version_field(std::size_t offset) {
+    constexpr std::size_t alignment = 4;
+    return (offset + alignment - 1) & ~(alignment - 1);
+}
+
+std::optional<std::size_t> version_key_end(std::span<const std::byte> block) {
+    for (auto offset = version_key_offset; offset + 2 <= block.size(); offset += 2) {
+        if (block[offset] == std::byte{} && block[offset + 1] == std::byte{}) {
+            return offset;
+        }
+    }
+    return std::nullopt;
+}
+
+std::uint32_t write_version_value(const X86Memory& memory, std::uint32_t output, std::uint32_t address,
+                                  std::span<std::byte> length_output, std::uint32_t size, X86ThreadState& thread) {
+    pirates::x86_abi::write32(memory.write(output, sizeof(std::uint32_t)), 0, address);
+    if (!length_output.empty()) {
+        pirates::x86_abi::write32(length_output, 0, size);
+    }
+    thread.last_error = ERROR_SUCCESS;
+    return 1;
+}
+
 std::uint32_t query_root_version_value(const X86Memory& memory, std::span<const std::uint32_t> args,
                                        std::span<std::byte> length_output, X86ThreadState& thread) {
-    constexpr std::size_t key_offset = 6;
-    const auto header = memory.read(args[0], key_offset);
+    const auto header = memory.read(args[0], version_key_offset);
     const auto lengths = pirates::x86_abi::read32(header);
     const auto block_length = static_cast<std::uint16_t>(lengths);
     const auto value_length = lengths >> 16;
-    if (block_length < key_offset + 2) {
+    if (block_length < version_key_offset + 2) {
         thread.last_error = ERROR_INVALID_DATA;
         return 0;
     }
@@ -605,23 +630,117 @@ std::uint32_t query_root_version_value(const X86Memory& memory, std::span<const 
         return 0;
     }
     const auto block = memory.read(args[0], block_length);
-    std::size_t key_end = key_offset;
-    while (key_end + 2 <= block.size() && (block[key_end] != std::byte{} || block[key_end + 1] != std::byte{})) {
-        key_end += 2;
-    }
-    constexpr std::size_t alignment = 4;
-    const auto value_offset = value_length ? (key_end + 2 + alignment - 1) & ~(alignment - 1) : key_end;
-    if (key_end + 2 > block.size() || value_offset >= block.size() || value_length > block.size() - value_offset) {
+    const auto key_end = version_key_end(block);
+    if (!key_end) {
         thread.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
         return 0;
     }
-    pirates::x86_abi::write32(memory.write(args[2], sizeof(std::uint32_t)), 0,
-                              args[0] + static_cast<std::uint32_t>(value_offset));
-    if (!length_output.empty()) {
-        pirates::x86_abi::write32(length_output, 0, value_length);
+    const auto value_offset = value_length ? align_version_field(*key_end + 2) : *key_end;
+    if (value_offset >= block.size() || value_length > block.size() - value_offset) {
+        thread.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
+        return 0;
     }
-    thread.last_error = ERROR_SUCCESS;
-    return 1;
+    return write_version_value(memory, args[2], args[0] + static_cast<std::uint32_t>(value_offset),
+                               length_output, value_length, thread);
+}
+
+std::string_view next_version_component(std::string_view& path) {
+    path.remove_prefix(std::min(path.find_first_not_of('\\'), path.size()));
+    const auto component = path.substr(0, path.find('\\'));
+    path.remove_prefix(component.size());
+    return component;
+}
+
+bool is_version_translation_path(std::string_view path) {
+    return normalized_module(std::string(next_version_component(path))) == "varfileinfo" &&
+           normalized_module(std::string(next_version_component(path))) == "translation" &&
+           next_version_component(path).empty();
+}
+
+struct VersionNode {
+    std::span<const std::byte> bytes;
+    std::size_t key_end;
+    std::uint32_t value_length;
+    bool text;
+};
+
+std::optional<VersionNode> version_node(std::span<const std::byte> remaining) {
+    if (remaining.size() < version_key_offset + 2) {
+        return std::nullopt;
+    }
+    const auto lengths = pirates::x86_abi::read32(remaining);
+    const auto length = static_cast<std::uint16_t>(lengths);
+    if (length > remaining.size()) {
+        return std::nullopt;
+    }
+    const auto bytes = remaining.first(length);
+    const auto key_end = version_key_end(bytes);
+    if (!key_end) {
+        return std::nullopt;
+    }
+    return VersionNode{bytes, *key_end, lengths >> 16, bytes[4] != std::byte{} || bytes[5] != std::byte{}};
+}
+
+bool matches_version_key(const VersionNode& node, std::string_view lowercase) {
+    if (node.key_end - version_key_offset != lowercase.size() * 2) {
+        return false;
+    }
+    for (std::size_t index = 0; index < lowercase.size(); ++index) {
+        const auto offset = version_key_offset + index * 2;
+        auto character = std::to_integer<unsigned char>(node.bytes[offset]);
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<unsigned char>(character + ('a' - 'A'));
+        }
+        if (node.bytes[offset + 1] != std::byte{} || character != static_cast<unsigned char>(lowercase[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<VersionNode> version_child(const VersionNode& parent, std::string_view lowercase_key) {
+    const auto value_offset = align_version_field(parent.key_end + 2);
+    const auto value_size = parent.value_length * (parent.text ? 2u : 1u);
+    for (auto next = align_version_field(value_offset + value_size); next < parent.bytes.size();) {
+        const auto child = version_node(parent.bytes.subspan(next));
+        if (!child) {
+            break;
+        }
+        if (matches_version_key(*child, lowercase_key)) {
+            return child;
+        }
+        next = align_version_field(next + child->bytes.size());
+    }
+    return std::nullopt;
+}
+
+std::uint32_t query_version_translation(const X86Memory& memory, std::span<const std::uint32_t> args,
+                                        std::span<std::byte> length_output, X86ThreadState& thread) {
+    const auto header = memory.read(args[0], version_key_offset);
+    const auto block_length = static_cast<std::uint16_t>(pirates::x86_abi::read32(header));
+    if (block_length < version_key_offset + 2) {
+        thread.last_error = ERROR_INVALID_DATA;
+        return 0;
+    }
+    const auto block = memory.read(args[0], block_length);
+    const auto root = version_node(block);
+    const auto var = root ? version_child(*root, "varfileinfo") : std::nullopt;
+    const auto leaf = var ? version_child(*var, "translation") : std::nullopt;
+    if (!leaf) {
+        thread.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
+        return 0;
+    }
+    if (leaf->text) {
+        thread.last_error = ERROR_INVALID_DATA;
+        return 0;
+    }
+    const auto offset = leaf->value_length ? align_version_field(leaf->key_end + 2) : leaf->key_end;
+    if (offset >= leaf->bytes.size() || leaf->value_length > leaf->bytes.size() - offset) {
+        thread.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
+        return 0;
+    }
+    const auto address = args[0] + static_cast<std::uint32_t>((leaf->bytes.data() + offset) - block.data());
+    return write_version_value(memory, args[2], address, length_output, leaf->value_length, thread);
 }
 
 pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, std::uint32_t value,
@@ -1404,7 +1523,8 @@ int wmain(int argc, wchar_t** argv) {
                     bool unsupported = false;
                     pirates::x86_abi::stdcall(result, guest, 4, [&](auto args) {
                         const auto sub_block = args[1] ? guest.string(args[1]) : std::string_view{};
-                        unsupported = sub_block.find_first_not_of('\\') != std::string_view::npos;
+                        const bool root = sub_block.find_first_not_of('\\') == std::string_view::npos;
+                        unsupported = !root && !is_version_translation_path(sub_block);
                         if (unsupported) {
                             Json event{{"event", "unsupported_version_query"},
                                        {"severity", options.strict ? "fatal" : "warning"},
@@ -1429,7 +1549,8 @@ int wmain(int argc, wchar_t** argv) {
                             result.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
                             return 0u;
                         }
-                        return query_root_version_value(guest, args, length_output, result);
+                        return root ? query_root_version_value(guest, args, length_output, result)
+                                    : query_version_translation(guest, args, length_output, result);
                     });
                     if (unsupported && options.strict) {
                         return false;
