@@ -670,7 +670,109 @@ void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii:
     }
 }
 
-bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid, bool histogram, bool divergence, bool flow_v5) {
+void check_filter_v5_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
+                         std::uint32_t family) {
+    using Vector = std::array<std::int16_t, 2>;
+    constexpr vk::Extent3D extent{16, 8, 1};
+    constexpr auto count = extent.width * extent.height;
+    constexpr Vector left{-4, 3}, right{2, -7};
+    constexpr auto format = vk::Format::eR16G16Sint;
+    constexpr auto transfer_sample = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+    constexpr auto storage_transfer = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
+
+    std::array<Vector, count> values{};
+    for (std::uint32_t y = 0; y < extent.height; ++y) {
+        for (std::uint32_t x = 0; x < extent.width; ++x) {
+            values[y * extent.width + x] = x < extent.width / 2 ? left : right;
+        }
+    }
+    values[4 * extent.width + 3] = {27, -21};
+
+    const float priority = 1.f;
+    const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+    const vk::PhysicalDeviceVulkan13Features features13{.robustImageAccess = VK_TRUE, .synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceFeatures features{.shaderStorageImageWriteWithoutFormat = VK_TRUE};
+    const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
+                                                .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features});
+    const auto queue = device.getQueue(family, 0);
+    const auto before = make_image(physical, device, extent, format, transfer_sample);
+    const auto filtered = make_image(physical, device, extent, format, storage_transfer);
+    const auto upload = make_buffer(physical, device, sizeof(values), vk::BufferUsageFlagBits::eTransferSrc);
+    const auto readback = make_buffer(physical, device, sizeof(values), vk::BufferUsageFlagBits::eTransferDst);
+    std::memcpy(upload.memory.mapMemory(0, sizeof(values)), values.data(), sizeof(values));
+    upload.memory.unmapMemory();
+
+    constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+    constexpr auto sampled = vk::DescriptorType::eSampledImage;
+    constexpr auto storage = vk::DescriptorType::eStorageImage;
+    constexpr std::array bindings{vk::DescriptorSetLayoutBinding{0, sampled, 1, stage, nullptr},
+                                  vk::DescriptorSetLayoutBinding{128, storage, 1, stage, nullptr}};
+    constexpr std::array sizes{vk::DescriptorPoolSize{sampled, 1}, vk::DescriptorPoolSize{storage, 1}};
+    const auto layout = device.createDescriptorSetLayout({.bindingCount = 2, .pBindings = bindings.data()});
+    const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes.data()});
+    const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1, .pSetLayouts = &*layout});
+    const auto set = *sets.front();
+    const vk::DescriptorImageInfo input_info{.imageView = *before.view, .imageLayout = Layout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo output_info{.imageView = *filtered.view, .imageLayout = Layout::eGeneral};
+    const std::array writes{
+        vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = sampled, .pImageInfo = &input_info},
+        vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 128, .descriptorCount = 1,
+                               .descriptorType = storage, .pImageInfo = &output_info},
+    };
+    device.updateDescriptorSets(writes, {});
+    const auto pipeline_layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*layout});
+    const auto shader = create_shader_module(device, read_shader(shader_path));
+    const auto pipeline = device.createComputePipeline(nullptr,
+        {.stage = {.stage = stage, .module = *shader, .pName = "CS"}, .layout = *pipeline_layout});
+    const auto command_pool = device.createCommandPool({.queueFamilyIndex = family});
+    const auto commands = device.allocateCommandBuffers({.commandPool = *command_pool, .commandBufferCount = 1});
+    const auto& command = commands.front();
+    command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    transition(command, *before.image, Layout::eUndefined, Layout::eTransferDstOptimal,
+               Stage::eNone, Access::eNone, Stage::eCopy, Access::eTransferWrite);
+    constexpr vk::BufferImageCopy2 region{
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1}, .imageExtent = extent,
+    };
+    command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = *before.image,
+        .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
+    transition(command, *before.image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
+               Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
+    transition(command, *filtered.image, Layout::eUndefined, Layout::eGeneral,
+               Stage::eNone, Access::eNone, Stage::eComputeShader, Access::eShaderStorageWrite);
+    command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+    command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
+    command.dispatch(extent.width / 16, extent.height / 4, 1);
+    transition(command, *filtered.image, Layout::eGeneral, Layout::eTransferSrcOptimal,
+               Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
+    command.copyImageToBuffer2({.srcImage = *filtered.image, .srcImageLayout = Layout::eTransferSrcOptimal,
+                               .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &region});
+    constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+                                     .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
+    command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+    command.end();
+    const auto fence = device.createFence({});
+    const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
+    queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
+    if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
+        device.waitIdle();
+        throw std::runtime_error("FSR optical-flow V5 filter readback timed out");
+    }
+    std::memcpy(values.data(), readback.memory.mapMemory(0, sizeof(values)), sizeof(values));
+    readback.memory.unmapMemory();
+    for (std::uint32_t y = 1; y + 1 < extent.height; ++y) {
+        for (std::uint32_t x = 1; x + 1 < extent.width; ++x) {
+            const auto expected = x < extent.width / 2 ? left : right;
+            if (values[y * extent.width + x] != expected) {
+                throw std::runtime_error("FSR optical-flow V5 filter did not preserve the interior regions and reject the outlier");
+            }
+        }
+    }
+}
+
+bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid,
+         bool histogram, bool divergence, bool flow_v5, bool filter_v5) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -679,6 +781,19 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
         if (!adapter || !(physical.getQueueFamilyProperties()[adapter->queue_family].queueFlags &
                           vk::QueueFlagBits::eCompute)) {
             continue;
+        }
+        if (filter_v5) {
+            const auto enabled = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>();
+            const auto format = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(vk::Format::eR16G16Sint);
+            constexpr auto required = vk::FormatFeatureFlagBits2::eSampledImage |
+                                      vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat;
+            if (!enabled.get<vk::PhysicalDeviceVulkan13Features>().robustImageAccess ||
+                !enabled.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageWriteWithoutFormat ||
+                (format.get<vk::FormatProperties3>().optimalTilingFeatures & required) != required) {
+                continue;
+            }
+            check_filter_v5_gpu(shader, physical, adapter->queue_family);
+            return true;
         }
         if (flow_v5) {
             constexpr auto operations = vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eArithmetic;
@@ -757,15 +872,20 @@ int main(int argc, char** argv) {
         const bool histogram = argc == 3 && std::string_view(argv[2]) == "--framegen-histogram";
         const bool divergence = argc == 3 && std::string_view(argv[2]) == "--framegen-divergence";
         const bool flow_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-flow-v5";
-        if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5) {
+        const bool filter_v5 = argc == 3 && std::string_view(argv[2]) == "--framegen-filter-v5";
+        if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5) {
             throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
-        const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5);
+        const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");
             return 77;
+        }
+        if (filter_v5) {
+            std::puts("PASS: stock FSR 3.1.6 optical-flow V5 filter preserved 84 interior vectors and removed the outlier");
+            return 0;
         }
         if (flow_v5) {
             std::puts("PASS: stock FSR 3.1.6 optical-flow V5 matched 16 interior motion vectors and 36 scene-change reset vectors");

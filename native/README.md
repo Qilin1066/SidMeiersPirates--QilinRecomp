@@ -204,7 +204,9 @@ history-bit updates, and counter resets. Cross-workgroup access to the previous
 histogram when the input changes remains unverified. The stock V5 search fixture
 checks a known luma translation and zeroed vectors after a scene cut. It requires
 32- or 64-lane compute subgroup arithmetic and formatless storage access for
-the motion and scene-change images.
+the motion and scene-change images. The stock V5 filter fixture exercises the
+next pass with two motion regions and one isolated outlier. Vulkan robust image
+access covers the shader's neighbor reads at the image edges.
 Frame interpolation still needs the remaining optical-flow and interpolation passes.
 
 ```powershell
@@ -233,6 +235,11 @@ $flow = "$out/flow_v5.spv"
 python -B tools/fsr3_framegen_luma.py --flow-v5 --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $flow
 cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_FLOW_V5_SPIRV=$flow" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
 ctest --preset windows-x64 -R 'fsr3-source-framegen-flow-v5' --output-on-failure
+
+$filter = "$out/filter_v5.spv"
+python -B tools/fsr3_framegen_luma.py --filter-v5 --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $filter
+cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_FILTER_V5_SPIRV=$filter" -DPIRATES_ENABLE_GPU_TEST=ON -DPIRATES_ENABLE_VALIDATION_TEST=ON
+ctest --preset windows-x64 -R 'fsr3-source-framegen-filter-v5' --output-on-failure
 ```
 
 ### Source-built Vulkan upscaler
