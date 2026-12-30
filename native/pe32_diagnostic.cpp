@@ -1,5 +1,7 @@
 #include "pe32_diagnostic_cpu.hpp"
 #include "guest_heap.hpp"
+#include "vulkan_d3d9_surfaces.hpp"
+#include "vulkan_debug.hpp"
 #include "win32_media.hpp"
 #include "win32_process_heap.hpp"
 #include "win32_resources.hpp"
@@ -39,6 +41,7 @@ using pirates::Pe32Image;
 using pirates::Pe32ImportThunk;
 using pirates::Pe32MissingImports;
 using pirates::Pe32UnimplementedImport;
+using pirates::Win32D3d9;
 using pirates::Win32Media;
 using pirates::Win32MediaConfig;
 using pirates::Win32Thunks;
@@ -58,6 +61,7 @@ struct Options {
     std::vector<std::wstring> guest_environment;
     std::uint64_t instruction_limit = 1'000'000;
     bool strict{};
+    bool vulkan_d3d9{};
     bool help{};
 };
 
@@ -73,6 +77,8 @@ Options parse_args(int argc, wchar_t** argv) {
         };
         if (argument == L"--strict-stubs") {
             options.strict = true;
+        } else if (argument == L"--vulkan-d3d9") {
+            options.vulkan_d3d9 = true;
         } else if (argument == L"--report") {
             options.report = next();
         } else if (argument == L"--stub-abi") {
@@ -1017,27 +1023,32 @@ private:
 
 class DiagnosticModules {
 public:
-    explicit DiagnosticModules(std::span<const Pe32ImportThunk> exports) : exports_(exports) {}
+    DiagnosticModules(std::span<const Pe32ImportThunk> exports, bool d3d9)
+        : exports_(exports), modules_{{{"wtsapi32.dll", 0xf2e00000, 0xf2e01000, true},
+                                      {"d3d9.dll", 0xf2e01000, 0xf2e02000, d3d9}}} {}
 
     std::uint32_t load(std::string_view filename, X86ThreadState& thread) {
-        if (filename.size() != module_name.size() || normalized_module(std::string(filename)) != module_name) {
+        const auto name = normalized_module(std::string(filename));
+        const auto module = std::ranges::find(modules_, std::string_view(name), &Module::name);
+        if (module == modules_.end() || !module->enabled) {
             thread.last_error = ERROR_MOD_NOT_FOUND;
             return 0;
         }
-        if (references_ == UINT32_MAX || (!references_ && next_handle_ == end_handle)) {
+        if (module->references == UINT32_MAX || (!module->references && module->next_handle == module->end_handle)) {
             thread.last_error = ERROR_NOT_ENOUGH_MEMORY;
             return 0;
         }
-        if (!references_) {
-            handle_ = next_handle_++;
+        if (!module->references) {
+            module->handle = module->next_handle++;
         }
-        ++references_;
-        return handle_;
+        ++module->references;
+        return module->handle;
     }
 
     std::uint32_t lookup(std::uint32_t module, std::uint32_t name, X86ThreadState& thread,
                          const X86Memory& memory) const {
-        if (!module || !references_ || module != handle_) {
+        const auto loaded = std::ranges::find(modules_, module, &Module::handle);
+        if (loaded == modules_.end() || !loaded->references) {
             thread.last_error = module ? ERROR_MOD_NOT_FOUND : ERROR_PROC_NOT_FOUND;
             return 0;
         }
@@ -1045,12 +1056,12 @@ public:
             ? pirates::Pe32ImportSymbol{static_cast<std::uint16_t>(name)}
             : pirates::Pe32ImportSymbol{memory.string(name)};
         const auto entry = std::ranges::find_if(exports_, [&](const Pe32ImportThunk& thunk) {
-            return thunk.module == module_name && thunk.symbol == symbol;
+            return thunk.module == loaded->name && thunk.symbol == symbol;
         });
         if (entry != exports_.end()) {
             return entry->guest_address;
         }
-        Json event{{"event", "missing_dynamic_export"}, {"module", module_name}};
+        Json event{{"event", "missing_dynamic_export"}, {"module", loaded->name}};
         if (const auto* ordinal = std::get_if<std::uint16_t>(&symbol)) {
             event["ordinal"] = *ordinal;
             thread.last_error = ERROR_INVALID_ORDINAL;
@@ -1063,21 +1074,27 @@ public:
     }
 
     std::uint32_t release(std::uint32_t module, X86ThreadState& thread) {
-        if (!references_ || module != handle_) {
+        const auto loaded = std::ranges::find(modules_, module, &Module::handle);
+        if (loaded == modules_.end() || !loaded->references) {
             thread.last_error = ERROR_MOD_NOT_FOUND;
             return FALSE;
         }
-        --references_;
+        --loaded->references;
         return TRUE;
     }
 
 private:
-    static constexpr std::string_view module_name = "wtsapi32.dll";
-    static constexpr std::uint32_t end_handle = 0xf2e01000;
+    struct Module {
+        std::string_view name;
+        std::uint32_t next_handle;
+        std::uint32_t end_handle;
+        bool enabled;
+        std::uint32_t handle{};
+        std::uint32_t references{};
+    };
+
     std::span<const Pe32ImportThunk> exports_;
-    std::uint32_t next_handle_ = 0xf2e00000;
-    std::uint32_t handle_{};
-    std::uint32_t references_{};
+    std::array<Module, 2> modules_;
 };
 
 struct Observation {
@@ -1204,7 +1221,8 @@ int wmain(int argc, wchar_t** argv) {
         if (options.help || options.target.empty()) {
             std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
                          "                            [--data-dir DIR] [--max-instructions N]\n"
-                         "                            [--guest-arg TEXT] [--guest-env NAME=VALUE] TARGET\n";
+                         "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
+                         "                            [--vulkan-d3d9] TARGET\n";
             return options.help ? 0 : 2;
         }
         if (options.report.empty() || (fs::exists(options.report) &&
@@ -1263,12 +1281,17 @@ int wmain(int argc, wchar_t** argv) {
             crt_delete_scalar,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
+        if (options.vulkan_d3d9) {
+            const auto d3d9_imports = Win32D3d9::imports();
+            imports.insert(imports.end(), d3d9_imports.begin(), d3d9_imports.end());
+        }
         const auto callable_import_count = imports.size();
         imports.push_back({"msvcr71.dll", std::string_view("_acmdln"), pirates::diagnostic_crt_data_exports});
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
-        DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit);
+        DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit,
+                          options.vulkan_d3d9);
         DiagnosticResources resources(image);
-        DiagnosticModules modules(std::span(imports).first(callable_import_count));
+        DiagnosticModules modules(std::span(imports).first(callable_import_count), options.vulkan_d3d9);
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
         const auto main_arguments = prepare_main_arguments(options, target, cpu.crt_arguments_address(), memory);
@@ -1283,14 +1306,19 @@ int wmain(int argc, wchar_t** argv) {
         const auto media = std::make_shared<Win32Media>(Win32MediaConfig{cpu.media_address(),
                                                                        DiagnosticCpu::media_size, true});
         const auto clock = std::make_shared<pirates::ManualWin32Clock>();
-        Win32Thunks thunks(options.data_directory.empty() ? target.parent_path() : options.data_directory,
-                           {}, media, {.clock = clock, .headless_diagnostics = true});
-        thunks.configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
-        thunks.configure_main_module(image.base(), target.native());
+        const auto validation = options.vulkan_d3d9 ? std::make_shared<pirates::smoke::VulkanValidationLog>() : nullptr;
+        auto d3d9 = validation ? pirates::smoke::make_vulkan_d3d9_bridge(cpu.graphics_address(),
+                                                                      DiagnosticCpu::graphics_size, validation)
+                               : nullptr;
+        std::optional<Win32Thunks> thunks(std::in_place,
+            options.data_directory.empty() ? target.parent_path() : options.data_directory, Win32Thunks::MessageHandler{},
+            media, pirates::Win32ThunkOptions{.clock = clock, .headless_diagnostics = true, .d3d9 = std::move(d3d9)});
+        thunks->configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
+        thunks->configure_main_module(image.base(), target.native());
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), DiagnosticCpu::crt_heap_size),
                                     cpu.crt_heap_address());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
-        GuestHarness harness(thunks, std::cerr, GuestTraceOptions{
+        const auto result = GuestHarness(*thunks, std::cerr, GuestTraceOptions{
             .extra_symbols = diagnostic_imports,
             .unimplemented_imports = image.unimplemented_imports(),
             .handle_unimplemented_import = [&](X86ThreadState& current, const X86Memory& guest) {
@@ -1713,11 +1741,32 @@ int wmain(int argc, wchar_t** argv) {
                     });
                     return true;
                 }
+                if (options.vulkan_d3d9) {
+                    const auto method = Win32D3d9::describe(current.eip);
+                    if (method && !method->interface_name.empty()) {
+                        Json event{{"event", "unsupported_d3d9_method"}, {"severity", "fatal"},
+                                   {"module", method->module}, {"interface", method->interface_name},
+                                   {"eip", hex32(current.eip)}};
+                        if (const auto* slot = std::get_if<std::uint16_t>(&method->symbol)) {
+                            event["slot"] = *slot;
+                        } else {
+                            event["symbol"] = std::get<std::string_view>(method->symbol);
+                        }
+                        if (options.strict) {
+                            event.update(cpu.snapshot());
+                        }
+                        print_trace(event);
+                        return false;
+                    }
+                }
                 return trace.missing_call(current, guest);
             },
-        });
-        const auto result = harness.run(thread, memory, DiagnosticCpu::step, &cpu);
+        }).run(thread, memory, DiagnosticCpu::step, &cpu);
+        thunks.reset();
         write_report(options.report, trace.cpp_report());
+        if (validation) {
+            validation->require_clean();
+        }
         if (result == GuestRunResult::completed) {
             print_trace(Json{{"event", "execution_complete"}, {"guest_exit_code", cpu.exit_code()}});
         }

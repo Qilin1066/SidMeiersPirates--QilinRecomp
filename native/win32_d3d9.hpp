@@ -56,6 +56,7 @@ public:
     // An opted-in caller binds these exports and installs the bridge in Win32ThunkOptions.
     // Win32Thunks::imports() remains the export table for default runs.
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
+    [[nodiscard]] static std::span<const std::uint32_t> thunk_pages() noexcept;
     [[nodiscard]] static std::optional<Win32ThunkDescription> describe(std::uint32_t address) noexcept;
     bool invoke(X86ThreadState& thread, const X86Memory& memory);
 

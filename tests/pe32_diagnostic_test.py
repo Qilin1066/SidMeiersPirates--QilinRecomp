@@ -847,6 +847,61 @@ def dynamic_library_fixture(path, *, mode="lifecycle"):
             call(0)
             expect(bytes.fromhex("85c0"))
             last_error(126)  # ERROR_MOD_NOT_FOUND
+    elif mode == "d3d9-disabled":
+        push_text("d3d9.dll")
+        call(0)
+        expect(bytes.fromhex("85c0"))
+        last_error(126)
+    elif mode == "d3d9-enabled":
+        push_text("./d3d9.dll")
+        call(0)
+        expect(bytes.fromhex("85c0"))
+        last_error(126)
+        push_text("D3D9.DLL")
+        call(0)
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.extend(bytes.fromhex("89c3"))  # EBX holds the virtual module handle.
+        push_text("d3d9.dll")
+        call(0)
+        expect(bytes.fromhex("39d8"))
+        push_text("wtsapi32.dll")
+        call(0)
+        expect(bytes.fromhex("85c0"), equal=False)
+        expect(bytes.fromhex("39d8"), equal=False)
+        code.extend(bytes.fromhex("89c7"))
+        free(0x57, succeeds=True)  # WTS uses its own handle and reference count.
+        get_proc("direct3dcreate9")
+        expect(bytes.fromhex("85c0"))
+        last_error(127)
+        get_proc(65535)
+        expect(bytes.fromhex("85c0"))
+        last_error(182)
+        get_proc("Direct3DCreate9")
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.extend(bytes.fromhex("89c6"))  # ESI holds the callable factory token.
+        free(0x53, succeeds=True)
+        get_proc("Direct3DCreate9")
+        expect(bytes.fromhex("39f0"))  # The first unload keeps one live reference.
+
+        code.extend(bytes.fromhex("6a1fffd6"))  # Direct3DCreate9(31) rejects the unsupported SDK.
+        expect(bytes.fromhex("85c0"))
+        code.extend(bytes.fromhex("6a20ffd6"))  # Direct3DCreate9(32) returns a usable guest factory.
+        expect(bytes.fromhex("85c0"), equal=False)
+        code.extend(bytes.fromhex("89c78b1757ff5210"))  # EDI holds the COM object. Call GetAdapterCount(this).
+        expect(bytes.fromhex("83f801"))
+        code.extend(bytes.fromhex("8b1757ff5208"))  # Call Release(this) through the guest vtable.
+        expect(bytes.fromhex("85c0"))
+
+        free(0x53, succeeds=True)
+        get_proc("Direct3DCreate9")
+        expect(bytes.fromhex("85c0"))
+        last_error(126)  # The final unload invalidates the original module handle.
+        push_text("d3d9.dll")
+        call(0)
+        expect(bytes.fromhex("85c0"), equal=False)
+        expect(bytes.fromhex("39d8"), equal=False)  # A reload provides a fresh handle.
+        code.extend(bytes.fromhex("89c7"))
+        free(0x57, succeeds=True)
     elif mode == "bad_library_pointer":
         code.extend(bytes.fromhex("6a01"))
         call(0)
@@ -2303,8 +2358,35 @@ def report_rows(path):
         r'StubHit\s*\{\s*"([^"]+)",\s*"([^"]+)",\s*(\d+)', path.read_text(encoding="utf-8"))]
 
 
+def test_vulkan_d3d9(exe):
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-d3d9-") as folder:
+        root = Path(folder)
+        target = root / "dynamic-d3d9.exe"
+        report = root / "stubs.hpp"
+        dynamic_library_fixture(target, mode="d3d9-enabled")
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9")
+        events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+        if (result.returncode == 2 and len(events) == 1 and events[0]["event"] == "diagnostic_error" and
+                events[0]["detail"] == "No Vulkan 1.3 graphics device supports D3D9 color surface transfers"):
+            print(f"SKIP: {events[0]['detail']}")
+            return 77
+        assert result.returncode == 0 and report_rows(report) == [], result.stderr
+        assert [event["event"] for event in events] == [
+            "missing_dynamic_export", "missing_dynamic_export", "execution_complete",
+        ], events
+        assert [(event["module"], event.get("symbol"), event.get("ordinal"))
+                for event in events if event["event"] == "missing_dynamic_export"] == [
+            ("d3d9.dll", "direct3dcreate9", None), ("d3d9.dll", None, 65535),
+        ], events
+        assert events[-1] == {"event": "execution_complete", "guest_exit_code": 0}, events
+        print("PASS: diagnostic Vulkan D3D9 opt-in, module references, exact exports and callable COM factory")
+        return 0
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
+    if sys.argv[2:] == ["--vulkan-d3d9"]:
+        return test_vulkan_d3d9(exe)
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-") as folder:
         root = Path(folder)
         target = root / "fixture.exe"
@@ -2601,6 +2683,14 @@ def main():
             assert events[-1]["guest_address"] == address and events[-1]["access"] == "read_string", events[-1]
         print("PASS: diagnostic dynamic-library identity, reference counts, callable WTS exports, denied paths and pointer bounds")
 
+        dynamic_library_fixture(library_target, mode="d3d9-disabled")
+        result = invoke(exe, library_target, library_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(library_report) == [], result.stderr
+        assert [json.loads(line) for line in result.stderr.splitlines()] == [
+            {"event": "execution_complete", "guest_exit_code": 0},
+        ], result.stderr
+        print("PASS: diagnostic D3D9 dynamic module stays disabled by default")
+
         filename_target = root / "module filename.exe"
         filename_report = root / "module-filename-stubs.hpp"
         module_filename_fixture(filename_target)
@@ -2823,4 +2913,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

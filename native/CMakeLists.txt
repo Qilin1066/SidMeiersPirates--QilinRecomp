@@ -505,13 +505,20 @@ if(WIN32)
         add_executable(PiratesPe32Diagnostic pe32_diagnostic.cpp pe32_diagnostic_cpu.cpp)
         set_target_properties(PiratesPe32Diagnostic PROPERTIES CXX_EXTENSIONS OFF)
         target_compile_definitions(PiratesPe32Diagnostic PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-        target_link_libraries(PiratesPe32Diagnostic PRIVATE PiratesPe32 unicorn nlohmann_json::nlohmann_json)
+        target_link_libraries(PiratesPe32Diagnostic PRIVATE PiratesPe32 PiratesVulkanHost unicorn nlohmann_json::nlohmann_json)
         pirates_strict_warnings(PiratesPe32Diagnostic)
         if(BUILD_TESTING)
             add_test(NAME pirates-pe32-diagnostic
                 COMMAND Python3::Interpreter
                 "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py" $<TARGET_FILE:PiratesPe32Diagnostic>)
             set_tests_properties(pirates-pe32-diagnostic PROPERTIES TIMEOUT 45)
+            if(PIRATES_ENABLE_GPU_TEST)
+                add_test(NAME pirates-pe32-diagnostic-vulkan-d3d9
+                    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py"
+                        $<TARGET_FILE:PiratesPe32Diagnostic> --vulkan-d3d9)
+                set_tests_properties(pirates-pe32-diagnostic-vulkan-d3d9
+                    PROPERTIES LABELS gpu TIMEOUT 45 SKIP_RETURN_CODE 77)
+            endif()
         endif()
     endif()
 

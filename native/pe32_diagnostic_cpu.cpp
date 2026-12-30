@@ -1,4 +1,5 @@
 #include "pe32_diagnostic_cpu.hpp"
+#include "win32_d3d9.hpp"
 #include "x86_abi.hpp"
 #include "x86_lift_runtime.hpp"
 
@@ -83,11 +84,13 @@ std::uint64_t segment(std::uint32_t base, std::uint8_t access) {
 
 class DiagnosticCpu::Impl {
 public:
-    Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit);
+    Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
+         bool vulkan_d3d9);
 
     X86Memory memory() const { return X86Memory(regions_); }
     X86ThreadState initial_state() const noexcept { return initial_; }
     std::uint32_t media_address() const noexcept { return media_address_; }
+    std::uint32_t graphics_address() const noexcept { return graphics_address_; }
     std::uint32_t exit_code() const noexcept { return exit_code_; }
     std::uint32_t guest_ecx() const { return reg(UC_X86_REG_ECX); }
     std::uint32_t crt_data_address() const noexcept { return teb_address_ + 3 * page_size; }
@@ -105,7 +108,7 @@ private:
                            std::int64_t, void* opaque) noexcept;
     std::span<std::byte> map(std::uint32_t address, std::size_t size, std::uint32_t flags);
     void map_image(const Pe32Image& image);
-    void map_environment(const Pe32Image& image);
+    void map_environment(const Pe32Image& image, bool vulkan_d3d9);
     void map_traps(std::span<const Pe32ImportThunk> imports, std::span<const Pe32UnimplementedImport> unresolved);
     void advance_callbacks(X86ThreadState& thread, const X86Memory& memory);
     void require_executable_callback(std::uint32_t target) const;
@@ -125,6 +128,7 @@ private:
     std::uint64_t remaining_;
     std::uint32_t stack_base_{};
     std::uint32_t media_address_{};
+    std::uint32_t graphics_address_{};
     std::uint32_t teb_address_{};
     std::uint32_t exit_code_{};
     std::uint32_t last_instruction_{};
@@ -146,12 +150,12 @@ private:
 };
 
 DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
-                          std::uint64_t instruction_limit) : remaining_(instruction_limit) {
+                          std::uint64_t instruction_limit, bool vulkan_d3d9) : remaining_(instruction_limit) {
     uc_engine* raw{};
     checked(uc_open(UC_ARCH_X86, UC_MODE_32, &raw), "Open x86 emulator");
     engine_.reset(raw);
     map_image(image);
-    map_environment(image);
+    map_environment(image, vulkan_d3d9);
     map_traps(imports, image.unimplemented_imports());
     std::ranges::sort(regions_, {}, &X86MemoryRegion::address);
 
@@ -197,8 +201,9 @@ void DiagnosticCpu::Impl::map_image(const Pe32Image& image) {
     }
 }
 
-void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
-    constexpr std::uint32_t environment_size = 0x200000 + media_size + heap_size + crt_heap_size;
+void DiagnosticCpu::Impl::map_environment(const Pe32Image& image, bool vulkan_d3d9) {
+    constexpr std::uint32_t standard_size = 0x200000 + media_size + heap_size + crt_heap_size;
+    const auto environment_size = standard_size + (vulkan_d3d9 ? graphics_size : 0);
     constexpr std::array candidates{0x70000000u, 0x60000000u, 0x50000000u, 0x30000000u};
     const auto candidate = std::ranges::find_if(candidates, [&](auto base) {
         return base + environment_size <= image.base() || base >= std::uint64_t{image.base()} + image.size();
@@ -222,6 +227,10 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
     map(media_address_, media_size, rw);
     map(media_address_ + media_size, heap_size, rw);
     map(media_address_ + media_size + heap_size, crt_heap_size, rw);
+    if (vulkan_d3d9) {
+        graphics_address_ = stack_base_ + standard_size;
+        map(graphics_address_, graphics_size, rw);
+    }
 
     const auto frame = stack_size - (image.is_dll() ? 16 : 4);
     write32(stack, frame, diagnostic_return);
@@ -269,6 +278,10 @@ void DiagnosticCpu::Impl::map_traps(std::span<const Pe32ImportThunk> imports,
     }
     for (std::uint32_t table = 1; table <= 4; ++table) {
         traps_.insert(media_thunk_base + table * page_size);
+    }
+    if (graphics_address_) {
+        const auto pages = Win32D3d9::thunk_pages();
+        traps_.insert(pages.begin(), pages.end());
     }
     for (const auto page : traps_) {
         const auto bytes = map(page, page_size, UC_PROT_READ | UC_PROT_EXEC);
@@ -534,13 +547,14 @@ Json DiagnosticCpu::Impl::snapshot() const {
 }
 
 DiagnosticCpu::DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
-                             std::uint64_t instruction_limit)
-    : impl_(std::make_unique<Impl>(image, imports, instruction_limit)) {}
+                             std::uint64_t instruction_limit, bool vulkan_d3d9)
+    : impl_(std::make_unique<Impl>(image, imports, instruction_limit, vulkan_d3d9)) {}
 
 DiagnosticCpu::~DiagnosticCpu() = default;
 X86Memory DiagnosticCpu::memory() const { return impl_->memory(); }
 X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->initial_state(); }
 std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
+std::uint32_t DiagnosticCpu::graphics_address() const noexcept { return impl_->graphics_address(); }
 std::uint32_t DiagnosticCpu::exit_code() const noexcept { return impl_->exit_code(); }
 std::uint32_t DiagnosticCpu::guest_ecx() const { return impl_->guest_ecx(); }
 std::uint32_t DiagnosticCpu::crt_data_address() const noexcept { return impl_->crt_data_address(); }

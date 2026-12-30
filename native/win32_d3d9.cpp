@@ -41,6 +41,10 @@ constexpr std::uint32_t token(Interface type, std::uint32_t slot) noexcept {
 constexpr std::array imports_table{
     Pe32ImportThunk{module, std::string_view{"Direct3DCreate9"}, token(Interface::exports, 0)},
 };
+constexpr std::array thunk_pages_table{
+    token(Interface::exports, 0), token(Interface::factory, 0),
+    token(Interface::device, 0), token(Interface::surface, 0),
+};
 
 // Slots are offsets in the SDK vtable. The guest stores four-byte thunk tokens.
 constexpr auto adapter_count = offsetof(IDirect3D9Vtbl, GetAdapterCount) / sizeof(void*);
@@ -389,6 +393,7 @@ Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std:
 Win32D3d9::~Win32D3d9() = default;
 
 std::span<const Pe32ImportThunk> Win32D3d9::imports() noexcept { return imports_table; }
+std::span<const std::uint32_t> Win32D3d9::thunk_pages() noexcept { return thunk_pages_table; }
 
 std::optional<Win32ThunkDescription> Win32D3d9::describe(std::uint32_t address) noexcept {
     const auto thunk = decode(address);

@@ -12,12 +12,14 @@ inline constexpr std::uint32_t diagnostic_crt_data_exports = 0xf1400000;
 
 class DiagnosticCpu {
 public:
-    DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit);
+    DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
+                  bool vulkan_d3d9 = false);
     ~DiagnosticCpu();
 
     [[nodiscard]] X86Memory memory() const;
     [[nodiscard]] X86ThreadState initial_state() const noexcept;
     [[nodiscard]] std::uint32_t media_address() const noexcept;
+    [[nodiscard]] std::uint32_t graphics_address() const noexcept;
     [[nodiscard]] std::uint32_t exit_code() const noexcept;
     [[nodiscard]] std::uint32_t guest_ecx() const;
     [[nodiscard]] std::uint32_t crt_data_address() const noexcept;
@@ -32,6 +34,7 @@ public:
     static constexpr std::uint32_t heap_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t crt_heap_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t crt_arguments_size = 64 * 1024;
+    static constexpr std::uint32_t graphics_size = 256 * 1024;
     [[nodiscard]] std::uint32_t heap_address() const noexcept { return media_address() + media_size; }
     [[nodiscard]] std::uint32_t crt_heap_address() const noexcept { return heap_address() + heap_size; }
 
