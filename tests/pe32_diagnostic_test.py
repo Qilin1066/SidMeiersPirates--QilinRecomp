@@ -956,6 +956,90 @@ def dynamic_library_fixture(path, *, mode="lifecycle"):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def strncmp_fixture(path, mode):
+    stricmp_fixture(path, invalid="left")
+    image = bytearray(path.read_bytes())
+    for offset, value in ((0xD0, b"\0\0strncmp\0"), (0x140, b"\0"), (0x144, b"abc\0"),
+                          (0x148, b"abd\0"), (0x14C, b"z\0"), (0x150, b"\x80\0"),
+                          (0x154, b"\xff\0"), (0x158, b"\xc9\0"), (0x15C, b"\xe9\0"),
+                          (0x160, b"\x80x\0"), (0x164, b"\x80y\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    # Use the last byte of the mapped image. Inter-section alignment padding remains readable.
+    edge = RELOC_RVA - IDATA_RVA + 0xFFF
+    image.extend(bytes(RELOC_RAW + 0x1000 - len(image)))
+    reloc_header = 0x80 + 24 + 224 + 2 * 40
+    struct.pack_into("<I", image, reloc_header + 8, 0x1000)
+    struct.pack_into("<I", image, reloc_header + 16, 0x1000)
+    code = bytearray(bytes.fromhex("89e56a00"))
+    relocations = []
+
+    def push(value, *, relocated=False):
+        code.append(0x68)
+        if relocated:
+            relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", value))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect_eax(result):
+        code.extend(b"\x3d" + struct.pack("<i", result) + bytes.fromhex("74020f0b"))
+
+    def compare(left, right, count, result):
+        push(count)
+        for offset in (right, left):
+            if offset >= 0x10000:
+                push(offset)
+            else:
+                push(IMAGE_BASE + IDATA_RVA + offset, relocated=True)
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c40c"))
+        expect_eax(result)
+
+    call(KERNEL_IAT + 4)  # Seed LastError without depending on host state.
+    expect_eax(0)
+    if mode == "ordinary":
+        compare(0x10000, 0x10004, 0, 0)
+        compare(0x144, 0x148, 2, 0)
+        compare(0x144, 0x148, 3, -1)
+        compare(0x14C, 0x144, 2, 1)
+        compare(0x140, 0x14C, 1, -1)
+        compare(0x150, 0x14C, 1, 1)
+        compare(0x154, 0x150, 1, 1)
+        compare(0x158, 0x15C, 2, -1)
+        compare(0x160, 0x164, 1, 0)
+        compare(0x160, 0x164, 2, -1)
+        push(IMAGE_BASE + IDATA_RVA + 0x140, relocated=True)
+        code.extend(bytes.fromhex("6a02"))  # Switch LC_CTYPE to compare native-locale behavior.
+        call(FIXTURE_IAT + 4)
+        code.extend(bytes.fromhex("83c40885c075020f0b"))
+        compare(0x158, 0x15C, 2, -1)
+        compare(0x154, 0x150, 1, 1)
+    elif mode == "guard-nul":
+        compare(edge, edge, 32, 0)
+        compare(edge, 0x14C, 32, -1)
+    elif mode == "guard-mismatch":
+        compare(edge, 0x14C, 32, -1)
+        compare(edge, edge, 1, 0)
+    elif mode == "guard-equal":
+        compare(edge, edge, 2, 0)
+    elif mode == "bad-left":
+        compare(0x10000, 0x140, 1, 0)
+    else:
+        assert mode == "bad-right"
+        compare(0x140, 0x10004, 1, 0)
+    call(KERNEL_IAT)
+    expect_eax(6)
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # Verify cdecl stack ownership.
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    image[-1] = 0 if mode == "guard-nul" else ord("a")
+    path.write_bytes(image)
+
+
 def atoi_fixture(path, *, invalid=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -2111,6 +2195,21 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == address and event["access"] == "read_string", event
         print("PASS: diagnostic CRT _stricmp byte ordering, LC_CTYPE modes, LastError, checked inputs and cdecl stack")
+
+        strncmp_target = root / "strncmp.exe"
+        strncmp_report = root / "strncmp-stubs.hpp"
+        for mode in ("ordinary", "guard-nul", "guard-mismatch"):
+            strncmp_fixture(strncmp_target, mode)
+            result = invoke(exe, strncmp_target, strncmp_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(strncmp_report) == [], (mode, result.stderr)
+        for mode, address in (("bad-left", 0x10000), ("bad-right", 0x10004),
+                              ("guard-equal", IMAGE_BASE + RELOC_RVA + 0x1000)):
+            strncmp_fixture(strncmp_target, mode)
+            result = invoke(exe, strncmp_target, strncmp_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == f"0x{address:08x}" and event["access"] == "read", event
+        print("PASS: diagnostic CRT strncmp normalized unsigned ordering, bounded reads, locale and cdecl stack")
 
         atoi_target = root / "atoi.exe"
         atoi_report = root / "atoi-stubs.hpp"

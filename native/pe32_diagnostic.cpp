@@ -519,6 +519,7 @@ constexpr Pe32ImportThunk get_file_version_info{"version.dll", std::string_view(
 constexpr Pe32ImportThunk query_version_value{"version.dll", std::string_view("VerQueryValueA"), 0xf1100220};
 constexpr Pe32ImportThunk crt_atoi{"msvcr71.dll", std::string_view("atoi"), 0xf1100230};
 constexpr Pe32ImportThunk crt_isdigit{"msvcr71.dll", std::string_view("isdigit"), 0xf1100240};
+constexpr Pe32ImportThunk crt_strncmp{"msvcr71.dll", std::string_view("strncmp"), 0xf1100250};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -528,6 +529,28 @@ constexpr std::uint32_t crt_commode_offset = 4;
 constexpr std::uint32_t crt_locale_offset = 8;
 constexpr std::size_t crt_locale_capacity = 2048;
 constexpr std::uint32_t crt_argv_offset = crt_locale_offset + crt_locale_capacity;
+
+std::uint32_t compare_guest_prefix(const X86Memory& memory, std::uint32_t left, std::uint32_t right,
+                                   std::uint32_t count) {
+    const auto read_byte = [&](std::uint32_t base, std::uint32_t offset) {
+        if (offset > UINT32_MAX - base) {
+            throw X86MemoryFault("Guest strncmp input crosses the x86 address limit",
+                                 {X86MemoryAccess::read, base, std::size_t{offset} + 1});
+        }
+        return std::to_integer<unsigned char>(memory.read(base + offset, 1).front());
+    };
+    for (std::uint32_t offset = 0; offset < count; ++offset) {
+        const auto left_byte = read_byte(left, offset);
+        const auto right_byte = read_byte(right, offset);
+        if (left_byte != right_byte) {
+            return left_byte < right_byte ? UINT32_MAX : 1u;
+        }
+        if (!left_byte) {
+            break;
+        }
+    }
+    return 0;
+}
 
 std::wstring diagnostic_ansi_name(std::string_view name) {
     if (name.empty()) {
@@ -1028,6 +1051,7 @@ int wmain(int argc, wchar_t** argv) {
             query_version_value,
             crt_atoi,
             crt_isdigit,
+            crt_strncmp,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1206,6 +1230,12 @@ int wmain(int argc, wchar_t** argv) {
                 if (current.eip == crt_atoi.guest_address) {
                     pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
                         return locale.parse_decimal_integer(guest.string(args[0]));
+                    });
+                    return true;
+                }
+                if (current.eip == crt_strncmp.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 3, [&](auto args) {
+                        return compare_guest_prefix(guest, args[0], args[1], args[2]);
                     });
                     return true;
                 }
