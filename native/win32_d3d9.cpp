@@ -60,6 +60,7 @@ constexpr auto enum_adapter_modes = offsetof(IDirect3D9Vtbl, EnumAdapterModes) /
 constexpr auto adapter_display_mode = offsetof(IDirect3D9Vtbl, GetAdapterDisplayMode) / sizeof(void*);
 constexpr auto check_device_type = offsetof(IDirect3D9Vtbl, CheckDeviceType) / sizeof(void*);
 constexpr auto check_device_format = offsetof(IDirect3D9Vtbl, CheckDeviceFormat) / sizeof(void*);
+constexpr auto check_device_multisample = offsetof(IDirect3D9Vtbl, CheckDeviceMultiSampleType) / sizeof(void*);
 constexpr auto check_depth_stencil_match = offsetof(IDirect3D9Vtbl, CheckDepthStencilMatch) / sizeof(void*);
 constexpr auto device_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
@@ -87,6 +88,7 @@ constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}
                                      Method{adapter_display_mode, 3, "GetAdapterDisplayMode"},
                                      Method{check_device_type, 6, "CheckDeviceType"},
                                      Method{check_device_format, 7, "CheckDeviceFormat"},
+                                     Method{check_device_multisample, 7, "CheckDeviceMultiSampleType"},
                                      Method{check_depth_stencil_match, 6, "CheckDepthStencilMatch"},
                                      Method{device_caps, 4, "GetDeviceCaps"},
                                      Method{create_device, 7, "CreateDevice"}};
@@ -478,6 +480,31 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             return supports_format(format, depth_stencil) && backend_->supports_surface_format(format, depth_stencil)
                 ? S_OK : unavailable;
         }
+        if (thunk.slot == check_device_multisample) {
+            const auto format = args[3];
+            if (args[1] != D3DADAPTER_DEFAULT || format == D3DFMT_UNKNOWN || args[5] > D3DMULTISAMPLE_16_SAMPLES) {
+                return invalid_call;
+            }
+            constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+            switch (args[2]) {
+            case D3DDEVTYPE_HAL: break;
+            case D3DDEVTYPE_REF:
+            case D3DDEVTYPE_SW:
+            case D3DDEVTYPE_NULLREF:
+                return unavailable;
+            default:
+                return invalid_call;
+            }
+            const bool depth_stencil = supports_format(format, true);
+            if (!args[4] || args[5] != D3DMULTISAMPLE_NONE ||
+                !supports_format(format, depth_stencil) || !backend_->supports_surface_format(format, depth_stencil)) {
+                return unavailable;
+            }
+            if (args[6]) {
+                write32(output(memory, args[6], sizeof(std::uint32_t)), 0, 1);
+            }
+            return S_OK;
+        }
         if (thunk.slot == check_depth_stencil_match) {
             if (args[1] != D3DADAPTER_DEFAULT || args[3] == D3DFMT_UNKNOWN ||
                 !supports_format(args[4], false) || !supports_format(args[5], true)) {
@@ -607,7 +634,8 @@ bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
             return impl_->dispatch(*thunk, args, memory);
         } catch (const X86MemoryFault&) {
             if (thunk->type == Interface::factory &&
-                (thunk->slot == adapter_identifier || thunk->slot == enum_adapter_modes || thunk->slot == adapter_display_mode)) {
+                (thunk->slot == adapter_identifier || thunk->slot == enum_adapter_modes || thunk->slot == adapter_display_mode ||
+                 thunk->slot == check_device_multisample)) {
                 return invalid_call;
             }
             return thunk->type == Interface::exports ? 0 : bad_pointer;

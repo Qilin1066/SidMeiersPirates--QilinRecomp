@@ -575,6 +575,89 @@ void verify_device_format() {
           "CheckDeviceFormat inferred support without a current desktop mode");
 }
 
+void verify_multisample_query() {
+    constexpr std::uint32_t slot = 11;
+    constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
+    constexpr std::uint32_t color = D3DFMT_A8R8G8B8;
+    constexpr std::uint32_t depth = D3DFMT_D24S8;
+    constexpr std::uint32_t none = D3DMULTISAMPLE_NONE;
+    constexpr std::uint32_t output = Fixture::out;
+    constexpr std::uint32_t canary = 0xa5a5a5a5;
+    constexpr std::uint32_t unchanged = 0x5a5a5a5a;
+    Fixture guest;
+    const auto factory = guest.factory();
+    const auto description = guest.thunks.describe(guest.entry(factory, slot));
+    check(description && description->interface_name == "IDirect3D9" &&
+              description->symbol == Pe32ImportSymbol{std::string_view{"CheckDeviceMultiSampleType"}},
+          "CheckDeviceMultiSampleType was not published in the guest IDirect3D9 vtable");
+    const auto query = [&](std::uint32_t adapter, std::uint32_t type, std::uint32_t format, std::uint32_t windowed,
+                           std::uint32_t samples, std::uint32_t quality) {
+        return guest.method(factory, slot, {adapter, type, format, windowed, samples, quality});
+    };
+    const auto verify_quality = [&](std::uint32_t expected) {
+        check(guest.get(output - 4) == canary && guest.get(output) == expected && guest.get(output + 4) == canary,
+              "CheckDeviceMultiSampleType returned an incorrect quality value or modified its canaries");
+    };
+    guest.put(output - 4, canary);
+    guest.put(output + 4, canary);
+
+    for (const auto format : {color, depth}) {
+        guest.put(output, unchanged);
+        check(query(0, D3DDEVTYPE_HAL, format, 2, none, output) == 0,
+              "CheckDeviceMultiSampleType rejected single-sample support on an explicit windowed surface");
+        verify_quality(1);
+        check(query(0, D3DDEVTYPE_HAL, format, 1, none, 0) == 0,
+              "CheckDeviceMultiSampleType rejected an omitted optional quality output");
+    }
+
+    guest.put(output, unchanged);
+    const auto before_rejections = guest.backend->format_queries;
+    check(query(0, D3DDEVTYPE_HAL, display, 0, none, 0) == not_available &&
+              query(0, D3DDEVTYPE_HAL, color, 0, none, output) == not_available,
+          "CheckDeviceMultiSampleType advertised unsupported fullscreen operation");
+    for (const auto samples : {D3DMULTISAMPLE_NONMASKABLE, D3DMULTISAMPLE_2_SAMPLES, D3DMULTISAMPLE_16_SAMPLES}) {
+        check(query(0, D3DDEVTYPE_HAL, color, 1, static_cast<std::uint32_t>(samples), output) == not_available,
+              "CheckDeviceMultiSampleType advertised unsupported multisampling");
+    }
+    check(query(1, D3DDEVTYPE_HAL, color, 1, none, output) == invalid_call &&
+              query(0, 99, color, 1, none, output) == invalid_call &&
+              query(0, D3DDEVTYPE_HAL, D3DFMT_UNKNOWN, 1, none, output) == invalid_call &&
+              query(0, D3DDEVTYPE_HAL, color, 1, 17, output) == invalid_call &&
+              query(0, D3DDEVTYPE_HAL, color, 1, UINT32_MAX, output) == invalid_call,
+          "CheckDeviceMultiSampleType accepted an invalid adapter, device, format or sample enumeration");
+    for (const auto type : {D3DDEVTYPE_REF, D3DDEVTYPE_SW, D3DDEVTYPE_NULLREF}) {
+        check(query(0, static_cast<std::uint32_t>(type), color, 1, none, output) == not_available,
+              "CheckDeviceMultiSampleType advertised an unsupported device type");
+    }
+    verify_quality(unchanged);
+    check(guest.backend->format_queries == before_rejections, "Rejected operation queried backend format support");
+
+    check(query(0, D3DDEVTYPE_HAL, display, 1, none, output) == not_available &&
+              query(0, D3DDEVTYPE_HAL, D3DFMT_R8G8B8, 1, none, output) == not_available &&
+              query(0, D3DDEVTYPE_HAL, 99, 1, none, output) == not_available,
+          "CheckDeviceMultiSampleType advertised an unsupported surface format");
+    verify_quality(unchanged);
+    guest.backend->color_format = display;
+    guest.backend->depth_format = D3DFMT_D16;
+    check(query(0, D3DDEVTYPE_HAL, display, 1, none, output) == 0 &&
+              query(0, D3DDEVTYPE_HAL, D3DFMT_D16, 1, none, output) == 0,
+          "CheckDeviceMultiSampleType did not honor the backend's role-specific formats");
+    verify_quality(1);
+
+    constexpr auto short_output = Fixture::scratch + 0xfe;
+    guest.put(short_output - 2, canary);
+    const auto vtable = guest.get(factory);
+    for (const auto address : {short_output, Fixture::read_only, factory}) {
+        check(query(0, D3DDEVTYPE_HAL, display, 1, none, address) == invalid_call,
+              "CheckDeviceMultiSampleType accepted an invalid guest quality output");
+    }
+    check(guest.get(short_output - 2) == canary && guest.get(Fixture::read_only) == 0 && guest.get(factory) == vtable,
+          "CheckDeviceMultiSampleType modified a rejected quality output");
+    check(guest.backend->creations == 0 && guest.backend->live == 0 && guest.backend->calls == 0 &&
+              guest.method(factory, 2, {}) == 0,
+          "CheckDeviceMultiSampleType allocated resources, submitted work or retained the factory");
+}
+
 void verify_depth_stencil_match() {
     constexpr std::uint32_t format_slot = 10;
     constexpr std::uint32_t match_slot = 12;
@@ -819,13 +902,14 @@ int main() {
         verify_current_adapter_mode();
         verify_device_type();
         verify_device_format();
+        verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall adapter modes, device type, format and depth-match queries, capabilities and surfaces");
+        std::puts("PASS: guest D3D9 stdcall adapter modes, device, format, multisample and depth-match queries, and surfaces");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
