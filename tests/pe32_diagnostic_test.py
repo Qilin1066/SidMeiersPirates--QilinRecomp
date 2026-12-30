@@ -1177,6 +1177,71 @@ def isdigit_fixture(path, *, outside_domain=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def tolower_fixture(path):
+    atoi_fixture(path, invalid=0)
+    image = bytearray(path.read_bytes())
+    for offset, value in ((0xD0, b"\0\0tolower\0"), (0x140, b"\0"), (0x144, b"C\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    code = bytearray(bytes.fromhex("89e56a00"))
+    relocations = []
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<i", value))
+
+    def convert(character, result):
+        code.extend(b"\x68" + struct.pack("<i", character))
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c404"))
+        expect_eax(result)
+
+    def select_locale(offset):
+        code.append(0x68)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + offset))
+        code.extend(bytes.fromhex("6a02"))
+        call(FIXTURE_IAT + 4)
+        code.extend(bytes.fromhex("83c40885c075020f0b"))
+
+    call(KERNEL_IAT + 4)  # CloseHandle(NULL) seeds LastError.
+    expect_eax(0)
+    code.extend(bytes.fromhex("31db"))
+    loop = len(code)
+    code.append(0x53)  # Compare all unsigned C-locale bytes, including the observed lowercase 'v'.
+    call(FIXTURE_IAT)
+    code.extend(bytes.fromhex("83c40489da83fb41720883fb5a770383c220"))  # ASCII A–Z gain 32.
+    expect(bytes.fromhex("39d0"))
+    code.extend(bytes.fromhex("4381fb0001000075"))
+    code.extend(struct.pack("<b", loop - len(code) - 1))
+    for character in (-128, -55, -2, -1):
+        convert(character, character)
+
+    kernel = ctypes.windll.kernel32
+    locale_code_page = ctypes.create_unicode_buffer(16)
+    if (kernel.GetACP() == 1252 and
+            kernel.GetLocaleInfoW(kernel.GetUserDefaultLCID(), 0x1004, locale_code_page,
+                                  len(locale_code_page)) and locale_code_page.value == "1252"):
+        select_locale(0x140)
+        for character, result in ((0, 0), (0x76, 0x76), (0x8A, 0x9A), (0x9F, 0xFF), (0xC9, 0xE9),
+                                  (0xFF, 0xFF), (-128, 128), (-55, 233), (-2, 254), (-1, 255)):
+            convert(character, result)
+        select_locale(0x144)
+        convert(-1, -1)
+        convert(0xC9, 0xC9)
+    call(KERNEL_IAT)
+    expect_eax(6)
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # Verify the caller kept control of the cdecl frame.
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def vsprintf_fixture(path, mode):
     stricmp_fixture(path, invalid="left")
     image = bytearray(path.read_bytes())
@@ -2431,6 +2496,13 @@ def main():
                 if strict:
                     assert struct.unpack_from("<i", bytes.fromhex(event["stack"]["bytes"]), 4) == (character,), event
         print("PASS: diagnostic CRT isdigit classification masks, LC_CTYPE, integer boundaries and cdecl stack")
+
+        tolower_target = root / "tolower.exe"
+        tolower_report = root / "tolower-stubs.hpp"
+        tolower_fixture(tolower_target)
+        result = invoke(exe, tolower_target, tolower_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(tolower_report) == [], result.stderr
+        print("PASS: diagnostic CRT tolower unsigned bytes, signed inputs, EOF, LC_CTYPE and cdecl stack")
 
         vsprintf_target = root / "vsprintf.exe"
         vsprintf_report = root / "vsprintf-stubs.hpp"

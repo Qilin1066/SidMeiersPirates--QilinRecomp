@@ -200,31 +200,28 @@ public:
     }
 
     int compare_case_insensitive(std::string_view left, std::string_view right) {
-        const bool native_ctype = categories_[LC_CTYPE - 1];
-        if (native_ctype && !native_lower_) {
-            auto& table = native_lower_.emplace();
-            const auto saved_error = GetLastError();
-            for (std::size_t index = 1; index < table.size(); ++index) {
-                const auto byte = static_cast<unsigned char>(index);
-                const auto input = static_cast<char>(byte);
-                char lower{};
-                const auto length = LCMapStringA(user_locale_, LCMAP_LOWERCASE, &input, 1, &lower, 1);
-                table[index] = length == 1 && lower ? static_cast<unsigned char>(lower) : ascii_lower(byte);
-            }
-            SetLastError(saved_error);
-        }
+        const auto* native = categories_[LC_CTYPE - 1] ? &native_lowercase() : nullptr;
         const auto lower_at = [&](std::string_view text, std::size_t index) -> int {
             const auto byte = static_cast<unsigned char>(index < text.size() ? text[index] : '\0');
-            return native_ctype ? (*native_lower_)[byte] : ascii_lower(byte);
+            return native ? (*native)[byte] : ascii_lower(byte);
         };
         const auto common = std::min(left.size(), right.size());
         for (std::size_t index = 0; index <= common; ++index) {
             const auto difference = lower_at(left, index) - lower_at(right, index);
             if (difference) {
-                return native_ctype ? difference : (difference < 0 ? -1 : 1);
+                return native ? difference : (difference < 0 ? -1 : 1);
             }
         }
         return 0;
+    }
+
+    std::uint32_t lowercase_int(std::uint32_t value) {
+        const auto byte = static_cast<unsigned char>(value);
+        if (categories_[LC_CTYPE - 1]) {
+            // Legacy MSVCR71 narrows signed aliases, including EOF, in ANSI LC_CTYPE.
+            return native_lowercase()[byte];
+        }
+        return value <= UINT8_MAX ? ascii_lower(byte) : value;
     }
 
     std::uint32_t parse_decimal_integer(std::string_view text) const {
@@ -261,6 +258,22 @@ private:
 
     static unsigned char ascii_lower(unsigned char byte) noexcept {
         return byte >= 'A' && byte <= 'Z' ? static_cast<unsigned char>(byte + ('a' - 'A')) : byte;
+    }
+
+    const std::array<unsigned char, 256>& native_lowercase() {
+        if (!native_lower_) {
+            auto& table = native_lower_.emplace();
+            const auto saved_error = GetLastError();
+            for (std::size_t index = 1; index < table.size(); ++index) {
+                const auto byte = static_cast<unsigned char>(index);
+                const auto input = static_cast<char>(byte);
+                char lower{};
+                const auto length = LCMapStringA(user_locale_, LCMAP_LOWERCASE, &input, 1, &lower, 1);
+                table[index] = length == 1 && lower ? static_cast<unsigned char>(lower) : ascii_lower(byte);
+            }
+            SetLastError(saved_error);
+        }
+        return *native_lower_;
     }
 
     bool is_space(unsigned char character) const {
@@ -522,6 +535,7 @@ constexpr Pe32ImportThunk crt_atoi{"msvcr71.dll", std::string_view("atoi"), 0xf1
 constexpr Pe32ImportThunk crt_isdigit{"msvcr71.dll", std::string_view("isdigit"), 0xf1100240};
 constexpr Pe32ImportThunk crt_strncmp{"msvcr71.dll", std::string_view("strncmp"), 0xf1100250};
 constexpr Pe32ImportThunk crt_vsprintf{"msvcr71.dll", std::string_view("vsprintf"), 0xf1100260};
+constexpr Pe32ImportThunk crt_tolower{"msvcr71.dll", std::string_view("tolower"), 0xf1100270};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1244,6 +1258,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_isdigit,
             crt_strncmp,
             crt_vsprintf,
+            crt_tolower,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1472,30 +1487,32 @@ int wmain(int argc, wchar_t** argv) {
                     current = result;
                     return true;
                 }
-                if (current.eip == crt_isdigit.guest_address) {
+                if (current.eip == crt_isdigit.guest_address || current.eip == crt_tolower.guest_address) {
+                    const bool lowercasing = current.eip == crt_tolower.guest_address;
+                    const auto& thunk = lowercasing ? crt_tolower : crt_isdigit;
                     auto result = current;
                     bool unsupported = false;
                     pirates::x86_abi::cdecl_call(result, guest, 1, [&](auto args) {
                         const auto value = args[0];
-                        if (value == UINT32_MAX) { // EOF is distinct from unsigned byte 255.
-                            return 0u;
-                        }
                         constexpr std::uint32_t first_negative_byte = 0xffffff80;
                         if (value <= UINT8_MAX || value >= first_negative_byte) {
-                            return locale.digit_mask(static_cast<unsigned char>(value));
+                            if (lowercasing) {
+                                return locale.lowercase_int(value);
+                            }
+                            return value == UINT32_MAX ? 0u : locale.digit_mask(static_cast<unsigned char>(value));
                         }
                         unsupported = true;
                         Json event{{"event", "unsupported_ctype_argument"},
                                    {"severity", options.strict ? "fatal" : "warning"},
-                                   {"module", crt_isdigit.module},
-                                   {"symbol", "isdigit"},
+                                   {"module", thunk.module},
+                                   {"symbol", std::get<std::string_view>(thunk.symbol)},
                                    {"eip", hex32(current.eip)},
                                    {"argument", hex32(value)}};
                         if (options.strict) {
                             event.update(cpu.snapshot());
                         }
                         print_trace(event);
-                        return 0u;
+                        return lowercasing ? value : 0u;
                     });
                     if (unsupported && options.strict) {
                         return false;
