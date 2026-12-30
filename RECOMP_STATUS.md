@@ -21,6 +21,10 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- H43. Commit 6919a65 applies target-scoped fatal warnings to the native Win32 launcher. Fresh MSVC 19.44 Win32 C++23 Release configured, built and staged the Launcher component with no compiler or linker diagnostics. The generated project enables TreatWarningAsError and the staged executable hash matches the built artifact. The diff records 1 file changed, 1 insertion(+). Logs are under h43-win32-launcher-target. The native Win32 UI branch has no registered CTests.
+
+- Fresh linked desktop replay on the scalar-delete and odd-interpolation SDK snapshot passed with Khronos core and synchronization validation. The live guest received WM_SIZE at 462 by 273. The fixture verified client size, frame cap rejection and input, RNG, timer and frame replay. Log is scalar-odd-replay.log.
+
 - G39. Commit 98cd026 attributes the diagnostic zero-address stop as a guest execute fault and reports the preceding PC. All 38 strict PE32 fixture groups passed. Separate authored jump, return and nonzero unmapped controls verified the specialized path. The observed installed stop is a register-indirect call through EAX at guest PC 0x00500A13 with target zero. The diff records 2 files changed, 30 insertions(+). Logs are null-execution-standalone/null-execute-tests.log and pc2004-null-execution-scratch-diagnostic.jsonl.
 
 - The latest full Windows x64 Release build through scalar delete and odd interpolation passed 61 CTests in 40.67 seconds with one signed-FSR hardware skip. The odd case passed in 0.34 seconds and PE32 diagnostics in 20.81 seconds with Khronos validation enabled for GPU tests. Logs are scalar-odd-configure.log, scalar-odd-build.log and scalar-odd-ctest.log.
