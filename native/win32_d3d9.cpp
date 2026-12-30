@@ -38,6 +38,7 @@ static_assert(sizeof(D3DCAPS9) == 304 && offsetof(D3DCAPS9, DeviceType) == 0 && 
 constexpr auto guest_adapter_identifier_size = offsetof(D3DADAPTER_IDENTIFIER9, WHQLLevel) + sizeof(DWORD);
 static_assert(guest_adapter_identifier_size == 1100 && offsetof(D3DADAPTER_IDENTIFIER9, Description) == 512 &&
               offsetof(D3DADAPTER_IDENTIFIER9, VendorId) == 1064 && offsetof(D3DADAPTER_IDENTIFIER9, DeviceId) == 1068);
+static_assert(sizeof(D3DDISPLAYMODE) == 16 && offsetof(D3DDISPLAYMODE, Format) == 12);
 
 constexpr std::uint32_t token(Interface type, std::uint32_t slot) noexcept {
     return token_base + static_cast<std::uint32_t>(type) * interface_stride + slot * slot_stride;
@@ -54,6 +55,8 @@ constexpr std::array thunk_pages_table{
 // Slots are offsets in the SDK vtable. The guest stores four-byte thunk tokens.
 constexpr auto adapter_count = offsetof(IDirect3D9Vtbl, GetAdapterCount) / sizeof(void*);
 constexpr auto adapter_identifier = offsetof(IDirect3D9Vtbl, GetAdapterIdentifier) / sizeof(void*);
+constexpr auto adapter_mode_count = offsetof(IDirect3D9Vtbl, GetAdapterModeCount) / sizeof(void*);
+constexpr auto enum_adapter_modes = offsetof(IDirect3D9Vtbl, EnumAdapterModes) / sizeof(void*);
 constexpr auto device_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
@@ -74,7 +77,9 @@ struct Method {
 
 constexpr std::array common_methods{Method{0, 3, "QueryInterface"}, Method{1, 1, "AddRef"}, Method{2, 1, "Release"}};
 constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"},
-                                     Method{adapter_identifier, 4, "GetAdapterIdentifier"}, Method{device_caps, 4, "GetDeviceCaps"},
+                                     Method{adapter_identifier, 4, "GetAdapterIdentifier"},
+                                     Method{adapter_mode_count, 3, "GetAdapterModeCount"},
+                                     Method{enum_adapter_modes, 5, "EnumAdapterModes"}, Method{device_caps, 4, "GetDeviceCaps"},
                                      Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
     Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
@@ -168,11 +173,14 @@ constexpr std::size_t footprint(Interface type) noexcept {
 class Win32D3d9::Impl {
 public:
     Impl(std::uint32_t address, std::uint32_t size, std::shared_ptr<Win32D3d9Backend> backend,
-         Win32D3d9AdapterIdentity adapter)
+         Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes)
         : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)),
-          adapter_(std::move(adapter)) {
+          adapter_(std::move(adapter)), display_modes_(std::move(display_modes)) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
             throw std::invalid_argument("D3D9 bridge requires a dedicated writable guest arena and a backend");
+        }
+        if (display_modes_.size() > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("D3D9 display mode count exceeds the guest limit");
         }
     }
 
@@ -194,6 +202,7 @@ private:
     std::array<std::uint32_t, 2> free_{};
     std::shared_ptr<Win32D3d9Backend> backend_;
     Win32D3d9AdapterIdentity adapter_;
+    const std::vector<Win32D3d9DisplayMode> display_modes_;
     std::unordered_map<std::uint32_t, Object> objects_;
 };
 
@@ -367,6 +376,31 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             write32(identifier, offsetof(D3DADAPTER_IDENTIFIER9, DeviceId), adapter_.device_id);
             return S_OK;
         }
+        if (thunk.slot == adapter_mode_count) {
+            return args[1] == D3DADAPTER_DEFAULT
+                ? static_cast<std::uint32_t>(std::ranges::count(display_modes_, args[2], &Win32D3d9DisplayMode::format)) : 0u;
+        }
+        if (thunk.slot == enum_adapter_modes) {
+            if (args[1] != D3DADAPTER_DEFAULT || !args[4]) {
+                return invalid_call;
+            }
+            auto index = args[3];
+            for (const auto& mode : display_modes_) {
+                if (mode.format != args[2]) {
+                    continue;
+                }
+                if (index == 0) {
+                    const auto result = output(memory, args[4], sizeof(D3DDISPLAYMODE));
+                    write32(result, offsetof(D3DDISPLAYMODE, Width), mode.width);
+                    write32(result, offsetof(D3DDISPLAYMODE, Height), mode.height);
+                    write32(result, offsetof(D3DDISPLAYMODE, RefreshRate), mode.refresh_rate);
+                    write32(result, offsetof(D3DDISPLAYMODE, Format), mode.format);
+                    return S_OK;
+                }
+                --index;
+            }
+            return invalid_call;
+        }
         if (thunk.slot == device_caps) {
             if (args[1] != D3DADAPTER_DEFAULT) {
                 return invalid_call;
@@ -442,7 +476,12 @@ Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std:
 
 Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
                      Win32D3d9AdapterIdentity adapter)
-    : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend), std::move(adapter))) {}
+    : Win32D3d9(arena_address, arena_size, std::move(backend), std::move(adapter), {}) {}
+
+Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+                     Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes)
+    : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend), std::move(adapter),
+                                  std::move(display_modes))) {}
 
 Win32D3d9::~Win32D3d9() = default;
 
@@ -469,7 +508,7 @@ bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
         try {
             return impl_->dispatch(*thunk, args, memory);
         } catch (const X86MemoryFault&) {
-            if (thunk->type == Interface::factory && thunk->slot == adapter_identifier) {
+            if (thunk->type == Interface::factory && (thunk->slot == adapter_identifier || thunk->slot == enum_adapter_modes)) {
                 return invalid_call;
             }
             return thunk->type == Interface::exports ? 0 : bad_pointer;

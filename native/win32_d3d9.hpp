@@ -3,6 +3,7 @@
 #include "win32_thunks.hpp"
 
 #include <string>
+#include <vector>
 
 namespace pirates {
 
@@ -10,6 +11,14 @@ struct Win32D3d9AdapterIdentity {
     std::string description = "Pirates Direct3D9 surface bridge";
     std::uint32_t vendor_id{};
     std::uint32_t device_id{};
+};
+
+struct Win32D3d9DisplayMode {
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t refresh_rate;
+    std::uint32_t format;
+    bool operator==(const Win32D3d9DisplayMode&) const = default;
 };
 
 struct Win32D3d9Rect {
@@ -59,6 +68,8 @@ public:
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend);
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
               Win32D3d9AdapterIdentity adapter);
+    Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+              Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes);
     ~Win32D3d9();
     Win32D3d9(const Win32D3d9&) = delete;
     Win32D3d9& operator=(const Win32D3d9&) = delete;

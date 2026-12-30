@@ -103,6 +103,12 @@ public:
         put(parameters + 32, 1);
     }
 
+    explicit Fixture(std::vector<Win32D3d9DisplayMode> modes)
+        : graphics(std::make_shared<Win32D3d9>(arena, 4096, backend, Win32D3d9AdapterIdentity{}, std::move(modes))),
+          thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
+        put(parameters + 32, 1);
+    }
+
     void put(std::uint32_t address, std::uint32_t value) { x86_abi::write32(memory.write(address, 4), 0, value); }
     std::uint32_t get(std::uint32_t address) const { return x86_abi::read32(memory.read(address, 4)); }
     void guid(std::uint32_t address, const GUID& value) { std::memcpy(memory.write(address, 16).data(), &value, 16); }
@@ -248,6 +254,95 @@ void verify_adapter_identifier() {
     fill(long_name);
     check(long_name.method(long_name_factory, slot, {0, 0, output}) == 0, "Long adapter description lookup failed");
     verify_record(long_name, expected_record(std::string(511, 'x'), 1, 2));
+}
+
+void verify_adapter_modes() {
+    constexpr std::uint32_t count_slot = 6;
+    constexpr std::uint32_t enum_slot = 7;
+    constexpr std::uint32_t output = Fixture::out;
+    constexpr std::uint32_t size = 16;
+    constexpr std::uint32_t canary = 0xa5a5a5a5;
+    static_assert(sizeof(D3DDISPLAYMODE) == size && offsetof(D3DDISPLAYMODE, Width) == 0 &&
+                  offsetof(D3DDISPLAYMODE, Height) == 4 && offsetof(D3DDISPLAYMODE, RefreshRate) == 8 &&
+                  offsetof(D3DDISPLAYMODE, Format) == 12);
+
+    constexpr std::array rgb32{
+        Win32D3d9DisplayMode{1920, 1080, 144, D3DFMT_X8R8G8B8},
+        Win32D3d9DisplayMode{800, 600, 75, D3DFMT_X8R8G8B8},
+        Win32D3d9DisplayMode{800, 600, 60, D3DFMT_X8R8G8B8},
+    };
+    constexpr std::array rgb16{
+        Win32D3d9DisplayMode{640, 480, 60, D3DFMT_R5G6B5},
+        Win32D3d9DisplayMode{1024, 768, 60, D3DFMT_R5G6B5},
+    };
+    std::vector injected{rgb32[0], rgb16[0], rgb32[1], rgb16[1], rgb32[2]};
+    Fixture guest(injected);
+    injected[0] = {};
+    injected.clear();
+    const auto factory = guest.factory();
+    const auto count = [&](std::uint32_t adapter, std::uint32_t format) {
+        return guest.method(factory, count_slot, {adapter, format});
+    };
+    const auto enumerate = [&](std::uint32_t adapter, std::uint32_t format, std::uint32_t index, std::uint32_t address) {
+        return guest.method(factory, enum_slot, {adapter, format, index, address});
+    };
+    const auto fill = [&] {
+        guest.put(output - 4, canary);
+        for (std::uint32_t offset = 0; offset <= size; offset += 4) {
+            guest.put(output + offset, canary);
+        }
+    };
+    const auto verify_order = [&](std::uint32_t format, std::span<const Win32D3d9DisplayMode> expected) {
+        const auto mode_count = count(0, format);
+        check(mode_count == expected.size(), "GetAdapterModeCount differs from the injected mode list");
+        for (std::uint32_t index = 0; index < mode_count; ++index) {
+            fill();
+            check(enumerate(0, format, index, output) == 0, "EnumAdapterModes rejected an index included in the count");
+            const auto& mode = expected[index];
+            check(guest.get(output) == mode.width && guest.get(output + 4) == mode.height &&
+                      guest.get(output + 8) == mode.refresh_rate && guest.get(output + 12) == mode.format,
+                  "EnumAdapterModes changed mode fields or injected ordering");
+            check(guest.get(output - 4) == canary && guest.get(output + size) == canary,
+                  "EnumAdapterModes wrote outside a 16-byte guest mode");
+        }
+    };
+    verify_order(D3DFMT_X8R8G8B8, rgb32);
+    verify_order(D3DFMT_R5G6B5, rgb16);
+    verify_order(D3DFMT_X8R8G8B8, rgb32);
+
+    fill();
+    const auto total = count(0, D3DFMT_X8R8G8B8);
+    check(count(1, D3DFMT_X8R8G8B8) == 0 && count(UINT32_MAX, D3DFMT_X8R8G8B8) == 0 &&
+              count(0, D3DFMT_UNKNOWN) == 0 && count(0, D3DFMT_A8R8G8B8) == 0,
+          "GetAdapterModeCount advertised an invalid adapter or absent format");
+    check(enumerate(1, D3DFMT_X8R8G8B8, 0, output) == invalid_call &&
+              enumerate(0, D3DFMT_A8R8G8B8, 0, output) == invalid_call &&
+              enumerate(0, D3DFMT_X8R8G8B8, total, output) == invalid_call &&
+              enumerate(0, D3DFMT_X8R8G8B8, UINT32_MAX, output) == invalid_call,
+          "EnumAdapterModes accepted an invalid adapter, format or index");
+    check(guest.get(output - 4) == canary, "Invalid mode query touched the leading canary");
+    for (std::uint32_t offset = 0; offset <= size; offset += 4) {
+        check(guest.get(output + offset) == canary, "Invalid mode query modified guest output");
+    }
+
+    constexpr auto short_output = Fixture::scratch + 0xf4;
+    guest.put(short_output, canary);
+    guest.put(short_output + 8, canary);
+    const auto vtable = guest.get(factory);
+    for (const auto address : {0u, short_output, Fixture::read_only, factory}) {
+        check(enumerate(0, D3DFMT_X8R8G8B8, 0, address) == invalid_call,
+              "EnumAdapterModes accepted an invalid, short, read-only or reserved guest output");
+    }
+    check(guest.get(short_output) == canary && guest.get(short_output + 8) == canary &&
+              guest.get(Fixture::read_only) == 0 && guest.get(factory) == vtable,
+          "EnumAdapterModes modified a rejected output");
+    check(guest.method(factory, 2, {}) == 0, "Mode enumeration retained the factory");
+
+    Fixture headless_without_modes;
+    const auto empty_factory = headless_without_modes.factory();
+    check(headless_without_modes.method(empty_factory, count_slot, {0, D3DFMT_X8R8G8B8}) == 0 &&
+              headless_without_modes.method(empty_factory, enum_slot, {0, D3DFMT_X8R8G8B8, 0, output}) == invalid_call,
+          "Bridge without an injected mode list fabricated display modes");
 }
 
 void verify_factory_caps() {
@@ -439,12 +534,13 @@ void verify_arena_reuse() {
 int main() {
     try {
         verify_adapter_identifier();
+        verify_adapter_modes();
         verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall adapter identity, factory capabilities, lifetime, color pixels and depth restrictions");
+        std::puts("PASS: guest D3D9 stdcall adapter identity and modes, factory capabilities, lifetime, color and depth");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

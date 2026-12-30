@@ -2,6 +2,7 @@
 
 #include "vulkan_smoke.hpp"
 
+#include <windows.h>
 #include <d3d9.h>
 
 #include <algorithm>
@@ -20,6 +21,32 @@ using Usage = vk::ImageUsageFlagBits;
 using Layout = vk::ImageLayout;
 using Stage = vk::PipelineStageFlagBits2;
 using Access = vk::AccessFlagBits2;
+
+std::vector<Win32D3d9DisplayMode> primary_display_modes() {
+    DISPLAY_DEVICEW display{};
+    display.cb = sizeof(display);
+    for (DWORD index = 0; EnumDisplayDevicesW(nullptr, index, &display, 0); ++index) {
+        if ((display.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && display.DeviceName[0]) {
+            std::vector<Win32D3d9DisplayMode> result;
+            for (DWORD mode_index = 0; mode_index < ENUM_REGISTRY_SETTINGS; ++mode_index) {
+                DEVMODEW mode{};
+                mode.dmSize = sizeof(mode);
+                if (!EnumDisplaySettingsW(display.DeviceName, mode_index, &mode)) {
+                    break;
+                }
+                if (mode.dmBitsPerPel == 32 && mode.dmPelsWidth && mode.dmPelsHeight) {
+                    const Win32D3d9DisplayMode candidate{mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency,
+                                                         D3DFMT_X8R8G8B8};
+                    if (std::ranges::find(result, candidate) == result.end()) {
+                        result.push_back(candidate);
+                    }
+                }
+            }
+            return result;
+        }
+    }
+    return {};
+}
 
 class OwnedSurface final : public Win32D3d9Surface {
 public:
@@ -273,7 +300,8 @@ std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, 
     };
     auto* surfaces = &*owner->surfaces;
     std::shared_ptr<Win32D3d9Backend> backend(std::move(owner), surfaces);
-    return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend), std::move(adapter));
+    return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend), std::move(adapter),
+                                      primary_display_modes());
 }
 
 } // namespace pirates::smoke
