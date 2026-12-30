@@ -2618,10 +2618,14 @@ def main():
             ("fixture.dll", "Other", 1), ("fixture.dll", "Repeated", 1)
         ], result.stderr
         assert report_rows(report) == [("fixture.dll", "Repeated", 3), ("fixture.dll", "Other", 1)], report.read_text()
+        assert [json.loads(line)["event"] for line in result.stderr.splitlines()] == [
+            "unimplemented_iat", "unimplemented_iat", "execution_complete",
+        ], result.stderr
 
         strict_report = root / "strict.hpp"
-        result = invoke(exe, target, strict_report, "--strict-stubs", "--stub-abi", abi)
+        result = invoke(exe, target, strict_report, "--strict-stubs", "--stub-abi", abi, "--max-instructions", 3)
         assert result.returncode == 1, result.stderr
+        assert [json.loads(line)["event"] for line in result.stderr.splitlines()] == ["unimplemented_iat"], result.stderr
         hits = import_records(result)
         assert len(hits) == 1, result.stderr
         hit = hits[0]
@@ -2642,6 +2646,26 @@ def main():
         hits = import_records(result)
         assert [(hit["symbol"], hit["call_count"]) for hit in hits] == [("Other", 1)], result.stderr
         assert report_rows(missing_report) == [("fixture.dll", "Other", 1)], missing_report.read_text()
+
+        budget_report = root / "budget.hpp"
+        result = invoke(exe, target, budget_report, "--stub-abi", abi, "--max-instructions", 3)
+        observed, stopped = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and observed["event"] == "unimplemented_iat", result.stderr
+        assert stopped["event"] == "execution_stopped" and stopped["reason"] == "instruction_budget", stopped
+        assert stopped["instructions_executed"] == stopped["instruction_limit"] == 3, stopped
+        assert int(stopped["eip"], 16) - int(stopped["last_executed_eip"], 16) == 6, stopped
+        assert report_rows(budget_report) == [("fixture.dll", "Other", 1)], budget_report.read_text()
+
+        loop_target = root / "budget-loop.exe"
+        image = single_module_fixture(loop_target, ("GetLastError",))
+        write_kernel_fixture(loop_target, image, b"\x90\xeb\xfd", [])  # nop / jmp back to nop
+        result = invoke(exe, loop_target, budget_report, "--strict-stubs", "--max-instructions", 3)
+        stopped, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(budget_report) == [], result.stderr
+        assert stopped["event"] == "execution_stopped" and stopped["reason"] == "instruction_budget", stopped
+        assert stopped["severity"] == "fatal" and stopped["instructions_executed"] == stopped["instruction_limit"] == 3, stopped
+        assert int(stopped["eip"], 16) - int(stopped["last_executed_eip"], 16) == 1, stopped
+        print("PASS: diagnostic instruction cutoffs preserve ranked observations and distinguish budget, import and completion")
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)

@@ -96,6 +96,7 @@ public:
     std::uint32_t media_address() const noexcept { return media_address_; }
     std::uint32_t graphics_address() const noexcept { return graphics_address_; }
     std::uint32_t exit_code() const noexcept { return exit_code_; }
+    std::optional<ExecutionStop> execution_stop() const noexcept { return execution_stop_; }
     std::uint32_t guest_ecx() const { return reg(UC_X86_REG_ECX); }
     std::uint32_t crt_data_address() const noexcept { return teb_address_ + 3 * page_size; }
     std::uint32_t crt_arguments_address() const noexcept { return crt_data_address() + page_size; }
@@ -138,9 +139,11 @@ private:
     std::uint32_t teb_address_{};
     std::uint32_t exit_code_{};
     std::uint32_t last_instruction_{};
+    std::uint32_t last_prior_slice_instruction_{};
     bool hit_trap_{};
     bool exhausted_{};
     std::optional<X86FaultAccess> memory_fault_;
+    std::optional<ExecutionStop> execution_stop_;
     struct CallbackFrame {
         std::uint32_t cursor{};
         std::uint32_t end{};
@@ -518,6 +521,11 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
         exit_code_ = thread.eax;
         return GuestStep{GuestStepKind::halt};
     };
+    const auto stop_execution = [&](ExecutionStop::Reason reason) {
+        const auto last_eip = last_instruction_ ? last_instruction_ : last_prior_slice_instruction_;
+        execution_stop_ = ExecutionStop{reason, remaining_, last_eip};
+        return GuestStep{GuestStepKind::halt};
+    };
     if (thread.eip == diagnostic_return) {
         return return_from_entry();
     }
@@ -526,6 +534,9 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
     write32(memory.write(teb_address_ + 0x34, 4), 0, thread.last_error);
     hit_trap_ = exhausted_ = false;
     memory_fault_.reset();
+    if (last_instruction_) {
+        last_prior_slice_instruction_ = last_instruction_;
+    }
     last_instruction_ = 0;
     const auto status = uc_emu_start(engine_.get(), thread.eip, 0, 5'000'000, 0);
     thread.eip = reg(UC_X86_REG_EIP);
@@ -541,20 +552,22 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
     }
     checked(status, "Execute guest x86 instructions");
     if (exhausted_) {
-        throw std::runtime_error("Guest instruction budget exhausted");
+        return stop_execution(ExecutionStop::Reason::instruction_budget);
     }
     if (!hit_trap_) {
         std::size_t timed_out{};
         checked(uc_query(engine_.get(), UC_QUERY_TIMEOUT, &timed_out), "Query guest execution timeout");
-        if (!timed_out && !thread.eip) {
+        if (timed_out) {
+            return stop_execution(ExecutionStop::Reason::slice_timeout);
+        }
+        if (!thread.eip) {
             // Unicorn treats its zero end address as a successful stop before fetching from null.
             const auto detail = last_instruction_
                 ? std::format("Guest control flow reached address zero from guest PC {}", hex32(last_instruction_))
                 : "Guest control flow reached address zero";
             throw X86MemoryFault(detail.c_str(), {X86MemoryAccess::execute, 0, 1});
         }
-        throw std::runtime_error(timed_out ? "Guest execution timed out" :
-                                 "Guest execution stopped before an import or entry-point return");
+        throw std::runtime_error("Guest execution stopped before an import or entry-point return");
     }
     if (thread.eip == callback_return) {
         advance_callbacks(thread, memory);
@@ -634,6 +647,10 @@ X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->ini
 std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
 std::uint32_t DiagnosticCpu::graphics_address() const noexcept { return impl_->graphics_address(); }
 std::uint32_t DiagnosticCpu::exit_code() const noexcept { return impl_->exit_code(); }
+
+std::optional<DiagnosticCpu::ExecutionStop> DiagnosticCpu::execution_stop() const noexcept {
+    return impl_->execution_stop();
+}
 std::uint32_t DiagnosticCpu::guest_ecx() const { return impl_->guest_ecx(); }
 std::uint32_t DiagnosticCpu::crt_data_address() const noexcept { return impl_->crt_data_address(); }
 std::uint32_t DiagnosticCpu::crt_arguments_address() const noexcept { return impl_->crt_arguments_address(); }

@@ -1819,6 +1819,20 @@ int wmain(int argc, wchar_t** argv) {
         if (validation) {
             validation->require_clean();
         }
+        if (const auto stop = cpu.execution_stop()) {
+            const auto budget = stop->reason == DiagnosticCpu::ExecutionStop::Reason::instruction_budget;
+            Json event{{"event", "execution_stopped"}, {"severity", "fatal"},
+                       {"reason", budget ? "instruction_budget" : "slice_timeout"},
+                       {"detail", budget ? "Guest instruction budget exhausted" : "Guest execution timed out"},
+                       {"eip", hex32(thread.eip)}, {"eax", hex32(thread.eax)}, {"esp", hex32(thread.esp)},
+                       {"instruction_limit", options.instruction_limit},
+                       {"instructions_executed", options.instruction_limit - stop->instructions_remaining}};
+            if (stop->last_executed_eip) {
+                event["last_executed_eip"] = hex32(stop->last_executed_eip);
+            }
+            print_trace(event);
+            return static_cast<int>(GuestRunResult::fault);
+        }
         if (result == GuestRunResult::completed) {
             print_trace(Json{{"event", "execution_complete"}, {"guest_exit_code", cpu.exit_code()}});
         }

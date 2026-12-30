@@ -4,6 +4,8 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <optional>
+
 namespace pirates {
 
 inline constexpr std::uint32_t diagnostic_exit_thunk = 0xf1100000;
@@ -12,6 +14,13 @@ inline constexpr std::uint32_t diagnostic_crt_data_exports = 0xf1400000;
 
 class DiagnosticCpu {
 public:
+    struct ExecutionStop {
+        enum class Reason { instruction_budget, slice_timeout };
+        Reason reason;
+        std::uint64_t instructions_remaining;
+        std::uint32_t last_executed_eip;
+    };
+
     DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
                   bool vulkan_d3d9 = false);
     ~DiagnosticCpu();
@@ -23,6 +32,7 @@ public:
     [[nodiscard]] std::uint32_t media_address() const noexcept;
     [[nodiscard]] std::uint32_t graphics_address() const noexcept;
     [[nodiscard]] std::uint32_t exit_code() const noexcept;
+    [[nodiscard]] std::optional<ExecutionStop> execution_stop() const noexcept;
     [[nodiscard]] std::uint32_t guest_ecx() const;
     [[nodiscard]] std::uint32_t crt_data_address() const noexcept;
     [[nodiscard]] std::uint32_t crt_arguments_address() const noexcept;
