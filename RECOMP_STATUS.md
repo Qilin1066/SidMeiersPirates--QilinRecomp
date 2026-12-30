@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The adapter-identifier snapshot passed 64 Windows x64 Release CTests in 36.69 seconds with one signed-FSR hardware skip. Khronos core and synchronization validation were enabled. All four freshly packaged SDK archives matched their current build products. Strict Clang 23.1.5 also passed the three focused Vulkan/D3D9 tests in 1.05 seconds. Logs are d3d9-identifier-full-build.log, d3d9-identifier-full-ctest.log, d3d9-identifier-sdk-hashes.log and d3d9-c20734c-clang/adapter-3b8c513.log.
+
 - G39 / F33. Commit 3b8c513 implements IDirect3D9 GetAdapterIdentifier in the 1,100-byte x86 layout. The Vulkan bridge supplies the selected adapter name, vendor and device IDs. Authored native and guest tests verified flags, bounded strings, exact output extents and canaries. Windows x64 Release targeted CTest passed 2/2 in 0.66 seconds under Khronos core and synchronization validation. The installed probe passed the adapter identifier and reached GetAdapterModeCount for adapter 0 and X8R8G8B8 at guest return 0x005CC8B3. The diff records 4 files changed, 152 insertions(+), 9 deletions(-). Logs are d3d9-identifier-source/ctest.log, d3d9-identifier-source/gpu-identity.log and pc2004-d3d9-identifier-integrated-diagnostic.jsonl.
 
 - The full Windows x64 Release build and CTest run through GetDeviceCaps passed 64 tests in 36.86 seconds with one signed-FSR hardware skip. Vulkan core and synchronization validation were enabled. Logs are d3d9-caps-full-build.log and d3d9-caps-full-ctest.log. The exact caps commit also rebuilt cleanly with Clang 23.1.5 and passed 3/3 focused tests in 1.04 seconds under validation. Log is d3d9-c20734c-clang/caps-1ee2168.log.
