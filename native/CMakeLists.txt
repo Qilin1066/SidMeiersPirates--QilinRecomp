@@ -485,6 +485,7 @@ if(WIN32)
             URL https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4
             URL_HASH SHA256=ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            SYSTEM
         )
         FetchContent_MakeAvailable(unicorn)
         add_executable(PiratesPe32Diagnostic pe32_diagnostic.cpp pe32_diagnostic_cpu.cpp)

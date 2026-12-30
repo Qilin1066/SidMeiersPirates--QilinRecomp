@@ -42,10 +42,10 @@ struct Instruction {
     std::uint16_t size{};
     unsigned int opcode{};
     Flow flow{Flow::next};
-    std::optional<Rva> direct;
-    std::optional<OperandMemory> memory;
-    std::optional<CompareBound> bound;
-    std::optional<std::uint32_t> addend;
+    std::optional<Rva> direct{};
+    std::optional<OperandMemory> memory{};
+    std::optional<CompareBound> bound{};
+    std::optional<std::uint32_t> addend{};
     x86_reg operand_reg{X86_REG_INVALID};
     bool restores_frame{};
 

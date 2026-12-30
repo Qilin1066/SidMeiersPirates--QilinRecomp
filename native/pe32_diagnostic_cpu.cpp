@@ -131,8 +131,8 @@ private:
     bool exhausted_{};
     std::optional<X86FaultAccess> memory_fault_;
     struct CallbackFrame {
-        std::uint32_t cursor;
-        std::uint32_t end;
+        std::uint32_t cursor{};
+        std::uint32_t end{};
         std::uint32_t return_address;
         std::uint32_t entry_esp;
         std::uint32_t entry_eax;

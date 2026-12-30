@@ -175,8 +175,8 @@ constexpr std::size_t shard_fanout = 64;
 struct MetadataShard {
     std::string name;
     std::size_t offset{};
-    std::span<const std::byte> data;
-    std::span<const pirates::Pe32AnalysisImport> imports;
+    std::span<const std::byte> data{};
+    std::span<const pirates::Pe32AnalysisImport> imports{};
     std::size_t child_begin{};
     std::size_t child_end{};
 };
