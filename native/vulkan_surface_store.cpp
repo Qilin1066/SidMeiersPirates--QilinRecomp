@@ -46,6 +46,33 @@ vk::FormatFeatureFlags required_features(vk::ImageUsageFlags usage) {
     return features;
 }
 
+struct SurfaceSupport {
+    vk::ImageAspectFlags depth;
+    vk::FormatFeatureFlags features;
+};
+
+SurfaceSupport validate_surface(const vk::raii::PhysicalDevice& physical, const VulkanSurfaceDesc& desc) {
+    const auto depth = depth_stencil_aspects(desc.format);
+    if (!desc.extent.width || !desc.extent.height || !desc.usage || (desc.usage & ~supported_usage) ||
+        (!depth && !stretch_rect_detail::supported_color(desc.format)) ||
+        (depth && (desc.usage & (Usage::eColorAttachment | Usage::eStorage))) ||
+        (!depth && ((desc.usage & Usage::eDepthStencilAttachment) || desc.discardable))) {
+        throw std::invalid_argument("Invalid Vulkan surface description");
+    }
+    const auto features = physical.getFormatProperties(desc.format).optimalTilingFeatures;
+    const auto required = required_features(desc.usage);
+    if ((features & required) != required) {
+        throw std::invalid_argument("Vulkan surface format lacks required usage features");
+    }
+    const auto limits = physical.getImageFormatProperties(desc.format, vk::ImageType::e2D,
+                                                           vk::ImageTiling::eOptimal, desc.usage, {});
+    if (desc.extent.width > limits.maxExtent.width || desc.extent.height > limits.maxExtent.height ||
+        !(limits.sampleCounts & vk::SampleCountFlagBits::e1)) {
+        throw std::invalid_argument("Vulkan surface exceeds image format limits");
+    }
+    return {depth, features};
+}
+
 vk::raii::DeviceMemory allocate_device_local(const vk::raii::PhysicalDevice& physical,
                                              const vk::raii::Device& device,
                                              const vk::raii::Image& image) {
@@ -71,24 +98,7 @@ vk::Image temporary_handle(const VulkanSurfaceLease& image) noexcept {
 
 VulkanSurface::VulkanSurface(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                              const VulkanSurfaceDesc& desc) {
-    const auto depth = depth_stencil_aspects(desc.format);
-    if (!desc.extent.width || !desc.extent.height || !desc.usage || (desc.usage & ~supported_usage) ||
-        (!depth && !stretch_rect_detail::supported_color(desc.format)) ||
-        (depth && (desc.usage & (Usage::eColorAttachment | Usage::eStorage))) ||
-        (!depth && ((desc.usage & Usage::eDepthStencilAttachment) || desc.discardable))) {
-        throw std::invalid_argument("Invalid Vulkan surface description");
-    }
-    const auto features = physical.getFormatProperties(desc.format).optimalTilingFeatures;
-    const auto required = required_features(desc.usage);
-    if ((features & required) != required) {
-        throw std::invalid_argument("Vulkan surface format lacks required usage features");
-    }
-    const auto limits = physical.getImageFormatProperties(desc.format, vk::ImageType::e2D,
-                                                           vk::ImageTiling::eOptimal, desc.usage, {});
-    if (desc.extent.width > limits.maxExtent.width || desc.extent.height > limits.maxExtent.height ||
-        !(limits.sampleCounts & vk::SampleCountFlagBits::e1)) {
-        throw std::invalid_argument("Vulkan surface exceeds image format limits");
-    }
+    const auto [depth, features] = validate_surface(physical, desc);
     description_ = {
         .format = desc.format, .extent = desc.extent, .usage = desc.usage, .features = features,
         .plain_depth_stencil = static_cast<bool>(depth && (desc.usage & Usage::eDepthStencilAttachment)),
@@ -147,6 +157,17 @@ VulkanSurfaceStore::VulkanSurfaceStore(const vk::raii::PhysicalDevice& physical,
     : physical_(physical), device_(device) {
     const auto maximum = physical_.getProperties().limits.maxImageDimension2D;
     image_limit_ = vk::Extent2D{maximum, maximum};
+}
+
+bool VulkanSurfaceStore::supports(const VulkanSurfaceDesc& desc) const {
+    try {
+        static_cast<void>(validate_surface(physical_, desc));
+        return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (const vk::FormatNotSupportedError&) {
+        return false;
+    }
 }
 
 VulkanSurfaceLease VulkanSurfaceStore::allocate(const VulkanSurfaceDesc& desc) const {

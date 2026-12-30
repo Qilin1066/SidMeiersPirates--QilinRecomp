@@ -48,6 +48,7 @@ public:
     std::unique_ptr<Win32D3d9Surface> create_surface(const Win32D3d9SurfaceDesc& description) override;
     std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
                                const Win32D3d9StretchRect& request) override;
+    [[nodiscard]] bool supports_surface_format(std::uint32_t format, bool depth_stencil) const override;
 
 private:
     std::shared_ptr<VulkanSurfaceStore> store_;

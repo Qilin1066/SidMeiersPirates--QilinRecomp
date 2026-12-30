@@ -39,7 +39,12 @@ struct ProbeSurface final : Win32D3d9Surface {
 };
 
 struct ProbeBackend final : Win32D3d9Backend {
+    bool supports_surface_format(std::uint32_t format, bool depth_stencil) const override {
+        return format == (depth_stencil ? depth_format : color_format);
+    }
+
     std::unique_ptr<Win32D3d9Surface> create_surface(const Win32D3d9SurfaceDesc& description) override {
+        ++creations;
         if (description.width > 16 || description.height > 16) {
             return {};
         }
@@ -76,6 +81,9 @@ struct ProbeBackend final : Win32D3d9Backend {
 
     std::size_t live{};
     std::size_t calls{};
+    std::size_t creations{};
+    std::uint32_t color_format = D3DFMT_A8R8G8B8;
+    std::uint32_t depth_format = D3DFMT_D24S8;
     ProbeSurface* last_surface{};
     std::optional<Win32D3d9StretchRect> last_request{};
     std::uint32_t result{};
@@ -487,6 +495,79 @@ void verify_device_type() {
           "CheckDeviceType used a matching enumerated format instead of the current desktop format");
 }
 
+void verify_device_format() {
+    constexpr std::uint32_t slot = 10;
+    constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
+    constexpr std::uint32_t color = D3DFMT_A8R8G8B8;
+    constexpr std::uint32_t depth = D3DFMT_D24S8;
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
+    Fixture guest({desktop}, desktop);
+    const auto factory = guest.factory();
+    const auto description = guest.thunks.describe(guest.entry(factory, slot));
+    check(description && description->interface_name == "IDirect3D9" &&
+              description->symbol == Pe32ImportSymbol{std::string_view{"CheckDeviceFormat"}},
+          "CheckDeviceFormat was not published in the guest IDirect3D9 vtable");
+    const auto query = [&](std::uint32_t adapter, std::uint32_t type, std::uint32_t screen, std::uint32_t usage,
+                           std::uint32_t resource, std::uint32_t format) {
+        return guest.method(factory, slot, {adapter, type, screen, usage, resource, format});
+    };
+    const auto surface = [&](std::uint32_t usage, std::uint32_t format) {
+        return query(0, D3DDEVTYPE_HAL, display, usage, D3DRTYPE_SURFACE, format);
+    };
+
+    check(surface(D3DUSAGE_RENDERTARGET, color) == 0 && surface(D3DUSAGE_DEPTHSTENCIL, depth) == 0,
+          "CheckDeviceFormat rejected a backend-supported surface role");
+    check(surface(D3DUSAGE_RENDERTARGET, D3DFMT_R8G8B8) == not_available &&
+              surface(D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8) == not_available &&
+              surface(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D32) == not_available,
+          "CheckDeviceFormat advertised a surface format absent from this backend");
+    check(surface(D3DUSAGE_RENDERTARGET, depth) == not_available &&
+              surface(D3DUSAGE_DEPTHSTENCIL, color) == invalid_call &&
+              surface(D3DUSAGE_DEPTHSTENCIL, display) == invalid_call &&
+              surface(D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL, color) == invalid_call,
+          "CheckDeviceFormat accepted a mismatched or combined surface role");
+
+    guest.backend->color_format = D3DFMT_X8R8G8B8;
+    guest.backend->depth_format = D3DFMT_D32;
+    check(surface(D3DUSAGE_RENDERTARGET, display) == 0 && surface(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D32) == 0 &&
+              surface(D3DUSAGE_RENDERTARGET, color) == not_available &&
+              surface(D3DUSAGE_DEPTHSTENCIL, depth) == not_available,
+          "CheckDeviceFormat ignored the backend's role-specific capabilities");
+    guest.backend->depth_format = D3DFMT_D16;
+    check(surface(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D16) == 0 &&
+              surface(D3DUSAGE_RENDERTARGET, D3DFMT_D16) == not_available,
+          "CheckDeviceFormat did not distinguish the depth-only D16 role");
+    guest.backend->color_format = D3DFMT_R8G8B8;
+    check(surface(D3DUSAGE_RENDERTARGET, D3DFMT_R8G8B8) == not_available,
+          "CheckDeviceFormat accepted a format outside the guest render-target contract");
+    guest.backend->color_format = color;
+
+    check(surface(0, color) == not_available &&
+              surface(D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING, color) == not_available &&
+              query(0, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE, color) == not_available,
+          "CheckDeviceFormat advertised an unsupported usage or resource role");
+    check(surface(D3DUSAGE_RENDERTARGET, D3DFMT_UNKNOWN) == invalid_call &&
+              query(0, D3DDEVTYPE_HAL, D3DFMT_UNKNOWN, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, color) == invalid_call &&
+              query(0, D3DDEVTYPE_HAL, color, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, color) == not_available,
+          "CheckDeviceFormat accepted an invalid or mismatched display or check format");
+    check(query(0, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET, 0, color) == invalid_call &&
+              query(0, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET, 99, color) == invalid_call &&
+              query(1, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, color) == invalid_call,
+          "CheckDeviceFormat accepted an invalid resource type or adapter");
+    check(query(0, 99, display, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, color) == invalid_call &&
+              query(0, D3DDEVTYPE_REF, display, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, color) == not_available,
+          "CheckDeviceFormat accepted an invalid or unimplemented device");
+    check(guest.backend->creations == 0 && guest.backend->live == 0 && guest.backend->calls == 0 &&
+              guest.method(factory, 2, {}) == 0,
+          "CheckDeviceFormat allocated a surface, submitted work or retained the factory");
+
+    Fixture missing(std::vector{desktop});
+    const auto missing_factory = missing.factory();
+    check(missing.method(missing_factory, slot, {0, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET,
+                                                D3DRTYPE_SURFACE, color}) == not_available,
+          "CheckDeviceFormat inferred support without a current desktop mode");
+}
+
 void verify_factory_caps() {
     constexpr std::uint32_t slot = 14;
     constexpr std::uint32_t output = Fixture::out;
@@ -679,12 +760,13 @@ int main() {
         verify_adapter_modes();
         verify_current_adapter_mode();
         verify_device_type();
+        verify_device_format();
         verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall adapter identity, modes, device-type checks, capabilities, lifetime, color and depth");
+        std::puts("PASS: guest D3D9 stdcall adapter modes, device type and format, capabilities, lifetime, color and depth");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

@@ -91,6 +91,18 @@ std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexc
     return std::nullopt;
 }
 
+std::optional<VulkanSurfaceDesc> surface_description(const Win32D3d9SurfaceDesc& description) {
+    const auto format = surface_format(description);
+    if (!format) {
+        return std::nullopt;
+    }
+    const auto usage = description.depth_stencil ? Usage::eDepthStencilAttachment : Usage::eColorAttachment;
+    return VulkanSurfaceDesc{
+        .format = *format, .extent = {description.width, description.height},
+        .usage = usage | Usage::eTransferSrc | Usage::eTransferDst, .discardable = description.discardable,
+    };
+}
+
 std::optional<ColorBlitRect> rectangle(const std::optional<Win32D3d9Rect>& rect) noexcept {
     if (!rect) {
         return std::nullopt;
@@ -239,17 +251,13 @@ VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical,
       transfer_queue_(std::make_unique<VulkanD3d9TransferQueue>(device, transfer_queue_family)) {}
 
 std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32D3d9SurfaceDesc& description) {
-    const auto format = surface_format(description);
-    if (!format) {
+    const auto surface_desc = surface_description(description);
+    if (!surface_desc) {
         return nullptr;
     }
-    const auto usage = description.depth_stencil ? Usage::eDepthStencilAttachment : Usage::eColorAttachment;
     auto surface = std::make_unique<OwnedSurface>(store_);
     try {
-        surface->id = store_->create({
-            .format = *format, .extent = {description.width, description.height},
-            .usage = usage | Usage::eTransferSrc | Usage::eTransferDst, .discardable = description.discardable,
-        });
+        surface->id = store_->create(*surface_desc);
     } catch (const vk::FormatNotSupportedError&) {
         return nullptr;
     } catch (const vk::OutOfDeviceMemoryError&) {
@@ -258,6 +266,11 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
         throw std::bad_alloc();
     }
     return surface;
+}
+
+bool VulkanD3d9Surfaces::supports_surface_format(std::uint32_t format, bool depth_stencil) const {
+    const auto description = surface_description({1, 1, format, depth_stencil});
+    return description && store_->supports(*description);
 }
 
 std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,

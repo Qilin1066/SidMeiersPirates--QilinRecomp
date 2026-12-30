@@ -59,6 +59,7 @@ public:
     // Return the raw 32-bit HRESULT and retain resources for any submitted work internally.
     virtual std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
                                        const Win32D3d9StretchRect& request) = 0;
+    [[nodiscard]] virtual bool supports_surface_format(std::uint32_t, bool) const { return false; }
 };
 
 // A single guest dispatch thread owns one bridge and its dedicated writable x86 arena.

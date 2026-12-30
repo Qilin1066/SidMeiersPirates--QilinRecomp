@@ -73,6 +73,7 @@ public:
     VulkanSurfaceStore(const VulkanSurfaceStore&) = delete;
     VulkanSurfaceStore& operator=(const VulkanSurfaceStore&) = delete;
 
+    [[nodiscard]] bool supports(const VulkanSurfaceDesc& desc) const;
     [[nodiscard]] VulkanSurfaceId create(const VulkanSurfaceDesc& desc);
     [[nodiscard]] VulkanSurfaceLease acquire(VulkanSurfaceId id) const;
     // Invalidates the ID immediately. In-flight work retains its own leases.
