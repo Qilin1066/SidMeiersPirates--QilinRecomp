@@ -1,5 +1,6 @@
 """Exercise diagnostic IAT tracing with an original synthetic x86 PE32 image."""
 
+import ctypes
 import json
 from pathlib import Path
 import re
@@ -612,6 +613,71 @@ def memmove_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def locale_fixture(path):
+    image = single_module_fixture(path, ("setlocale",), b"MSVCR71.dll")
+    kernel = ctypes.windll.kernel32
+    locale_id = kernel.GetUserDefaultLCID()
+
+    def nls_part(kind):
+        buffer = ctypes.create_unicode_buffer(128)
+        assert kernel.GetLocaleInfoW(locale_id, kind, buffer, len(buffer)) > 1
+        return buffer.value
+
+    code_page = nls_part(0x1004)
+    if code_page == "0":
+        code_page = str(kernel.GetACP())
+    default = f"{nls_part(0x1001)}_{nls_part(0x1002)}.{code_page}".encode("mbcs", errors="replace")
+    mixed = b"LC_COLLATE=C;LC_CTYPE=" + default + b";LC_MONETARY=C;LC_NUMERIC=C;LC_TIME=C"
+    code = bytearray(bytes.fromhex("89e5"))  # mov ebp,esp
+    relocations = []
+    strings = {}
+    cursor = IDATA_RAW + 0x120
+
+    def address(value):
+        nonlocal cursor
+        if value not in strings:
+            data = value + bytes(1)
+            assert cursor + len(data) <= RELOC_RAW
+            strings[value] = IDATA_RVA + cursor - IDATA_RAW
+            image[cursor:cursor + len(data)] = data
+            cursor += len(data)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + strings[value]))
+
+    def query(category, requested, expected):
+        if requested is None:
+            code.extend(bytes.fromhex("6a00"))
+        else:
+            code.append(0x68)  # push guest string pointer
+            address(requested)
+        code.extend(bytes((0x6A, category & 0xff)))
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+        code.extend(bytes.fromhex("83c408"))  # cdecl cleanup
+        if expected is None:
+            code.extend(bytes.fromhex("85c074020f0b"))  # require NULL
+        else:
+            code.extend(bytes.fromhex("89c6bf"))  # compare guest result and expected string
+            address(expected)
+            code.append(0xB9)
+            code.extend(struct.pack("<I", len(expected) + 1))
+            code.extend(bytes.fromhex("fcf3a674020f0b"))
+
+    query(0, None, b"C")
+    query(2, b"", default)
+    query(5, None, b"C")
+    query(0, None, mixed)
+    query(2, b"fictional", None)
+    query(-1, None, None)
+    query(2, None, default)
+    query(0, b"C", b"C")
+    query(2, None, b"C")
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # verify original esp and return
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -771,6 +837,13 @@ def main():
         result = invoke(exe, memmove_target, memmove_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: diagnostic CRT memmove overlapping ranges, invalid source and zero size")
+
+        locale_target = root / "crt-locale.exe"
+        locale_report = root / "locale-stubs.hpp"
+        locale_fixture(locale_target)
+        result = invoke(exe, locale_target, locale_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(locale_report) == [], result.stderr
+        print("PASS: diagnostic CRT locale defaults, mixed categories, invalid requests and cdecl return")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"

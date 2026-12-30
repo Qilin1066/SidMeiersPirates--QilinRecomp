@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <clocale>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -143,6 +144,85 @@ std::string guest_ansi(std::wstring_view value) {
     }
     return result;
 }
+
+std::string default_legacy_locale_name() {
+    const auto user_locale = GetUserDefaultLCID();
+    const auto get_part = [user_locale](LCTYPE part) -> std::wstring {
+        std::array<wchar_t, 128> text{};
+        const int length = GetLocaleInfoW(user_locale, part, text.data(), static_cast<int>(text.size()));
+        return length > 1 ? std::wstring(text.data(), static_cast<std::size_t>(length - 1)) : std::wstring{};
+    };
+    const auto language = get_part(LOCALE_SENGLANGUAGE);
+    const auto country = get_part(LOCALE_SENGCOUNTRY);
+    auto code_page = get_part(LOCALE_IDEFAULTANSICODEPAGE);
+    if (language.empty() || country.empty() || code_page.empty()) {
+        return {};
+    }
+    if (code_page == L"0") {
+        code_page = std::to_wstring(GetACP());
+    }
+    return guest_ansi(language + L"_" + country + L"." + code_page);
+}
+
+class DiagnosticLocale {
+public:
+    DiagnosticLocale(std::uint32_t address, std::span<std::byte> storage)
+        : address_(address), storage_(storage), native_(default_legacy_locale_name()) {}
+
+    std::uint32_t set(std::uint32_t category, std::uint32_t request, const X86Memory& guest) {
+        if (category > LC_TIME) {
+            return 0;
+        }
+        auto selection = categories_;
+        if (request) {
+            const auto requested = guest.string(request);
+            if (requested.empty() ? native_.empty() : requested != "C") {
+                return 0;
+            }
+            if (category == LC_ALL) {
+                selection.fill(requested.empty());
+            } else {
+                selection[category - 1] = requested.empty();
+            }
+        }
+        const auto name = format(category, selection);
+        if (name.size() >= storage_.size()) {
+            return 0;
+        }
+        std::memcpy(storage_.data(), name.c_str(), name.size() + 1);
+        categories_ = selection;
+        return address_;
+    }
+
+private:
+    using Categories = std::array<bool, 5>;
+    static_assert(LC_ALL == 0 && LC_COLLATE == 1 && LC_CTYPE == 2 && LC_MONETARY == 3 &&
+                  LC_NUMERIC == 4 && LC_TIME == 5);
+
+    std::string format(std::uint32_t category, const Categories& selection) const {
+        const auto label = [&](bool use_native) -> std::string_view {
+            return use_native ? std::string_view(native_) : std::string_view("C");
+        };
+        if (category != LC_ALL) {
+            return std::string(label(selection[category - 1]));
+        }
+        if (std::ranges::all_of(selection, [&](bool value) { return value == selection.front(); })) {
+            return std::string(label(selection.front()));
+        }
+        constexpr std::array names{"LC_COLLATE=", ";LC_CTYPE=", ";LC_MONETARY=", ";LC_NUMERIC=", ";LC_TIME="};
+        std::string result;
+        for (std::size_t index = 0; index < selection.size(); ++index) {
+            result.append(names[index]);
+            result.append(label(selection[index]));
+        }
+        return result;
+    }
+
+    std::uint32_t address_;
+    std::span<std::byte> storage_;
+    std::string native_;
+    Categories categories_{};
+};
 
 void append_command_argument(std::wstring& line, std::wstring_view argument) {
     const bool quoted = argument.empty() || argument.find_first_of(L" \t") != std::wstring_view::npos;
@@ -313,8 +393,11 @@ constexpr Pe32ImportThunk get_command_line{"kernel32.dll", std::string_view("Get
 constexpr Pe32ImportThunk crt_malloc{"msvcr71.dll", std::string_view("malloc"), 0xf11000d0};
 constexpr Pe32ImportThunk crt_free{"msvcr71.dll", std::string_view("free"), 0xf11000e0};
 constexpr Pe32ImportThunk crt_memmove{"msvcr71.dll", std::string_view("memmove"), 0xf11000f0};
+constexpr Pe32ImportThunk crt_setlocale{"msvcr71.dll", std::string_view("setlocale"), 0xf1100100};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
+constexpr std::uint32_t crt_locale_offset = 8;
+constexpr std::size_t crt_locale_capacity = 2048;
 
 struct Observation {
     std::uint64_t count{};
@@ -472,6 +555,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_malloc,
             crt_free,
             crt_memmove,
+            crt_setlocale,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -481,6 +565,8 @@ int wmain(int argc, wchar_t** argv) {
         const auto main_arguments = prepare_main_arguments(options, target, cpu.crt_arguments_address(), memory);
         const auto crt_data = cpu.crt_data_address();
         pirates::x86_abi::write32(memory.write(crt_data + crt_fmode_offset, 4), 0, _O_TEXT);
+        const auto locale_address = crt_data + crt_locale_offset;
+        DiagnosticLocale locale(locale_address, memory.write(locale_address, crt_locale_capacity));
         const auto media = std::make_shared<Win32Media>(Win32MediaConfig{cpu.media_address(),
                                                                        DiagnosticCpu::media_size, true});
         const auto clock = std::make_shared<pirates::ManualWin32Clock>();
@@ -593,6 +679,12 @@ int wmain(int argc, wchar_t** argv) {
                             std::memmove(destination.data(), source.data(), source.size());
                         }
                         return args[0];
+                    });
+                    return true;
+                }
+                if (current.eip == crt_setlocale.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
+                        return locale.set(args[0], args[1], guest);
                     });
                     return true;
                 }
