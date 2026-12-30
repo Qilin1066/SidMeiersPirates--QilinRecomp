@@ -37,6 +37,8 @@ constexpr std::size_t max_ansi_string = 32768;
 constexpr std::size_t guest_msg_size = 28;
 constexpr std::size_t guest_cs_size = 24;
 constexpr std::size_t guest_find_data_size = 320;
+constexpr std::uint32_t guest_mouse_keys_size = 28;
+static_assert(sizeof(MOUSEKEYS) == guest_mouse_keys_size);
 constexpr std::uint32_t thunk_base = 0xf1000000;
 constexpr std::uint32_t thunk_stride = 16;
 // Each isolated runtime models one process. Worker IDs occupy the range below it.
@@ -70,7 +72,8 @@ enum class Api : std::uint32_t {
     GetFileAttributes, FindFirst, FindNext, FindClose,
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
-    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi
+    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
+    SystemParametersInfoAnsi
 };
 
 struct Definition {
@@ -140,8 +143,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetCurrentThreadId", 0, 0},
     Definition{"kernel32.dll", "GetTickCount", 0, 0},
     Definition{"kernel32.dll", "GetVersionExA", 1, FALSE},
+    Definition{"user32.dll", "SystemParametersInfoA", 4, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetVersionExAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::SystemParametersInfoAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -180,6 +184,7 @@ std::string_view trace_api(Api api) {
     case Api::GetSystemTimeAsFileTime: return "kernel32.dll!GetSystemTimeAsFileTime";
     case Api::GetTickCount: return "kernel32.dll!GetTickCount";
     case Api::GetVersionExAnsi: return "kernel32.dll!GetVersionExA";
+    case Api::SystemParametersInfoAnsi: return "user32.dll!SystemParametersInfoA";
     case Api::Sleep: return "kernel32.dll!Sleep";
     case Api::Rand: return "msvcrt.dll!rand";
     case Api::Srand: return "msvcrt.dll!srand";
@@ -218,6 +223,13 @@ std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::u
                 throw std::runtime_error("Unexpected GetVersionExA size in trace");
             }
             return x86_abi::TraceOutput{args[0], args[1]};
+        }
+        if (api == Api::SystemParametersInfoAnsi) {
+            if (args.size() != 5 || args[0] != SPI_GETMOUSEKEYS || args[1] != guest_mouse_keys_size ||
+                args[4] != guest_mouse_keys_size) {
+                throw std::runtime_error("Unexpected SystemParametersInfoA MouseKeys query in trace");
+            }
+            return x86_abi::TraceOutput{args[2], guest_mouse_keys_size};
         }
         if (api == Api::PeekMessage) {
             return x86_abi::TraceOutput{args[0], guest_msg_size};
@@ -1822,6 +1834,22 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         std::memcpy(output.data(), &version, size);
         return TRUE;
     }
+    case Api::SystemParametersInfoAnsi: {
+        if (args[0] != SPI_GETMOUSEKEYS) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+        if (args[1] != guest_mouse_keys_size || read32(memory.read(args[2], 4)) != guest_mouse_keys_size) {
+            api_error(ERROR_INVALID_PARAMETER);
+        }
+        const auto output = memory.write(args[2], guest_mouse_keys_size);
+        MOUSEKEYS settings{};
+        settings.cbSize = guest_mouse_keys_size;
+        if (!::SystemParametersInfoA(SPI_GETMOUSEKEYS, guest_mouse_keys_size, &settings, 0)) {
+            api_error(GetLastError());
+        }
+        std::memcpy(output.data(), &settings, output.size());
+        return TRUE;
+    }
     case Api::Sleep:
         timing_.sleep(args[0]);
         return 0;
@@ -1938,13 +1966,13 @@ bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* 
         };
         if (auto* trace = impl_->trace()) {
             if (const auto name = trace_api(api); !name.empty()) {
-                std::array<std::uint32_t, 4> traced_args{};
+                std::array<std::uint32_t, 5> traced_args{};
                 auto observed_args = args;
                 if (api == Api::ClientToScreen || api == Api::ScreenToClient) {
                     try {
                         const auto point = memory.read(args[1], 8);
                         traced_args = {args[0], args[1], read32(point, 0), read32(point, 4)};
-                        observed_args = traced_args;
+                        observed_args = std::span(traced_args).first(4);
                     } catch (const X86MemoryFault&) {
                         // The live thunk owns access checks and the guest's LastError.
                     }
@@ -1952,6 +1980,14 @@ bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* 
                     try {
                         traced_args = {args[0], read32(memory.read(args[0], 4))};
                         observed_args = std::span(traced_args).first(2);
+                    } catch (const X86MemoryFault&) {
+                        // The live thunk owns access checks and the guest's LastError.
+                    }
+                } else if (api == Api::SystemParametersInfoAnsi && args[0] == SPI_GETMOUSEKEYS &&
+                           args[1] == guest_mouse_keys_size) {
+                    try {
+                        traced_args = {args[0], args[1], args[2], args[3], read32(memory.read(args[2], 4))};
+                        observed_args = traced_args;
                     } catch (const X86MemoryFault&) {
                         // The live thunk owns access checks and the guest's LastError.
                     }

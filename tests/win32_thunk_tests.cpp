@@ -1523,6 +1523,74 @@ public:
     bool corrupt_address{};
 };
 
+void mouse_keys_calls(const std::filesystem::path& root) {
+    constexpr auto name = "SystemParametersInfoA";
+    constexpr std::uint32_t size = 28;
+    constexpr auto out = Guest::data + 1;
+    constexpr auto short_buffer = Guest::last_byte - 3;
+    const auto imports = Win32Thunks::imports();
+    const auto slot = std::ranges::find_if(imports, [name](const auto& entry) {
+        return std::get<std::string_view>(entry.symbol) == name;
+    });
+    check(slot != imports.end() && slot != imports.begin() && slot->module == "user32.dll" &&
+          std::get<std::string_view>((slot - 1)->symbol) == "GetVersionExA" &&
+          slot->guest_address == (slot - 1)->guest_address + 16, "SystemParametersInfoA lost its appended token");
+
+    MOUSEKEYS native{};
+    native.cbSize = size;
+    check(::SystemParametersInfoA(SPI_GETMOUSEKEYS, size, &native, 0) == TRUE, "Native MouseKeys query failed");
+    const auto expected = std::as_bytes(std::span{&native, 1});
+    const auto query = [&](Win32Thunks& runtime, Guest& guest) {
+        auto guarded = guest.memory.write(out - 1, size + 2);
+        std::ranges::fill(guarded, std::byte{0xa5});
+        guest.put(out, size);
+        guest.cpu.last_error = ERROR_BUSY;
+        check(guest.call(runtime, name, {SPI_GETMOUSEKEYS, size, out, 0}) == TRUE &&
+              std::ranges::equal(guest.memory.read(out, size), expected) && guest.cpu.last_error == ERROR_BUSY &&
+              guarded.front() == std::byte{0xa5} && guarded.back() == std::byte{0xa5},
+              "SystemParametersInfoA changed MouseKeys layout, guards, or guest LastError");
+    };
+    const auto failures = [&](Win32Thunks& runtime, Guest& guest) {
+        guest.put(out, size - 1);
+        guest.put(out + 4, 0xdecafbad);
+        check(guest.call(runtime, name, {SPI_GETMOUSEKEYS, size - 1, out, 0}) == FALSE &&
+              guest.cpu.last_error == ERROR_INVALID_PARAMETER &&
+              guest.call(runtime, name, {SPI_GETMOUSEKEYS, size, out, 0}) == FALSE &&
+              guest.cpu.last_error == ERROR_INVALID_PARAMETER && guest.get(out) == size - 1 &&
+              guest.get(out + 4) == 0xdecafbad, "SystemParametersInfoA accepted an invalid MouseKeys size");
+        guest.put(short_buffer, size);
+        std::memcpy(guest.ro.data(), &size, sizeof(size));
+        check(guest.call(runtime, name, {SPI_GETMOUSEKEYS, size, short_buffer, 0}) == FALSE &&
+              guest.cpu.last_error == ERROR_NOACCESS && guest.get(short_buffer) == size &&
+              guest.call(runtime, name, {SPI_GETMOUSEKEYS, size, Guest::read_only, 0}) == FALSE &&
+              guest.cpu.last_error == ERROR_NOACCESS && guest.get(Guest::read_only) == size,
+              "SystemParametersInfoA accepted incomplete or read-only MouseKeys memory");
+        guest.put(out, size);
+        check(guest.call(runtime, name, {SPI_SETMOUSEKEYS, size, out, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE}) == FALSE &&
+              guest.cpu.last_error == ERROR_NOT_SUPPORTED && guest.get(out + 4) == 0xdecafbad,
+              "Unsupported MouseKeys write did not fail without touching guest output");
+    };
+
+    InMemoryTrace trace;
+    Guest guest;
+    {
+        Win32Thunks record(root, {}, {}, {.trace = &trace});
+        query(record, guest);
+        failures(record, guest);
+    }
+    check(trace.entries.size() == 6 && trace.entries.front().api == "user32.dll!SystemParametersInfoA" &&
+          trace.entries.front().args == std::vector<std::uint32_t>{SPI_GETMOUSEKEYS, size, out, 0, size} &&
+          trace.entries.front().result.writes.size() == 1 && trace.entries.front().result.writes.front().address == out &&
+          std::ranges::equal(trace.entries.front().result.writes.front().bytes, expected) &&
+          std::ranges::all_of(std::span(trace.entries).subspan(1), [](const auto& entry) { return entry.result.writes.empty(); }),
+          "SystemParametersInfoA trace lost the MouseKeys request, result, or failure boundaries");
+    trace.replay = true;
+    Win32Thunks playback(root, {}, {}, {.trace = &trace});
+    query(playback, guest);
+    failures(playback, guest);
+    check(trace.cursor == trace.entries.size(), "SystemParametersInfoA did not consume the MouseKeys trace");
+}
+
 void version_info_calls(const std::filesystem::path& root) {
     constexpr auto name = "GetVersionExA";
     constexpr auto out = Guest::data + 1;
@@ -1944,6 +2012,7 @@ int main(int argc, char** argv) {
         timing_calls(data.path);
         tick_count_calls(data.path);
         version_info_calls(data.path);
+        mouse_keys_calls(data.path);
         file_time_calls(data.path);
         replay_calls(data.path);
         std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");
