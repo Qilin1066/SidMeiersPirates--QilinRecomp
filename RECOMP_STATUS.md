@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The Windows x64 Release CTest run through ANSI version retrieval and the final FSR fixture passed 58 tests in 24.60 seconds with one signed-FSR hardware skip. Khronos core and synchronization validation were enabled. Logs are version-data-integrated-build.log and version-data-integrated-ctest.log. The fresh installed trace pc2004-version-data-integrated-diagnostic.jsonl reproduced the VerQueryValueA stop with the image hash unchanged.
+
 - G39. Commit ae82270 retrieves the diagnostic main-image ANSI version block. The native x86 oracle identified the copy extent, short-buffer behavior and FE2X scratch marker. All 29 strict authored PE32 fixture groups passed, including full-byte readback, truncation, failure codes, canaries and bounded guest output. The installed-data trace advanced to VerQueryValueA at guest return 0x004FDDCC. The diff records 2 files changed, 178 insertions(+), 12 deletions(-). Logs are getfileversioninfo-x86-oracle/installed.log, fileversion-info-standalone/version-info-tests.log and pc2004-version-info-scratch-diagnostic.jsonl.
 
 - The isolated Windows x64 Release interpolation run passed 10/10 tests in 19.13 seconds with Khronos core and synchronization validation, including the final pass in 0.60 seconds. Logs are inpainting-final-configure.log, inpainting-final-build.log and inpainting-final-ctest.log.
