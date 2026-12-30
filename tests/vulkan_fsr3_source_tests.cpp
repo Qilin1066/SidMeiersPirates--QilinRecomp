@@ -869,9 +869,10 @@ void check_interpolation_setup_gpu(const std::filesystem::path& shader_path,
         vk::DescriptorPoolSize{Descriptor::eStorageBuffer, 1},
         vk::DescriptorPoolSize{Descriptor::eUniformBuffer, 1},
     };
-    const auto layout = device.createDescriptorSetLayout({.bindingCount = bindings.size(), .pBindings = bindings.data()});
+    const auto layout = device.createDescriptorSetLayout({.bindingCount = static_cast<std::uint32_t>(bindings.size()),
+                                                           .pBindings = bindings.data()});
     const auto pool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
-        .maxSets = 1, .poolSizeCount = sizes.size(), .pPoolSizes = sizes.data()});
+        .maxSets = 1, .poolSizeCount = static_cast<std::uint32_t>(sizes.size()), .pPoolSizes = sizes.data()});
     const auto sets = device.allocateDescriptorSets({.descriptorPool = *pool, .descriptorSetCount = 1,
                                                      .pSetLayouts = &*layout});
     const auto set = *sets.front();
