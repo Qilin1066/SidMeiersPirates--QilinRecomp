@@ -1569,36 +1569,61 @@ def file_version_query_fixture(path, mode):
         "mixed_case": (0x1A0, b"vArFiLeInFo\\tRaNsLaTiOn\0"),
         "repeated_separator": (0x1C0, b"\\\\VarFileInfo\\\\Translation\\\0"),
     }
+    string_paths = {
+        "file_version": (0x140, b"\\StringFileInfo\\040904E4\\FileVersion\0"),
+        "file_version_mixed": (0x168, b"sTrInGfIlEiNfO\\\\040904e4\\fIlEvErSiOn\\\0"),
+        "alternate_version": (0x190, b"\\StringFileInfo\\041103A4\\FileVersion\0"),
+        "absent_version": (0x1B8, b"\\StringFileInfo\\00000000\\FileVersion\0"),
+    }
+    string_query = mode in ("file-version", "file-version-alternate")
     version_capacity = 96 if mode == "truncated" else 188
-    if mode == "translation":
-        def version_node(name, value=b"", *, children=b"", value_type=0):
-            node = bytearray(struct.pack("<HHH", 0, len(value), value_type) + (name + "\0").encode("utf-16le"))
-            node.extend(bytes((-len(node)) % 4))
-            node.extend(value + children)
-            struct.pack_into("<H", node, 0, len(node))
-            return node
 
-        for offset, text in translation_paths.values():
+    def version_node(name, value=b"", *, children=b"", value_type=0):
+        value_length = len(value) // 2 if value_type else len(value)
+        node = bytearray(struct.pack("<HHH", 0, value_length, value_type) + (name + "\0").encode("utf-16le"))
+        node.extend(bytes((-len(node)) % 4))
+        node.extend(value + children)
+        struct.pack_into("<H", node, 0, len(node))
+        return node
+
+    if mode == "translation" or string_query:
+        query_paths = translation_paths if mode == "translation" else string_paths
+        for offset, text in query_paths.values():
             image[IDATA_RAW + offset:IDATA_RAW + offset + len(text)] = text
         close_handle = b"\0\0CloseHandle\0"
         image[IDATA_RAW + 0x1E0:IDATA_RAW + 0x1E0 + len(close_handle)] = close_handle
         for table in (0x60, 0xA0):
             struct.pack_into("<4I", image, IDATA_RAW + table,
                              IDATA_RVA + 0x110, IDATA_RVA + 0xF0, IDATA_RVA + 0x1E0, 0)
-        pairs = struct.pack("<4H", 0x0409, 1252, 0x0411, 932)
-        translation = version_node("Translation", pairs)
-        var_file = version_node("VarFileInfo", children=translation, value_type=1)
         root_size, = struct.unpack_from("<H", resource, 0x60)
-        translation_value = root_size + len(var_file) - len(pairs)
-        resource[0x60 + root_size:0x60 + root_size + len(var_file)] = var_file
-        root_size += len(var_file)
+        if mode == "translation":
+            pairs = struct.pack("<4H", 0x0409, 1252, 0x0411, 932)
+            translation = version_node("Translation", pairs)
+            child = version_node("VarFileInfo", children=translation, value_type=1)
+            translation_value = root_size + len(child) - len(pairs)
+        else:
+            first_value = "1.2.3.4\0".encode("utf-16le")
+            second_value = "5.6.7.8.9\0".encode("utf-16le")
+            first_leaf = version_node("FileVersion", first_value, value_type=1)
+            second_leaf = version_node("FileVersion", second_value, value_type=1)
+            first_table = version_node("040904E4", children=first_leaf, value_type=1)
+            second_table = version_node("041103A4", children=second_leaf, value_type=1)
+            child = version_node("StringFileInfo", children=first_table + second_table, value_type=1)
+            first_wide_at = root_size + len(child) - len(second_table) - len(first_value)
+            second_wide_at = root_size + len(child) - len(second_value)
+        resource[0x60 + root_size:0x60 + root_size + len(child)] = child
+        root_size += len(child)
         struct.pack_into("<H", resource, 0x60, root_size)
         struct.pack_into("<I", resource, 0x4C, root_size)
         struct.pack_into("<I", image, 0x80 + 24 + 116, 0x60 + root_size)
         version_capacity = 2 * root_size + 4
 
     # EBX points to the version block, EDI to the two output cells, ESI to the launch path.
-    if mode == "translation":
+    if string_query:
+        code = bytearray(bytes.fromhex("89e581ec500300008d5c24048dbc24380200008db42440020000"))
+        # Fill the output block before GetFileVersionInfoA so ANSI conversion's exact writes are visible.
+        code.extend(bytes.fromhex("578d7c2404b98c000000b8a5a5a5a5fcf3ab5f"))
+    elif mode == "translation":
         code = bytearray(bytes.fromhex("89e581ec800200008d5c24048dbc24700100008db42478010000"))
     else:
         code = bytearray(bytes.fromhex("89e581ece00100008d5c24048dbc24c80000008db424d0000000"))
@@ -1640,6 +1665,8 @@ def file_version_query_fixture(path, mode):
         else:
             if alias in translation_paths:
                 offset = translation_paths[alias][0]
+            elif alias in string_paths:
+                offset = string_paths[alias][0]
             else:
                 offset = {"root": 0x161, "double": 0x160, "empty": 0x140, "missing": 0x170}[alias]
             push(IMAGE_BASE + IDATA_RVA + offset, relocated=True)
@@ -1663,6 +1690,22 @@ def file_version_query_fixture(path, mode):
             expect(bytes.fromhex("8d83") + struct.pack("<I", pointer) + bytes.fromhex("3907"))
         expected_length = ((value_len if result else 0) if length else 0x12345678)
         expect(bytes.fromhex("817f04") + struct.pack("<I", expected_length))
+
+    def seed_error():
+        code.extend(bytes.fromhex("6a00"))
+        call(KERNEL_IAT + 8)  # CloseHandle(NULL) leaves a nonzero LastError for the query to replace.
+        expect_eax(0)
+
+    def check_ansi_text(alias, wide_at, text, *, length=True):
+        seed_error()
+        query(alias, 1, 0, pointer=root_size + 4 + wide_at, value_len=len(text), length=length)
+        code.extend(bytes.fromhex("8b07"))
+        for offset in range(0, len(text), 4):
+            chunk = text[offset:offset + 4]
+            comparison = bytes((0x81, 0x78, offset)) if len(chunk) == 4 else bytes((0x66, 0x81, 0x78, offset))
+            expect(comparison + chunk)
+        expect(bytes.fromhex("8078ffa5"))
+        expect(bytes((0x80, 0x78, len(text), 0xA5)))
 
     push(260)
     code.extend(bytes.fromhex("566a00"))
@@ -1692,15 +1735,24 @@ def file_version_query_fixture(path, mode):
         query("missing", 0, 1813)
     elif mode == "translation":
         for alias in translation_paths:
-            code.extend(bytes.fromhex("6a00"))
-            call(KERNEL_IAT + 8)  # CloseHandle(NULL) leaves a nonzero LastError for the query to clear.
-            expect_eax(0)
+            seed_error()
             query(alias, 1, 0, pointer=translation_value, value_len=len(pairs), length=alias != "mixed_case")
             expect(bytes.fromhex("8b0781380904e404"))
             expect(bytes.fromhex("8178041104a403"))
+    elif mode == "file-version":
+        check_ansi_text("file_version", first_wide_at, b"1.2.3.4\0")
+        check_ansi_text("file_version_mixed", first_wide_at, b"1.2.3.4\0", length=False)
+        expect(bytes.fromhex("81bb") + struct.pack("<I", first_wide_at) + first_value[:4])
+    elif mode == "file-version-alternate":
+        check_ansi_text("alternate_version", second_wide_at, b"5.6.7.8.9\0")
+        seed_error()
+        query("absent_version", 0, 1813)
     else:
         query("root", None, None, fault=mode)
-    expect(bytes.fromhex("8d8580fdffff39c4" if mode == "translation" else "8d8520feffff39c4"))
+    if string_query:
+        expect(bytes.fromhex("8d85b0fcffff39c4"))
+    else:
+        expect(bytes.fromhex("8d8580fdffff39c4" if mode == "translation" else "8d8520feffff39c4"))
     code.extend(bytes.fromhex("89ec31c0c3"))
     assert len(code) <= IDATA_RAW - TEXT_RAW
     write_kernel_fixture(path, image, code, relocations)
@@ -2495,6 +2547,12 @@ def main():
         result = invoke(exe, version_target, version_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(version_report) == [], result.stderr
         print("PASS: diagnostic VerQueryValueA translation aliases, language and code-page pairs and LastError")
+
+        for mode in ("file-version", "file-version-alternate"):
+            file_version_query_fixture(version_target, mode)
+            result = invoke(exe, version_target, version_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(version_report) == [], (mode, result.stderr)
+        print("PASS: diagnostic VerQueryValueA FileVersion ANSI conversion, language tables and exact output extent")
 
         icon_target = root / "load-icon.exe"
         icon_report = root / "load-icon-stubs.hpp"

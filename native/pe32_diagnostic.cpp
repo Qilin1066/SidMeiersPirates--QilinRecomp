@@ -657,6 +657,19 @@ bool is_version_translation_path(std::string_view path) {
            next_version_component(path).empty();
 }
 
+std::string file_version_table(std::string_view path) {
+    if (normalized_module(std::string(next_version_component(path))) != "stringfileinfo") {
+        return {};
+    }
+    auto table = normalized_module(std::string(next_version_component(path)));
+    if (table.size() != 8 || table.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        normalized_module(std::string(next_version_component(path))) != "fileversion" ||
+        !next_version_component(path).empty()) {
+        return {};
+    }
+    return table;
+}
+
 struct VersionNode {
     std::span<const std::byte> bytes;
     std::size_t key_end;
@@ -741,6 +754,63 @@ std::uint32_t query_version_translation(const X86Memory& memory, std::span<const
     }
     const auto address = args[0] + static_cast<std::uint32_t>((leaf->bytes.data() + offset) - block.data());
     return write_version_value(memory, args[2], address, length_output, leaf->value_length, thread);
+}
+
+std::uint32_t query_file_version(const X86Memory& memory, std::span<const std::uint32_t> args,
+                                 std::span<std::byte> length_output, X86ThreadState& thread,
+                                 std::string_view table_key) {
+    const auto header = memory.read(args[0], version_key_offset);
+    const auto block_length = static_cast<std::uint16_t>(pirates::x86_abi::read32(header));
+    if (block_length < version_key_offset + 2) {
+        thread.last_error = ERROR_INVALID_DATA;
+        return 0;
+    }
+    const auto block = memory.read(args[0], block_length);
+    const auto root = version_node(block);
+    const auto strings = root ? version_child(*root, "stringfileinfo") : std::nullopt;
+    const auto table = strings ? version_child(*strings, table_key) : std::nullopt;
+    const auto leaf = table ? version_child(*table, "fileversion") : std::nullopt;
+    if (!leaf) {
+        thread.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
+        return 0;
+    }
+    const auto offset = align_version_field(leaf->key_end + 2);
+    const auto wide_bytes = std::size_t{leaf->value_length} * sizeof(wchar_t);
+    if (!leaf->text || !wide_bytes || offset > leaf->bytes.size() || wide_bytes > leaf->bytes.size() - offset) {
+        thread.last_error = ERROR_INVALID_DATA;
+        return 0;
+    }
+    const auto marker_end = block.size() + sizeof(std::uint32_t);
+    const auto version_with_marker = memory.read(args[0], marker_end);
+    if (pirates::x86_abi::read32(version_with_marker, block.size()) != version_ansi_marker) {
+        thread.last_error = ERROR_INVALID_DATA;
+        return 0;
+    }
+    std::wstring wide(leaf->value_length, L'\0');
+    const auto* wide_value = leaf->bytes.data() + offset;
+    std::memcpy(wide.data(), wide_value, wide_bytes);
+    const auto terminator = wide.find(L'\0');
+    if (terminator == std::wstring::npos) {
+        thread.last_error = ERROR_INVALID_DATA;
+        return 0;
+    }
+    const auto ansi = guest_ansi(std::wstring_view(wide).substr(0, terminator));
+    const auto wide_offset = static_cast<std::size_t>(wide_value - block.data());
+    const auto ansi_length = ansi.size() + 1;
+    if (ansi_length > block.size() - wide_offset) {
+        thread.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return 0;
+    }
+    // FE2X blocks reserve an ANSI copy at the same relative offset after the marker.
+    const auto ansi_offset = marker_end + wide_offset;
+    if (std::uint64_t{args[0]} + ansi_offset + ansi_length > pirates::x86_abi::address_limit) {
+        throw X86MemoryFault("Version string output crosses the x86 address limit",
+                             {X86MemoryAccess::write, args[0], ansi_offset + ansi_length});
+    }
+    const auto address = args[0] + static_cast<std::uint32_t>(ansi_offset);
+    const auto output = memory.write(address, ansi_length);
+    std::memcpy(output.data(), ansi.c_str(), output.size());
+    return write_version_value(memory, args[2], address, length_output, static_cast<std::uint32_t>(ansi_length), thread);
 }
 
 pirates::Win32ResourceIdentifier diagnostic_icon_name(const X86Memory& memory, std::uint32_t value,
@@ -1529,7 +1599,9 @@ int wmain(int argc, wchar_t** argv) {
                     pirates::x86_abi::stdcall(result, guest, 4, [&](auto args) {
                         const auto sub_block = args[1] ? guest.string(args[1]) : std::string_view{};
                         const bool root = sub_block.find_first_not_of('\\') == std::string_view::npos;
-                        unsupported = !root && !is_version_translation_path(sub_block);
+                        const bool translation = !root && is_version_translation_path(sub_block);
+                        const auto table = root || translation ? std::string{} : file_version_table(sub_block);
+                        unsupported = !root && !translation && table.empty();
                         if (unsupported) {
                             Json event{{"event", "unsupported_version_query"},
                                        {"severity", options.strict ? "fatal" : "warning"},
@@ -1554,8 +1626,13 @@ int wmain(int argc, wchar_t** argv) {
                             result.last_error = ERROR_RESOURCE_TYPE_NOT_FOUND;
                             return 0u;
                         }
-                        return root ? query_root_version_value(guest, args, length_output, result)
-                                    : query_version_translation(guest, args, length_output, result);
+                        if (root) {
+                            return query_root_version_value(guest, args, length_output, result);
+                        }
+                        if (translation) {
+                            return query_version_translation(guest, args, length_output, result);
+                        }
+                        return query_file_version(guest, args, length_output, result, table);
                     });
                     if (unsupported && options.strict) {
                         return false;
