@@ -37,7 +37,7 @@ def synchronize_divergence_reductions(data):
 
 
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
-                 divergence=False, portable_divergence=False):
+                 divergence=False, portable_divergence=False, flow_v5=False):
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -64,7 +64,14 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         digest = "0e817869b80bcbbfc2d2d9d03cb78ea06d8051b53d2b04b411aad6a44fe3151d"
         expected_workgroup = (256, 1, 1)
         expected_bindings = {("storage_image", 0, binding, 1) for binding in range(128, 132)}
-    shader_path = SHADER_ROOT / f"ffx_opticalflow_{name}_pass.hlsl"
+    shader_file = f"ffx_opticalflow_{name}_pass.hlsl"
+    if flow_v5:
+        name = "compute_optical_flow_v5"
+        shader_file = "ffx_opticalflow_compute_optical_flow_advanced_pass_v5.hlsl"
+        digest = "fa1c4b1df45cb045f8d98b0815c65eb7273f5ff8ec912186c5f28fb3d60d256d"
+        expected_workgroup = (64, 1, 1)
+        expected_bindings = LUMA_BINDINGS | {("sampled_image", 0, 1, 1), ("storage_image", 0, 129, 1)}
+    shader_path = SHADER_ROOT / shader_file
     shader_header = GPU_ROOT / "opticalflow" / f"ffx_opticalflow_{name}.h"
     source_paths = (*SHARED_SOURCES, shader_path, shader_header, *extra_sources)
     sources = {path: (sdk / path).read_bytes() for path in source_paths}
@@ -89,7 +96,9 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             "-I", str(staging / GPU_ROOT), "-Fo", str(shader), str(staging / shader_path),
         ], check=True)
         data = shader.read_bytes()
-        info = inspect_portable_spirv(data)
+        info = inspect_portable_spirv(data, subgroup_arithmetic=flow_v5)
+        if flow_v5 and not {"GroupNonUniform", "GroupNonUniformArithmetic"} <= set(info.capabilities):
+            raise ValueError("Expected subgroup arithmetic in the stock optical-flow V5 shader")
         bindings = {(item.kind, item.set, item.binding, item.count) for item in info.descriptors}
         if (info.entry_point != "CS" or info.workgroup_size != expected_workgroup or bindings != expected_bindings):
             raise ValueError("Unexpected optical-flow shader interface")
@@ -110,12 +119,13 @@ def main():
     pass_options.add_argument("--divergence", action="store_true", help="Build the stock scene-change divergence pass")
     pass_options.add_argument("--portable-divergence", action="store_true",
                               help="Build divergence with synchronized shared-memory reductions")
+    pass_options.add_argument("--flow-v5", action="store_true", help="Build the stock subgroup optical-flow V5 search pass")
     args = parser.parse_args()
     try:
         digest = compile_luma(args.sdk_root.resolve(strict=True), args.dxc.resolve(strict=True),
                               args.spirv_val.resolve(strict=True), args.output.resolve(),
                               pyramid=args.pyramid, histogram=args.histogram, divergence=args.divergence,
-                              portable_divergence=args.portable_divergence)
+                              portable_divergence=args.portable_divergence, flow_v5=args.flow_v5)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -126,6 +136,8 @@ def main():
         name = "stock scene-change divergence"
     if args.portable_divergence:
         name = "scene-change divergence with workgroup barriers"
+    if args.flow_v5:
+        name = "stock V5 search"
     print(f"PASS: validated FSR 3.1.6 optical-flow {name} shader (SHA-256 {digest})")
     return 0
 

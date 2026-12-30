@@ -105,6 +105,15 @@ class SpirvContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsigned 32-bit"):
             inspect_portable_spirv(sample_module(atomic_signed=True))
 
+    def test_subgroup_arithmetic_requires_explicit_profile(self):
+        for capability in (61, 63):
+            with self.assertRaisesRegex(ValueError, f"capability {capability}"):
+                inspect_portable_spirv(sample_module(capability=capability))
+            self.assertEqual(len(inspect_portable_spirv(
+                sample_module(capability=capability), subgroup_arithmetic=True).capabilities), 1)
+        with self.assertRaisesRegex(ValueError, "capability 62"):
+            inspect_portable_spirv(sample_module(capability=62), subgroup_arithmetic=True)
+
     def test_rejects_optional_capabilities_and_extensions(self):
         with self.assertRaisesRegex(ValueError, "Nonportable FSR SPIR-V capability 9"):
             inspect_portable_spirv(sample_module(capability=9))

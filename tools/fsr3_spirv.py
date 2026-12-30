@@ -51,6 +51,7 @@ PORTABLE_CAPABILITIES = {
     55: "StorageImageReadWithoutFormat",
     56: "StorageImageWriteWithoutFormat",
 }
+SUBGROUP_ARITHMETIC_CAPABILITIES = {61: "GroupNonUniform", 63: "GroupNonUniformArithmetic"}
 DESCRIPTOR_DECORATIONS = set(Decoration)
 DESCRIPTOR_STORAGE_CLASSES = set(StorageClass)
 TYPE_OPERATIONS = {
@@ -111,7 +112,8 @@ def _literal_string(words: tuple[int, ...]) -> str:
 
 
 class _Declarations:
-    def __init__(self):
+    def __init__(self, subgroup_arithmetic):
+        self.allowed_capabilities = PORTABLE_CAPABILITIES | (SUBGROUP_ARITHMETIC_CAPABILITIES if subgroup_arithmetic else {})
         self.types = {}
         self.constants = {}
         self.names = {}
@@ -156,7 +158,7 @@ class _Declarations:
             self.atomic_images.add(operands[2])
         elif opcode == Op.CAPABILITY:
             capability, = operands
-            if capability not in PORTABLE_CAPABILITIES:
+            if capability not in self.allowed_capabilities:
                 raise ValueError(f"Nonportable FSR SPIR-V capability {capability}")
             self.capabilities.add(capability)
         elif opcode == Op.EXTENSION:
@@ -254,13 +256,13 @@ class _Declarations:
             raise ValueError("Invalid SPIR-V compute workgroup size")
 
         self.check_storage_images()
-        capabilities = tuple(PORTABLE_CAPABILITIES[capability] for capability in sorted(self.capabilities))
+        capabilities = tuple(self.allowed_capabilities[capability] for capability in sorted(self.capabilities))
         return SpirvInfo(name, size, self.descriptors(), capabilities)
 
 
-def inspect_portable_spirv(blob: bytes) -> SpirvInfo:
+def inspect_portable_spirv(blob: bytes, *, subgroup_arithmetic=False) -> SpirvInfo:
     """Check AMD's portable compute path and return metadata for a Vulkan host."""
-    declarations = _Declarations()
+    declarations = _Declarations(subgroup_arithmetic)
     try:
         for opcode, operands in _instructions(blob):
             declarations.read(opcode, operands)
