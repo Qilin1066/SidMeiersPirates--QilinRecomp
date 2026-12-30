@@ -1295,14 +1295,21 @@ void check_interpolation_previous_depth_gpu(const std::filesystem::path& shader_
     }
 }
 
-void check_interpolation_game_vectors_gpu(const std::filesystem::path& shader_path,
-                                          const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
+enum class InterpolationVectorField { game, optical_flow };
+
+void check_interpolation_vectors_gpu(const std::filesystem::path& shader_path,
+                                     const vk::raii::PhysicalDevice& physical, std::uint32_t family,
+                                     InterpolationVectorField field) {
+    const bool optical_flow = field == InterpolationVectorField::optical_flow;
     constexpr std::uint32_t side = 8;
     constexpr auto pixels = side * side;
     constexpr vk::Extent3D extent{side, side, 1};
+    const vk::Extent3D color_extent = optical_flow ? vk::Extent3D{8 * side, 8 * side, 1} : extent;
     constexpr float priority = 1.f;
     const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
-    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceVulkan13Features features13{
+        .robustImageAccess = optical_flow ? VK_TRUE : VK_FALSE, .synchronization2 = VK_TRUE,
+    };
     const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info});
     const auto queue = device.getQueue(family, 0);
     const auto sampler = device.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
@@ -1312,9 +1319,14 @@ void check_interpolation_game_vectors_gpu(const std::filesystem::path& shader_pa
     constexpr auto storage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
                              vk::ImageUsageFlagBits::eTransferDst;
     std::array<std::uint32_t, 48> params{}; // 192-byte DX-layout cbFI
-    std::fill_n(params.begin(), 4, side); // renderSize and displaySize
-    params[32 / 4] = params[36 / 4] = side; // colorRectSize, no letterboxing
-    params[52 / 4] = std::bit_cast<std::uint32_t>(0.5f); // view depth = 0.5 / device depth
+    std::fill_n(params.begin(), 4, color_extent.width); // renderSize and displaySize
+    params[32 / 4] = params[36 / 4] = color_extent.width; // colorRectSize, no letterboxing
+    if (optical_flow) {
+        params[80 / 4] = params[84 / 4] = std::bit_cast<std::uint32_t>(1.f / color_extent.width);
+        params[88 / 4] = 8; // opticalFlowBlockSize
+    } else {
+        params[52 / 4] = std::bit_cast<std::uint32_t>(0.5f); // view depth = 0.5 / device depth
+    }
     const auto constants = make_buffer(physical, device, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer);
     std::array<std::uint32_t, 2 * pixels> result{};
     const auto readback = make_buffer(physical, device, sizeof(result), vk::BufferUsageFlagBits::eTransferDst);
@@ -1323,18 +1335,22 @@ void check_interpolation_game_vectors_gpu(const std::filesystem::path& shader_pa
 
     using Descriptor = vk::DescriptorType;
     constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
-    constexpr std::array bindings{
-        vk::DescriptorSetLayoutBinding{0, Descriptor::eSampledImage, 1, stage, nullptr},
-        vk::DescriptorSetLayoutBinding{1, Descriptor::eSampledImage, 1, stage, nullptr},
-        vk::DescriptorSetLayoutBinding{2, Descriptor::eSampledImage, 1, stage, nullptr},
-        vk::DescriptorSetLayoutBinding{3, Descriptor::eSampledImage, 1, stage, nullptr},
-        vk::DescriptorSetLayoutBinding{4, Descriptor::eSampledImage, 1, stage, nullptr},
+    constexpr std::array game_inputs{0u, 1u, 2u, 3u, 4u};
+    constexpr std::array flow_inputs{0u, 3u, 4u};
+    const std::span<const std::uint32_t> input_bindings = optical_flow ? std::span<const std::uint32_t>(flow_inputs)
+                                                                     : std::span<const std::uint32_t>(game_inputs);
+    std::vector<vk::DescriptorSetLayoutBinding> bindings;
+    for (const auto binding : input_bindings) {
+        bindings.push_back({binding, Descriptor::eSampledImage, 1, stage, nullptr});
+    }
+    constexpr std::array common_bindings{
         vk::DescriptorSetLayoutBinding{128, Descriptor::eStorageImage, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{129, Descriptor::eStorageImage, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{256, Descriptor::eUniformBuffer, 1, stage, nullptr},
         vk::DescriptorSetLayoutBinding{320, Descriptor::eSampler, 1, stage, nullptr},
     };
-    constexpr std::array sizes{vk::DescriptorPoolSize{Descriptor::eSampledImage, 5},
+    bindings.insert(bindings.end(), common_bindings.begin(), common_bindings.end());
+    const std::array sizes{vk::DescriptorPoolSize{Descriptor::eSampledImage, static_cast<std::uint32_t>(input_bindings.size())},
         vk::DescriptorPoolSize{Descriptor::eStorageImage, 2}, vk::DescriptorPoolSize{Descriptor::eUniformBuffer, 1},
         vk::DescriptorPoolSize{Descriptor::eSampler, 1}};
     const auto layout = device.createDescriptorSetLayout({.bindingCount = static_cast<std::uint32_t>(bindings.size()),
@@ -1353,58 +1369,68 @@ void check_interpolation_game_vectors_gpu(const std::filesystem::path& shader_pa
     constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
     struct Case {
         const char* name;
-        float motion_x, motion_y;
+        vk::ClearColorValue motion;
         std::uint32_t half_x, half_y;
         std::uint32_t first_written_column;
     };
     // The largest half-motion length is one pixel, so the diagonal secondary step is never reached.
-    constexpr std::array cases{
-        Case{"stationary", 0.f, 0.f, 0u, 0u, 0u},
-        Case{"one-pixel translation", 0.25f, 0.f, 0x3000u, 0u, 1u},
-        Case{"signed half-pixel motion", 0.125f, -0.125f, 0x2c00u, 0xac00u, 0u},
+    constexpr std::array game_cases{
+        Case{"stationary", {.float32 = {}}, 0u, 0u, 0u},
+        Case{"one-pixel translation", {.float32 = std::array{0.25f, 0.f, 0.f, 0.f}}, 0x3000u, 0u, 1u},
+        Case{"signed half-pixel motion", {.float32 = std::array{0.125f, -0.125f, 0.f, 0.f}}, 0x2c00u, 0xac00u, 0u},
     };
-    // Primary bit, 511 depth priority at view depth 1, and 31 luminance priority from identical colors.
-    constexpr std::uint32_t packed_priority = 0x80000000u | (511u << 21) | (31u << 16);
-    for (const auto& [name, motion_x, motion_y, half_x, half_y, first_written_column] : cases) {
-        const std::array images{
-            make_image(physical, device, extent, vk::Format::eR32G32Sfloat, sampled),
-            make_image(physical, device, extent, vk::Format::eR32Sfloat, sampled),
-            make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled),
-            make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled),
-            make_image(physical, device, extent, vk::Format::eR32G32Sfloat, sampled),
-            make_image(physical, device, extent, vk::Format::eR32Uint, storage),
-            make_image(physical, device, extent, vk::Format::eR32Uint, storage),
+    constexpr std::array flow_cases{
+        Case{"stationary", {.int32 = {}}, 0u, 0u, side},
+        Case{"one-pixel suppression", {.int32 = std::array{1, 0, 0, 0}}, 0u, 0u, side},
+        Case{"sixteen-pixel translation", {.int32 = std::array{16, 0, 0, 0}}, 0x3000u, 0u, 1u},
+    };
+    // Both paths use primary and maximum luminance priority. The high field holds either velocity or view depth priority.
+    const auto packed_priority = optical_flow ? 0xffff0000u : (0x80000000u | (511u << 21) | (31u << 16));
+    const auto* mode = optical_flow ? "optical-flow vector packing" : "game-motion-vector field";
+    for (const auto& [name, motion, half_x, half_y, first_written_column] : optical_flow ? flow_cases : game_cases) {
+        std::vector<Image> images;
+        std::vector<vk::ClearColorValue> values;
+        const auto add_image = [&](vk::Extent3D size, vk::Format format, vk::ImageUsageFlags usage, vk::ClearColorValue initial) {
+            images.push_back(make_image(physical, device, size, format, usage));
+            values.push_back(initial);
         };
-        std::array<vk::DescriptorImageInfo, images.size()> infos{};
-        std::array<vk::WriteDescriptorSet, bindings.size()> writes{};
+        const auto motion_format = optical_flow ? vk::Format::eR16G16Sint : vk::Format::eR32G32Sfloat;
+        add_image(extent, motion_format, sampled, motion);
+        if (!optical_flow) {
+            add_image(extent, vk::Format::eR32Sfloat, sampled, {.float32 = std::array{0.5f, 0.f, 0.f, 0.f}});
+        }
+        for (int buffer = 0; buffer < 2; ++buffer) {
+            add_image(color_extent, vk::Format::eR8G8B8A8Unorm, sampled, {.float32 = std::array{0.5f, 0.5f, 0.5f, 1.f}});
+        }
+        if (!optical_flow) {
+            add_image(extent, vk::Format::eR32G32Sfloat, sampled, {.float32 = {}});
+        }
+        const auto first_output = images.size();
+        for (int component = 0; component < 2; ++component) {
+            add_image(extent, vk::Format::eR32Uint, storage, {.uint32 = {}});
+        }
+        std::vector<vk::DescriptorImageInfo> infos(images.size());
+        std::vector<vk::WriteDescriptorSet> writes(bindings.size());
         for (std::size_t i = 0; i < images.size(); ++i) {
-            infos[i] = {.imageView = *images[i].view, .imageLayout = i < 5 ? Layout::eShaderReadOnlyOptimal : Layout::eGeneral};
+            infos[i] = {.imageView = *images[i].view,
+                        .imageLayout = i < first_output ? Layout::eShaderReadOnlyOptimal : Layout::eGeneral};
             writes[i] = {.dstSet = set, .dstBinding = bindings[i].binding, .descriptorCount = 1,
                          .descriptorType = bindings[i].descriptorType, .pImageInfo = &infos[i]};
         }
-        writes[7] = {.dstSet = set, .dstBinding = 256, .descriptorCount = 1,
-                     .descriptorType = Descriptor::eUniformBuffer, .pBufferInfo = &cb};
-        writes[8] = {.dstSet = set, .dstBinding = 320, .descriptorCount = 1,
-                     .descriptorType = Descriptor::eSampler, .pImageInfo = &linear_clamp};
+        writes[images.size()] = {.dstSet = set, .dstBinding = 256, .descriptorCount = 1,
+                                 .descriptorType = Descriptor::eUniformBuffer, .pBufferInfo = &cb};
+        writes.back() = {.dstSet = set, .dstBinding = 320, .descriptorCount = 1,
+                         .descriptorType = Descriptor::eSampler, .pImageInfo = &linear_clamp};
         device.updateDescriptorSets(writes, {});
         const auto commands = device.allocateCommandBuffers({.commandPool = *command_pool, .commandBufferCount = 1});
         const auto& command = commands.front();
-        const std::array values{
-            vk::ClearColorValue{.float32 = std::array{motion_x, motion_y, 0.f, 0.f}},
-            vk::ClearColorValue{.float32 = std::array{0.5f, 0.f, 0.f, 0.f}},
-            vk::ClearColorValue{.float32 = std::array{0.5f, 0.5f, 0.5f, 1.f}},
-            vk::ClearColorValue{.float32 = std::array{0.5f, 0.5f, 0.5f, 1.f}},
-            vk::ClearColorValue{.float32 = {}},
-            vk::ClearColorValue{.uint32 = {}},
-            vk::ClearColorValue{.uint32 = {}},
-        };
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         for (std::size_t i = 0; i < images.size(); ++i) {
             const auto image = *images[i].image;
             transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal,
                        Stage::eNone, Access::eNone, Stage::eClear, Access::eTransferWrite);
             command.clearColorImage(image, Layout::eTransferDstOptimal, values[i], color_range);
-            const auto access = i < 5 ? Access::eShaderSampledRead : Access::eShaderStorageRead | Access::eShaderStorageWrite;
+            const auto access = i < first_output ? Access::eShaderSampledRead : Access::eShaderStorageRead | Access::eShaderStorageWrite;
             transition(command, image, Layout::eTransferDstOptimal, infos[i].imageLayout,
                        Stage::eClear, Access::eTransferWrite, Stage::eComputeShader, access);
         }
@@ -1412,9 +1438,10 @@ void check_interpolation_game_vectors_gpu(const std::filesystem::path& shader_pa
         command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
         command.dispatch(1, 1, 1);
         for (std::size_t component = 0; component < 2; ++component) {
-            const auto image = *images[5 + component].image;
+            const auto image = *images[first_output + component].image;
             transition(command, image, Layout::eGeneral, Layout::eTransferSrcOptimal,
-                       Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
+                       Stage::eAllCommands, Access::eShaderStorageWrite | Access::eTransferWrite,
+                       Stage::eCopy, Access::eTransferRead);
             const vk::BufferImageCopy2 region{.bufferOffset = component * pixels * sizeof(std::uint32_t),
                 .imageSubresource = layers, .imageExtent = extent};
             command.copyImageToBuffer2({.srcImage = image, .srcImageLayout = Layout::eTransferSrcOptimal,
@@ -1429,7 +1456,7 @@ void check_interpolation_game_vectors_gpu(const std::filesystem::path& shader_pa
         queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
         if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
             device.waitIdle();
-            throw std::runtime_error("FSR game-motion-vector field readback timed out");
+            throw std::runtime_error(std::string("FSR ") + mode + " readback timed out");
         }
         std::memcpy(result.data(), readback.memory.mapMemory(0, sizeof(result)), sizeof(result));
         readback.memory.unmapMemory();
@@ -1438,11 +1465,11 @@ void check_interpolation_game_vectors_gpu(const std::filesystem::path& shader_pa
             const auto expected_x = covered ? packed_priority | half_x : 0u;
             const auto expected_y = covered ? packed_priority | half_y : 0u;
             if (result[i] != expected_x || result[pixels + i] != expected_y) {
-                throw std::runtime_error(std::string("FSR packed game-motion-vector field mismatch for ") + name +
+                throw std::runtime_error(std::string("FSR ") + mode + " mismatch for " + name +
                                          " at pixel " + std::to_string(i));
             }
         }
-        std::printf("PASS: FSR game-motion-vector field %s matched %u packed XY pairs\n", name, pixels);
+        std::printf("PASS: FSR %s %s matched %u packed XY pairs\n", mode, name, pixels);
     }
 }
 
@@ -1623,7 +1650,7 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
 bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, bool luma, bool pyramid,
          bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5, bool interpolation_setup,
          bool interpolation_reconstruct, bool interpolation_previous_depth, bool interpolation_game_vectors,
-         bool interpolation_game_pyramid) {
+         bool interpolation_game_pyramid, bool interpolation_flow_vectors) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -1651,18 +1678,23 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
             check_interpolation_game_pyramid_gpu(shader, physical, adapter->queue_family);
             return true;
         }
-        if (interpolation_game_vectors) {
+        if (interpolation_game_vectors || interpolation_flow_vectors) {
             const auto depth = physical.getFormatProperties(vk::Format::eR32Sfloat).optimalTilingFeatures;
-            const auto vectors = physical.getFormatProperties(vk::Format::eR32G32Sfloat).optimalTilingFeatures;
+            const auto vector_format = interpolation_flow_vectors ? vk::Format::eR16G16Sint : vk::Format::eR32G32Sfloat;
+            const auto vectors = physical.getFormatProperties(vector_format).optimalTilingFeatures;
             const auto color = physical.getFormatProperties(vk::Format::eR8G8B8A8Unorm).optimalTilingFeatures;
             const auto field = physical.getFormatProperties(vk::Format::eR32Uint).optimalTilingFeatures;
             constexpr auto sampled = vk::FormatFeatureFlagBits::eSampledImage;
             constexpr auto filterable = sampled | vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
-            if (!(depth & sampled) || (vectors & filterable) != filterable || (color & filterable) != filterable ||
-                !(field & vk::FormatFeatureFlagBits::eStorageImageAtomic)) {
+            const auto vector_usage = interpolation_flow_vectors ? vk::FormatFeatureFlags(sampled) : filterable;
+            const auto features = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>();
+            if ((!interpolation_flow_vectors && !(depth & sampled)) || (vectors & vector_usage) != vector_usage ||
+                (color & filterable) != filterable || !(field & vk::FormatFeatureFlagBits::eStorageImageAtomic) ||
+                (interpolation_flow_vectors && !features.get<vk::PhysicalDeviceVulkan13Features>().robustImageAccess)) {
                 continue;
             }
-            check_interpolation_game_vectors_gpu(shader, physical, adapter->queue_family);
+            check_interpolation_vectors_gpu(shader, physical, adapter->queue_family,
+                interpolation_flow_vectors ? InterpolationVectorField::optical_flow : InterpolationVectorField::game);
             return true;
         }
         if (interpolation_previous_depth) {
@@ -1807,15 +1839,16 @@ int main(int argc, char** argv) {
         const bool interpolation_previous_depth = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-previous-depth";
         const bool interpolation_game_vectors = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-game-vectors";
         const bool interpolation_game_pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-game-pyramid";
+        const bool interpolation_flow_vectors = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-flow-vectors";
         if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5 &&
             !scale_v5 && !interpolation_setup && !interpolation_reconstruct && !interpolation_previous_depth &&
-            !interpolation_game_vectors && !interpolation_game_pyramid) {
+            !interpolation_game_vectors && !interpolation_game_pyramid && !interpolation_flow_vectors) {
             throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
         const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5, scale_v5,
                              interpolation_setup, interpolation_reconstruct, interpolation_previous_depth,
-                             interpolation_game_vectors, interpolation_game_pyramid);
+                             interpolation_game_vectors, interpolation_game_pyramid, interpolation_flow_vectors);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");
@@ -1834,7 +1867,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (divergence || interpolation_setup || interpolation_reconstruct || interpolation_previous_depth ||
-            interpolation_game_vectors || interpolation_game_pyramid) {
+            interpolation_game_vectors || interpolation_game_pyramid || interpolation_flow_vectors) {
             return 0;
         }
         if (histogram) {

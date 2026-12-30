@@ -175,6 +175,7 @@ if(BUILD_TESTING)
     set(PIRATES_FSR_FRAMEGEN_INTERPOLATION_PREVIOUS_DEPTH_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 half-motion depth reprojection SPIR-V")
     set(PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_VECTORS_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 game-motion-vector field SPIR-V")
     set(PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_PYRAMID_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 game-vector inpainting pyramid SPIR-V")
+    set(PIRATES_FSR_FRAMEGEN_INTERPOLATION_FLOW_VECTORS_SPIRV "" CACHE FILEPATH "Validated source-built FSR 3.1.6 optical-flow vector field SPIR-V")
     if(PIRATES_ENABLE_GPU_TEST AND (PIRATES_FSR_REACTIVE_SPIRV OR PIRATES_FSR_FRAMEGEN_LUMA_SPIRV OR
                                     PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV OR PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV OR
                                     PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV OR PIRATES_FSR_FRAMEGEN_FLOW_V5_SPIRV OR
@@ -183,7 +184,8 @@ if(BUILD_TESTING)
                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_RECONSTRUCT_SPIRV OR
                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_PREVIOUS_DEPTH_SPIRV OR
                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_VECTORS_SPIRV OR
-                                    PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_PYRAMID_SPIRV))
+                                    PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_PYRAMID_SPIRV OR
+                                    PIRATES_FSR_FRAMEGEN_INTERPOLATION_FLOW_VECTORS_SPIRV))
         foreach(shader_path IN ITEMS PIRATES_FSR_REACTIVE_SPIRV PIRATES_FSR_FRAMEGEN_LUMA_SPIRV
                                      PIRATES_FSR_FRAMEGEN_PYRAMID_SPIRV PIRATES_FSR_FRAMEGEN_HISTOGRAM_SPIRV
                                      PIRATES_FSR_FRAMEGEN_DIVERGENCE_SPIRV PIRATES_FSR_FRAMEGEN_FLOW_V5_SPIRV
@@ -192,7 +194,8 @@ if(BUILD_TESTING)
                                      PIRATES_FSR_FRAMEGEN_INTERPOLATION_RECONSTRUCT_SPIRV
                                      PIRATES_FSR_FRAMEGEN_INTERPOLATION_PREVIOUS_DEPTH_SPIRV
                                      PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_VECTORS_SPIRV
-                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_PYRAMID_SPIRV)
+                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_PYRAMID_SPIRV
+                                     PIRATES_FSR_FRAMEGEN_INTERPOLATION_FLOW_VECTORS_SPIRV)
             if(${shader_path} AND (NOT IS_ABSOLUTE "${${shader_path}}" OR NOT EXISTS "${${shader_path}}"))
                 message(FATAL_ERROR "${shader_path} must name an existing absolute path")
             endif()
@@ -269,6 +272,12 @@ if(BUILD_TESTING)
             add_test(NAME pirates-vulkan-fsr3-source-framegen-interpolation-game-pyramid
                 COMMAND PiratesVulkanFsr3SourceTests "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_GAME_PYRAMID_SPIRV}" --framegen-interpolation-game-pyramid)
             set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-game-pyramid
+                PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
+        endif()
+        if(PIRATES_FSR_FRAMEGEN_INTERPOLATION_FLOW_VECTORS_SPIRV)
+            add_test(NAME pirates-vulkan-fsr3-source-framegen-interpolation-flow-vectors
+                COMMAND PiratesVulkanFsr3SourceTests "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_FLOW_VECTORS_SPIRV}" --framegen-interpolation-flow-vectors)
+            set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-flow-vectors
                 PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()
