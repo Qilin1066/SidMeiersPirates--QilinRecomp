@@ -273,6 +273,7 @@ constexpr Pe32ImportThunk run_crt_initializers{"msvcr71.dll", std::string_view("
 constexpr Pe32ImportThunk register_crt_exit{"msvcr71.dll", std::string_view("_onexit"), 0xf1100080};
 constexpr Pe32ImportThunk run_crt_exit{"msvcr71.dll", std::string_view("_cexit"), 0xf1100090};
 constexpr Pe32ImportThunk get_crt_main_arguments{"msvcr71.dll", std::string_view("__getmainargs"), 0xf11000a0};
+constexpr Pe32ImportThunk crt_memset{"msvcr71.dll", std::string_view("memset"), 0xf11000b0};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 
@@ -427,6 +428,7 @@ int wmain(int argc, wchar_t** argv) {
             register_crt_exit,
             run_crt_exit,
             get_crt_main_arguments,
+            crt_memset,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -498,6 +500,15 @@ int wmain(int argc, wchar_t** argv) {
                         write32(argv_out, 0, main_arguments.argv);
                         write32(env_out, 0, main_arguments.environment);
                         return 0u;
+                    });
+                    return true;
+                }
+                if (current.eip == crt_memset.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 3, [&](auto args) {
+                        if (args[2]) {
+                            std::ranges::fill(guest.write(args[0], args[2]), static_cast<std::byte>(args[1] & 0xffu));
+                        }
+                        return args[0];
                     });
                     return true;
                 }

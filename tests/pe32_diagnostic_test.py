@@ -430,6 +430,28 @@ def main_arguments_fixture(path, arguments=(), environment=(), failure=None):
     write_kernel_fixture(path, image, code, [relocation])
 
 
+def memset_fixture(path, *, invalid=False):
+    image = single_module_fixture(path, ("memset",), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e56811223344"))  # guest local DWORD with guard bytes
+    relocations = []
+
+    def call():
+        code.extend(b"\xff\x15")
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+
+    code.extend(bytes.fromhex("6a026834120000"))  # fill two bytes with the low byte of 0x1234
+    code.extend(bytes.fromhex("6a01" if invalid else "8d4dfd51"))  # null-page probe or unaligned guest address
+    call()
+    code.extend(bytes.fromhex("83c40c8d4dfd39c874020f0b"))  # returned pointer and caller cleanup
+    code.extend(bytes.fromhex("817dfc1134344474020f0b"))  # touched only the two requested bytes
+    code.extend(bytes.fromhex("6a006aff6a01"))  # zero count, no guest memory access
+    call()
+    code.extend(bytes.fromhex("83c40c83f80174020f0b"))  # return the untouched pointer
+    code.extend(bytes.fromhex("8d4dfc39cc74020f0b89ec31c0c3"))  # verify cdecl ESP and return
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -569,6 +591,16 @@ def main():
             result = invoke(exe, args_target, args_report, "--strict-stubs")
             assert result.returncode == 1 and message in result.stderr, result.stderr
         print("PASS: CRT argument and environment vectors, empty defaults, cdecl frame and invalid setup")
+
+        memset_target = root / "crt-memset.exe"
+        memset_report = root / "memset-stubs.hpp"
+        memset_fixture(memset_target)
+        result = invoke(exe, memset_target, memset_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(memset_report) == [], result.stderr
+        memset_fixture(memset_target, invalid=True)
+        result = invoke(exe, memset_target, memset_report, "--strict-stubs")
+        assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
+        print("PASS: diagnostic CRT memset pointer, low byte, untouched guards and zero size")
 
 
 
