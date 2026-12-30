@@ -21,6 +21,10 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The Windows x64 Release CTest run through the root version query and connected FSR fixture passed 59 tests in 25.64 seconds with one signed-FSR hardware skip. Khronos core and synchronization validation were enabled. Logs are root-query-chain-configure.log, root-query-chain-build.log and root-query-chain-ctest.log.
+
+- FSR integration audit. WindowSwapchain owns the Vulkan queue, acquired images and frame fences. Win32Presenter currently submits frame metadata. The D3D9 test bridge creates its own offscreen device. Production needs same-device scene, depth and motion leases, optional separated HUD and a presentation sequence keyed to accepted real frames. The verified chain tests shared-image ordering and barriers for the final three passes.
+
 - G39. Commit 669d97e implements MSVCR71 atoi with checked ANSI input, guest LC_CTYPE whitespace, signed decimal prefixes and modulo-2^32 accumulation. Native x86 verified 255 possible nonzero leading bytes in both C and explicit ANSI locales, plus wrapped inputs and preserved errno and LastError. All 31 strict authored PE32 fixture groups passed. The local diagnostic advanced to MSVCR71.dll!isdigit at guest return 0x004F26CD with input 0x64 and matching executable hashes. The diff records 2 files changed, 124 insertions(+). Logs are atoi-locale-x86-oracle/oracle.log, atoi-tests-authoring/full-suite.log and pc2004-msvcr71-atoi-scratch-diagnostic.jsonl.
 
 - Plan item 7 / FSR. Commit b9e3a97 verifies the connected main interpolation, output color pyramid and final inpainting passes in one Vulkan submission. The exact readback covers all 4,096 provisional and final RGB and mask texels and the RGBA16F top mip. The fixture uses shared images, explicit synchronization and a mixed valid/invalid mask. All ten prior shader modes and ten repeated chain runs passed with Khronos core and synchronization validation. The diff records 3 files changed, 333 insertions(+), 3 deletions(-). Log is fsr316-frameinterp-chain/gpu-verify-shared-source.log.
