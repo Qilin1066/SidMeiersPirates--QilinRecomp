@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -406,7 +408,7 @@ void check_pyramid_gpu(const std::filesystem::path& shader_path, const vk::raii:
 }
 
 void check_divergence_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
-                          std::uint32_t family) {
+                          std::uint32_t family, bool changed) {
     constexpr std::uint32_t strata = 9;
     constexpr std::uint32_t shifts = 3;
     constexpr std::uint32_t histogram_bins = 256 * strata;
@@ -418,6 +420,10 @@ void check_divergence_gpu(const std::filesystem::path& shader_path, const vk::ra
     constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
     constexpr auto storage = vk::DescriptorType::eStorageImage;
     constexpr float probability = 1.f / 256.f;
+    constexpr std::uint32_t changed_bin_count = 3;
+    // The previous distribution alternates low/high bins, each pair summing to 2/256.
+    constexpr float low = 1.f / 16384.f;
+    constexpr float high = 127.f / 16384.f;
     constexpr std::array<std::uint32_t, 3> seeded_output{0x3f800000, 6, 0};
     constexpr auto words = 2u * histogram_bins + shifts + 3u;
 
@@ -432,8 +438,14 @@ void check_divergence_gpu(const std::filesystem::path& shader_path, const vk::ra
         images.push_back(make_image(physical, device, {widths[i], 1, 1}, formats[i], usage));
         bindings[i] = vk::DescriptorSetLayoutBinding{128 + i, storage, 1, stage, nullptr};
     }
-    const auto upload = make_buffer(physical, device, sizeof(seeded_output), vk::BufferUsageFlagBits::eTransferSrc);
-    std::memcpy(upload.memory.mapMemory(0, sizeof(seeded_output)), seeded_output.data(), sizeof(seeded_output));
+    constexpr auto history_offset = seeded_output.size();
+    std::array<std::uint32_t, history_offset + histogram_bins> seed{};
+    std::ranges::copy(seeded_output, seed.begin());
+    for (std::uint32_t i = 0; i < histogram_bins; ++i) {
+        seed[history_offset + i] = std::bit_cast<std::uint32_t>(changed ? (i % 2 ? high : low) : probability);
+    }
+    const auto upload = make_buffer(physical, device, sizeof(seed), vk::BufferUsageFlagBits::eTransferSrc);
+    std::memcpy(upload.memory.mapMemory(0, sizeof(seed)), seed.data(), sizeof(seed));
     upload.memory.unmapMemory();
     const auto readback = make_buffer(physical, device, words * sizeof(std::uint32_t), vk::BufferUsageFlagBits::eTransferDst);
     constexpr vk::DescriptorPoolSize size{storage, static_cast<std::uint32_t>(widths.size())};
@@ -461,18 +473,19 @@ void check_divergence_gpu(const std::filesystem::path& shader_path, const vk::ra
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
     for (std::uint32_t i = 0; i < widths.size(); ++i) {
-        const bool output = i == widths.size() - 1;
-        const auto transfer_stage = output ? Stage::eCopy : Stage::eClear;
+        const bool seeded = i == 1 || i == widths.size() - 1;
+        const auto transfer_stage = seeded ? Stage::eCopy : Stage::eClear;
         const auto image = *images[i].image;
         transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal,
                    Stage::eNone, Access::eNone, transfer_stage, Access::eTransferWrite);
-        if (output) {
-            const vk::BufferImageCopy2 region{.imageSubresource = layers, .imageExtent = {widths[i], 1, 1}};
+        if (seeded) {
+            const vk::BufferImageCopy2 region{.bufferOffset = i == 1 ? sizeof(seeded_output) : 0,
+                .imageSubresource = layers, .imageExtent = {widths[i], 1, 1}};
             command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = image,
                 .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
         } else {
-            const auto clear = formats[i] == vk::Format::eR32Sfloat ? vk::ClearColorValue{.float32 = std::array{probability, 0.f, 0.f, 0.f}}
-                                                                   : vk::ClearColorValue{.uint32 = {}};
+            const auto bin_count = i == 0 && changed ? changed_bin_count : 0;
+            const vk::ClearColorValue clear{.uint32 = std::array{bin_count, 0u, 0u, 0u}};
             command.clearColorImage(image, Layout::eTransferDstOptimal, clear, color_range);
         }
         transition(command, image, Layout::eTransferDstOptimal, Layout::eGeneral, transfer_stage,
@@ -507,13 +520,25 @@ void check_divergence_gpu(const std::filesystem::path& shader_path, const vk::ra
     readback.memory.unmapMemory();
     for (std::uint32_t i = 0; i < histogram_bins; ++i) {
         if (result[i] != 0 || result[histogram_bins + i] != std::bit_cast<std::uint32_t>(probability)) {
-            throw std::runtime_error("FSR scene-change divergence changed an identical histogram");
+            throw std::runtime_error("FSR scene-change divergence did not clear or normalize a histogram bin");
         }
     }
-    constexpr std::array expected_state{0u, 0u, 0u, 0u, seeded_output[1] << 1u, 0u};
-    if (!std::equal(expected_state.begin(), expected_state.end(), result.begin() + 2 * histogram_bins)) {
+    // Use the minimum of the three quantized CPU scores (0.909342, 0.907839, 0.907065)
+    // and allow one aggregate quantization step.
+    constexpr float changed_score = 0.907065f;
+    const auto state = result.begin() + 2 * histogram_bins;
+    const float score = std::bit_cast<float>(state[3]);
+    if (!(changed ? std::abs(score - changed_score) <= 0.0000091f : score == 0.f)) {
+        throw std::runtime_error("FSR scene-change divergence score " + std::to_string(score) +
+                                 " differs from the CPU reference");
+    }
+    const std::array expected_state{0u, 0u, 0u, state[3],
+        (seeded_output[1] << 1u) | static_cast<std::uint32_t>(changed), 0u};
+    if (!std::equal(expected_state.begin(), expected_state.end(), state)) {
         throw std::runtime_error("FSR scene-change divergence did not advance history or reset the counters");
     }
+    std::printf("PASS: FSR 3.1.6 %s scene score %.6f, history %u, %u normalized bins and reset counters\n",
+                changed ? "changed" : "unchanged", score, state[4], histogram_bins);
 }
 
 void check_flow_v5_gpu(const std::filesystem::path& shader_path, const vk::raii::PhysicalDevice& physical,
@@ -867,7 +892,8 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
                 !(floating & vk::FormatFeatureFlagBits::eStorageImage)) {
                 continue;
             }
-            check_divergence_gpu(shader, physical, adapter->queue_family);
+            check_divergence_gpu(shader, physical, adapter->queue_family, false);
+            check_divergence_gpu(shader, physical, adapter->queue_family, true);
             return true;
         }
         if (histogram) {
@@ -938,7 +964,6 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (divergence) {
-            std::puts("PASS: source-built FSR 3.1.6 scene divergence preserved 2304 normalized bins, shifted history and reset counters");
             return 0;
         }
         if (histogram) {
