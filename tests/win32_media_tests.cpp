@@ -1134,6 +1134,7 @@ void directinput_device_info() {
     constexpr std::uint32_t sentinel = 0x7d6c5b4a;
     for (const auto& device : devices) {
         guest.copy(format, std::span(device.guid, 1));
+        check(guest.method(input, 5, {format}) == DI_OK, "GetDeviceStatus rejected a registered virtual input device");
         check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not open the expected virtual input device");
         const auto object = guest.get(out);
         for (const std::uint32_t size : {560u, 580u}) {
@@ -1179,8 +1180,14 @@ void directinput_device_info() {
         }
         check(guest.method(object, 2, {}) == 0, "Could not release a DirectInput device after identity queries");
     }
+    constexpr GUID unknown{0x3e6939e2, 0x31c3, 0x41b4, {0x84, 0x46, 0x93, 0xf9, 0x45, 0x00, 0xb1, 0x80}};
+    for (const auto* guid : {&GUID_NULL, &unknown}) {
+        guest.copy(format, std::span(guid, 1));
+        check(guest.method(input, 5, {format}) == static_cast<std::uint32_t>(DIERR_DEVICENOTREG),
+              "GetDeviceStatus returned the wrong result for an unregistered GUID");
+    }
     check(guest.method(input, 2, {}) == 0, "Could not release DirectInput after identity queries");
-    std::puts("PASS: DirectInput ANSI device identity, DX3 and current capability sizes, and guest output bounds");
+    std::puts("PASS: DirectInput registration status, ANSI device identity, capability sizes and guest output bounds");
 }
 
 void directinput_device_properties() {
@@ -1361,6 +1368,8 @@ void replay_gamepad() {
           "Could not create headless DirectInput without a gamepad source");
     const auto no_gamepad = headless_without_gamepad.get(out);
     headless_without_gamepad.copy(format, std::span(&win32_gamepad_instance, 1));
+    check(headless_without_gamepad.method(no_gamepad, 5, {format}) == static_cast<std::uint32_t>(DIERR_DEVICENOTREG),
+          "GetDeviceStatus reported a gamepad without a registered input source");
     check(headless_without_gamepad.method(no_gamepad, 3, {format, out, 0}) ==
           static_cast<std::uint32_t>(DIERR_DEVICENOTREG) && !headless_without_gamepad.get(out),
           "Headless mode exposed a gamepad without an injected source");

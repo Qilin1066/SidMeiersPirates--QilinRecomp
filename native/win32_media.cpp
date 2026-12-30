@@ -1171,7 +1171,7 @@ std::uint32_t Win32Media::Impl::input(std::uint32_t slot, Args args, const X86Me
     } else if (guid == win32_gamepad_instance && (poll_gamepad_ || physical_gamepad_.available())) {
         kind = InputDevice::gamepad;
     }
-    if (slot == 5) { return kind ? DI_OK : DIERR_NOTFOUND; }
+    if (slot == 5) { return kind ? DI_OK : DIERR_DEVICENOTREG; }
 
     const auto result = memory.write(args[2], 4);
     write32(result, 0, 0);
