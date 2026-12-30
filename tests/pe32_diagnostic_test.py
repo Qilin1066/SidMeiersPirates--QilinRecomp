@@ -1177,6 +1177,82 @@ def isdigit_fixture(path, *, outside_domain=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def vsprintf_fixture(path, mode):
+    stricmp_fixture(path, invalid="left")
+    image = bytearray(path.read_bytes())
+    for offset, value in ((0xD0, b"\0\0vsprintf\0"), (0x140, b"%d.%d.%d.%d\0"), (0x150, b"%s\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0)
+    cases = (
+        ((1, 0, 2, 0), b"1.0.2.0"),
+        ((-1, 0, 20, -300), b"-1.0.20.-300"),
+        ((-0x80000000,) * 4, b"-2147483648.-2147483648.-2147483648.-2147483648"),
+    )
+    code = bytearray(bytes.fromhex("89e583ec408d7424046a00"))
+    relocations = []
+    data_offset = 0x154
+
+    def absolute(data_offset):
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + data_offset))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def expect_eax(result):
+        expect(b"\x3d" + struct.pack("<i", result))
+
+    def format_case(values, expected):
+        nonlocal data_offset
+        code.extend(bytes.fromhex("89e7b910000000b8a5a5a5a5fcf3ab"))
+        struct.pack_into("<4i", image, IDATA_RAW + data_offset, *values)
+        code.append(0x68)
+        if mode in ("bad-args", "unsupported"):
+            code.extend(struct.pack("<I", 0x10000))
+        else:
+            absolute(data_offset)
+        data_offset += 16
+        code.append(0x68)
+        if mode == "bad-format":
+            code.extend(struct.pack("<I", 0x10004))
+        else:
+            absolute(0x150 if mode == "unsupported" else 0x140)
+        code.extend(bytes.fromhex("6808000100" if mode == "bad-output" else "56"))
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c40c"))
+        if mode == "unsupported":
+            expect_eax(-1)
+            expect(bytes.fromhex("813ea5a5a5a5"))
+        elif mode == "valid":
+            expect_eax(len(expected))
+            assert IDATA_RAW + data_offset + len(expected) + 1 <= RELOC_RAW
+            image[IDATA_RAW + data_offset:IDATA_RAW + data_offset + len(expected) + 1] = expected + b"\0"
+            code.extend(bytes.fromhex("89f2bf"))
+            absolute(data_offset)
+            data_offset += len(expected) + 1
+            code.extend(b"\xb9" + struct.pack("<I", len(expected) + 1))
+            code.extend(bytes.fromhex("8a023a0774020f0b4247e2f4"))
+            expect(bytes.fromhex("807effa5"))
+            expect(bytes.fromhex("803aa5"))
+
+    call(KERNEL_IAT + 4)  # Seed LastError via CloseHandle(NULL).
+    expect_eax(0)
+    for values, expected in (cases if mode == "valid" else cases[:1]):
+        format_case(values, expected)
+    call(KERNEL_IAT)
+    expect_eax(6)
+    expect(bytes.fromhex("8d45c039c4"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def module_filename_fixture(path, *, invalid_output=None):
     image = single_module_fixture(path, ("GetModuleFileNameA", "GetLastError"))
     expected = str(path.absolute()).encode("mbcs", errors="replace")
@@ -2244,6 +2320,30 @@ def main():
                 if strict:
                     assert struct.unpack_from("<i", bytes.fromhex(event["stack"]["bytes"]), 4) == (character,), event
         print("PASS: diagnostic CRT isdigit classification masks, LC_CTYPE, integer boundaries and cdecl stack")
+
+        vsprintf_target = root / "vsprintf.exe"
+        vsprintf_report = root / "vsprintf-stubs.hpp"
+        vsprintf_fixture(vsprintf_target, "valid")
+        result = invoke(exe, vsprintf_target, vsprintf_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(vsprintf_report) == [], result.stderr
+        vsprintf_fixture(vsprintf_target, "unsupported")
+        for strict in (True, False):
+            result = invoke(exe, vsprintf_target, vsprintf_report, *(("--strict-stubs",) if strict else ()))
+            events = list(map(json.loads, result.stderr.splitlines()))
+            expected = ["unsupported_crt_format"] if strict else ["unsupported_crt_format", "execution_complete"]
+            assert result.returncode == int(strict) and report_rows(vsprintf_report) == [], events
+            assert [event["event"] for event in events] == expected, events
+            event = events[0]
+            assert event["module"] == "msvcr71.dll" and event["symbol"] == "vsprintf", event
+            assert event["format_address"] == f"0x{IMAGE_BASE + IDATA_RVA + 0x150:08x}", event
+        for mode, address, access in (("bad-args", 0x10000, "read"), ("bad-format", 0x10004, "read_string"),
+                                      ("bad-output", 0x10008, "write")):
+            vsprintf_fixture(vsprintf_target, mode)
+            result = invoke(exe, vsprintf_target, vsprintf_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
+        print("PASS: diagnostic CRT vsprintf observed format, signed boundaries, guest memory and cdecl stack")
 
         library_target = root / "dynamic-library.exe"
         library_report = root / "dynamic-library-stubs.hpp"

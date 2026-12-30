@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <clocale>
 #include <cstring>
@@ -520,6 +521,7 @@ constexpr Pe32ImportThunk query_version_value{"version.dll", std::string_view("V
 constexpr Pe32ImportThunk crt_atoi{"msvcr71.dll", std::string_view("atoi"), 0xf1100230};
 constexpr Pe32ImportThunk crt_isdigit{"msvcr71.dll", std::string_view("isdigit"), 0xf1100240};
 constexpr Pe32ImportThunk crt_strncmp{"msvcr71.dll", std::string_view("strncmp"), 0xf1100250};
+constexpr Pe32ImportThunk crt_vsprintf{"msvcr71.dll", std::string_view("vsprintf"), 0xf1100260};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1052,6 +1054,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_atoi,
             crt_isdigit,
             crt_strncmp,
+            crt_vsprintf,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1237,6 +1240,42 @@ int wmain(int argc, wchar_t** argv) {
                     pirates::x86_abi::cdecl_call(current, guest, 3, [&](auto args) {
                         return compare_guest_prefix(guest, args[0], args[1], args[2]);
                     });
+                    return true;
+                }
+                if (current.eip == crt_vsprintf.guest_address) {
+                    auto result = current;
+                    bool unsupported = false;
+                    pirates::x86_abi::cdecl_call(result, guest, 3, [&](auto args) {
+                        const auto format = guest.string(args[1]);
+                        if (format != "%d.%d.%d.%d") {
+                            unsupported = true;
+                            Json event{{"event", "unsupported_crt_format"},
+                                       {"severity", options.strict ? "fatal" : "warning"},
+                                       {"module", crt_vsprintf.module},
+                                       {"symbol", "vsprintf"},
+                                       {"eip", hex32(current.eip)},
+                                       {"format_address", hex32(args[1])}};
+                            if (options.strict) {
+                                event.update(cpu.snapshot());
+                            }
+                            print_trace(event);
+                            return UINT32_MAX;
+                        }
+                        constexpr auto word_size = sizeof(std::uint32_t);
+                        const auto values = guest.read(args[2], 4 * word_size);
+                        const auto signed_word = [&](std::size_t index) {
+                            return std::bit_cast<std::int32_t>(pirates::x86_abi::read32(values, index * word_size));
+                        };
+                        const auto text = std::format("{}.{}.{}.{}", signed_word(0), signed_word(1),
+                                                      signed_word(2), signed_word(3));
+                        const auto output = guest.write(args[0], text.size() + 1);
+                        std::memcpy(output.data(), text.c_str(), output.size());
+                        return static_cast<std::uint32_t>(text.size());
+                    });
+                    if (unsupported && options.strict) {
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (current.eip == crt_isdigit.guest_address) {
