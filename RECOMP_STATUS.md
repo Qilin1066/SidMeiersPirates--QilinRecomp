@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The full Windows x64 Release build through the depth-pair checkpoint dd1ea61 passed 64 CTests in 40.67 seconds with one signed-FSR hardware skip. Khronos core and synchronization validation were enabled. Logs are d3d9-depth-match-full-build.log and d3d9-depth-match-full-ctest.log. The eight protected D: files and NEXT_TASKS.md matched their SHA-256 baselines.
+
 - G39 / F33. Commit dd1ea61 implements CheckDepthStencilMatch. The surface-only bridge reports joint color/depth use unavailable and leaves standalone surface support intact. Native x86 and authored fixtures verified valid and invalid parameter shapes, exact HRESULT and zero allocation or submission side effects. Windows x64 Release CTest passed 2/2 in 0.79 seconds and Clang CTest passed 3/3 in 1.30 seconds with Khronos core and synchronization validation. The installed diagnostic advanced to CheckDeviceMultiSampleType for fullscreen adapter 0 HAL, X8R8G8B8, sample NONE and a null quality pointer at guest return 0x005C0882. The diff records 2 files changed, 80 insertions(+), 2 deletions(-). Logs are d3d9-depth-match-source/ctest.log, d3d9-c20734c-clang/depth-pair-dd1ea61-ctest.log and pc2004-d3d9-depth-match-clang-diagnostic.jsonl.
 
 - H44. Exact 407b5e5 passed a Windows x64 Clang 23.1.5 Release UBSan trap build of the owned Win32 D3D9 and PE32 dependencies. All 13 compile steps used /EHsc, /W4, /WX, -fsanitize=undefined, -fno-sanitize=vptr and -fsanitize-trap=undefined. Disassembly verified instrumentation in the production and fixture objects. The Win32 D3D9 CTest passed 1/1 in 0.04 seconds with no traps or build diagnostics. Log is d3d9-407b5e5-clang-ubsan-trap/verify-ehsc.log.
