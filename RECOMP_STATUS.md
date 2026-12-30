@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- Focused Windows x64 Release CTest for the Vulkan D3D9 opt-in passed 4/4 in 20.44 seconds. Win32 D3D9 passed in 0.04 seconds, Vulkan surface transfers in 0.40, the authored dynamic factory in 0.42 and the default diagnostic in 20.34. Khronos core and synchronization validation were enabled. Logs are d3d9-dynamic-integrated-build.log and d3d9-dynamic-integrated-ctest.log.
+
 - G39 / F33. Commit c20734c adds --vulkan-d3d9 to the PE32 diagnostic. It installs guest-only D3D9 module identity and export lookup, independent WTS references, a dedicated 256 KiB non-executable graphics arena and four COM thunk pages. The opted-in authored fixture passed exact module and COM factory behavior on Vulkan. All 39 default diagnostic groups passed. The installed read-only probe passed Direct3DCreate9 and reached IDirect3D9 slot 14, GetDeviceCaps, at guest return 0x00500A26 with unchanged image SHA-256. The diff records 7 files changed, 207 insertions(+), 38 deletions(-). Logs are d3d9-diagnostic-tests-authoring/vulkan-enabled.log, d3d9-diagnostic-tests-authoring/default-suite-final.log and pc2004-d3d9-optin-integrated-diagnostic.jsonl. Linked game presentation and rasterization remain open.
 
 - G39 / F33. An address-only recent-PC diagnostic and checked static decode identify the actual null call chain as LoadLibraryA(D3D9.DLL), GetProcAddress(Direct3DCreate9), then an indirect call through EAX at guest PC 0x00500A13. No ordinary import trap preceded the null execute in this path. The executable SHA-256 matched. Log is pc2004-null-recent-pc-scratch-diagnostic.jsonl.
