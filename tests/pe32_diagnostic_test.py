@@ -1297,10 +1297,14 @@ def tolower_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def strlwr_fixture(path, mode, *, native_cp1252=False):
+def crt_case_fixture(path, symbol, mode, *, native_cp1252=False):
     stricmp_fixture(path, invalid="left")
     image = bytearray(path.read_bytes())
-    for offset, value in ((0xD0, b"\0\0_strlwr\0"), (0x140, b"\0"), (0x148, b"abc-9\0"), (0x150, b"A\0")):
+    uppercase = symbol == "_strupr"
+    readonly_unchanged = b"ABC-9\0" if uppercase else b"abc-9\0"
+    readonly_changed = b"a\0" if uppercase else b"A\0"
+    for offset, value in ((0xD0, b"\0\0" + symbol.encode("ascii") + b"\0"), (0x140, b"\0"),
+                          (0x148, readonly_unchanged), (0x150, readonly_changed)):
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
     code = bytearray(bytes.fromhex("89e583ec208d742404"))
     relocations = []
@@ -1351,13 +1355,23 @@ def strlwr_fixture(path, mode, *, native_cp1252=False):
         expect(bytes.fromhex("83f800"))
         convert_readonly(0x140)
         convert_readonly(0x148)
-        convert_writable(b"Az-B9\0Q\xa5", b"az-b9\0Q\xa5")
-        high_bytes = b"\x8a\x9f\xc9\xe9\xffO\0Q"
-        convert_writable(high_bytes, b"\x8a\x9f\xc9\xe9\xffo\0Q")
+        if uppercase:
+            convert_writable(b"Az-B9\0q\xa5", b"AZ-B9\0q\xa5")
+            high_bytes = b"\x9a\xff\xe9\xdf\x8ao\0q"
+            c_result = b"\x9a\xff\xe9\xdf\x8aO\0q"
+            native_result = b"\x8a\x9f\xc9\xdf\x8aO\0q"
+            empty = b"\0q\xa5\xa5"
+        else:
+            convert_writable(b"Az-B9\0Q\xa5", b"az-b9\0Q\xa5")
+            high_bytes = b"\x8a\x9f\xc9\xe9\xffO\0Q"
+            c_result = b"\x8a\x9f\xc9\xe9\xffo\0Q"
+            native_result = b"\x9a\xff\xe9\xe9\xffo\0Q"
+            empty = b"\0Q\xa5\xa5"
+        convert_writable(high_bytes, c_result)
         if native_cp1252:
             select_native_locale()
-            convert_writable(high_bytes, b"\x9a\xff\xe9\xe9\xffo\0Q")
-            convert_writable(b"\0Q\xa5\xa5", b"\0Q\xa5\xa5")
+            convert_writable(high_bytes, native_result)
+            convert_writable(empty, empty)
         call(KERNEL_IAT)
         expect(bytes.fromhex("83f806"))
     elif mode == "unmapped":
@@ -1366,7 +1380,7 @@ def strlwr_fixture(path, mode, *, native_cp1252=False):
     else:
         if mode.startswith("native-"):
             select_native_locale()
-        convert_readonly({"readonly-uppercase": 0x150, "native-empty": 0x140, "native-lowercase": 0x148}[mode])
+        convert_readonly({"readonly-changed": 0x150, "native-empty": 0x140, "native-unchanged": 0x148}[mode])
     expect(bytes.fromhex("8d45e039c4"))
     code.extend(bytes.fromhex("89ec31c0c3"))
     assert len(code) <= IDATA_RAW - TEXT_RAW
@@ -2706,30 +2720,31 @@ def main():
         assert result.returncode == 0 and report_rows(tolower_report) == [], result.stderr
         print("PASS: diagnostic CRT tolower unsigned bytes, signed inputs, EOF, LC_CTYPE and cdecl stack")
 
-        strlwr_target = root / "strlwr.exe"
-        strlwr_report = root / "strlwr-stubs.hpp"
         kernel = ctypes.windll.kernel32
         locale_code_page = ctypes.create_unicode_buffer(16)
         native_cp1252 = (kernel.GetACP() == 1252 and
                          kernel.GetLocaleInfoW(kernel.GetUserDefaultLCID(), 0x1004, locale_code_page,
                                                len(locale_code_page)) and locale_code_page.value == "1252")
-        strlwr_fixture(strlwr_target, "valid", native_cp1252=native_cp1252)
-        result = invoke(exe, strlwr_target, strlwr_report, "--strict-stubs")
-        assert result.returncode == 0 and report_rows(strlwr_report) == [], result.stderr
-        strlwr_faults = [
+        case_faults = [
             ("unmapped", 0x10000, "read_string"),
-            ("readonly-uppercase", IMAGE_BASE + IDATA_RVA + 0x150, "write"),
+            ("readonly-changed", IMAGE_BASE + IDATA_RVA + 0x150, "write"),
         ]
         if native_cp1252:
-            strlwr_faults.extend((("native-empty", IMAGE_BASE + IDATA_RVA + 0x140, "write"),
-                                   ("native-lowercase", IMAGE_BASE + IDATA_RVA + 0x148, "write")))
-        for mode, address, access in strlwr_faults:
-            strlwr_fixture(strlwr_target, mode)
-            result = invoke(exe, strlwr_target, strlwr_report, "--strict-stubs")
-            event, = map(json.loads, result.stderr.splitlines())
-            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
-            assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
-        print("PASS: diagnostic CRT _strlwr in-place casing, LC_CTYPE, read-only behavior and cdecl stack")
+            case_faults.extend((("native-empty", IMAGE_BASE + IDATA_RVA + 0x140, "write"),
+                                ("native-unchanged", IMAGE_BASE + IDATA_RVA + 0x148, "write")))
+        for symbol in ("_strlwr", "_strupr"):
+            case_target = root / f"{symbol}.exe"
+            case_report = root / f"{symbol}-stubs.hpp"
+            crt_case_fixture(case_target, symbol, "valid", native_cp1252=native_cp1252)
+            result = invoke(exe, case_target, case_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(case_report) == [], (symbol, result.stderr)
+            for mode, address, access in case_faults:
+                crt_case_fixture(case_target, symbol, mode)
+                result = invoke(exe, case_target, case_report, "--strict-stubs")
+                event, = map(json.loads, result.stderr.splitlines())
+                assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+                assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
+            print(f"PASS: diagnostic CRT {symbol} in-place casing, LC_CTYPE, read-only behavior and cdecl stack")
 
         vsprintf_target = root / "vsprintf.exe"
         vsprintf_report = root / "vsprintf-stubs.hpp"

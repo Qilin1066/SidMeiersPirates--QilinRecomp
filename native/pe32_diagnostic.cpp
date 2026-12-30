@@ -176,6 +176,8 @@ std::string default_legacy_locale_name(LCID user_locale) {
 
 class DiagnosticLocale {
 public:
+    enum class Case { lower, upper };
+
     DiagnosticLocale(std::uint32_t address, std::span<std::byte> storage)
         : address_(address), storage_(storage), user_locale_(GetUserDefaultLCID()),
           native_(default_legacy_locale_name(user_locale_)) {}
@@ -206,7 +208,7 @@ public:
     }
 
     int compare_case_insensitive(std::string_view left, std::string_view right) {
-        const auto* native = categories_[LC_CTYPE - 1] ? &native_lowercase() : nullptr;
+        const auto* native = categories_[LC_CTYPE - 1] ? &native_case(Case::lower) : nullptr;
         const auto lower_at = [&](std::string_view text, std::size_t index) -> int {
             const auto byte = static_cast<unsigned char>(index < text.size() ? text[index] : '\0');
             return native ? (*native)[byte] : ascii_lower(byte);
@@ -225,25 +227,27 @@ public:
         const auto byte = static_cast<unsigned char>(value);
         if (categories_[LC_CTYPE - 1]) {
             // Legacy MSVCR71 narrows signed aliases, including EOF, in ANSI LC_CTYPE.
-            return native_lowercase()[byte];
+            return native_case(Case::lower)[byte];
         }
         return value <= UINT8_MAX ? ascii_lower(byte) : value;
     }
 
-    void lowercase_string(const X86Memory& memory, std::uint32_t address) {
+    void map_string_case(const X86Memory& memory, std::uint32_t address, Case conversion) {
         const auto input = memory.string(address);
-        const auto* native = categories_[LC_CTYPE - 1] ? &native_lowercase() : nullptr;
-        const auto lower = [native](unsigned char byte) { return native ? (*native)[byte] : ascii_lower(byte); };
+        const auto* native = categories_[LC_CTYPE - 1] ? &native_case(conversion) : nullptr;
+        const auto map = [native, conversion](unsigned char byte) {
+            return native ? (*native)[byte] : ascii_case(byte, conversion);
+        };
         if (!native && std::ranges::none_of(input, [&](char character) {
                 const auto byte = static_cast<unsigned char>(character);
-                return lower(byte) != byte;
+                return map(byte) != byte;
             })) {
             return;
         }
         // The legacy ANSI-locale path writes back the whole string, including its terminator.
         const auto output = memory.write(address, input.size() + (native ? 1u : 0u));
         std::ranges::transform(input, output.begin(), [&](char character) {
-            return std::byte{lower(static_cast<unsigned char>(character))};
+            return std::byte{map(static_cast<unsigned char>(character))};
         });
         if (native) {
             output.back() = std::byte{};
@@ -286,20 +290,29 @@ private:
         return byte >= 'A' && byte <= 'Z' ? static_cast<unsigned char>(byte + ('a' - 'A')) : byte;
     }
 
-    const std::array<unsigned char, 256>& native_lowercase() {
-        if (!native_lower_) {
-            auto& table = native_lower_.emplace();
+    static unsigned char ascii_case(unsigned char byte, Case conversion) noexcept {
+        if (conversion == Case::lower) {
+            return ascii_lower(byte);
+        }
+        return byte >= 'a' && byte <= 'z' ? static_cast<unsigned char>(byte - ('a' - 'A')) : byte;
+    }
+
+    const std::array<unsigned char, 256>& native_case(Case conversion) {
+        auto& cached = conversion == Case::lower ? native_lower_ : native_upper_;
+        if (!cached) {
+            auto& table = cached.emplace();
+            const auto flags = conversion == Case::lower ? LCMAP_LOWERCASE : LCMAP_UPPERCASE;
             const auto saved_error = GetLastError();
             for (std::size_t index = 1; index < table.size(); ++index) {
                 const auto byte = static_cast<unsigned char>(index);
                 const auto input = static_cast<char>(byte);
-                char lower{};
-                const auto length = LCMapStringA(user_locale_, LCMAP_LOWERCASE, &input, 1, &lower, 1);
-                table[index] = length == 1 && lower ? static_cast<unsigned char>(lower) : ascii_lower(byte);
+                char converted{};
+                const auto length = LCMapStringA(user_locale_, flags, &input, 1, &converted, 1);
+                table[index] = length == 1 && converted ? static_cast<unsigned char>(converted) : ascii_case(byte, conversion);
             }
             SetLastError(saved_error);
         }
-        return *native_lower_;
+        return *cached;
     }
 
     bool is_space(unsigned char character) const {
@@ -346,6 +359,7 @@ private:
     std::string native_;
     Categories categories_{};
     std::optional<std::array<unsigned char, 256>> native_lower_;
+    std::optional<std::array<unsigned char, 256>> native_upper_;
 };
 
 void append_command_argument(std::wstring& line, std::wstring_view argument) {
@@ -564,6 +578,7 @@ constexpr Pe32ImportThunk crt_vsprintf{"msvcr71.dll", std::string_view("vsprintf
 constexpr Pe32ImportThunk crt_tolower{"msvcr71.dll", std::string_view("tolower"), 0xf1100270};
 constexpr Pe32ImportThunk crt_delete_scalar{"msvcr71.dll", std::string_view("??3@YAXPAX@Z"), 0xf1100280};
 constexpr Pe32ImportThunk crt_strlwr{"msvcr71.dll", std::string_view("_strlwr"), 0xf1100290};
+constexpr Pe32ImportThunk crt_strupr{"msvcr71.dll", std::string_view("_strupr"), 0xf11002a0};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1301,6 +1316,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_tolower,
             crt_delete_scalar,
             crt_strlwr,
+            crt_strupr,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -1487,9 +1503,11 @@ int wmain(int argc, wchar_t** argv) {
                     });
                     return true;
                 }
-                if (current.eip == crt_strlwr.guest_address) {
+                if (current.eip == crt_strlwr.guest_address || current.eip == crt_strupr.guest_address) {
+                    const auto conversion = current.eip == crt_strlwr.guest_address
+                        ? DiagnosticLocale::Case::lower : DiagnosticLocale::Case::upper;
                     pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
-                        locale.lowercase_string(guest, args[0]);
+                        locale.map_string_case(guest, args[0], conversion);
                         return args[0];
                     });
                     return true;
