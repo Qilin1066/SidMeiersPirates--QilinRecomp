@@ -87,3 +87,28 @@ Each ID matches the numbered engineering brief. [RECOMP_STATUS.md](RECOMP_STATUS
 | H44 | Run ASan and UBSan on host-side code | Build the lifter, guest memory, media, and Vulkan host with requested sanitizers on supported toolchains. Run their synthetic tests and record zero diagnostics, with any unavailable combination recorded specifically. |
 | H45 | Ship matching Windows and Linux native presets and host abstractions | Configure, build, and run both x64 presets. Verify native WSI resize/presentation and equivalent audio lifecycle/failure behavior on each OS using local or CI sessions. |
 | H46 | Validate launch data, device features, and runtime settings before boot | Verify reproducible manifests and reject missing, changed, or escaping inputs. Gate Vulkan 1.3 feature checks and invalid runtime configs before guest boot, preserve version 1 manifests, and verify actual native launch and failing-probe paths. |
+
+## Sequenced follow-on work
+
+Queue these after the current numbered plan. Each entry tracks additional acceptance criteria for the related engineering ticket. The D: originals remain intact during the initial audit.
+
+| ID | Work | Verification criteria |
+| --- | --- | --- |
+| Q01 | Audit the eight local D: changes | Compare all eight paths against main, classify each change and run clean and proposed isolated CTest builds. Record file hashes, regressions and the reconciliation outcome. |
+| Q02 | Expand switch-table recovery (A02) | Assert exact successors for register-base and LEA-relative tables and byte or word offsets. Reject truncated tables and targets outside executable sections. |
+| Q03 | Verify guest address and permission boundaries (C16) | Exercise reads, writes and execution at section boundaries and 4 GiB wrap. Require deterministic faults that identify the address and access kind. |
+| Q04 | Complete guest TLS and DLL lifecycle (C19) | Use synthetic multi-callback PE32 fixtures to assert process and thread attach/detach order, slot lifetimes and rollback after failed attach. |
+| Q05 | Optimize straight-line x87 runs (B10) | Compare optimized and ordinary execution state across exits, traps, exceptions and control-word changes. |
+| Q06 | Fuse the x87 compare-to-branch chain (B11) | Compare direct and ordinary flags for supported chains, intervening readers and interruption or fault boundaries. |
+| Q07 | Shrink mixed-instruction differential failures (B15) | Exercise seeded integer, branch, string and x87 sequences against a native x86 oracle. Save the minimized bytes, seed, context difference and replay command for an injected mismatch. |
+| Q08 | Verify desktop focus and cursor confinement (D25) | Record DPI and signed multi-monitor geometry, focus loss, clip release and recovery after physical Alt-Tab. |
+| Q09 | Verify live audio disconnect and overrun (E27) | Compare submitted and retired frame cursors across default-device switch, physical disconnect, teardown and forced overrun. |
+| Q10 | Expose DirectInput enumeration and live device mapping (E29) | Check callback order, identity, hot-plug and exclusive fallback for physical devices and the existing buffered FIFO. |
+| Q11 | Rank render-state gaps separately (G39) | Verify distinct counts and stable ties for render and sampler states, formats, shader instructions and unresolved imports. |
+| Q12 | Finish fatal-warning builds on MSVC and Clang (H43) | Build and run lifter, runtime and Vulkan suites on both toolchains. Record any suppression local to a generated shard. |
+| Q13 | Expand ASan and UBSan verification (H44) | Instrument CFG, lifter, runtime, media and Vulkan targets. Document third-party exclusions and capture clean retries for findings. |
+| Q14 | Implement native Linux presentation and audio (H45) | Exercise a Linux Vulkan swapchain and buffered PipeWire or ALSA audio, including resize, input, close and underrun recovery. |
+| Q15 | Verify campaign save round trips (D21, D22) | Compare saves across the two runtimes in both directions using local inputs confined to the virtual file and registry roots. |
+| Q16 | Track PC hook signature work (G40) | Verify the generic manifest's guest addresses, calling conventions, arguments and returns with authored fixtures. Commercial mini-game recreation remains outside scope. |
+| Q17 | Version the local console asset cache (H46) | Verify deterministic platform-neutral mesh, texture, animation, audio and UI metadata with synthetic fixtures and authorized local inputs where available. |
+| Q18 | Verify iPadOS touch and controller input (H45, E29) | Test configurable controls, MFi/Bluetooth connect and disconnect, overlay visibility and guest buffered-input mapping on an Apple host. |
