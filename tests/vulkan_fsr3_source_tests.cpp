@@ -2004,13 +2004,14 @@ void check_interpolation_main_gpu(const std::filesystem::path& shader_path,
 }
 
 void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
-                                  const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
-    constexpr std::uint32_t side = 8;
-    constexpr auto pixels = side * side;
-    constexpr vk::Extent3D extent{side, side, 1};
+                                  const vk::raii::PhysicalDevice& physical, std::uint32_t family, bool aspect) {
+    const std::uint32_t width = aspect ? 143u : 8u;
+    const std::uint32_t height = aspect ? 97u : 8u;
+    const auto pixels = width * height;
+    const vk::Extent3D extent{width, height, 1};
     constexpr float priority = 1.f;
     const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
-    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceVulkan13Features features13{.robustImageAccess = aspect, .synchronization2 = VK_TRUE};
     const vk::PhysicalDeviceFeatures features{.shaderStorageImageReadWithoutFormat = VK_TRUE,
                                                .shaderStorageImageWriteWithoutFormat = VK_TRUE};
     const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
@@ -2020,11 +2021,14 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
     constexpr auto storage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
                              vk::ImageUsageFlagBits::eTransferDst;
     std::array<std::uint32_t, 48> params{}; // 192-byte DX-layout cbFI
-    std::fill_n(params.begin(), 4, side);
+    params[0] = params[2] = width;
+    params[1] = params[3] = height;
     const auto constants = make_buffer(physical, device, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer);
-    std::array<std::uint32_t, pixels> color_result{};
-    std::array<std::uint8_t, pixels> mask_result{};
-    const auto readback = make_buffer(physical, device, sizeof(color_result) + sizeof(mask_result),
+    std::vector<std::uint32_t> color_result(pixels);
+    std::vector<std::uint8_t> mask_result(pixels);
+    const auto color_bytes = pixels * sizeof(std::uint32_t);
+    const auto mask_bytes = pixels * sizeof(std::uint8_t);
+    const auto readback = make_buffer(physical, device, color_bytes + mask_bytes,
                                       vk::BufferUsageFlagBits::eTransferDst);
 
     using Descriptor = vk::DescriptorType;
@@ -2056,8 +2060,8 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
     constexpr std::uint32_t red = 0x3c0u;
     constexpr std::uint32_t green = 0x3c0u << 11;
     constexpr std::uint32_t blue = 0x1e0u << 22;
-    constexpr std::uint32_t pyramid_levels = 3;
-    constexpr vk::ImageSubresourceRange pyramid_range{vk::ImageAspectFlagBits::eColor, 0, pyramid_levels, 0, 1};
+    const auto pyramid_levels = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)) - 1);
+    const vk::ImageSubresourceRange pyramid_range{vk::ImageAspectFlagBits::eColor, 0, pyramid_levels, 0, 1};
     struct Case {
         const char* name;
         float hole;
@@ -2065,20 +2069,26 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
         bool present_has_hud;
         std::uint32_t expected_color;
         std::uint8_t expected_mask;
+        bool odd_aspect{}, root_only{};
     };
     constexpr std::array cases{
         Case{"valid interpolated pixels are untouched", 0.f, false, false, blue, 0},
         Case{"fully masked pixels use the pyramid", 1.f, false, false, green, 255},
         Case{"attached HUD composites from present backbuffer", 0.f, true, true, red, 255},
         Case{"identical HUDless and present keep interpolation", 0.f, true, false, blue, 0},
+        Case{"143x97 one-pixel root supplies missing short-axis mip", 1.f, false, false, 0x380u << 11, 255, true, true},
+        Case{"143x97 zero pyramid weight leaves provisional color and mask", 128.f / 255.f, false, false, 0x1c0u << 22, 128, true, false},
     };
-    for (const auto& [name, hole, hudless, present_has_hud, expected_color, expected_mask] : cases) {
+    for (const auto& [name, hole, hudless, present_has_hud, expected_color, expected_mask, odd_aspect, root_only] : cases) {
+        if (odd_aspect != aspect) {
+            continue;
+        }
         params[68 / 4] = hudless ? 1u : 0u; // HUDLessAttachedFactor
         std::memcpy(constants.memory.mapMemory(0, sizeof(params)), params.data(), sizeof(params));
         constants.memory.unmapMemory();
         const std::array images{
             make_image(physical, device, {1, 1, 1}, vk::Format::eR32Uint, sampled),
-            make_image(physical, device, {side / 2, side / 2, 1}, vk::Format::eR16G16B16A16Sfloat, sampled, pyramid_levels),
+            make_image(physical, device, {width / 2, height / 2, 1}, vk::Format::eR16G16B16A16Sfloat, sampled, pyramid_levels),
             make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled),
             make_image(physical, device, extent, vk::Format::eR8G8B8A8Unorm, sampled),
             make_image(physical, device, extent, vk::Format::eB10G11R11UfloatPack32, storage),
@@ -2102,7 +2112,7 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
             vk::ClearColorValue{.float32 = std::array{0.f, 1.f, 0.f, 1.f}},
             vk::ClearColorValue{.float32 = std::array{present_has_hud ? 1.f : 0.f, 0.f, 0.f, 1.f}},
             vk::ClearColorValue{.float32 = std::array{0.f, 0.f, 0.f, 1.f}},
-            vk::ClearColorValue{.float32 = std::array{0.f, 0.f, 1.f, 1.f}},
+            vk::ClearColorValue{.float32 = std::array{0.f, 0.f, aspect ? 0.5f : 1.f, 1.f}},
             vk::ClearColorValue{.float32 = std::array{hole, 0.f, 0.f, 0.f}},
         };
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -2111,7 +2121,17 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
             const auto range = i == 1 ? pyramid_range : color_range;
             transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal,
                        Stage::eNone, Access::eNone, Stage::eClear, Access::eTransferWrite, range);
-            command.clearColorImage(image, Layout::eTransferDstOptimal, values[i], range);
+            if (i == 1 && aspect) {
+                const vk::ImageSubresourceRange lower{vk::ImageAspectFlagBits::eColor, 0, pyramid_levels - 1, 0, 1};
+                const vk::ImageSubresourceRange root{vk::ImageAspectFlagBits::eColor, pyramid_levels - 1, 1, 0, 1};
+                const vk::ClearColorValue zero{.float32 = {}};
+                command.clearColorImage(image, Layout::eTransferDstOptimal, zero, lower);
+                // Place green strictly inside the packed 0.5 bin, avoiding a one-code difference from rounding at 1.0.
+                constexpr vk::ClearColorValue root_color{.float32 = std::array{0.f, 0.501953125f, 0.f, 1.f}};
+                command.clearColorImage(image, Layout::eTransferDstOptimal, root_only ? root_color : zero, root);
+            } else {
+                command.clearColorImage(image, Layout::eTransferDstOptimal, values[i], range);
+            }
             transition(command, image, Layout::eTransferDstOptimal, infos[i].imageLayout,
                        Stage::eClear, Access::eTransferWrite, Stage::eComputeShader,
                        i < input_count ? Access::eShaderSampledRead : Access::eShaderStorageRead | Access::eShaderStorageWrite,
@@ -2119,12 +2139,12 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
         }
         command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
         command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, set, {});
-        command.dispatch(1, 1, 1);
+        command.dispatch((width + 7) / 8, (height + 7) / 8, 1);
         for (std::size_t i = input_count; i < images.size(); ++i) {
             const auto image = *images[i].image;
             transition(command, image, Layout::eGeneral, Layout::eTransferSrcOptimal,
                        Stage::eAllCommands, Access::eTransferWrite | Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
-            const vk::BufferImageCopy2 region{.bufferOffset = i == input_count ? 0 : sizeof(color_result),
+            const vk::BufferImageCopy2 region{.bufferOffset = i == input_count ? 0 : color_bytes,
                                                .imageSubresource = layers, .imageExtent = extent};
             command.copyImageToBuffer2({.srcImage = image, .srcImageLayout = Layout::eTransferSrcOptimal,
                 .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &region});
@@ -2140,14 +2160,15 @@ void check_interpolation_final_gpu(const std::filesystem::path& shader_path,
             device.waitIdle();
             throw std::runtime_error("FSR final inpainting readback timed out");
         }
-        const auto* mapped = static_cast<const std::byte*>(readback.memory.mapMemory(0, sizeof(color_result) + sizeof(mask_result)));
-        std::memcpy(color_result.data(), mapped, sizeof(color_result));
-        std::memcpy(mask_result.data(), mapped + sizeof(color_result), sizeof(mask_result));
+        const auto* mapped = static_cast<const std::byte*>(readback.memory.mapMemory(0, color_bytes + mask_bytes));
+        std::memcpy(color_result.data(), mapped, color_bytes);
+        std::memcpy(mask_result.data(), mapped + color_bytes, mask_bytes);
         readback.memory.unmapMemory();
         for (std::uint32_t i = 0; i < pixels; ++i) {
             if (color_result[i] != expected_color || mask_result[i] != expected_mask) {
                 throw std::runtime_error(std::string("FSR final inpainting mismatch for ") + name +
-                                         " at pixel " + std::to_string(i));
+                                         " at pixel " + std::to_string(i) + " observed color " + std::to_string(color_result[i]) +
+                                         " mask " + std::to_string(mask_result[i]));
             }
         }
         std::printf("PASS: FSR final inpainting %s matched %u B10G11R11 and R8 mask pixels\n", name, pixels);
@@ -2590,7 +2611,7 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
          bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5, bool interpolation_setup,
          bool interpolation_reconstruct, bool interpolation_previous_depth, bool interpolation_game_vectors,
          bool interpolation_game_pyramid, bool interpolation_flow_vectors, bool interpolation_disocclusion,
-         bool interpolation_main, bool interpolation_output_pyramid, bool interpolation_final) {
+         bool interpolation_main, bool interpolation_output_pyramid, bool interpolation_final, bool aspect_final) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -2619,7 +2640,11 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
                 if (!features.shaderStorageImageReadWithoutFormat || !(pyramid_format & vk::FormatFeatureFlagBits::eSampledImage)) {
                     continue;
                 }
-                check_interpolation_final_gpu(shader, physical, adapter->queue_family);
+                if (aspect_final && !physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features>()
+                        .get<vk::PhysicalDeviceVulkan13Features>().robustImageAccess) {
+                    continue;
+                }
+                check_interpolation_final_gpu(shader, physical, adapter->queue_family, aspect_final);
             } else {
                 const auto disocclusion = physical.getFormatProperties(vk::Format::eR8G8Unorm).optimalTilingFeatures;
                 if (!(disocclusion & vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) {
@@ -2841,7 +2866,8 @@ int main(int argc, char** argv) {
         const bool interpolation_disocclusion = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-disocclusion";
         const bool interpolation_main = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-main";
         const bool interpolation_output_pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-output-pyramid";
-        const bool interpolation_final = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-final";
+        const bool aspect_final = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-aspect-final";
+        const bool interpolation_final = aspect_final || (argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-final");
         if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5 &&
             !scale_v5 && !interpolation_setup && !interpolation_reconstruct && !interpolation_previous_depth &&
             !interpolation_game_vectors && !interpolation_game_pyramid && !interpolation_flow_vectors &&
@@ -2852,7 +2878,7 @@ int main(int argc, char** argv) {
         const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5, scale_v5,
                              interpolation_setup, interpolation_reconstruct, interpolation_previous_depth,
                              interpolation_game_vectors, interpolation_game_pyramid, interpolation_flow_vectors,
-                             interpolation_disocclusion, interpolation_main, interpolation_output_pyramid, interpolation_final);
+                             interpolation_disocclusion, interpolation_main, interpolation_output_pyramid, interpolation_final, aspect_final);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");

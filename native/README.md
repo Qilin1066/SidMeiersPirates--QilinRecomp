@@ -290,6 +290,19 @@ cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
 ctest --preset windows-x64 -R 'fsr3-source-framegen-interpolation-(portable|odd)-chain$' --output-on-failure --no-tests=error
 ```
 
+The portable final shader profile preserves the stock descriptor interface.
+It clamps the logical mip extent on each axis and keeps the provisional
+color and mask when inpainting finds zero weight. Its separate 143 by 97
+fixture checks recovery from the coarsest mip and the all-zero fallback.
+
+```powershell
+$portableFinal = "$out/frameinterpolation_final_portable.spv"
+python -B tools/fsr3_framegen_luma.py --interpolation-final-portable --sdk-root $sdk --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $portableFinal
+cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_FINAL_PORTABLE_SPIRV=$portableFinal"
+cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
+ctest --preset windows-x64 -R 'fsr3-source-framegen-interpolation-final-portable(-aspect)?$' --output-on-failure --no-tests=error
+```
+
 ### Source-built Vulkan upscaler
 
 The optional Windows x64 source host builds AMD's Vulkan backend against

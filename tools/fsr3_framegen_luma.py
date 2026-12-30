@@ -103,12 +103,43 @@ def synchronize_divergence_reductions(data):
     return patched
 
 
+def fix_inpainting_extents(data):
+    # Patch only the pinned AMD header body, retaining its original MIT notice.
+    newline = b"\r\n" if b"\r\n" in data else b"\n"
+    changes = (
+        (b"FfxFloat32x3 ComputeInpainting(FfxInt32x2 iPxPos)",
+         b"FfxFloat32x4 ComputeInpainting(FfxInt32x2 iPxPos)"),
+        (b"        iTexSize /= 2;",
+         b"        if (iTexSize.x <= 1 && iTexSize.y <= 1) {\n"
+         b"            break;\n"
+         b"        }\n"
+         b"        iTexSize = max(iTexSize / 2, FfxInt32x2(1, 1));"),
+        (b"    return fColor.rgb / fColor.w;", b"    return fColor;"),
+        (b"        fInterpolatedColor.rgb = ffxLerp(fInterpolatedColor.rgb, ComputeInpainting(iPxPos) "
+         b"* FfxFloat32(DisplaySize().x > 0), fInPaintingWeight);\n"
+         b"        bWriteColor = true;",
+         b"        const FfxFloat32x4 fInpainted = ComputeInpainting(iPxPos);\n"
+         b"        if (fInpainted.w > 0.0f) {\n"
+         b"            fInterpolatedColor.rgb = ffxLerp(fInterpolatedColor.rgb, (fInpainted.rgb / fInpainted.w) "
+         b"* FfxFloat32(DisplaySize().x > 0), fInPaintingWeight);\n"
+         b"            bWriteColor = true;\n"
+         b"        }"),
+    )
+    for original, replacement in changes:
+        original = original.replace(b"\n", newline)
+        if data.count(original) != 1:
+            raise ValueError("Unexpected source shape in pinned AMD final inpainting shader")
+        data = data.replace(original, replacement.replace(b"\n", newline))
+    return data
+
+
 def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
                  divergence=False, portable_divergence=False, flow_v5=False, filter_v5=False, scale_v5=False,
                  interpolation_setup=False, interpolation_reconstruct=False, interpolation_previous_depth=False,
                  interpolation_game_vectors=False, interpolation_game_pyramid=False, interpolation_flow_vectors=False,
                  interpolation_disocclusion=False, interpolation_main=False, interpolation_output_pyramid=False,
-                 interpolation_final=False):
+                 interpolation_final=False, interpolation_final_portable=False):
+    interpolation_final = interpolation_final or interpolation_final_portable
     name = "prepare_luma"
     digest = "07ded8797ccffd039eaea13acbc83ddd2ea1fb790df32ef98de066a9b57b5a6d"
     expected_workgroup = (16, 16, 1)
@@ -218,9 +249,10 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
             expected_bindings = INTERPOLATION_MAIN_BINDINGS
         shader_path = SHADER_ROOT / f"ffx_{name}_pass.hlsl"
         header_name = "ffx_frameinterpolation.h" if interpolation_main else f"ffx_frameinterpolation_{pass_header}.h"
+        shader_header = GPU_ROOT / "frameinterpolation" / header_name
         source_paths = (
             shader_path,
-            GPU_ROOT / "frameinterpolation" / header_name,
+            shader_header,
             *(GPU_ROOT / "frameinterpolation" / f"ffx_frameinterpolation_{header}.h"
               for header in ("callbacks_hlsl", "common", "resources")),
             *(Path("api/internal/gpu") / f"{header}.h" for header in COMMON_HEADERS),
@@ -235,6 +267,8 @@ def compile_luma(sdk, dxc, validator, output, *, pyramid=False, histogram=False,
         raise ValueError(f"{name} shader sources do not match FidelityFX SDK v2.4.0 ({SDK_COMMIT})")
     if portable_divergence:
         sources[shader_header] = synchronize_divergence_reductions(sources[shader_header])
+    if interpolation_final_portable:
+        sources[shader_header] = fix_inpainting_extents(sources[shader_header])
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".fsr3-luma-", dir=output.parent) as work:
@@ -323,6 +357,8 @@ def main():
                               help="Build the no-wave frame-interpolation output color inpainting pyramid")
     pass_options.add_argument("--interpolation-final", action="store_true",
                               help="Build the stock final frame-interpolation inpainting and HUD composition pass")
+    pass_options.add_argument("--interpolation-final-portable", action="store_true",
+                              help="Build pinned final inpainting with rectangular mip bounds and a zero-weight guard")
     pass_options.add_argument("--interpolation-coarse", action="store_true",
                               help="Build the project-authored coarse color pyramid reducer without the AMD SDK")
     args = parser.parse_args()
@@ -348,7 +384,8 @@ def main():
                               interpolation_disocclusion=args.interpolation_disocclusion,
                               interpolation_main=args.interpolation_main,
                               interpolation_output_pyramid=args.interpolation_output_pyramid,
-                              interpolation_final=args.interpolation_final)
+                              interpolation_final=args.interpolation_final,
+                              interpolation_final_portable=args.interpolation_final_portable)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fsr3_framegen_luma: {error}", file=sys.stderr)
         return 1
@@ -386,6 +423,8 @@ def main():
         label = "no-wave frame-interpolation output color inpainting pyramid"
     if args.interpolation_final:
         label = "stock final frame-interpolation inpainting and HUD composition"
+    if args.interpolation_final_portable:
+        label = "portable final frame-interpolation inpainting and HUD composition"
     print(f"PASS: validated FSR 3.1.6 {label} shader (SHA-256 {digest})")
     return 0
 
