@@ -397,6 +397,7 @@ constexpr Pe32ImportThunk crt_setlocale{"msvcr71.dll", std::string_view("setloca
 constexpr Pe32ImportThunk crt_string_construct{
     "msvcp71.dll", std::string_view("??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ"),
     0xf1100110};
+constexpr Pe32ImportThunk crt_delete_array{"msvcr71.dll", std::string_view("??_V@YAXPAX@Z"), 0xf1100120};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 constexpr std::uint32_t crt_locale_offset = 8;
@@ -560,6 +561,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_memmove,
             crt_setlocale,
             crt_string_construct,
+            crt_delete_array,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -657,7 +659,7 @@ int wmain(int argc, wchar_t** argv) {
                     });
                     return true;
                 }
-                if (current.eip == crt_free.guest_address) {
+                if (current.eip == crt_free.guest_address || current.eip == crt_delete_array.guest_address) {
                     const auto saved_eax = current.eax;
                     pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
                         const auto address = args[0];

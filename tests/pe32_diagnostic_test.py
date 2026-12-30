@@ -746,6 +746,31 @@ def legacy_string_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def legacy_array_delete_fixture(path, *, invalid=False):
+    image = single_module_fixture(path, ("malloc", "??_V@YAXPAX@Z", "free"), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e5"))  # save ESP
+    relocations = []
+
+    def call(index):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+        code.extend(bytes.fromhex("83c404"))  # cdecl cleanup
+
+    code.extend(bytes.fromhex("6a01" if invalid else "6a00"))
+    call(1)  # delete[] on null returns without touching the heap
+    code.extend(bytes.fromhex("6a10"))
+    call(0)
+    code.extend(bytes.fromhex("85c075020f0b89c656"))  # preserve allocation address and pass it to delete[]
+    call(1)
+    code.extend(bytes.fromhex("6a10"))
+    call(0)
+    code.extend(bytes.fromhex("39f074020f0b50"))  # the previously released block is reusable
+    call(2)
+    code.extend(bytes.fromhex("39ec74020f0b31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -929,6 +954,16 @@ def main():
         result = invoke(exe, string_target, string_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: legacy x86 thiscall string construction, exact write footprint and invalid object rejection")
+
+        delete_target = root / "crt-array-delete.exe"
+        delete_report = root / "array-delete-stubs.hpp"
+        legacy_array_delete_fixture(delete_target)
+        result = invoke(exe, delete_target, delete_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(delete_report) == [], result.stderr
+        legacy_array_delete_fixture(delete_target, invalid=True)
+        result = invoke(exe, delete_target, delete_report, "--strict-stubs")
+        assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
+        print("PASS: legacy x86 array delete null, guarded release, invalid pointer and cdecl stack")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"
