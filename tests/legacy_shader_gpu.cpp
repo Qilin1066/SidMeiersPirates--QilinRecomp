@@ -146,7 +146,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
 
 enum class DrawShader {
     fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log, sm2_sincos,
-    legacy_texkill, texkill, masked_texkill, depth_output, sign,
+    legacy_texkill, texkill, masked_texkill, depth_output, sign, texture_dot, texture_dot_bx2,
 };
 
 struct DrawTest {
@@ -176,6 +176,26 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
     };
     using namespace pirates::shader;
     constexpr std::uint32_t def = 0x05000051u;
+    if (shader == DrawShader::texture_dot || shader == DrawShader::texture_dot_bx2) {
+        constexpr std::array coordinate_vertex{
+            0xFFFE0200u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
+            def, 0xA00F0000u, 0x3E800000u, 0x3E000000u, 0x3F000000u, 0x3F400000u, // c0 = (.25,.125,.5,.75).
+            mov, 0xC00F0000u, 0x90E40000u, // MOV oPos, v0.
+            mov, 0xE00F0000u, 0x90E40001u, // MOV oT0, v1.
+            mov, 0xE00F0001u, 0xA0E40000u, // MOV oT1, c0.
+            0x0000FFFFu,
+        };
+        const bool bx2 = shader == DrawShader::texture_dot_bx2;
+        const std::array pixel_code{
+            bx2 ? 0xFFFF0103u : 0xFFFF0102u,
+            64u, 0xB00F0000u,                                     // TEXCOORD t0.
+            85u, 0xB00F0001u, bx2 ? 0xB4E40000u : 0xB0E40000u,    // TEXDP3 t1, t0[_bx2].
+            1u, 0x800F0000u, 0xB0E40001u, 0x0000FFFFu,             // MOV r0, t1.
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, coordinate_vertex, debug, "Synthetic D3D9 dot coordinate VS"),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 TEXDP3"));
+    }
     if (shader == DrawShader::legacy_texkill) {
         constexpr std::array clip_vertex{
             0xFFFE0200u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
@@ -1040,6 +1060,8 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::masked_texkill, "PS3 TEXKILL.xyz", {64, 128, 191, 255}, {255, 64, 128, 255}},
         DrawTest{DrawShader::depth_output, "PS2 oDepth", {64, 128, 191, 255}, {255, 64, 128, 255}},
         DrawTest{DrawShader::sign, "VS3 SGN", {64, 191, 128, 64}, {128, 64, 128, 64}},
+        DrawTest{DrawShader::texture_dot, "PS 1.2 TEXDP3", {128, 128, 128, 128}, {135, 135, 135, 135}},
+        DrawTest{DrawShader::texture_dot_bx2, "PS 1.3 TEXDP3 _bx2", {32, 32, 32, 32}, {48, 48, 48, 48}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;

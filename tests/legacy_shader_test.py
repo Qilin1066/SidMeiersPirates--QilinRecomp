@@ -170,6 +170,38 @@ def check_legacy_dependent_sampling(tool, root, texreg_opcode, channels, profile
         assert not output.exists()
 
 
+def check_legacy_texture_dot(tool, root):
+    shader = root / "legacy-texdp3.bin"
+    output = shader.with_suffix(".spv")
+    t0 = register(3)
+    t1 = register(3, 1)
+    src0 = register(3, source=True)
+    tail = (1, register(0), register(3, 1, source=True), 0xFFFF)
+    for model, initializer, source in ((2, 66, src0), (3, 64, src0), (3, 66, src0 | (4 << 24))):
+        binary(shader, (0xFFFF0100 | model, initializer, t0, 85, t1, source, *tail))
+        run(tool, "d3d", shader, output)
+        module = spirv(output)
+        check_stage(module, 4)
+        assert locations(module, 1) == {2, 3}, "TEXDP3 did not read both coordinates"
+        assert sum(opcode == 87 for opcode, _ in module) == (initializer == 66), "TEXDP3 must not sample t1"
+        dot, = [args[1] for opcode, args in module if opcode == 148]
+        assert any(opcode == 80 and args[2:] == [dot] * 4 for opcode, args in module), "TEXDP3 did not replicate the dot"
+        output.unlink()
+
+    for model, code, offset, reason in (
+        (0xFFFF0101, (64, t0, 85, t1, src0), 3, "requires pixel shader model 1.2 or 1.3"),
+        (0xFFFF0102, (85, t1, src0), 1, "earlier initialized"),
+        (0xFFFF0103, (64, t1, 85, t0, register(3, 1, source=True)), 3, "earlier initialized"),
+        (0xFFFF0103, (64, t0, 85, t1, src0 | (2 << 24)), 3, "unmodified or _bx2"),
+        (0xFFFF0103, (64, t0, 85, t1, register(3, source=True, swizzle=0xff)), 3, "unswizzled"),
+        (0xFFFF0200, instruction(85, t1, src0), 1, "legacy texture instruction"),
+    ):
+        binary(shader, (model, *code, *tail))
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert f"D3D9 DWORD {offset}:" in result.stderr and reason in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check_texture_controls(tool, root):
     shader = root / "texture-control.bin"
     output = shader.with_suffix(".spv")
@@ -696,6 +728,7 @@ def check(tool, root):
     check_texture_controls(tool, root)
     check_legacy_dependent_sampling(tool, root, 69, [3, 0], ((1, 66), (2, 66), (3, 66), (3, 64)))
     check_legacy_dependent_sampling(tool, root, 70, [1, 2], ((2, 66), (3, 66), (2, 64), (3, 64)))
+    check_legacy_texture_dot(tool, root)
     check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
     check_vector_math(tool, root)
