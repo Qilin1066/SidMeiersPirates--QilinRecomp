@@ -329,14 +329,16 @@ if(BUILD_TESTING)
             set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-chain
                 PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
             if(PIRATES_FSR_FRAMEGEN_INTERPOLATION_COARSE_SPIRV)
-                add_test(NAME pirates-vulkan-fsr3-source-framegen-interpolation-portable-chain
-                    COMMAND PiratesVulkanFsr3SourceTests --framegen-interpolation-portable-chain
-                        "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_MAIN_SPIRV}"
-                        "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_OUTPUT_PYRAMID_SPIRV}"
-                        "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_FINAL_SPIRV}"
-                        "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_COARSE_SPIRV}")
-                set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-portable-chain
-                    PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
+                foreach(chain_mode IN ITEMS portable-chain odd-chain)
+                    add_test(NAME pirates-vulkan-fsr3-source-framegen-interpolation-${chain_mode}
+                        COMMAND PiratesVulkanFsr3SourceTests --framegen-interpolation-${chain_mode}
+                            "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_MAIN_SPIRV}"
+                            "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_OUTPUT_PYRAMID_SPIRV}"
+                            "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_FINAL_SPIRV}"
+                            "${PIRATES_FSR_FRAMEGEN_INTERPOLATION_COARSE_SPIRV}")
+                    set_tests_properties(pirates-vulkan-fsr3-source-framegen-interpolation-${chain_mode}
+                        PROPERTIES LABELS gpu TIMEOUT 60 SKIP_RETURN_CODE 77)
+                endforeach()
             endif()
         endif()
     endif()

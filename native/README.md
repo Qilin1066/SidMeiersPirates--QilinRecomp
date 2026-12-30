@@ -279,13 +279,15 @@ The optional portable chain limits the pinned output shader to six levels.
 A project-authored weighted reducer builds any coarser levels as separate
 dispatches with Vulkan barriers. The fixture covers 128 by 128 and 256 by 256
 inputs, including holes across tile boundaries and distinct colors in four tiles.
+A separate 145 by 131 readback fixture requires Vulkan robust image access and
+checks odd edges and partial tiles.
 
 ```powershell
 $coarse = "$out/fsr3_weighted_coarse.spv"
 python -B tools/fsr3_framegen_luma.py --interpolation-coarse --dxc 'C:/Tools/DXC/dxc.exe' --spirv-val 'C:/VulkanSDK/Bin/spirv-val.exe' --output $coarse
 cmake --preset windows-x64 "-DPIRATES_FSR_FRAMEGEN_INTERPOLATION_COARSE_SPIRV=$coarse"
 cmake --build --preset windows-x64 --target PiratesVulkanFsr3SourceTests
-ctest --preset windows-x64 -R 'fsr3-source-framegen-interpolation-portable-chain$' --output-on-failure --no-tests=error
+ctest --preset windows-x64 -R 'fsr3-source-framegen-interpolation-(portable|odd)-chain$' --output-on-failure --no-tests=error
 ```
 
 ### Source-built Vulkan upscaler

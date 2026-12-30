@@ -2168,10 +2168,10 @@ struct InterpolationDispatch {
     vk::raii::PipelineLayout pipeline_layout;
     vk::raii::Pipeline pipeline;
 
-    void record(const vk::raii::CommandBuffer& command, std::uint32_t groups) const {
+    void record(const vk::raii::CommandBuffer& command, std::uint32_t groups_x, std::uint32_t groups_y) const {
         command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
         command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, *set, {});
-        command.dispatch(groups, groups, 1);
+        command.dispatch(groups_x, groups_y, 1);
     }
 };
 
@@ -2208,13 +2208,15 @@ InterpolationDispatch make_interpolation_dispatch(const vk::raii::Device& device
     return {std::move(layout), std::move(pool), std::move(sets.front()), std::move(pipeline_layout), std::move(pipeline)};
 }
 
-template<std::uint32_t side>
+template<std::uint32_t width, std::uint32_t height = width>
 void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& paths,
                                    const vk::raii::PhysicalDevice& physical, std::uint32_t family, bool quadrant_colors) {
-    constexpr std::uint32_t pixels = side * side;
-    constexpr std::uint32_t stock_levels = 6, levels = std::bit_width(side) - 1, mip_bindings = 12;
-    constexpr auto tile_grid = side / 64;
-    constexpr vk::Extent3D extent{side, side, 1};
+    constexpr std::uint32_t pixels = width * height;
+    constexpr std::uint32_t stock_levels = 6, levels = std::bit_width(std::max(width, height)) - 1, mip_bindings = 12;
+    constexpr auto tiles_x = (width + 63) / 64;
+    constexpr auto tiles_y = (height + 63) / 64;
+    constexpr bool partial_tiles = width % 64 != 0 || height % 64 != 0;
+    constexpr vk::Extent3D extent{width, height, 1};
     constexpr auto rgb = vk::Format::eB10G11R11UfloatPack32;
     constexpr auto mask = vk::Format::eR8Unorm;
     constexpr auto rgba = vk::Format::eR8G8B8A8Unorm;
@@ -2234,7 +2236,7 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     constexpr std::array<std::uint16_t, 4> black_with_weight{0u, 0u, 0u, 0x3c00u};
     constexpr float priority = 1.f;
     const vk::DeviceQueueCreateInfo queue_info{.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
-    const vk::PhysicalDeviceVulkan13Features features13{.synchronization2 = VK_TRUE};
+    const vk::PhysicalDeviceVulkan13Features features13{.robustImageAccess = partial_tiles, .synchronization2 = VK_TRUE};
     const vk::PhysicalDeviceFeatures features{.shaderStorageImageReadWithoutFormat = VK_TRUE,
                                                .shaderStorageImageWriteWithoutFormat = VK_TRUE};
     const auto device = physical.createDevice({.pNext = &features13, .queueCreateInfoCount = 1,
@@ -2249,10 +2251,10 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     const auto previous = make_image(physical, device, extent, rgba, sampled);
     const auto current = make_image(physical, device, extent, rgba, sampled);
     const auto occlusion = make_image(physical, device, extent, vk::Format::eR8G8Unorm, sampled);
-    const auto unused_game_pyramid = make_image(physical, device, {side / 2, side / 2, 1}, pyramid_format, sampled);
+    const auto unused_game_pyramid = make_image(physical, device, {width / 2, height / 2, 1}, pyramid_format, sampled);
     const auto output = make_image(physical, device, extent, rgb, shared);
     const auto hole_mask = make_image(physical, device, extent, mask, shared);
-    const auto pyramid = make_image(physical, device, {side / 2, side / 2, 1}, pyramid_format, shared, levels);
+    const auto pyramid = make_image(physical, device, {width / 2, height / 2, 1}, pyramid_format, shared, levels);
     std::vector<vk::raii::ImageView> mip_views;
     for (std::uint32_t level = 0; level < levels; ++level) {
         mip_views.push_back(device.createImageView({.image = *pyramid.image, .viewType = vk::ImageViewType::e2D,
@@ -2263,50 +2265,70 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
         inactive_mips.push_back(make_image(physical, device, {1, 1, 1}, pyramid_format, vk::ImageUsageFlagBits::eStorage));
     }
     std::array<std::uint32_t, 48> params{};
-    std::fill_n(params.begin(), 4, side);
-    params[8] = params[9] = side; // colorRectSize
-    params[20] = params[21] = std::bit_cast<std::uint32_t>(1.f / side); // opticalFlowScale
-    params[22] = side; // opticalFlowBlockSize, one input vector covers the display
-    params[24] = params[25] = side; // maxRenderSize
-    params[30] = params[31] = side; // interpolationRectSize
+    params[0] = params[2] = params[8] = params[24] = params[30] = width;
+    params[1] = params[3] = params[9] = params[25] = params[31] = height;
+    params[20] = std::bit_cast<std::uint32_t>(1.f / width);
+    params[21] = std::bit_cast<std::uint32_t>(1.f / height);
+    params[22] = std::max(width, height); // opticalFlowBlockSize, one input vector covers the display
     // Six stock mips stop before the inter-workgroup counter path. Coarser mips get separate dispatches.
-    constexpr std::array spd_params{stock_levels, tile_grid * tile_grid, 0u, 0u};
-    constexpr std::array counter_seed{0x13579bdfu, 1u}; // Prove the SPD counter is unused and frame index stays one.
+    constexpr std::array spd_params{stock_levels, tiles_x * tiles_y, 0u, 0u};
+    // The odd case uses reset-copy for exact colors at the visible boundary.
+    constexpr std::array counter_seed{0x13579bdfu, partial_tiles ? 0u : 1u};
     using Rgba8 = std::array<std::uint8_t, 4>;
-    constexpr std::array quadrant_sources{Rgba8{255, 0, 0, 255}, Rgba8{0, 255, 0, 255},
-                                          Rgba8{0, 0, 255, 255}, Rgba8{255, 255, 255, 255}};
-    constexpr std::array<std::uint32_t, 4> quadrant_rgb{0x3c0u, 0x3c0u << 11, 0x1e0u << 22,
-                                                        (0x1e0u << 22) | (0x3c0u << 11) | 0x3c0u};
-    const auto quadrant = [](std::uint32_t i) {
-        return (i % side >= side / 2 ? 1u : 0u) + (i / side >= side / 2 ? 2u : 0u);
+    constexpr std::array source_palette{Rgba8{255, 0, 0, 255}, Rgba8{0, 255, 0, 255}, Rgba8{0, 0, 255, 255},
+                                        Rgba8{255, 255, 255, 255}, Rgba8{255, 255, 0, 255}, Rgba8{255, 0, 255, 255}};
+    constexpr auto red = 0x3c0u;
+    constexpr auto green = 0x3c0u << 11;
+    constexpr auto blue = 0x1e0u << 22;
+    constexpr std::array packed_palette{red, green, blue, red | green | blue, red | green, red | blue};
+    const auto color_index = [](std::uint32_t i) {
+        const auto x = i % width;
+        const auto y = i / width;
+        if constexpr (partial_tiles) {
+            // Magenta marks the unpaired edge. Yellow marks the paired part of the final tiles.
+            if (x == width - 1 || y == height - 1) {
+                return 5u;
+            }
+            if (x >= 128 || y >= 128) {
+                return 4u;
+            }
+            return (x >= 64 ? 1u : 0u) + (y >= 64 ? 2u : 0u);
+        } else {
+            return (x >= width / 2 ? 1u : 0u) + (y >= height / 2 ? 2u : 0u);
+        }
     };
-    std::vector<Rgba8> previous_pixels(pixels);
+    std::vector<Rgba8> source_pixels(pixels);
     std::vector<std::uint8_t> occlusion_pixels(2 * pixels);
     for (std::uint32_t i = 0; i < pixels; ++i) {
-        previous_pixels[i] = quadrant_colors ? quadrant_sources[quadrant(i)] : Rgba8{0, 0, 0, 255};
-        occlusion_pixels[2 * i] = quadrant_colors || i % side < side / 2 ? 255 : 0;
+        source_pixels[i] = quadrant_colors ? source_palette[color_index(i)] : Rgba8{0, 0, 0, 255};
+        occlusion_pixels[2 * i] = quadrant_colors || i % width < width / 2 ? 255 : 0;
     }
+    const auto aligned = [](vk::DeviceSize offset, vk::DeviceSize alignment) {
+        return (offset + alignment - 1) & ~(alignment - 1);
+    };
     constexpr auto occlusion_bytes = 2 * pixels * sizeof(std::uint8_t);
-    constexpr auto previous_bytes = pixels * sizeof(Rgba8);
-    const auto upload = make_buffer(physical, device, occlusion_bytes + previous_bytes, vk::BufferUsageFlagBits::eTransferSrc);
+    constexpr auto source_bytes = pixels * sizeof(Rgba8);
+    constexpr auto source_offset = aligned(occlusion_bytes, sizeof(Rgba8));
+    const auto upload = make_buffer(physical, device, source_offset + source_bytes, vk::BufferUsageFlagBits::eTransferSrc);
     const auto constants = make_buffer(physical, device, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer);
     const auto spd = make_buffer(physical, device, sizeof(spd_params), vk::BufferUsageFlagBits::eUniformBuffer);
     const auto counters = make_buffer(physical, device, sizeof(counter_seed), vk::BufferUsageFlagBits::eStorageBuffer);
     constexpr vk::DeviceSize rgb_bytes = pixels * sizeof(std::uint32_t);
-    constexpr vk::DeviceSize main_offset = rgb_bytes + pixels;
+    constexpr vk::DeviceSize main_offset = aligned(rgb_bytes + pixels, sizeof(std::uint32_t));
     constexpr vk::DeviceSize main_mask_offset = main_offset + rgb_bytes;
-    constexpr vk::DeviceSize top_offset = main_mask_offset + pixels;
     using HalfPixel = std::array<std::uint16_t, 4>;
+    constexpr vk::DeviceSize top_offset = aligned(main_mask_offset + pixels, sizeof(HalfPixel));
     constexpr vk::DeviceSize penultimate_offset = top_offset + sizeof(HalfPixel);
-    constexpr vk::DeviceSize readback_size = penultimate_offset + (levels > stock_levels ? 4 * sizeof(HalfPixel) : 0);
+    constexpr vk::DeviceSize partial_offset = penultimate_offset + (levels > stock_levels ? 4 * sizeof(HalfPixel) : 0);
+    constexpr vk::DeviceSize readback_size = partial_offset + (partial_tiles ? sizeof(HalfPixel) : 0);
     const auto readback = make_buffer(physical, device, readback_size, vk::BufferUsageFlagBits::eTransferDst);
     const auto write = [](const Buffer& buffer, const auto& data) {
         std::memcpy(buffer.memory.mapMemory(0, sizeof(data)), data.data(), sizeof(data));
         buffer.memory.unmapMemory();
     };
-    auto* upload_memory = static_cast<std::byte*>(upload.memory.mapMemory(0, occlusion_bytes + previous_bytes));
+    auto* upload_memory = static_cast<std::byte*>(upload.memory.mapMemory(0, source_offset + source_bytes));
     std::memcpy(upload_memory, occlusion_pixels.data(), occlusion_bytes);
-    std::memcpy(upload_memory + occlusion_bytes, previous_pixels.data(), previous_bytes);
+    std::memcpy(upload_memory + source_offset, source_pixels.data(), source_bytes);
     upload.memory.unmapMemory();
     write(constants, params);
     write(spd, spd_params);
@@ -2342,8 +2364,8 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     std::vector<Buffer> coarse_constants;
     std::vector<InterpolationDispatch> coarse;
     for (std::uint32_t level = stock_levels; level < levels; ++level) {
-        const auto mip_side = side >> (level + 1);
-        const std::array extents{mip_side * 2, mip_side * 2, mip_side, mip_side};
+        const std::array extents{std::max(width >> level, 1u), std::max(height >> level, 1u),
+                                 std::max(width >> (level + 1), 1u), std::max(height >> (level + 1), 1u)};
         coarse_constants.push_back(make_buffer(physical, device, sizeof(extents), vk::BufferUsageFlagBits::eUniformBuffer));
         const auto& constants_buffer = coarse_constants.back();
         write(constants_buffer, extents);
@@ -2368,7 +2390,7 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     clear_uint(stationary_x, 0xffff0000u);
     clear_uint(stationary_y, 0xffff0000u);
     clear_uint(unused_flow, 0u);
-    clear_input(command, *current.image, {0.f, 0.f, 1.f, 1.f});
+
     clear_input(command, *unused_game_pyramid.image, {});
     const auto upload_sampled = [&](vk::Image image, vk::DeviceSize offset) {
         transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal,
@@ -2380,7 +2402,13 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
                    Stage::eCopy, Access::eTransferWrite, compute, Access::eShaderSampledRead);
     };
     upload_sampled(*occlusion.image, 0);
-    upload_sampled(*previous.image, occlusion_bytes);
+    if constexpr (partial_tiles) {
+        clear_input(command, *previous.image, {});
+        upload_sampled(*current.image, source_offset);
+    } else {
+        clear_input(command, *current.image, {0.f, 0.f, 1.f, 1.f});
+        upload_sampled(*previous.image, source_offset);
+    }
     for (const auto image : {*output.image, *hole_mask.image}) {
         transition(command, image, Layout::eUndefined, Layout::eGeneral,
                    Stage::eNone, Access::eNone, compute, Access::eShaderStorageWrite);
@@ -2392,14 +2420,14 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
                    Stage::eNone, Access::eNone, compute, storage_rw);
     }
     const auto copy_result = [&](vk::Image image, Layout layout, vk::ImageSubresourceRange range,
-                                 vk::ImageSubresourceLayers copy_layers, vk::Extent3D copy_extent, vk::DeviceSize offset) {
+                                 vk::ImageSubresourceLayers copy_layers, vk::Extent3D copy_extent, vk::DeviceSize offset, vk::Offset3D image_offset = {}) {
         transition(command, image, layout, Layout::eTransferSrcOptimal, compute,
                    Access::eShaderStorageWrite | Access::eShaderSampledRead, Stage::eCopy, Access::eTransferRead, range);
-        const vk::BufferImageCopy2 copy{.bufferOffset = offset, .imageSubresource = copy_layers, .imageExtent = copy_extent};
+        const vk::BufferImageCopy2 copy{.bufferOffset = offset, .imageSubresource = copy_layers, .imageOffset = image_offset, .imageExtent = copy_extent};
         command.copyImageToBuffer2({.srcImage = image, .srcImageLayout = Layout::eTransferSrcOptimal,
             .dstBuffer = *readback.buffer, .regionCount = 1, .pRegions = &copy});
     };
-    main.record(command, side / 8);
+    main.record(command, (width + 7) / 8, (height + 7) / 8);
     copy_result(*output.image, Layout::eGeneral, color_range, layers, extent, main_offset);
     copy_result(*hole_mask.image, Layout::eGeneral, color_range, layers, extent, main_mask_offset);
     for (const auto image : {*output.image, *hole_mask.image}) {
@@ -2410,7 +2438,7 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
         .dstStageMask = compute, .dstAccessMask = storage_rw, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = *counters.buffer, .size = sizeof(counter_seed)};
     command.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &counter_barrier});
-    downsample.record(command, tile_grid);
+    downsample.record(command, tiles_x, tiles_y);
     for (const auto image : {*output.image, *hole_mask.image}) {
         transition(command, image, Layout::eShaderReadOnlyOptimal, Layout::eGeneral,
                    compute, Access::eShaderSampledRead | Access::eShaderStorageWrite, compute, storage_rw);
@@ -2418,13 +2446,14 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     transition(command, *pyramid.image, Layout::eGeneral, Layout::eShaderReadOnlyOptimal,
                compute, Access::eShaderStorageWrite, compute, Access::eShaderSampledRead, stock_range);
     for (std::uint32_t level = stock_levels; level < levels; ++level) {
-        const auto mip_side = side >> (level + 1);
-        coarse[level - stock_levels].record(command, (mip_side + 7) / 8);
+        const auto mip_width = std::max(width >> (level + 1), 1u);
+        const auto mip_height = std::max(height >> (level + 1), 1u);
+        coarse[level - stock_levels].record(command, (mip_width + 7) / 8, (mip_height + 7) / 8);
         const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, level, 1, 0, 1};
         transition(command, *pyramid.image, Layout::eGeneral, Layout::eShaderReadOnlyOptimal,
                    compute, Access::eShaderStorageWrite, compute, Access::eShaderSampledRead, range);
     }
-    final.record(command, side / 8);
+    final.record(command, (width + 7) / 8, (height + 7) / 8);
 
     copy_result(*output.image, Layout::eGeneral, color_range, layers, extent, 0);
     copy_result(*hole_mask.image, Layout::eGeneral, color_range, layers, extent, rgb_bytes);
@@ -2432,6 +2461,9 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     if constexpr (levels > stock_levels) {
         copy_result(*pyramid.image, Layout::eShaderReadOnlyOptimal, penultimate_range, penultimate_layers,
                     {2, 2, 1}, penultimate_offset);
+    }
+    if constexpr (partial_tiles) {
+        copy_result(*pyramid.image, Layout::eShaderReadOnlyOptimal, color_range, layers, {1, 1, 1}, partial_offset, {64, 0, 0});
     }
     constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy | compute,
         .srcAccessMask = Access::eTransferWrite | Access::eShaderStorageWrite,
@@ -2447,7 +2479,7 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     }
     std::vector<std::uint32_t> colors(pixels), provisional_colors(pixels);
     std::vector<std::uint8_t> masks(pixels), provisional_masks(pixels);
-    HalfPixel top{};
+    HalfPixel top{}, partial{};
     std::array<std::uint32_t, 2> counter_result{};
     const auto* mapped = static_cast<const std::byte*>(readback.memory.mapMemory(0, readback_size));
     std::memcpy(colors.data(), mapped, rgb_bytes);
@@ -2458,6 +2490,9 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
     std::array<HalfPixel, 4> penultimate{};
     if constexpr (levels > stock_levels) {
         std::memcpy(penultimate.data(), mapped + penultimate_offset, sizeof(penultimate));
+    }
+    if constexpr (partial_tiles) {
+        std::memcpy(partial.data(), mapped + partial_offset, sizeof(partial));
     }
     readback.memory.unmapMemory();
     std::memcpy(counter_result.data(), counters.memory.mapMemory(0, sizeof(counter_result)), sizeof(counter_result));
@@ -2475,10 +2510,16 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
             throw std::runtime_error("FSR interpolation chain penultimate mip mismatch");
         }
     }
+    if constexpr (partial_tiles) {
+        constexpr HalfPixel yellow{0x3c00u, 0x3c00u, 0u, 0x3c00u};
+        if (partial != yellow) {
+            throw std::runtime_error("FSR odd edge mip0 lost the valid partial tile contribution");
+        }
+    }
     for (std::uint32_t i = 0; i < pixels; ++i) {
-        const bool inpainted = !quadrant_colors && i % side >= side / 2;
+        const bool inpainted = !quadrant_colors && i % width >= width / 2;
         const auto expected_mask = inpainted ? 255 : 0;
-        const auto expected_rgb = quadrant_colors ? quadrant_rgb[quadrant(i)] : 0u;
+        const auto expected_rgb = quadrant_colors ? packed_palette[color_index(i)] : 0u;
         if (provisional_colors[i] != (inpainted ? provisional_blue : expected_rgb) || colors[i] != expected_rgb ||
             provisional_masks[i] != expected_mask || masks[i] != expected_mask) {
             throw std::runtime_error("FSR interpolation chain mismatch at pixel " + std::to_string(i) +
@@ -2486,15 +2527,19 @@ void check_interpolation_chain_gpu(const std::array<std::filesystem::path, 4>& p
                 " final color " + std::to_string(colors[i]) + " final mask " + std::to_string(masks[i]));
         }
     }
-    if constexpr (levels > stock_levels) {
+    if constexpr (partial_tiles) {
+        std::printf("PASS: FSR %ux%u odd chain verified %u main/final RGB/R8 pixels, partial mip0, penultimate and root mips, and both counters\n",
+                    width, height, pixels);
+    } else if constexpr (levels > stock_levels) {
         std::printf("PASS: FSR portable %ux%u %s matched %u provisional and final RGB/R8 pixels, penultimate and top mips, and both counters\n",
-                    side, side, quadrant_colors ? "four-color tiles" : "cross-tile holes", pixels);
+                    width, height, quadrant_colors ? "four-color tiles" : "cross-tile holes", pixels);
     } else {
         std::printf("PASS: FSR interpolation chain verified %u provisional and final RGB/R8 pixels and exact RGBA16F top mip\n", pixels);
     }
 }
 
-bool run_interpolation_chain(const std::array<std::filesystem::path, 4>& paths, VulkanValidationLog& validation) {
+bool run_interpolation_chain(const std::array<std::filesystem::path, 4>& paths, VulkanValidationLog& validation,
+                             bool odd_extent) {
     VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -2517,6 +2562,7 @@ bool run_interpolation_chain(const std::array<std::filesystem::path, 4>& paths, 
         constexpr auto filterable = vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
         const auto occlusion = physical.getFormatProperties(vk::Format::eR8G8Unorm).optimalTilingFeatures;
         if (properties.apiVersion < VK_API_VERSION_1_3 || !feature_chain.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 ||
+            (odd_extent && !feature_chain.get<vk::PhysicalDeviceVulkan13Features>().robustImageAccess) ||
             !features.shaderStorageImageReadWithoutFormat || !features.shaderStorageImageWriteWithoutFormat ||
             limits.maxPerStageDescriptorStorageImages < 12 || limits.maxDescriptorSetStorageImages < 12 ||
             limits.maxComputeWorkGroupInvocations < 256 || limits.maxComputeWorkGroupSize[0] < 256 ||
@@ -2525,7 +2571,9 @@ bool run_interpolation_chain(const std::array<std::filesystem::path, 4>& paths, 
             !supports_storage(vk::Format::eR16G16B16A16Sfloat)) {
             continue;
         }
-        if (paths.back().empty()) {
+        if (odd_extent) {
+            check_interpolation_chain_gpu<145, 131>(paths, physical, adapter->queue_family, true);
+        } else if (paths.back().empty()) {
             check_interpolation_chain_gpu<64>(paths, physical, adapter->queue_family, false);
         } else {
             check_interpolation_chain_gpu<128>(paths, physical, adapter->queue_family, false);
@@ -2766,9 +2814,10 @@ int main(int argc, char** argv) {
     try {
         const bool chain = argc == 5 && std::string_view(argv[1]) == "--framegen-interpolation-chain";
         const bool portable_chain = argc == 6 && std::string_view(argv[1]) == "--framegen-interpolation-portable-chain";
-        if (chain || portable_chain) {
+        const bool odd_chain = argc == 6 && std::string_view(argv[1]) == "--framegen-interpolation-odd-chain";
+        if (chain || portable_chain || odd_chain) {
             VulkanValidationLog validation;
-            const bool ran = run_interpolation_chain({argv[2], argv[3], argv[4], portable_chain ? argv[5] : ""}, validation);
+            const bool ran = run_interpolation_chain({argv[2], argv[3], argv[4], chain ? "" : argv[5]}, validation, odd_chain);
             validation.require_clean();
             if (!ran) {
                 std::puts("SKIP: no Vulkan device with the required features for the interpolation chain");
