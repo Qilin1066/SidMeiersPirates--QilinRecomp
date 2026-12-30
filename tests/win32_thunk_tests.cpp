@@ -1523,14 +1523,80 @@ public:
     bool corrupt_address{};
 };
 
+void version_info_calls(const std::filesystem::path& root) {
+    constexpr auto name = "GetVersionExA";
+    constexpr auto out = Guest::data + 1;
+    constexpr auto basic = static_cast<std::uint32_t>(sizeof(OSVERSIONINFOA));
+    constexpr auto extended = static_cast<std::uint32_t>(sizeof(OSVERSIONINFOEXA));
+    const auto imports = Win32Thunks::imports();
+    const auto slot = std::ranges::find_if(imports, [name](const auto& entry) {
+        return std::get<std::string_view>(entry.symbol) == name;
+    });
+    check(slot != imports.end() && slot != imports.begin() &&
+          std::get<std::string_view>((slot - 1)->symbol) == "GetTickCount" &&
+          slot->guest_address == (slot - 1)->guest_address + 16, "GetVersionExA lost its appended token");
+
+    const auto query = [&](Win32Thunks& runtime, Guest& guest, std::uint32_t size) {
+        auto guarded = guest.memory.write(out - 1, size + 2);
+        std::ranges::fill(guarded, std::byte{0xa5});
+        guest.put(out, size);
+        guest.cpu.last_error = ERROR_BUSY;
+        check(guest.call(runtime, name, {out}) == TRUE && guest.cpu.last_error == ERROR_BUSY &&
+              guest.get(out) == size && guest.get(out + 4) != 0 &&
+              guarded.front() == std::byte{0xa5} && guarded.back() == std::byte{0xa5},
+              "GetVersionExA did not preserve layout, guards or guest LastError");
+    };
+    const auto failures = [&](Win32Thunks& runtime, Guest& guest) {
+        guest.put(out, basic - 1);
+        guest.put(out + 4, 0xdeadbeef);
+        check(guest.call(runtime, name, {out}) == FALSE && guest.cpu.last_error == ERROR_INSUFFICIENT_BUFFER &&
+              guest.get(out) == basic - 1 && guest.get(out + 4) == 0xdeadbeef,
+              "GetVersionExA modified an invalid-size buffer");
+        constexpr auto short_buffer = Guest::last_byte - 3;
+        guest.put(short_buffer, basic);
+        check(guest.call(runtime, name, {short_buffer}) == FALSE && guest.cpu.last_error == ERROR_NOACCESS &&
+              guest.get(short_buffer) == basic, "GetVersionExA wrote a partial buffer");
+    };
+
+    InMemoryTrace trace;
+    Guest guest;
+    {
+        Win32Thunks record(root, {}, {}, {.trace = &trace});
+        query(record, guest, basic);
+        const auto major = guest.get(out + 4);
+        const auto minor = guest.get(out + 8);
+        query(record, guest, extended);
+        check(guest.get(out + 4) == major && guest.get(out + 8) == minor,
+              "GetVersionExA returned incompatible basic and extended version fields");
+        failures(record, guest);
+    }
+    check(trace.entries.size() == 4 && trace.entries.front().args == std::vector<std::uint32_t>{out, basic} &&
+          trace.entries.front().result.writes.at(0).bytes.size() == basic &&
+          trace.entries[1].result.writes.at(0).bytes.size() == extended &&
+          trace.entries[2].result.writes.empty() && trace.entries[3].result.writes.empty(),
+          "GetVersionExA trace did not capture shape and exact successful output lengths");
+    trace.replay = true;
+    Win32Thunks playback(root, {}, {}, {.trace = &trace});
+    query(playback, guest, basic);
+    check(std::ranges::equal(guest.memory.read(out, basic), trace.entries[0].result.writes[0].bytes),
+          "GetVersionExA basic replay bytes differ");
+    query(playback, guest, extended);
+    check(std::ranges::equal(guest.memory.read(out, extended), trace.entries[1].result.writes[0].bytes),
+          "GetVersionExA extended replay bytes differ");
+    failures(playback, guest);
+    check(trace.cursor == trace.entries.size(), "GetVersionExA did not consume the trace");
+}
+
 void tick_count_calls(const std::filesystem::path& root) {
     constexpr auto name = "GetTickCount";
     constexpr auto final_tick = std::chrono::milliseconds{0xffffffffu} + 999'999ns;
     const auto imports = Win32Thunks::imports();
-    const auto& previous = imports[imports.size() - 2];
-    check(std::get<std::string_view>(previous.symbol) == "GetCurrentThreadId" &&
-          std::get<std::string_view>(imports.back().symbol) == name &&
-          imports.back().guest_address == previous.guest_address + 16, "GetTickCount did not append a stable token");
+    const auto slot = std::ranges::find_if(imports, [name](const auto& entry) {
+        return std::get<std::string_view>(entry.symbol) == name;
+    });
+    check(slot != imports.end() && slot != imports.begin() &&
+          std::get<std::string_view>((slot - 1)->symbol) == "GetCurrentThreadId" &&
+          slot->guest_address == (slot - 1)->guest_address + 16, "GetTickCount lost its appended token");
 
     InMemoryTrace trace;
     const auto clock = std::make_shared<pirates::ManualWin32Clock>(final_tick);
@@ -1877,6 +1943,7 @@ int main(int argc, char** argv) {
         registry_calls(data.path);
         timing_calls(data.path);
         tick_count_calls(data.path);
+        version_info_calls(data.path);
         file_time_calls(data.path);
         replay_calls(data.path);
         std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");

@@ -70,7 +70,7 @@ enum class Api : std::uint32_t {
     GetFileAttributes, FindFirst, FindNext, FindClose,
     CreateFileWide, WriteFile,
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
-    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount
+    CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi
 };
 
 struct Definition {
@@ -139,8 +139,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetCurrentProcessId", 0, 0},
     Definition{"kernel32.dll", "GetCurrentThreadId", 0, 0},
     Definition{"kernel32.dll", "GetTickCount", 0, 0},
+    Definition{"kernel32.dll", "GetVersionExA", 1, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetTickCount) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetVersionExAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -178,12 +179,30 @@ std::string_view trace_api(Api api) {
     case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
     case Api::GetSystemTimeAsFileTime: return "kernel32.dll!GetSystemTimeAsFileTime";
     case Api::GetTickCount: return "kernel32.dll!GetTickCount";
+    case Api::GetVersionExAnsi: return "kernel32.dll!GetVersionExA";
     case Api::Sleep: return "kernel32.dll!Sleep";
     case Api::Rand: return "msvcrt.dll!rand";
     case Api::Srand: return "msvcrt.dll!srand";
     default: return {};
     }
 }
+
+static_assert(sizeof(OSVERSIONINFOA) == 148 && sizeof(OSVERSIONINFOEXA) == 156);
+
+bool valid_ansi_version_size(std::uint32_t size) noexcept {
+    return size == sizeof(OSVERSIONINFOA) || size == sizeof(OSVERSIONINFOEXA);
+}
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996) // Preserve the guest's legacy manifest-aware Windows API.
+#endif
+BOOL query_ansi_os_version(OSVERSIONINFOEXA& info) {
+    return ::GetVersionExA(reinterpret_cast<OSVERSIONINFOA*>(&info));
+}
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::uint32_t> args,
                                                  std::uint32_t eax) {
@@ -194,6 +213,12 @@ std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::u
         return x86_abi::TraceOutput{args[0], sizeof(std::uint64_t)};
     }
     if (eax == TRUE) {
+        if (api == Api::GetVersionExAnsi) {
+            if (args.size() != 2 || !valid_ansi_version_size(args[1])) {
+                throw std::runtime_error("Unexpected GetVersionExA size in trace");
+            }
+            return x86_abi::TraceOutput{args[0], args[1]};
+        }
         if (api == Api::PeekMessage) {
             return x86_abi::TraceOutput{args[0], guest_msg_size};
         }
@@ -1783,6 +1808,20 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
     case Api::GetTickCount:
         return timing_.tick_count();
+    case Api::GetVersionExAnsi: {
+        const auto size = read32(memory.read(args[0], 4));
+        if (!valid_ansi_version_size(size)) {
+            api_error(ERROR_INSUFFICIENT_BUFFER);
+        }
+        const auto output = memory.write(args[0], size);
+        OSVERSIONINFOEXA version{};
+        version.dwOSVersionInfoSize = size;
+        if (!query_ansi_os_version(version)) {
+            api_error(GetLastError());
+        }
+        std::memcpy(output.data(), &version, size);
+        return TRUE;
+    }
     case Api::Sleep:
         timing_.sleep(args[0]);
         return 0;
@@ -1899,19 +1938,26 @@ bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* 
         };
         if (auto* trace = impl_->trace()) {
             if (const auto name = trace_api(api); !name.empty()) {
-                std::array<std::uint32_t, 4> point_args{};
+                std::array<std::uint32_t, 4> traced_args{};
                 auto observed_args = args;
                 if (api == Api::ClientToScreen || api == Api::ScreenToClient) {
                     try {
                         const auto point = memory.read(args[1], 8);
-                        point_args = {args[0], args[1], read32(point, 0), read32(point, 4)};
-                        observed_args = point_args;
+                        traced_args = {args[0], args[1], read32(point, 0), read32(point, 4)};
+                        observed_args = traced_args;
+                    } catch (const X86MemoryFault&) {
+                        // The live thunk owns access checks and the guest's LastError.
+                    }
+                } else if (api == Api::GetVersionExAnsi) {
+                    try {
+                        traced_args = {args[0], read32(memory.read(args[0], 4))};
+                        observed_args = std::span(traced_args).first(2);
                     } catch (const X86MemoryFault&) {
                         // The live thunk owns access checks and the guest's LastError.
                     }
                 }
                 return x86_abi::observe(*trace, name, observed_args, thread, memory, live,
-                                       [&](std::uint32_t eax) { return trace_output(api, args, eax); });
+                                       [&](std::uint32_t eax) { return trace_output(api, observed_args, eax); });
             }
         }
         return live();
