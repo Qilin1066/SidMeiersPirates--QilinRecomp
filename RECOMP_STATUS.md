@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- The full Windows x64 Release build and CTest run for Vulkan-backed CheckDeviceFormat passed 64 tests in 39.10 seconds with one signed-FSR hardware skip. Khronos core and synchronization validation were enabled. Exact commit 407b5e5 also passed 5/5 focused Clang 23.1.5 tests in 1.65 seconds with no warnings, errors or skips. Logs are d3d9-device-format-full-build.log, d3d9-device-format-full-ctest.log and d3d9-c20734c-clang/device-format-407b5e5-ctest.log.
+
 - G39 / F33. Commit 407b5e5 ties CheckDeviceFormat to the same Vulkan descriptor, tiling, feature, usage, extent and sample checks used by image allocation. The query creates no image. R8G8B8 and unsupported roles are rejected, and tested BGRA8 and depth formats match physical Vulkan capabilities. Windows x64 Release CTest passed 4/4 in 1.83 seconds under Khronos core and synchronization validation. The installed Clang probe advanced to IDirect3D9::CheckDepthStencilMatch for X8 display, A8 render target and D24S8 at guest return 0x005CC58F. The diff records 7 files changed, 179 insertions(+), 27 deletions(-). Logs are d3d9-device-format-source/ctest.log, d3d9-device-format-source/gpu-device-format.log and pc2004-d3d9-device-format-clang-diagnostic.jsonl.
 
 - H44. Exact CheckDeviceType commit 58f861d passed an isolated Windows x64 MSVC 19.44 Release AddressSanitizer build of the owned Win32 D3D9 and PE32 test dependencies. The 13 compilation steps had /fsanitize=address, /Z7, /W4 and /WX, and the executable imports clang_rt.asan_dynamic-x86_64.dll. The Win32 D3D9 test passed in 0.14 seconds with no sanitizer findings. Log is d3d9-58f861d-msvc-asan/verify.log.
