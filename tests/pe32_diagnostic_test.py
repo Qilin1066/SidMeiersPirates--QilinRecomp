@@ -771,6 +771,17 @@ def legacy_array_delete_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def legacy_crt_data_fixture(path, *, execute=False):
+    image = single_module_fixture(path, ("_acmdln",), b"MSVCR71.dll")
+    code = bytearray(b"\xa1" + struct.pack("<I", IMAGE_BASE + KERNEL_IAT))  # mov eax, [IAT]
+    if execute:
+        code.extend(bytes.fromhex("ffe0"))  # jmp eax
+    else:
+        code.extend(bytes.fromhex("8b10803a2274020f0b"))  # pointer to a quoted executable path
+        code.extend(bytes.fromhex("c7000000000083380074020f0b31c0c3"))  # writable pointer cell
+    write_kernel_fixture(path, image, code, [0x3001])
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -964,6 +975,18 @@ def main():
         result = invoke(exe, delete_target, delete_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: legacy x86 array delete null, guarded release, invalid pointer and cdecl stack")
+
+        data_target = root / "legacy CRT data.exe"
+        data_report = root / "crt-data-stubs.hpp"
+        legacy_crt_data_fixture(data_target)
+        result = invoke(exe, data_target, data_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(data_report) == [], result.stderr
+        legacy_crt_data_fixture(data_target, execute=True)
+        result = invoke(exe, data_target, data_report, "--strict-stubs")
+        fault = json.loads(result.stderr)
+        assert result.returncode == 1 and fault["event"] == "invalid_guest_memory", result.stderr
+        assert fault["access"] == "execute" and fault["guest_address"] == "0xf1400000", result.stderr
+        print("PASS: legacy CRT command-line export resolves to writable, non-executable guest data")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"

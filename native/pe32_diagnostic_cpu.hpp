@@ -8,6 +8,7 @@ namespace pirates {
 
 inline constexpr std::uint32_t diagnostic_exit_thunk = 0xf1100000;
 inline constexpr std::uint32_t diagnostic_return = 0xf1100010;
+inline constexpr std::uint32_t diagnostic_crt_data_exports = 0xf1400000;
 
 class DiagnosticCpu {
 public:

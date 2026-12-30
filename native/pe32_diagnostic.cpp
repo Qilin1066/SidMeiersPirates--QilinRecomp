@@ -564,11 +564,15 @@ int wmain(int argc, wchar_t** argv) {
             crt_delete_array,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
+        const auto callable_import_count = imports.size();
+        imports.push_back({"msvcr71.dll", std::string_view("_acmdln"), pirates::diagnostic_crt_data_exports});
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
-        DiagnosticCpu cpu(image, imports, options.instruction_limit);
+        DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit);
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
         const auto main_arguments = prepare_main_arguments(options, target, cpu.crt_arguments_address(), memory);
+        pirates::x86_abi::write32(memory.write(pirates::diagnostic_crt_data_exports, 4), 0,
+                                 main_arguments.command_line);
         const auto crt_data = cpu.crt_data_address();
         pirates::x86_abi::write32(memory.write(crt_data + crt_fmode_offset, 4), 0, _O_TEXT);
         const auto locale_address = crt_data + crt_locale_offset;

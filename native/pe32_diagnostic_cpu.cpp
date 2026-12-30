@@ -216,6 +216,7 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image) {
     const auto peb_pages = map(peb, page_size, rw);
     const auto gdt_pages = map(gdt, page_size, UC_PROT_READ);
     map(crt_data_address(), page_size, rw);
+    map(diagnostic_crt_data_exports, page_size, rw);
     map(crt_arguments_address(), crt_arguments_size, rw);
     map(media_address_, media_size, rw);
     map(media_address_ + media_size, heap_size, rw);
