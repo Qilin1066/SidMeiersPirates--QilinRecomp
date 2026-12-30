@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- H44. Exact CheckDeviceType commit 58f861d passed an isolated Windows x64 MSVC 19.44 Release AddressSanitizer build of the owned Win32 D3D9 and PE32 test dependencies. The 13 compilation steps had /fsanitize=address, /Z7, /W4 and /WX, and the executable imports clang_rt.asan_dynamic-x86_64.dll. The Win32 D3D9 test passed in 0.14 seconds with no sanitizer findings. Log is d3d9-58f861d-msvc-asan/verify.log.
+
 - The Windows x64 Release build through 58f861d passed 64 CTests in 41.32 seconds with one signed-FSR hardware skip. Khronos core and synchronization validation were enabled. A fresh MSVC installed-data probe reproduced the Clang stop at CheckDeviceFormat, slot 10, guest return 0x005CC521, with matching executable hash. Logs are d3d9-device-type-full-build.log, d3d9-device-type-full-ctest.log and pc2004-d3d9-device-type-integrated-diagnostic.jsonl.
 
 - G39 / F33. Commit 58f861d implements CheckDeviceType with a truthful windowed HAL profile. It reports the verified X8 desktop and explicit A8 target and declines fullscreen, implicit and unverified combinations. Strict native and authored MSVC fixtures passed, as did Windows x64 Release CTest 2/2 in 0.86 seconds and Clang CTest 3/3 in 1.28 seconds with Khronos core and synchronization validation. The installed diagnostic continued beyond the fullscreen query and reached CheckDeviceFormat for an R8G8B8 render-target surface at guest return 0x005CC521. The diff records 2 files changed, 84 insertions(+), 2 deletions(-). Logs are d3d9-device-type-source/ctest.log, d3d9-c20734c-clang/device-type-58f861d-ctest.log and pc2004-d3d9-device-type-clang-diagnostic.jsonl.
