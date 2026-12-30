@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- Final focused Windows x64 Release verification passed 8/8 in 11.57 seconds. It includes the Win32 thunk and PE32 diagnostic suites and all six registered source-built interpolation fixtures, including optical-flow vector packing in 0.43 seconds. Khronos core and synchronization validation were enabled. Logs are geometry-flow-final-configure.log, geometry-flow-final-build.log and geometry-flow-final-ctest.log.
+
 - Plan item 7 / FSR. Commit 59f9791 adds Vulkan readback for the stock optical-flow vector field. Stationary input, one-pixel suppression and 16-pixel translation each matched all 64 packed XY pairs. The strict MSVC build and all six authored interpolation fixtures passed under Khronos core and synchronization validation. The diff records 2 files changed, 104 insertions(+), 62 deletions(-). Logs are fsr316-frameinterp-flow-vectors/integrated-build.log, integrated-verify.log and integrated-regressions.log.
 
 - G39. The installed-data trace's LoadLibraryA argument resolves to Wtsapi32.dll. Read-only PE mapping confirmed the exact argument without producing game code or assets. The executable also declares GetProcAddress and FreeLibrary. A native x86 oracle using the trusted system DLL path verified stable repeated module handles, reference release and exact export-name and ordinal errors. The next compatibility step is a guest-only module and export resolver constrained to sandboxed identities. The required WTS export names for the game remain to be measured. Log is wtsapi32-loader-x86-oracle/oracle.log.
