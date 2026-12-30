@@ -245,6 +245,14 @@ public:
         return negative ? 0u - value : value;
     }
 
+    std::uint32_t digit_mask(unsigned char character) const {
+        constexpr std::uint32_t crt_digit_flag = 4;
+        if (character < 0x80) {
+            return character >= '0' && character <= '9' ? crt_digit_flag : 0u;
+        }
+        return native_character_has_type(character, C1_DIGIT) ? crt_digit_flag : 0u;
+    }
+
 private:
     using Categories = std::array<bool, 5>;
     static_assert(LC_ALL == 0 && LC_COLLATE == 1 && LC_CTYPE == 2 && LC_MONETARY == 3 &&
@@ -255,15 +263,22 @@ private:
     }
 
     bool is_space(unsigned char character) const {
-        if (character < 0x80 || !categories_[LC_CTYPE - 1]) {
+        if (character < 0x80) {
             return character == ' ' || (character >= '\t' && character <= '\r');
+        }
+        return native_character_has_type(character, C1_SPACE);
+    }
+
+    bool native_character_has_type(unsigned char character, WORD mask) const {
+        if (!categories_[LC_CTYPE - 1]) {
+            return false;
         }
         const auto input = static_cast<char>(character);
         const auto saved_error = GetLastError();
         WORD type{};
         const bool classified = GetStringTypeA(user_locale_, CT_CTYPE1, &input, 1, &type) != FALSE;
         SetLastError(saved_error);
-        return classified && (type & C1_SPACE) != 0;
+        return classified && (type & mask) != 0;
     }
 
     std::string format(std::uint32_t category, const Categories& selection) const {
@@ -503,6 +518,7 @@ constexpr Pe32ImportThunk get_file_version_info_size{"version.dll", std::string_
 constexpr Pe32ImportThunk get_file_version_info{"version.dll", std::string_view("GetFileVersionInfoA"), 0xf1100210};
 constexpr Pe32ImportThunk query_version_value{"version.dll", std::string_view("VerQueryValueA"), 0xf1100220};
 constexpr Pe32ImportThunk crt_atoi{"msvcr71.dll", std::string_view("atoi"), 0xf1100230};
+constexpr Pe32ImportThunk crt_isdigit{"msvcr71.dll", std::string_view("isdigit"), 0xf1100240};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1011,6 +1027,7 @@ int wmain(int argc, wchar_t** argv) {
             get_file_version_info,
             query_version_value,
             crt_atoi,
+            crt_isdigit,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -1190,6 +1207,37 @@ int wmain(int argc, wchar_t** argv) {
                     pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
                         return locale.parse_decimal_integer(guest.string(args[0]));
                     });
+                    return true;
+                }
+                if (current.eip == crt_isdigit.guest_address) {
+                    auto result = current;
+                    bool unsupported = false;
+                    pirates::x86_abi::cdecl_call(result, guest, 1, [&](auto args) {
+                        const auto value = args[0];
+                        if (value == UINT32_MAX) { // EOF is distinct from unsigned byte 255.
+                            return 0u;
+                        }
+                        constexpr std::uint32_t first_negative_byte = 0xffffff80;
+                        if (value <= UINT8_MAX || value >= first_negative_byte) {
+                            return locale.digit_mask(static_cast<unsigned char>(value));
+                        }
+                        unsupported = true;
+                        Json event{{"event", "unsupported_ctype_argument"},
+                                   {"severity", options.strict ? "fatal" : "warning"},
+                                   {"module", crt_isdigit.module},
+                                   {"symbol", "isdigit"},
+                                   {"eip", hex32(current.eip)},
+                                   {"argument", hex32(value)}};
+                        if (options.strict) {
+                            event.update(cpu.snapshot());
+                        }
+                        print_trace(event);
+                        return 0u;
+                    });
+                    if (unsupported && options.strict) {
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (current.eip == load_icon.guest_address) {
