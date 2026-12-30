@@ -312,6 +312,7 @@ constexpr Pe32ImportThunk crt_memset{"msvcr71.dll", std::string_view("memset"), 
 constexpr Pe32ImportThunk get_command_line{"kernel32.dll", std::string_view("GetCommandLineA"), 0xf11000c0};
 constexpr Pe32ImportThunk crt_malloc{"msvcr71.dll", std::string_view("malloc"), 0xf11000d0};
 constexpr Pe32ImportThunk crt_free{"msvcr71.dll", std::string_view("free"), 0xf11000e0};
+constexpr Pe32ImportThunk crt_memmove{"msvcr71.dll", std::string_view("memmove"), 0xf11000f0};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 
@@ -470,6 +471,7 @@ int wmain(int argc, wchar_t** argv) {
             get_command_line,
             crt_malloc,
             crt_free,
+            crt_memmove,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
@@ -580,6 +582,17 @@ int wmain(int argc, wchar_t** argv) {
                             }
                         }
                         return saved_eax;
+                    });
+                    return true;
+                }
+                if (current.eip == crt_memmove.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 3, [&](auto args) {
+                        if (args[2]) {
+                            const auto source = guest.read(args[1], args[2]);
+                            const auto destination = guest.write(args[0], args[2]);
+                            std::memmove(destination.data(), source.data(), source.size());
+                        }
+                        return args[0];
                     });
                     return true;
                 }

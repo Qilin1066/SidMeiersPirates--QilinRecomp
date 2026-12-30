@@ -587,6 +587,31 @@ def crt_heap_fixture(path, failure=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def memmove_fixture(path, *, invalid=False):
+    image = single_module_fixture(path, ("memmove",), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e568050607086801020304"))  # save ESP; local bytes 01 through 08
+    relocations = []
+
+    def call_move():
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+        code.extend(bytes.fromhex("83c40c"))  # cdecl cleanup
+
+    code.extend(bytes.fromhex("6a05"))
+    code.extend(bytes.fromhex("6a01" if invalid else "8d4df851"))  # invalid or lower source
+    code.extend(bytes.fromhex("8d4dfa51"))  # overlapping higher destination
+    call_move()
+    code.extend(bytes.fromhex("8d4dfa39c874020f0b817df80102010274020f0b817dfc0304050874020f0b"))
+    code.extend(bytes.fromhex("6a058d4dfa518d4df851"))  # reverse the overlap direction
+    call_move()
+    code.extend(bytes.fromhex("8d4df839c874020f0b817df80102030474020f0b817dfc0504050874020f0b"))
+    code.extend(bytes.fromhex("6a006a016a02"))  # zero length with two inaccessible pointers
+    call_move()
+    code.extend(bytes.fromhex("83f80274020f0b8d4df839cc74020f0b89ec31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def invoke(exe, target, report, *options):
     return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
@@ -736,6 +761,16 @@ def main():
         result = invoke(exe, memset_target, memset_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: diagnostic CRT memset pointer, low byte, untouched guards and zero size")
+
+        memmove_target = root / "crt-memmove.exe"
+        memmove_report = root / "memmove-stubs.hpp"
+        memmove_fixture(memmove_target)
+        result = invoke(exe, memmove_target, memmove_report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(memmove_report) == [], result.stderr
+        memmove_fixture(memmove_target, invalid=True)
+        result = invoke(exe, memmove_target, memmove_report, "--strict-stubs")
+        assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
+        print("PASS: diagnostic CRT memmove overlapping ranges, invalid source and zero size")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"
