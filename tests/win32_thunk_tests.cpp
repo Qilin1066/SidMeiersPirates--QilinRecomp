@@ -1509,6 +1509,39 @@ void primary_host_close(const std::filesystem::path& root) {
 }
 
 
+void stock_cursor_calls(Win32Thunks& runtime) {
+    Guest guest;
+    constexpr std::uint32_t arrow_id = 32512;
+    constexpr std::uint32_t wait_id = 32514;
+    constexpr std::uint32_t hand_id = 32649;
+    const auto load = [&](std::uint32_t ordinal) { return guest.call(runtime, "LoadCursorA", {0, ordinal}); };
+    guest.cpu.last_error = ERROR_BUSY;
+    const auto arrow = load(arrow_id);
+    const auto wait = load(wait_id);
+    const auto hand = load(hand_id);
+    check(arrow == 0xf2c00000u + arrow_id && wait == 0xf2c00000u + wait_id && hand == 0xf2c00000u + hand_id &&
+          load(arrow_id) == arrow && guest.cpu.last_error == ERROR_BUSY,
+          "Stock cursors returned aliased or unstable tokens or changed guest LastError");
+    check(guest.call(runtime, "CloseHandle", {arrow}) == FALSE && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "A stock cursor was accepted as an ordinary handle");
+    check(load(32647) == 0 && guest.cpu.last_error == ERROR_RESOURCE_NAME_NOT_FOUND &&
+          load(0) == 0 && guest.cpu.last_error == ERROR_RESOURCE_NAME_NOT_FOUND,
+          "Unknown stock cursor IDs returned a token or the wrong error");
+    for (const auto ordinal : {32640u, 32641u}) {
+        SetLastError(ERROR_BUSY);
+        const bool native_succeeded = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(ordinal)) != nullptr;
+        const auto native_error = GetLastError();
+        guest.cpu.last_error = ERROR_BUSY;
+        const bool guest_succeeded = load(ordinal) != 0;
+        check(guest_succeeded == native_succeeded && guest.cpu.last_error == native_error,
+              "Obsolete stock cursor behavior differs from Windows");
+    }
+    guest.string(Guest::data, "IDC_ARROW");
+    check(load(Guest::data) == 0 && guest.cpu.last_error == ERROR_NOT_SUPPORTED &&
+          guest.call(runtime, "LoadCursorA", {0x00400000, arrow_id}) == 0 &&
+          guest.cpu.last_error == ERROR_NOT_SUPPORTED, "A named or application cursor unexpectedly returned a stock token");
+}
+
 void cursor_calls(Win32Thunks& runtime) {
     Guest guest;
     const auto window = guest.call(runtime, "CreateWindowExA", {0, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0});
@@ -2481,6 +2514,7 @@ int main(int argc, char** argv) {
         guest_thread_calls(data.path);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
+        stock_cursor_calls(runtime);
         cursor_calls(runtime);
         quit_message(data.path);
         blocking_message(data.path);

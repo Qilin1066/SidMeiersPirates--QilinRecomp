@@ -77,7 +77,7 @@ enum class Api : std::uint32_t {
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
-    GetCurrentDirectoryAnsi
+    GetCurrentDirectoryAnsi, LoadCursorAnsi
 };
 
 struct Definition {
@@ -161,8 +161,9 @@ constexpr std::array definitions{
     Definition{"shell32.dll", "SHGetSpecialFolderPathA", 4, FALSE},
     Definition{"kernel32.dll", "CreateDirectoryA", 2, FALSE},
     Definition{"kernel32.dll", "GetCurrentDirectoryA", 2, 0},
+    Definition{"user32.dll", "LoadCursorA", 2, 0},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetCurrentDirectoryAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::LoadCursorAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -2044,6 +2045,31 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::ClientToScreen:
     case Api::ScreenToClient:
         return window_call(api, args, memory);
+    case Api::LoadCursorAnsi: {
+        if (args[0] || args[1] > UINT16_MAX) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+        // Predefined IDC ordinals, including IDC_SIZE and IDC_ICON for native failure parity.
+        constexpr std::array stock_cursors{
+            32512u, 32513u, 32514u, 32515u, 32516u, // Arrow, I-beam, wait, cross, up arrow.
+            32640u, 32641u, 32642u, 32643u, 32644u, 32645u, 32646u, // Obsolete IDs and resize cursors.
+            32648u, 32649u, 32650u, 32651u, 32671u, 32672u, // No, hand, app starting, help, pin, person.
+        };
+        if (std::ranges::find(stock_cursors, args[1]) == stock_cursors.end()) {
+            api_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+        }
+        SetLastError(ERROR_SUCCESS);
+        if (!::LoadCursorW(nullptr, MAKEINTRESOURCEW(args[1]))) {
+            const auto error = GetLastError();
+            if (error != ERROR_SUCCESS) {
+                api_error(error);
+            }
+            return 0;
+        }
+        // Keep only the ordinal in a guest handle, separate from the f2b00000 icon tokens.
+        constexpr std::uint32_t stock_cursor_token_base = 0xf2c00000u;
+        return stock_cursor_token_base + args[1];
+    }
     case Api::ClipCursor:
     case Api::GetClipCursor:
     case Api::GetCursorPos:
