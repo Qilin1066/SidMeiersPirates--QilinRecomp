@@ -80,7 +80,7 @@ enum class Api : std::uint32_t {
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
-    RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71
+    RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize
 };
 
 struct Definition {
@@ -172,8 +172,9 @@ constexpr std::array definitions{
     Definition{"wtsapi32.dll", "WTSUnRegisterSessionNotification", 1, FALSE},
     Definition{"msvcr71.dll", "rand", 0, 0, true},
     Definition{"msvcr71.dll", "srand", 1, 0, true},
+    Definition{"kernel32.dll", "GetFileSize", 2, INVALID_FILE_SIZE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::Srand71) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetFileSize) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -2007,6 +2008,24 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::WriteFile:
     case Api::SetFilePointer:
         return file_io(api, args, thread, memory);
+    case Api::GetFileSize: {
+        const auto file = object(args[0], HandleType::file);
+        DWORD high{};
+        SetLastError(ERROR_SUCCESS);
+        const auto low = ::GetFileSize(file->handle.get(), args[1] ? &high : nullptr);
+        if (low == INVALID_FILE_SIZE) {
+            const auto error = GetLastError();
+            if (error != ERROR_SUCCESS) {
+                api_error(error);
+            }
+            // This low DWORD is also a valid result. Clear guest LastError only for the sentinel.
+            thread.last_error = ERROR_SUCCESS;
+        }
+        if (args[1]) {
+            write32(memory.write(args[1], sizeof(high)), 0, high);
+        }
+        return low;
+    }
     case Api::GetFileTime: {
         const auto file = object(args[0], HandleType::file);
         std::array<FILETIME, 3> times{};

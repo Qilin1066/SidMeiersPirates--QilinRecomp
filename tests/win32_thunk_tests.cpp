@@ -21,6 +21,7 @@
 #include <fstream>
 #include <future>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,7 @@ public:
     ~DataDirectory() {
         std::error_code error;
         std::filesystem::remove(path / L"MiXeD" / L"Demo.BIN", error);
+        std::filesystem::remove(path / L"MiXeD" / L"Size.BIN", error);
         std::filesystem::remove(path / L"MiXeD" / L"new.bin", error);
         std::filesystem::remove(path / L"MiXeD" / L"\u00c9crit.BIN", error);
         std::filesystem::remove(path / L"MiXeD" / L"Link.BIN", error);
@@ -280,6 +282,100 @@ void file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
     check(guest.call(runtime, "CreateFileA", {path, GENERIC_READ, FILE_SHARE_READ, security,
                                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0}) == 0xffffffffu &&
           guest.cpu.last_error == ERROR_NOT_SUPPORTED, "Guest security descriptor pointer was accepted");
+}
+
+void file_size_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
+    constexpr auto filename = Guest::data;
+    constexpr auto high_output = Guest::data + 0x81;
+    constexpr auto canary = 0xa5a5a5a5u;
+    constexpr auto unwritten = 0x5a5a5a5au;
+    constexpr auto saved_error = ERROR_ACCESS_DENIED;
+    constexpr std::uint32_t invalid_handle = 0xffffffffu;
+    constexpr char contents[] = "file-size-fixture";
+    constexpr DWORD fixture_size = sizeof(contents) - 1;
+    const auto native_path = root / L"MiXeD" / L"Size.BIN";
+    const auto native = CreateFileW(native_path.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(native != INVALID_HANDLE_VALUE, "Could not create the file-size fixture");
+    std::unique_ptr<void, decltype(&CloseHandle)> owned(native, CloseHandle);
+    DWORD written{};
+    check(WriteFile(native, contents, fixture_size, &written, nullptr) && written == fixture_size,
+          "Could not write the file-size fixture");
+
+    Guest guest;
+    guest.string(filename, "mixed\\size.bin");
+    const auto file = guest.call(runtime, "CreateFileA", {filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                         0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0});
+    check(file != invalid_handle, "Could not open the synthetic file-size fixture through the virtual filesystem");
+    guest.put(high_output - 4, canary);
+    guest.put(high_output + 4, canary);
+    const auto query = [&](std::uint32_t handle, std::uint32_t high) {
+        guest.put(Guest::stack - 4, canary);
+        guest.put(Guest::stack + 12, canary);
+        guest.cpu.last_error = saved_error;
+        const auto result = guest.call(runtime, "GetFileSize", {handle, high});
+        check(guest.get(Guest::stack - 4) == canary && guest.get(Guest::stack + 12) == canary,
+              "GetFileSize modified its x86 stdcall stack guards");
+        check(guest.get(high_output - 4) == canary && guest.get(high_output + 4) == canary,
+              "GetFileSize modified memory outside its high-order DWORD output");
+        return result;
+    };
+    const auto verify_size = [&](std::uint32_t expected_low, std::uint32_t expected_high, DWORD error) {
+        guest.put(high_output, unwritten);
+        check(query(file, high_output) == expected_low && guest.get(high_output) == expected_high &&
+                  guest.cpu.last_error == error,
+              "GetFileSize returned incorrect low/high DWORDs or LastError");
+        guest.put(high_output, unwritten);
+        check(query(file, 0) == expected_low && guest.get(high_output) == unwritten && guest.cpu.last_error == error,
+              "GetFileSize with an omitted high output returned incorrect data or LastError");
+    };
+
+    check(guest.call(runtime, "SetFilePointer", {file, 3, 0, FILE_BEGIN}) == 3, "Could not position the guest file cursor");
+    verify_size(fixture_size, 0, saved_error);
+    for (const auto address : {Guest::read_only, Guest::last_byte - 1, 0x200000u}) {
+        check(query(file, address) == INVALID_FILE_SIZE && guest.cpu.last_error == ERROR_NOACCESS,
+              "GetFileSize accepted a read-only, truncated or unmapped output");
+    }
+    check(guest.get(Guest::read_only) == 0 && guest.memory.read(Guest::last_byte - 1, 2)[0] == std::byte{} &&
+              guest.memory.read(Guest::last_byte - 1, 2)[1] == std::byte{},
+          "GetFileSize changed a rejected output");
+    const auto event = guest.call(runtime, "CreateEventA", {0, 0, 0, 0});
+    check(event != 0, "Could not create a non-file handle for GetFileSize");
+    for (const auto handle : {0u, invalid_handle, event}) {
+        guest.put(high_output, unwritten);
+        check(query(handle, high_output) == INVALID_FILE_SIZE && guest.get(high_output) == unwritten &&
+                  guest.cpu.last_error == ERROR_INVALID_HANDLE &&
+                  query(handle, Guest::read_only) == INVALID_FILE_SIZE && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+              "GetFileSize did not reject an invalid file handle before accessing the optional output");
+    }
+    check(guest.call(runtime, "CloseHandle", {event}) == TRUE, "Could not close the synthetic event");
+
+    DWORD ignored{};
+    if (DeviceIoControl(native, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ignored, nullptr)) {
+        for (const auto size : {0ull, 0xffffffffull, 0x100000005ull, 0x1ffffffffull}) {
+            LARGE_INTEGER eof{};
+            eof.QuadPart = static_cast<LONGLONG>(size);
+            check(SetFilePointerEx(native, eof, nullptr, FILE_BEGIN) && SetEndOfFile(native),
+                  "Could not resize the sparse GetFileSize fixture");
+            const auto low = static_cast<std::uint32_t>(size);
+            verify_size(low, static_cast<std::uint32_t>(size >> 32), low == INVALID_FILE_SIZE ? ERROR_SUCCESS : saved_error);
+        }
+    } else {
+        const auto error = GetLastError();
+        check(error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED,
+              "Could not mark the GetFileSize fixture as sparse");
+        std::puts("SKIP: sparse GetFileSize sizes on this temporary volume");
+    }
+    check(guest.call(runtime, "SetFilePointer", {file, 0, 0, FILE_CURRENT}) == 3,
+          "GetFileSize changed the guest file cursor");
+    check(guest.call(runtime, "CloseHandle", {file}) == TRUE, "Could not close the synthetic guest file");
+    guest.put(high_output, unwritten);
+    check(query(file, high_output) == INVALID_FILE_SIZE && guest.get(high_output) == unwritten &&
+              guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "GetFileSize accepted a stale guest file token");
+    owned.reset();
+    check(std::filesystem::remove(native_path), "Could not remove the synthetic GetFileSize fixture");
 }
 
 void wide_file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
@@ -2264,7 +2360,7 @@ void date_and_time_format_calls(const std::filesystem::path& root) {
     constexpr auto output = Guest::data + 65;
     constexpr auto canary = std::byte{0xa5};
     constexpr char text[] = "2004-11-23";
-    SYSTEMTIME date{2004, 11, 0, 23};
+    SYSTEMTIME date{2004, 11, 0, 23, 0, 0, 0, 0};
     std::memcpy(guest.memory.write(date_address, sizeof(date)).data(), &date, sizeof(date));
     guest.string(format_address, "yyyy'-'MM'-'dd");
     const auto bytes = guest.memory.write(output - 1, sizeof(text) + 2);
@@ -2318,7 +2414,7 @@ void date_and_time_format_calls(const std::filesystem::path& root) {
 
     const auto clock = std::make_shared<pirates::ManualWin32Clock>();
     Win32Thunks virtual_time(root, {}, {}, {.clock = clock});
-    constexpr SYSTEMTIME epoch{1970, 1, 4, 1};
+    constexpr SYSTEMTIME epoch{1970, 1, 4, 1, 0, 0, 0, 0};
     SYSTEMTIME local{};
     check(::SystemTimeToTzSpecificLocalTime(nullptr, &epoch, &local) != FALSE,
           "Could not convert the clock fixture to local time");
@@ -2755,6 +2851,7 @@ int main(int argc, char** argv) {
         Guest guest;
         check_dispatch_frame(runtime, guest);
         file_calls(runtime, data.path);
+        file_size_calls(runtime, data.path);
         file_search_calls(runtime, data.path);
         wide_file_calls(runtime, data.path);
         current_directory_calls(data.path);
