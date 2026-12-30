@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-30
 
+- F33. Commit 7e0e55a implements IDirect3D9::GetAdapterDisplayMode as a separate immutable snapshot of the primary Windows current mode. The guest uses the same bounded 16-byte layout as enumeration. The native x86 and Vulkan probes agreed on 3440 by 1440 at 144 Hz in X8R8G8B8, and all 151 enumerated modes remained unchanged. Exact guard bytes and error paths passed. Focused Windows x64 Release CTest passed 2/2 in 0.93 seconds with Khronos core and synchronization validation. The diff records 4 files changed, 147 insertions(+), 20 deletions(-). Logs are d3d9-current-mode-source/gpu-mode.log and d3d9-current-mode-source/ctest.log.
+
 - The display-mode enumeration snapshot 5466f29 completed a full Windows x64 Release build and passed 64 CTests in 37.69 seconds with one signed-FSR hardware skip. Win32 media, diagnostic D3D9, Vulkan readback and desktop presentation passed with Khronos core and synchronization validation enabled. Logs are d3d9-modes-full-build.log and d3d9-modes-full-ctest.log.
 
 - G39 / F33. The exact 5466f29 Clang x64 Release diagnostic passed display-mode count and enumeration on the installed-data probe, then reached IDirect3D9 slot 8 GetAdapterDisplayMode at guest return 0x005CCA24. The source executable SHA-256 stayed unchanged. The private Clang mode suite passed 3/3 in 0.93 seconds with Khronos core and synchronization validation. Logs are pc2004-d3d9-modes-clang-diagnostic.jsonl and d3d9-c20734c-clang/modes-5466f29-ctest.log.
