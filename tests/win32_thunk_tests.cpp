@@ -14,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -2458,6 +2459,79 @@ void file_time_calls(const std::filesystem::path& root) {
     check(guest_stamp >= before && guest_stamp <= after, "Live guest FILETIME did not match host UTC");
 }
 
+void crt71_random_calls(const std::filesystem::path& root) {
+    const auto legacy = [](Win32Thunks& runtime, Guest& guest, std::string_view symbol,
+                           std::initializer_list<std::uint32_t> args) {
+        const auto imports = Win32Thunks::imports();
+        const auto entry = std::ranges::find_if(imports, [&](const auto& thunk) {
+            return thunk.module == "msvcr71.dll" && thunk.symbol == pirates::Pe32ImportSymbol{symbol};
+        });
+        check(entry != imports.end(), "MSVCR71 random symbol missing from the PE32 import table");
+        return guest.call_import(runtime, std::span(&*entry, 1), symbol, args, false);
+    };
+    const auto check_sequence = [&](Win32Thunks& runtime, Guest& guest, std::uint32_t seed,
+                                    std::uint32_t first, std::uint32_t second) {
+        const int original_errno = errno;
+        errno = EDOM;
+        guest.cpu.last_error = ERROR_BUSY;
+        legacy(runtime, guest, "srand", {seed});
+        const auto actual_first = legacy(runtime, guest, "rand", {});
+        const auto actual_second = legacy(runtime, guest, "rand", {});
+        const bool unchanged_errno = errno == EDOM;
+        errno = original_errno;
+        check(actual_first == first && actual_second == second && unchanged_errno &&
+              guest.cpu.last_error == ERROR_BUSY, "MSVCR71 sequence, host errno, or guest LastError differed");
+    };
+
+    Win32Thunks runtime(root);
+    Guest main;
+    check(legacy(runtime, main, "rand", {}) == 41, "MSVCR71 main thread did not start at seed 1");
+    check_sequence(runtime, main, 0, 38, 7719);
+    check_sequence(runtime, main, 1, 41, 18467);
+    check_sequence(runtime, main, UINT32_MAX, 35, 29739);
+    main.call(runtime, "srand", {0}, false);
+    check(main.call(runtime, "rand", {}, false) == 38, "Could not prepare the separate MSVCRT sequence");
+
+    constexpr std::uint32_t worker_exit = 0x7100;
+    runtime.configure_guest_thread_executor([&](std::stop_token, std::uint32_t,
+                                                std::uint32_t parameter, std::uint32_t) {
+        Guest worker;
+        check(legacy(runtime, worker, "rand", {}) == 41, "A new guest worker inherited an old CRT seed");
+        if (parameter == 0) {
+            check_sequence(runtime, worker, 0, 38, 7719);
+            check(worker.call(runtime, "rand", {}, false) == 7719, "MSVCRT ceased to share its process state");
+        } else {
+            check_sequence(runtime, worker, UINT32_MAX, 35, 29739);
+        }
+        return worker_exit + parameter;
+    }, 2);
+    const auto thread_imports = Win32Thunks::guest_thread_imports();
+    const auto first = main.call_import(runtime, thread_imports, "CreateThread", {0, 0, 0x401000, 0, 0, 0});
+    const auto second = main.call_import(runtime, thread_imports, "CreateThread", {0, 0, 0x401000, 1, 0, 0});
+    check(first && second, "Could not create the CRT worker fixtures");
+    for (const auto& [handle, expected] : std::array{std::pair{first, worker_exit}, std::pair{second, worker_exit + 1}}) {
+        check(main.call(runtime, "WaitForSingleObject", {handle, 5000}) == WAIT_OBJECT_0 &&
+              main.call_import(runtime, thread_imports, "GetExitCodeThread", {handle, Guest::data}) == TRUE &&
+              main.get(Guest::data) == expected && main.call(runtime, "CloseHandle", {handle}) == TRUE,
+              "A guest worker did not return the expected independent CRT sequence");
+    }
+    check(legacy(runtime, main, "rand", {}) == 3374 && main.call(runtime, "rand", {}, false) == 21238,
+          "Guest worker reseeding changed the main MSVCR71 sequence or separated the MSVCRT sequence");
+
+    InMemoryTrace trace;
+    Win32Thunks record(root, {}, {}, {.trace = &trace});
+    Guest recording_guest;
+    check_sequence(record, recording_guest, 0, 38, 7719);
+    check(trace.entries.size() == 3 && trace.entries[0].api == "msvcr71.dll!srand" &&
+          trace.entries[1].api == "msvcr71.dll!rand" && trace.entries[2].api == "msvcr71.dll!rand",
+          "MSVCR71 RNG calls did not use their own trace identities");
+    trace.replay = true;
+    Win32Thunks playback(root, {}, {}, {.trace = &trace});
+    Guest playback_guest;
+    check_sequence(playback, playback_guest, 0, 38, 7719);
+    check(trace.cursor == trace.entries.size(), "MSVCR71 RNG playback did not consume its trace");
+}
+
 void replay_calls(const std::filesystem::path& root) {
     constexpr auto output = Guest::data + 1;
     constexpr auto message = Guest::data + 0x20;
@@ -2712,6 +2786,7 @@ int main(int argc, char** argv) {
         date_and_time_format_calls(data.path);
         file_time_conversion_calls(data.path);
         file_time_calls(data.path);
+        crt71_random_calls(data.path);
         replay_calls(data.path);
         std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");
         return 0;

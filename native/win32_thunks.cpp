@@ -80,7 +80,7 @@ enum class Api : std::uint32_t {
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
-    RegisterSessionNotification, UnregisterSessionNotification
+    RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71
 };
 
 struct Definition {
@@ -170,8 +170,10 @@ constexpr std::array definitions{
     Definition{"user32.dll", "AdjustWindowRectEx", 4, FALSE},
     Definition{"wtsapi32.dll", "WTSRegisterSessionNotification", 2, FALSE},
     Definition{"wtsapi32.dll", "WTSUnRegisterSessionNotification", 1, FALSE},
+    Definition{"msvcr71.dll", "rand", 0, 0, true},
+    Definition{"msvcr71.dll", "srand", 1, 0, true},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::UnregisterSessionNotification) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::Srand71) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -214,6 +216,8 @@ std::string_view trace_api(Api api) {
     case Api::Sleep: return "kernel32.dll!Sleep";
     case Api::Rand: return "msvcrt.dll!rand";
     case Api::Srand: return "msvcrt.dll!srand";
+    case Api::Rand71: return "msvcr71.dll!rand";
+    case Api::Srand71: return "msvcr71.dll!srand";
     default: return {};
     }
 }
@@ -577,6 +581,7 @@ struct GuestThreadStart {
     std::uint32_t parameter;
     std::uint32_t id;
     GuestTlsValues tls_values{};
+    std::uint32_t crt71_random_state = 1;
 };
 
 thread_local GuestThreadStart* active_guest_thread = nullptr;
@@ -891,6 +896,7 @@ private:
     std::shared_ptr<Win32Resources> resources_;
     Win32Trace* trace_;
     std::uint32_t random_state_ = 1;
+    std::uint32_t main_crt71_random_state_ = 1;
     std::mutex mutex_;
     std::mutex paths_;
     std::wstring current_directory_; // Relative to root_ and shared by this guest's threads.
@@ -2313,16 +2319,22 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::LockResource:
     case Api::SizeofResource:
         return resource_call(api, args, memory);
-    case Api::Rand: {
+    case Api::Rand:
+    case Api::Srand:
+    case Api::Rand71:
+    case Api::Srand71: {
         const std::lock_guard lock(mutex_);
-        // The guest's C runtime PRNG is local to the instance and never uses host RNG state.
-        random_state_ = random_state_ * 214013u + 2531011u;
-        return (random_state_ >> 16) & 0x7fffu;
-    }
-    case Api::Srand: {
-        const std::lock_guard lock(mutex_);
-        random_state_ = args[0];
-        return 0;
+        // The older msvcrt shim keeps its process-wide sequence. MSVCR71 uses one sequence per guest thread.
+        const bool crt71 = api == Api::Rand71 || api == Api::Srand71;
+        auto& legacy_state = active_guest_thread && active_guest_thread->owner == this
+            ? active_guest_thread->crt71_random_state : main_crt71_random_state_;
+        auto& state = crt71 ? legacy_state : random_state_;
+        if (api == Api::Srand || api == Api::Srand71) {
+            state = args[0];
+            return 0;
+        }
+        state = state * 214013u + 2531011u;
+        return (state >> 16) & 0x7fffu;
     }
     }
     throw std::logic_error("Unknown Win32 thunk");
