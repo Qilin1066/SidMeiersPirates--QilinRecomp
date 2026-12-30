@@ -451,6 +451,13 @@ In a counting run, an ABI entry supplies the number of bytes the callee pops aft
 
 Set `stack_bytes` to zero for cdecl or a zero-argument call. EAX defaults to zero. Pass `--strict-stubs` to stop at the first unresolved import even when its ABI is known. The trace includes the guest general-purpose, segment and SIMD registers and the active guest stack. Strict runs also write a partial report and return a nonzero exit status.
 
+Pass `--vulkan-d3d9` to enable the headless Vulkan Direct3D9 bridge in the
+diagnostic. It resolves the guest `d3d9.dll` and `Direct3DCreate9` lookup and
+reports unsupported COM calls with their interface and vtable slot.
+The GPU CTest `pirates-pe32-diagnostic-vulkan-d3d9` checks the loader and
+factory on a Vulkan 1.3 adapter. The diagnostic factory supports explicit
+surfaces and blits. Game drawing and presentation require further work.
+
 The diagnostic CRT supplies the absolute target path as argv[0] and exposes
 an empty guest environment by default. Repeat `--guest-arg TEXT` and
 `--guest-env NAME=VALUE` to supply explicit guest startup inputs. These are
