@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1473,8 +1474,9 @@ void check_interpolation_vectors_gpu(const std::filesystem::path& shader_path,
     }
 }
 
-void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_path,
-                                          const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
+void check_interpolation_pyramid_gpu(const std::filesystem::path& shader_path,
+                                     const vk::raii::PhysicalDevice& physical, std::uint32_t family,
+                                     bool output_color) {
     constexpr std::uint32_t side = 64;
     constexpr auto pixels = side * side;
     constexpr vk::Extent3D input_extent{side, side, 1};
@@ -1485,19 +1487,29 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
     // Valid source vectors (0.25,-0.5) and (0,-0.25) average to (0.125,-0.375).
     // Both packed priorities are one. Nonzero motion on invalid samples must have zero weight.
     constexpr std::uint32_t valid_priority = 0xffff0000u;
-    constexpr HalfPixel reduced{0x3000u, 0xb600u, 0x3c00u, 0x3c00u};
+    constexpr HalfPixel reduced_vectors{0x3000u, 0xb600u, 0x3c00u, 0x3c00u};
+    constexpr HalfPixel reduced_color{0x3800u, 0u, 0x3800u, 0x3c00u};
     constexpr HalfPixel untouched{0x3800u, 0xb800u, 0u, 0x3400u};
     constexpr std::array counters_seed{0x13579bdfu, 0x2468ace0u};
-    std::array<std::uint32_t, 2 * pixels> packed{};
+    struct InputData {
+        std::array<std::uint32_t, pixels> vectors_x_or_color;
+        std::array<std::uint32_t, pixels> vectors_y;
+        std::array<std::uint8_t, pixels> mask;
+    } packed{};
     for (std::uint32_t y = 0; y < side; ++y) {
         for (std::uint32_t x = 0; x < side; ++x) {
             const auto index = y * side + x;
-            if (y % 2 == 0) {
-                packed[index] = valid_priority | (x % 2 == 0 ? 0x3400u : 0u);
-                packed[pixels + index] = valid_priority | (x % 2 == 0 ? 0xb800u : 0xb400u);
+            if (output_color) {
+                // Alternate valid red and blue, mask out green and the entire right half.
+                constexpr std::array valid_colors{0x3c0u, 0x1e0u << 22};
+                packed.vectors_x_or_color[index] = y % 2 == 0 ? valid_colors[x % 2] : 0x3c0u << 11;
+                packed.mask[index] = y % 2 != 0 || x >= side / 2 ? 255 : 0;
+            } else if (y % 2 == 0) {
+                packed.vectors_x_or_color[index] = valid_priority | (x % 2 == 0 ? 0x3400u : 0u);
+                packed.vectors_y[index] = valid_priority | (x % 2 == 0 ? 0xb800u : 0xb400u);
             } else {
-                packed[index] = 0x4800u;
-                packed[pixels + index] = 0xc800u;
+                packed.vectors_x_or_color[index] = 0x4800u;
+                packed.vectors_y[index] = 0xc800u;
             }
         }
     }
@@ -1511,6 +1523,7 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
     const auto queue = device.getQueue(family, 0);
     std::array<std::uint32_t, 48> params{}; // DX-layout cbFI, displaySize at byte 8
     params[2] = params[3] = side;
+    params[8] = params[9] = side; // colorRectSize at byte 32
     constexpr std::array spd_params{static_cast<std::uint32_t>(active_mips), 1u, 0u, 0u};
     const auto upload = make_buffer(physical, device, sizeof(packed), vk::BufferUsageFlagBits::eTransferSrc);
     const auto constants = make_buffer(physical, device, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer);
@@ -1522,7 +1535,8 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
         std::memcpy(buffer.memory.mapMemory(0, sizeof(values)), values.data(), sizeof(values));
         buffer.memory.unmapMemory();
     };
-    write(upload, packed);
+    std::memcpy(upload.memory.mapMemory(0, sizeof(packed)), &packed, sizeof(packed));
+    upload.memory.unmapMemory();
     write(constants, params);
     write(spd_constants, spd_params);
     write(counters, counters_seed);
@@ -1531,8 +1545,10 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
                              vk::ImageUsageFlagBits::eTransferSrc;
     std::vector<Image> images;
     images.reserve(2 + mip_sides.size());
-    images.push_back(make_image(physical, device, input_extent, vk::Format::eR32Uint, sampled));
-    images.push_back(make_image(physical, device, input_extent, vk::Format::eR32Uint, sampled));
+    const auto primary = output_color ? vk::Format::eB10G11R11UfloatPack32 : vk::Format::eR32Uint;
+    const auto secondary = output_color ? vk::Format::eR8Unorm : vk::Format::eR32Uint;
+    images.push_back(make_image(physical, device, input_extent, primary, sampled));
+    images.push_back(make_image(physical, device, input_extent, secondary, sampled));
     for (const auto mip_side : mip_sides) {
         images.push_back(make_image(physical, device, {mip_side, mip_side, 1}, vk::Format::eR16G16B16A16Sfloat, storage));
     }
@@ -1584,6 +1600,8 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
     const auto& command = commands.front();
     constexpr vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
     constexpr vk::ClearColorValue seed{.float32 = std::array{0.5f, -0.5f, 0.f, 0.25f}};
+    const std::array<vk::DeviceSize, 2> upload_offsets{offsetof(InputData, vectors_x_or_color),
+        output_color ? offsetof(InputData, mask) : offsetof(InputData, vectors_y)};
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     for (std::size_t i = 0; i < images.size(); ++i) {
         const auto image = *images[i].image;
@@ -1591,7 +1609,7 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
         transition(command, image, Layout::eUndefined, Layout::eTransferDstOptimal,
                    Stage::eNone, Access::eNone, initializing, Access::eTransferWrite);
         if (i < 2) {
-            const vk::BufferImageCopy2 region{.bufferOffset = i * pixels * sizeof(std::uint32_t),
+            const vk::BufferImageCopy2 region{.bufferOffset = upload_offsets[i],
                 .imageSubresource = layers, .imageExtent = input_extent};
             command.copyBufferToImage2({.srcBuffer = *upload.buffer, .dstImage = image,
                 .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
@@ -1628,23 +1646,33 @@ void check_interpolation_game_pyramid_gpu(const std::filesystem::path& shader_pa
     queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
     if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
         device.waitIdle();
-        throw std::runtime_error("FSR game-vector inpainting pyramid readback timed out");
+        throw std::runtime_error("FSR inpainting pyramid readback timed out");
     }
     std::memcpy(result.data(), readback.memory.mapMemory(0, sizeof(result)), sizeof(result));
     readback.memory.unmapMemory();
     std::array<std::uint32_t, counters_seed.size()> counter_result{};
     std::memcpy(counter_result.data(), counters.memory.mapMemory(0, sizeof(counter_result)), sizeof(counter_result));
     counters.memory.unmapMemory();
-    for (std::size_t i = 0; i < result.size(); ++i) {
-        if (result[i] != (i < mip_texels ? reduced : untouched)) {
-            throw std::runtime_error("FSR game-vector pyramid mismatch at readback pixel " + std::to_string(i));
+    std::size_t index = 0;
+    for (std::size_t mip = 0; mip < mip_sides.size(); ++mip) {
+        const auto mip_side = mip_sides[mip];
+        for (std::uint32_t texel = 0; texel < mip_side * mip_side; ++texel, ++index) {
+            auto expected = untouched;
+            if (mip < active_mips) {
+                // The single top texel includes valid contributions from the left half.
+                const bool masked = mip_side > 1 && texel % mip_side >= mip_side / 2;
+                expected = output_color ? (masked ? HalfPixel{} : reduced_color) : reduced_vectors;
+            }
+            if (result[index] != expected) {
+                throw std::runtime_error("FSR inpainting pyramid mismatch at readback pixel " + std::to_string(index));
+            }
         }
     }
     if (counter_result != counters_seed) {
-        throw std::runtime_error("FSR single-workgroup game-vector pyramid modified counters");
+        throw std::runtime_error("FSR single-workgroup inpainting pyramid modified counters");
     }
-    std::printf("PASS: FSR game-vector pyramid matched %u weighted pixels across six mips and preserved six unused views and both counters\n",
-                mip_texels);
+    std::printf("PASS: FSR %s pyramid matched %u weighted pixels across six mips and preserved six unused views and both counters\n",
+                output_color ? "output color" : "game-vector", mip_texels);
 }
 
 void check_interpolation_disocclusion_gpu(const std::filesystem::path& shader_path,
@@ -1978,7 +2006,7 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
          bool histogram, bool divergence, bool flow_v5, bool filter_v5, bool scale_v5, bool interpolation_setup,
          bool interpolation_reconstruct, bool interpolation_previous_depth, bool interpolation_game_vectors,
          bool interpolation_game_pyramid, bool interpolation_flow_vectors, bool interpolation_disocclusion,
-         bool interpolation_main) {
+         bool interpolation_main, bool interpolation_output_pyramid) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -2016,10 +2044,13 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
             check_interpolation_disocclusion_gpu(shader, physical, adapter->queue_family);
             return true;
         }
-        if (interpolation_game_pyramid) {
+        if (interpolation_game_pyramid || interpolation_output_pyramid) {
             const auto features = physical.getFeatures();
             const auto limits = physical.getProperties().limits;
-            const auto input = physical.getFormatProperties(vk::Format::eR32Uint).optimalTilingFeatures;
+            const auto primary = interpolation_output_pyramid ? vk::Format::eB10G11R11UfloatPack32 : vk::Format::eR32Uint;
+            const auto secondary = interpolation_output_pyramid ? vk::Format::eR8Unorm : vk::Format::eR32Uint;
+            const auto input = physical.getFormatProperties(primary).optimalTilingFeatures &
+                               physical.getFormatProperties(secondary).optimalTilingFeatures;
             const auto output = physical.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(
                 vk::Format::eR16G16B16A16Sfloat).get<vk::FormatProperties3>().optimalTilingFeatures;
             constexpr auto required = vk::FormatFeatureFlagBits2::eStorageImage |
@@ -2031,7 +2062,7 @@ bool run(const std::filesystem::path& shader, VulkanValidationLog& validation, b
                 (output & required) != required) {
                 continue;
             }
-            check_interpolation_game_pyramid_gpu(shader, physical, adapter->queue_family);
+            check_interpolation_pyramid_gpu(shader, physical, adapter->queue_family, interpolation_output_pyramid);
             return true;
         }
         if (interpolation_game_vectors || interpolation_flow_vectors) {
@@ -2198,17 +2229,18 @@ int main(int argc, char** argv) {
         const bool interpolation_flow_vectors = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-flow-vectors";
         const bool interpolation_disocclusion = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-disocclusion";
         const bool interpolation_main = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-main";
+        const bool interpolation_output_pyramid = argc == 3 && std::string_view(argv[2]) == "--framegen-interpolation-output-pyramid";
         if (argc != 2 && !luma && !pyramid && !histogram && !divergence && !flow_v5 && !filter_v5 &&
             !scale_v5 && !interpolation_setup && !interpolation_reconstruct && !interpolation_previous_depth &&
             !interpolation_game_vectors && !interpolation_game_pyramid && !interpolation_flow_vectors &&
-            !interpolation_disocclusion && !interpolation_main) {
+            !interpolation_disocclusion && !interpolation_main && !interpolation_output_pyramid) {
             throw std::invalid_argument("Pass a validated FSR 3.1.6 SPIR-V path and optional shader mode");
         }
         VulkanValidationLog validation;
         const auto ran = run(argv[1], validation, luma, pyramid, histogram, divergence, flow_v5, filter_v5, scale_v5,
                              interpolation_setup, interpolation_reconstruct, interpolation_previous_depth,
                              interpolation_game_vectors, interpolation_game_pyramid, interpolation_flow_vectors,
-                             interpolation_disocclusion, interpolation_main);
+                             interpolation_disocclusion, interpolation_main, interpolation_output_pyramid);
         validation.require_clean();
         if (!ran) {
             std::puts("SKIP: no Vulkan device with the required features for this shader mode");
@@ -2228,7 +2260,7 @@ int main(int argc, char** argv) {
         }
         if (divergence || interpolation_setup || interpolation_reconstruct || interpolation_previous_depth ||
             interpolation_game_vectors || interpolation_game_pyramid || interpolation_flow_vectors ||
-            interpolation_disocclusion || interpolation_main) {
+            interpolation_disocclusion || interpolation_main || interpolation_output_pyramid) {
             return 0;
         }
         if (histogram) {
