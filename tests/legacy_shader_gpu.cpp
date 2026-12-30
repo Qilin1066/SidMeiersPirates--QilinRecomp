@@ -146,7 +146,7 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
 
 enum class DrawShader {
     fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log, sm2_sincos,
-    legacy_texkill, texkill, masked_texkill, depth_output, sign, texture_dot, texture_dot_bx2,
+    legacy_texkill, texkill, masked_texkill, depth_output, sign, texture_dot, texture_dot_bx2, texture_matrix_depth,
 };
 
 struct DrawTest {
@@ -176,6 +176,28 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
     };
     using namespace pirates::shader;
     constexpr std::uint32_t def = 0x05000051u;
+    if (shader == DrawShader::texture_matrix_depth) {
+        constexpr std::uint32_t mul = 0x03000005;
+        constexpr std::array coordinate_vertex{
+            0xFFFE0200u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
+            def, 0xA00F0000u, 0x3F400000u, 0x3FC00000u, 0u, 0u, // c0.xy = (.75, 1.5).
+            mov, 0xC00F0000u, 0x90E40000u, // MOV oPos, v0.
+            mov, 0xD00F0000u, 0x90E40001u, // MOV oD0, v1.
+            mov, 0xE00F0000u, 0xA0000000u, // oT0 = .75, so t0_bx2 is .5.
+            mul, 0xE00F0001u, 0x90000001u, 0x90550001u, // oT1 = v1.x * v1.y.
+            mul, 0xE00F0002u, 0x90000001u, 0xA0550000u, // oT2 = v1.x * 1.5.
+            0x0000FFFFu,
+        };
+        constexpr std::array pixel_code{
+            0xFFFF0103u, 64u, 0xB00F0000u,
+            71u, 0xB00F0001u, 0xB0E40000u, // TEXM3X2PAD t1, t0.
+            84u, 0xB00F0002u, 0xB4E40000u, // TEXM3X2DEPTH t2, t0_bx2.
+            1u, 0x800F0000u, 0x90E40000u, 0x0000FFFFu, // MOV r0, v0.
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, coordinate_vertex, debug, "Synthetic D3D9 matrix depth VS"),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 TEXM3X2DEPTH"));
+    }
     if (shader == DrawShader::texture_dot || shader == DrawShader::texture_dot_bx2) {
         constexpr std::array coordinate_vertex{
             0xFFFE0200u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
@@ -983,7 +1005,7 @@ void verify_draw(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
     constexpr auto depth_far = make_triangle(0.875f, far_vertices.back().color);
     constexpr auto depth_near = make_triangle(0.875f, near_vertices.back().color);
     const bool derivatives = test.shader == DrawShader::derivatives;
-    const bool depth_output = test.shader == DrawShader::depth_output;
+    const bool depth_output = test.shader == DrawShader::depth_output || test.shader == DrawShader::texture_matrix_depth;
     const auto& seed_input = derivatives ? derivative_seed : depth_output ? depth_seed : seed_vertices;
     const auto& near_input = derivatives ? derivative_near : depth_output ? depth_near : near_vertices;
     const auto& far_input = depth_output ? depth_far : far_vertices;
@@ -1124,6 +1146,8 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::texkill, "PS3 TEXKILL", {64, 128, 191, 255}, {255, 64, 128, 255}, true},
         DrawTest{DrawShader::masked_texkill, "PS3 TEXKILL.xyz", {64, 128, 191, 255}, {255, 64, 128, 255}},
         DrawTest{DrawShader::depth_output, "PS2 oDepth", {64, 128, 191, 255}, {255, 64, 128, 255}},
+        // The far draw has v1.x = 0, so its zero denominator selects depth 1.
+        DrawTest{DrawShader::texture_matrix_depth, "PS1.3 TEXM3X2DEPTH", {64, 128, 191, 255}, {255, 64, 128, 255}},
         DrawTest{DrawShader::sign, "VS3 SGN", {64, 191, 128, 64}, {128, 64, 128, 64}},
         DrawTest{DrawShader::texture_dot, "PS 1.2 TEXDP3", {128, 128, 128, 128}, {135, 135, 135, 135}},
         DrawTest{DrawShader::texture_dot_bx2, "PS 1.3 TEXDP3 _bx2", {32, 32, 32, 32}, {48, 48, 48, 48}},

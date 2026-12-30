@@ -254,6 +254,44 @@ def check_legacy_texture_matrix(tool, root):
         assert not output.exists()
 
 
+def check_legacy_texture_matrix_depth(tool, root):
+    shader = root / "legacy-texm3x2depth.bin"
+    output = shader.with_suffix(".spv")
+    t0, t1, t2, t3 = (register(3, stage) for stage in range(4))
+    src0, src1, src2 = (register(3, stage, source=True) for stage in range(3))
+    head = (64, t0)
+    pad = (71, t1, src0)
+    depth = (84, t2, src0)
+    tail = (1, register(0), src0, 0xFFFF)
+    for source in (src0, src0 | (4 << 24)):
+        binary(shader, (0xFFFF0103, *head, *pad, 84, t2, source, *tail))
+        run(tool, "d3d", shader, output)
+        module = spirv(output)
+        check_stage(module, 4)
+        assert locations(module, 1) == {2, 3, 4}
+        assert any(opcode == 16 and args[1] == 12 for opcode, args in module), "Missing DepthReplacing mode"
+        assert any(opcode == 71 and args[1:] == [11, 22] for opcode, args in module), "Missing FragDepth built-in"
+        assert sum(opcode == 148 for opcode, _ in module) == 2, "Missing matrix row dot product"
+        assert sum(opcode == 136 for opcode, _ in module) == 1, "Missing depth quotient"
+        assert all(opcode != 87 for opcode, _ in module), "Matrix depth consumed a sampler"
+        output.unlink()
+
+    for minor, code, offset, reason in (
+        (2, (*head, *pad, *depth, *tail), 6, "requires pixel shader model 1.3"),
+        (3, (*head, *depth, *tail), 3, "preceding TEXM3X2PAD"),
+        (3, (*head, *pad, 84, t3, src0, *tail), 6, "adjacent destination"),
+        (3, (*head, *pad, 84, t2, src0 | (2 << 24), *tail), 6, "unmodified or _bx2"),
+        (3, (*head, *pad, *depth, 1, register(0), src2, 0xFFFF), 9, "undeclared register"),
+        (3, (*head, 64, t1, 71, t2, src0, 84, t3, src1, *tail), 8, "matching source"),
+        (3, (*head, *pad, *depth, 65, t2, *tail), 9, "repeated texture instruction"),
+        (3, (*head, 65, t2, *pad, *depth, *tail), 8, "repeated texture instruction"),
+    ):
+        binary(shader, (0xFFFF0100 | minor, *code))
+        result = run(tool, "d3d", shader, output, succeeds=False)
+        assert f"D3D9 DWORD {offset}:" in result.stderr and reason in result.stderr, result.stderr
+        assert not output.exists()
+
+
 def check_texture_controls(tool, root):
     shader = root / "texture-control.bin"
     output = shader.with_suffix(".spv")
@@ -783,6 +821,7 @@ def check(tool, root):
     check_legacy_texture_dot(tool, root, 85, False)
     check_legacy_texture_dot(tool, root, 83, True)
     check_legacy_texture_matrix(tool, root)
+    check_legacy_texture_matrix_depth(tool, root)
     check_explicit_sampling(tool, root)
     check_dp2add(tool, root)
     check_vector_math(tool, root)
