@@ -109,6 +109,13 @@ public:
         put(parameters + 32, 1);
     }
 
+    Fixture(std::vector<Win32D3d9DisplayMode> modes, Win32D3d9DisplayMode current)
+        : graphics(std::make_shared<Win32D3d9>(arena, 4096, backend, Win32D3d9AdapterIdentity{},
+                                              std::move(modes), current)),
+          thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
+        put(parameters + 32, 1);
+    }
+
     void put(std::uint32_t address, std::uint32_t value) { x86_abi::write32(memory.write(address, 4), 0, value); }
     std::uint32_t get(std::uint32_t address) const { return x86_abi::read32(memory.read(address, 4)); }
     void guid(std::uint32_t address, const GUID& value) { std::memcpy(memory.write(address, 16).data(), &value, 16); }
@@ -345,6 +352,83 @@ void verify_adapter_modes() {
           "Bridge without an injected mode list fabricated display modes");
 }
 
+void verify_current_adapter_mode() {
+    constexpr std::uint32_t count_slot = 6;
+    constexpr std::uint32_t enum_slot = 7;
+    constexpr std::uint32_t current_slot = 8;
+    constexpr std::uint32_t output = Fixture::out;
+    constexpr std::uint32_t canary = 0xa5a5a5a5;
+    constexpr Win32D3d9DisplayMode first{800, 600, 60, D3DFMT_X8R8G8B8};
+    constexpr Win32D3d9DisplayMode second{1024, 768, 75, D3DFMT_X8R8G8B8};
+    constexpr Win32D3d9DisplayMode expected_current{1366, 768, 59, D3DFMT_X8R8G8B8};
+
+    const auto fill = [&](Fixture& guest) {
+        guest.put(output - 4, canary);
+        for (std::uint32_t offset = 0; offset <= 16; offset += 4) {
+            guest.put(output + offset, canary);
+        }
+    };
+    const auto verify_mode = [&](const Fixture& guest, const Win32D3d9DisplayMode& expected) {
+        check(guest.get(output - 4) == canary && guest.get(output + 16) == canary,
+              "Display mode query wrote outside a 16-byte guest mode");
+        check(guest.get(output) == expected.width && guest.get(output + 4) == expected.height &&
+                  guest.get(output + 8) == expected.refresh_rate && guest.get(output + 12) == expected.format,
+              "Display mode query returned unexpected mode bytes");
+    };
+    constexpr Win32D3d9DisplayMode untouched{canary, canary, canary, canary};
+
+    Fixture guest({first, second}, expected_current);
+    const auto factory = guest.factory();
+    const auto description = guest.thunks.describe(guest.entry(factory, current_slot));
+    check(description && description->interface_name == "IDirect3D9" &&
+              description->symbol == Pe32ImportSymbol{std::string_view{"GetAdapterDisplayMode"}},
+          "GetAdapterDisplayMode was not published in the guest IDirect3D9 vtable");
+    check(guest.method(factory, count_slot, {0, D3DFMT_X8R8G8B8}) == 2,
+          "Current display mode changed the enumerated mode count");
+    fill(guest);
+    check(guest.method(factory, enum_slot, {0, D3DFMT_X8R8G8B8, 0, output}) == 0,
+          "Current display mode changed availability of the first enumerated mode");
+    verify_mode(guest, first);
+    fill(guest);
+    check(guest.method(factory, current_slot, {0, output}) == 0, "GetAdapterDisplayMode rejected an injected current mode");
+    verify_mode(guest, expected_current);
+    check(guest.method(factory, count_slot, {0, D3DFMT_X8R8G8B8}) == 2,
+          "Querying the current mode modified the enumerated list");
+    check(guest.method(factory, enum_slot, {0, D3DFMT_X8R8G8B8, 1, output}) == 0,
+          "Current mode query changed availability of the second enumerated entry");
+    verify_mode(guest, second);
+    check(guest.method(factory, current_slot, {0, output}) == 0, "Current mode could not be queried a second time");
+    verify_mode(guest, expected_current);
+
+    fill(guest);
+    check(guest.method(factory, current_slot, {1, output}) == invalid_call &&
+              guest.method(factory, current_slot, {UINT32_MAX, 0}) == invalid_call,
+          "GetAdapterDisplayMode accepted an invalid adapter");
+    verify_mode(guest, untouched);
+    constexpr auto short_output = Fixture::scratch + 0xf4;
+    guest.put(short_output, canary);
+    guest.put(short_output + 8, canary);
+    const auto vtable = guest.get(factory);
+    for (const auto address : {0u, short_output, Fixture::read_only, factory}) {
+        check(guest.method(factory, current_slot, {0, address}) == invalid_call,
+              "GetAdapterDisplayMode accepted an invalid guest output");
+    }
+    check(guest.get(short_output) == canary && guest.get(short_output + 8) == canary &&
+              guest.get(Fixture::read_only) == 0 && guest.get(factory) == vtable,
+          "GetAdapterDisplayMode modified a rejected output");
+    check(guest.method(factory, 2, {}) == 0, "GetAdapterDisplayMode retained the factory");
+
+    Fixture missing(std::vector{first, second});
+    const auto missing_factory = missing.factory();
+    fill(missing);
+    check(missing.method(missing_factory, current_slot, {0, output}) == not_available &&
+              missing.method(missing_factory, current_slot, {0, Fixture::read_only}) == invalid_call,
+          "GetAdapterDisplayMode did not distinguish a missing current mode from an invalid output");
+    verify_mode(missing, untouched);
+    check(missing.method(missing_factory, count_slot, {0, D3DFMT_X8R8G8B8}) == 2,
+          "A missing current mode changed the enumerated selection");
+}
+
 void verify_factory_caps() {
     constexpr std::uint32_t slot = 14;
     constexpr std::uint32_t output = Fixture::out;
@@ -535,12 +619,13 @@ int main() {
     try {
         verify_adapter_identifier();
         verify_adapter_modes();
+        verify_current_adapter_mode();
         verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall adapter identity and modes, factory capabilities, lifetime, color and depth");
+        std::puts("PASS: guest D3D9 stdcall adapter identity, enumeration, current mode, capabilities, lifetime, color and depth");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

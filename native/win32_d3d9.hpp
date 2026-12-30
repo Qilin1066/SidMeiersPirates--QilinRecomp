@@ -70,6 +70,9 @@ public:
               Win32D3d9AdapterIdentity adapter);
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
               Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes);
+    Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+              Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
+              std::optional<Win32D3d9DisplayMode> current_display_mode);
     ~Win32D3d9();
     Win32D3d9(const Win32D3d9&) = delete;
     Win32D3d9& operator=(const Win32D3d9&) = delete;

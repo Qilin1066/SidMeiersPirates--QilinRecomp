@@ -22,24 +22,38 @@ using Layout = vk::ImageLayout;
 using Stage = vk::PipelineStageFlagBits2;
 using Access = vk::AccessFlagBits2;
 
-std::vector<Win32D3d9DisplayMode> primary_display_modes() {
+struct DisplaySnapshot {
+    std::vector<Win32D3d9DisplayMode> modes;
+    std::optional<Win32D3d9DisplayMode> current;
+};
+
+std::optional<Win32D3d9DisplayMode> display_mode(const DEVMODEW& settings) {
+    if (settings.dmBitsPerPel != 32 || !settings.dmPelsWidth || !settings.dmPelsHeight) {
+        return std::nullopt;
+    }
+    return Win32D3d9DisplayMode{settings.dmPelsWidth, settings.dmPelsHeight, settings.dmDisplayFrequency, D3DFMT_X8R8G8B8};
+}
+
+DisplaySnapshot primary_display_snapshot() {
     DISPLAY_DEVICEW display{};
     display.cb = sizeof(display);
     for (DWORD index = 0; EnumDisplayDevicesW(nullptr, index, &display, 0); ++index) {
         if ((display.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && display.DeviceName[0]) {
-            std::vector<Win32D3d9DisplayMode> result;
+            DisplaySnapshot result;
+            DEVMODEW current{};
+            current.dmSize = sizeof(current);
+            if (EnumDisplaySettingsW(display.DeviceName, ENUM_CURRENT_SETTINGS, &current)) {
+                result.current = display_mode(current);
+            }
             for (DWORD mode_index = 0; mode_index < ENUM_REGISTRY_SETTINGS; ++mode_index) {
                 DEVMODEW mode{};
                 mode.dmSize = sizeof(mode);
                 if (!EnumDisplaySettingsW(display.DeviceName, mode_index, &mode)) {
                     break;
                 }
-                if (mode.dmBitsPerPel == 32 && mode.dmPelsWidth && mode.dmPelsHeight) {
-                    const Win32D3d9DisplayMode candidate{mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency,
-                                                         D3DFMT_X8R8G8B8};
-                    if (std::ranges::find(result, candidate) == result.end()) {
-                        result.push_back(candidate);
-                    }
+                if (const auto candidate = display_mode(mode);
+                    candidate && std::ranges::find(result.modes, *candidate) == result.modes.end()) {
+                    result.modes.push_back(*candidate);
                 }
             }
             return result;
@@ -298,10 +312,11 @@ std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, 
         .vendor_id = properties.vendorID,
         .device_id = properties.deviceID,
     };
+    auto display = primary_display_snapshot();
     auto* surfaces = &*owner->surfaces;
     std::shared_ptr<Win32D3d9Backend> backend(std::move(owner), surfaces);
     return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend), std::move(adapter),
-                                      primary_display_modes());
+                                      std::move(display.modes), display.current);
 }
 
 } // namespace pirates::smoke
