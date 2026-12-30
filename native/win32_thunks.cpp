@@ -76,7 +76,7 @@ enum class Api : std::uint32_t {
     CreateSemaphore, ReleaseSemaphore, WaitForMultipleObjects,
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
-    GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi
+    GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi
 };
 
 struct Definition {
@@ -158,8 +158,9 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetTimeFormatA", 6, 0},
     Definition{"kernel32.dll", "SetCurrentDirectoryA", 1, FALSE},
     Definition{"shell32.dll", "SHGetSpecialFolderPathA", 4, FALSE},
+    Definition{"kernel32.dll", "CreateDirectoryA", 2, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetSpecialFolderPathAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::CreateDirectoryAnsi) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -430,12 +431,17 @@ struct VirtualPath {
     std::vector<NativeHandle> parents;
 };
 
-enum class PathPurpose { access, search, directory };
+enum class PathPurpose { access, search, directory, create_directory };
 
 VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
                          std::wstring_view current_directory, PathPurpose purpose = PathPurpose::access) {
     std::ranges::replace(name, L'/', L'\\');
-    const bool directory = purpose == PathPurpose::directory;
+    const bool create_directory = purpose == PathPurpose::create_directory;
+    const bool existing_directory = purpose == PathPurpose::directory;
+    const bool directory = create_directory || existing_directory;
+    if (create_directory && name.empty()) {
+        api_error(ERROR_PATH_NOT_FOUND);
+    }
     if (name.empty() || name.starts_with(L"\\\\") || (!directory && name.back() == L'\\')) {
         api_error(ERROR_INVALID_NAME);
     }
@@ -456,6 +462,9 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
     VirtualPath result{root, {}};
     result.parents.push_back(pin_directory(root));
     if (directory && name.empty()) {
+        if (create_directory) {
+            api_error(ERROR_ALREADY_EXISTS);
+        }
         return result;
     }
     for (std::size_t offset = 0;;) {
@@ -479,16 +488,22 @@ VirtualPath virtual_path(const std::filesystem::path& root, std::wstring name,
             if (!matched && !last) {
                 api_error(ERROR_PATH_NOT_FOUND);
             }
-            if (!matched && (purpose == PathPurpose::search || directory)) {
+            if (!matched && (purpose == PathPurpose::search || existing_directory)) {
                 api_error(ERROR_FILE_NOT_FOUND);
             }
+            if (matched && last && create_directory) {
+                api_error(ERROR_ALREADY_EXISTS);
+            }
             result.path /= matched ? *matched : std::wstring(component);
-            if (!last || directory) {
+            if (!last || existing_directory) {
                 const DWORD not_directory = directory ? (last ? ERROR_DIRECTORY : ERROR_PATH_NOT_FOUND) : ERROR_ACCESS_DENIED;
                 result.parents.push_back(pin_directory(result.path, not_directory));
             }
         }
         if (last) {
+            if (create_directory && component == L".") {
+                api_error(ERROR_ALREADY_EXISTS);
+            }
             return result;
         }
         offset = separator + 1;
@@ -1812,6 +1827,19 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         }
         const auto target = virtual_path(root_, std::move(name), current_directory_, PathPurpose::directory);
         current_directory_ = target.path == root_ ? std::wstring{} : target.path.lexically_relative(root_).native();
+        return TRUE;
+    }
+    case Api::CreateDirectoryAnsi: {
+        auto name = widen(memory.string(args[0]));
+        auto attributes = read_security(memory, args[1]);
+        const std::lock_guard paths_lock(paths_);
+        const auto target = virtual_path(root_, std::move(name), current_directory_, PathPurpose::create_directory);
+        if (headless_diagnostics_) {
+            api_error(ERROR_ACCESS_DENIED);
+        }
+        if (!::CreateDirectoryW(target.path.c_str(), args[1] ? &attributes : nullptr)) {
+            api_error(GetLastError());
+        }
         return TRUE;
     }
     case Api::GetSpecialFolderPathAnsi: {

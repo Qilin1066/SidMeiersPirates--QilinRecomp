@@ -597,6 +597,76 @@ void special_folder_calls() {
           "Special-folder lookup accepted a junction outside the data root");
 }
 
+void create_directory_calls() {
+    const DataDirectory data;
+    const DataDirectory outside;
+    const auto mixed = data.path / L"MiXeD";
+    make_directory_junction(mixed / L"Link.BIN", outside.path);
+    {
+        std::ofstream file(mixed / L"Demo.BIN");
+        file << "file collision";
+        check(file.good(), "Could not write the synthetic directory collision");
+    }
+    Win32Thunks runtime(data.path);
+    Win32Thunks diagnostics(data.path, {}, {}, {.headless_diagnostics = true});
+    Guest guest;
+    constexpr auto path = Guest::data;
+    constexpr auto security = Guest::data + 0x200;
+    const auto create = [&](Win32Thunks& instance, std::string_view name, std::uint32_t attributes = 0) {
+        guest.string(path, name);
+        return guest.call(instance, "CreateDirectoryA", {path, attributes});
+    };
+    guest.string(path, "mixed");
+    check(guest.call(runtime, "SetCurrentDirectoryA", {path}) == TRUE,
+          "Could not choose a guest directory for relative creation");
+    guest.put(security, 12);
+    guest.put(security + 4, 0);
+    guest.put(security + 8, 0);
+    guest.cpu.last_error = ERROR_BUSY;
+    check(create(runtime, "new-folder\\", security) == TRUE && guest.cpu.last_error == ERROR_BUSY &&
+          std::filesystem::is_directory(mixed / L"new-folder"),
+          "Relative directory creation lost the guest working directory, attributes or LastError");
+    check(create(runtime, "D:\\rooted-folder") == TRUE &&
+          std::filesystem::is_directory(data.path / L"rooted-folder"),
+          "Absolute guest directory creation ignored the configured data root");
+    check(create(runtime, "NeW-FoLdEr") == FALSE && guest.cpu.last_error == ERROR_ALREADY_EXISTS &&
+          create(runtime, "Demo.BIN") == FALSE && guest.cpu.last_error == ERROR_ALREADY_EXISTS &&
+          create(runtime, ".") == FALSE && guest.cpu.last_error == ERROR_ALREADY_EXISTS &&
+          create(runtime, "D:\\") == FALSE && guest.cpu.last_error == ERROR_ALREADY_EXISTS,
+          "Creating an existing directory or file returned the wrong error");
+    check(create(runtime, "missing\\child") == FALSE && guest.cpu.last_error == ERROR_PATH_NOT_FOUND &&
+          create(runtime, "Demo.BIN\\child") == FALSE && guest.cpu.last_error == ERROR_PATH_NOT_FOUND &&
+          create(runtime, "") == FALSE && guest.cpu.last_error == ERROR_PATH_NOT_FOUND,
+          "Directory creation accepted a missing or non-directory parent");
+
+    check(create(diagnostics, "C:\\mixed\\new-folder") == FALSE && guest.cpu.last_error == ERROR_ALREADY_EXISTS &&
+          create(diagnostics, "C:\\mixed\\headless-only") == FALSE && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+          !std::filesystem::exists(mixed / L"headless-only"),
+          "Headless directory handling created a host directory or hid an existing one");
+    for (auto invalid : {"..\\escape", "new-folder\\..\\escape", "\\\\host\\share", "C:relative", "NUL", "*"}) {
+        check(create(runtime, invalid) == FALSE && guest.cpu.last_error == ERROR_INVALID_NAME,
+              "Directory creation accepted an invalid or escaping guest path");
+    }
+    check(create(runtime, "Link.BIN") == FALSE && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+          create(runtime, "Link.BIN\\escape") == FALSE && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+          !std::filesystem::exists(outside.path / L"escape"), "Directory creation followed a junction");
+
+    guest.put(security, 11);
+    check(create(runtime, "bad-attributes", security) == FALSE && guest.cpu.last_error == ERROR_INVALID_PARAMETER,
+          "Directory creation accepted an invalid SECURITY_ATTRIBUTES size");
+    guest.put(security, 12);
+    guest.put(security + 4, 1);
+    check(create(runtime, "bad-attributes", security) == FALSE && guest.cpu.last_error == ERROR_NOT_SUPPORTED,
+          "Directory creation accepted a guest security descriptor");
+    check(create(runtime, "bad-attributes", Guest::last_byte) == FALSE && guest.cpu.last_error == ERROR_NOACCESS &&
+          !std::filesystem::exists(mixed / L"bad-attributes"),
+          "Directory creation read a truncated SECURITY_ATTRIBUTES or created the directory");
+    check(guest.call(runtime, "CreateDirectoryA", {1, 0}) == FALSE && guest.cpu.last_error == ERROR_NOACCESS,
+          "Directory creation accepted an invalid guest name pointer");
+    check(std::filesystem::remove(mixed / L"new-folder") &&
+          std::filesystem::remove(data.path / L"rooted-folder"), "Could not clean up synthetic directories");
+}
+
 void event_calls(Win32Thunks& runtime) {
     Guest guest;
     guest.string(Guest::data, "synthetic-event");
@@ -2372,6 +2442,7 @@ int main(int argc, char** argv) {
         wide_file_calls(runtime, data.path);
         current_directory_calls(data.path);
         special_folder_calls();
+        create_directory_calls();
         event_calls(runtime);
         semaphore_calls(runtime, data.path);
         wait_timeout_reports(data.path);
