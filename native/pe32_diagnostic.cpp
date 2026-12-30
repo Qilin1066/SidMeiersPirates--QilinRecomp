@@ -398,6 +398,7 @@ constexpr Pe32ImportThunk crt_string_construct{
     "msvcp71.dll", std::string_view("??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ"),
     0xf1100110};
 constexpr Pe32ImportThunk crt_delete_array{"msvcr71.dll", std::string_view("??_V@YAXPAX@Z"), 0xf1100120};
+constexpr Pe32ImportThunk crt_is_mb_lead{"msvcr71.dll", std::string_view("_ismbblead"), 0xf1100130};
 constexpr std::uint32_t crt_fmode_offset = 0;
 constexpr std::uint32_t crt_commode_offset = 4;
 constexpr std::uint32_t crt_locale_offset = 8;
@@ -562,6 +563,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_setlocale,
             crt_string_construct,
             crt_delete_array,
+            crt_is_mb_lead,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         const auto callable_import_count = imports.size();
@@ -696,6 +698,12 @@ int wmain(int argc, wchar_t** argv) {
                     pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
                         return locale.set(args[0], args[1], guest);
                     });
+                    return true;
+                }
+                if (current.eip == crt_is_mb_lead.guest_address) {
+                    // Model the measured MSVCR71 single-byte startup mode, independent of setlocale.
+                    // A guest _setmbcp call still stops at the unresolved import.
+                    pirates::x86_abi::cdecl_call(current, guest, 1, [](auto) { return std::uint32_t{0}; });
                     return true;
                 }
                 if (current.eip == crt_string_construct.guest_address) {

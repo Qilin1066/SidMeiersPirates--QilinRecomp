@@ -771,6 +771,41 @@ def legacy_array_delete_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def legacy_mb_lead_fixture(path):
+    image = single_module_fixture(path, ("_ismbblead", "setlocale", "_setmbcp"), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e5"))  # save ESP
+    relocations = []
+
+    def call(index, argument_bytes):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+        code.extend(bytes((0x83, 0xC4, argument_bytes)))
+
+    def require_non_lead(value):
+        code.append(0x68)  # push the full unsigned input
+        code.extend(struct.pack("<I", value))
+        call(0, 4)
+        code.extend(bytes.fromhex("85c074020f0b"))
+
+    require_non_lead(0x43)
+    require_non_lead(0x81)
+    # setlocale(LC_CTYPE, "") must leave the separate CRT multibyte mode intact.
+    code.append(0x68)
+    relocations.append(0x3000 | len(code))
+    code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + 0x180))
+    code.extend(bytes.fromhex("6a02"))
+    call(1, 8)
+    code.extend(bytes.fromhex("85c075020f0b"))
+    require_non_lead(0xE0)
+    require_non_lead(0xFFFFFF81)
+    code.extend(bytes.fromhex("39ec74020f0b"))
+    code.extend(bytes.fromhex("68a4030000"))  # an explicit _setmbcp(932) must still trap
+    call(2, 4)
+    code.extend(bytes.fromhex("0f0b"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def legacy_crt_data_fixture(path, *, execute=False):
     image = single_module_fixture(path, ("_acmdln",), b"MSVCR71.dll")
     code = bytearray(b"\xa1" + struct.pack("<I", IMAGE_BASE + KERNEL_IAT))  # mov eax, [IAT]
@@ -987,6 +1022,14 @@ def main():
         assert result.returncode == 1 and fault["event"] == "invalid_guest_memory", result.stderr
         assert fault["access"] == "execute" and fault["guest_address"] == "0xf1400000", result.stderr
         print("PASS: legacy CRT command-line export resolves to writable, non-executable guest data")
+
+        mb_target = root / "crt-mb-lead.exe"
+        mb_report = root / "mb-lead-stubs.hpp"
+        legacy_mb_lead_fixture(mb_target)
+        result = invoke(exe, mb_target, mb_report, "--strict-stubs")
+        assert result.returncode == 1, result.stderr
+        assert report_rows(mb_report) == [("msvcr71.dll", "_setmbcp", 1)], result.stderr
+        print("PASS: legacy CRT default multibyte classification, locale independence and cdecl stack")
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"
