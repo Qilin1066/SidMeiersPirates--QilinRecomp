@@ -79,7 +79,7 @@ enum class Api : std::uint32_t {
     CreateMutex, ReleaseMutex, GetSystemTimeAsFileTime, GetCurrentProcessId, GetCurrentThreadId, GetTickCount, GetVersionExAnsi,
     SystemParametersInfoAnsi, TlsAlloc, TlsGetValue, TlsSetValue, TlsFree, GetFileTime, FileTimeToLocal, FileTimeToSystem,
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
-    GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi
+    GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx
 };
 
 struct Definition {
@@ -166,8 +166,9 @@ constexpr std::array definitions{
     Definition{"user32.dll", "LoadCursorA", 2, 0},
     Definition{"gdi32.dll", "GetStockObject", 1, 0},
     Definition{"user32.dll", "RegisterClassExA", 1, 0},
+    Definition{"user32.dll", "AdjustWindowRectEx", 4, FALSE},
 };
-static_assert(definitions.size() == static_cast<std::size_t>(Api::RegisterClassExAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::AdjustWindowRectEx) + 1);
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -2118,6 +2119,26 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return critical_section(api, args[0], memory);
     case Api::RegisterClassExAnsi:
         return register_window_class(args[0], memory);
+    case Api::AdjustWindowRectEx: {
+        const auto bytes = memory.write(args[0], 16);
+        RECT rectangle{std::bit_cast<std::int32_t>(read32(bytes, 0)),
+                       std::bit_cast<std::int32_t>(read32(bytes, 4)),
+                       std::bit_cast<std::int32_t>(read32(bytes, 8)),
+                       std::bit_cast<std::int32_t>(read32(bytes, 12))};
+        SetLastError(ERROR_SUCCESS);
+        if (!::AdjustWindowRectEx(&rectangle, args[1], args[2] != 0, args[3])) {
+            const auto error = GetLastError();
+            if (error != ERROR_SUCCESS) {
+                api_error(error);
+            }
+            return FALSE;
+        }
+        write32(bytes, 0, static_cast<std::uint32_t>(rectangle.left));
+        write32(bytes, 4, static_cast<std::uint32_t>(rectangle.top));
+        write32(bytes, 8, static_cast<std::uint32_t>(rectangle.right));
+        write32(bytes, 12, static_cast<std::uint32_t>(rectangle.bottom));
+        return TRUE;
+    }
     case Api::CreateWindow:
     case Api::DestroyWindow:
     case Api::PostMessage:

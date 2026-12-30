@@ -1563,6 +1563,43 @@ void stock_gdi_calls(Win32Thunks& runtime) {
           guest.cpu.last_error == ERROR_INVALID_HANDLE, "A stock GDI object was accepted as an ordinary handle");
 }
 
+void adjust_window_rectangle_calls(Win32Thunks& runtime) {
+    Guest guest;
+    constexpr auto address = Guest::data + 1;
+    constexpr auto canary = std::byte{0xa5};
+    constexpr RECT initial{-40, -20, 600, 460};
+    static_assert(sizeof(RECT) == 16);
+    const auto storage = guest.memory.write(address - 1, sizeof(RECT) + 2);
+    const auto verify = [&](std::uint32_t style, std::uint32_t menu, std::uint32_t extended_style) {
+        RECT expected = initial;
+        check(::AdjustWindowRectEx(&expected, style, menu != 0, extended_style) != FALSE,
+              "Native window rectangle adjustment failed");
+        std::ranges::fill(storage, canary);
+        std::memcpy(storage.data() + 1, &initial, sizeof(initial));
+        guest.cpu.last_error = ERROR_BUSY;
+        check(guest.call(runtime, "AdjustWindowRectEx", {address, style, menu, extended_style}) == TRUE &&
+              guest.cpu.last_error == ERROR_BUSY &&
+              std::memcmp(storage.data() + 1, &expected, sizeof(expected)) == 0 &&
+              storage.front() == canary && storage.back() == canary,
+              "Guest rectangle geometry, bounds or LastError differed");
+    };
+    verify(WS_POPUP | WS_VISIBLE, 0, WS_EX_APPWINDOW);
+    verify(WS_OVERLAPPEDWINDOW, 0, WS_EX_CLIENTEDGE);
+    verify(WS_OVERLAPPEDWINDOW, 7, WS_EX_CLIENTEDGE);
+
+    guest.ro.fill(canary);
+    const auto short_address = Guest::last_byte - 14;
+    const auto short_bytes = guest.memory.write(short_address, 15);
+    std::ranges::fill(short_bytes, canary);
+    for (auto invalid : {0u, Guest::read_only, short_address}) {
+        check(guest.call(runtime, "AdjustWindowRectEx", {invalid, WS_OVERLAPPEDWINDOW, 0, 0}) == FALSE &&
+              guest.cpu.last_error == ERROR_NOACCESS, "Window rectangle adjustment accepted an unusable guest pointer");
+    }
+    const auto untouched = [](std::byte value) { return value == canary; };
+    check(std::ranges::all_of(short_bytes, untouched) && std::ranges::all_of(guest.ro, untouched),
+          "A rejected window rectangle adjustment changed guest memory");
+}
+
 void window_class_calls(const std::filesystem::path& root) {
     Win32Thunks runtime(root, {}, {}, {.headless_diagnostics = true});
     constexpr std::uint32_t module = 0x00400000u;
@@ -2624,6 +2661,7 @@ int main(int argc, char** argv) {
         window_calls(runtime, dispatched);
         stock_cursor_calls(runtime);
         stock_gdi_calls(runtime);
+        adjust_window_rectangle_calls(runtime);
         window_class_calls(data.path);
         cursor_calls(runtime);
         quit_message(data.path);
