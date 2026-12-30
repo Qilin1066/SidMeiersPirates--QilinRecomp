@@ -4,6 +4,7 @@
 
 #include <d3d9.h>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <new>
@@ -263,9 +264,16 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
 std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, std::uint32_t arena_size,
                                                   std::shared_ptr<VulkanValidationLog> validation) {
     auto owner = std::make_shared<HeadlessD3d9Device>(std::move(validation));
+    const auto properties = owner->physical.getProperties();
+    const auto name_end = std::ranges::find(properties.deviceName, '\0');
+    Win32D3d9AdapterIdentity adapter{
+        .description = {properties.deviceName.begin(), name_end},
+        .vendor_id = properties.vendorID,
+        .device_id = properties.deviceID,
+    };
     auto* surfaces = &*owner->surfaces;
     std::shared_ptr<Win32D3d9Backend> backend(std::move(owner), surfaces);
-    return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend));
+    return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend), std::move(adapter));
 }
 
 } // namespace pirates::smoke

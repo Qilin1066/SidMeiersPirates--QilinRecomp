@@ -34,6 +34,10 @@ constexpr std::array slot_counts{
 };
 static_assert(slot_counts[1] == 17 && slot_counts[2] == 119 && slot_counts[3] == 17);
 static_assert(sizeof(D3DCAPS9) == 304 && offsetof(D3DCAPS9, DeviceType) == 0 && offsetof(D3DCAPS9, AdapterOrdinal) == 4);
+// The x64 SDK structure has trailing padding that is absent from the guest record.
+constexpr auto guest_adapter_identifier_size = offsetof(D3DADAPTER_IDENTIFIER9, WHQLLevel) + sizeof(DWORD);
+static_assert(guest_adapter_identifier_size == 1100 && offsetof(D3DADAPTER_IDENTIFIER9, Description) == 512 &&
+              offsetof(D3DADAPTER_IDENTIFIER9, VendorId) == 1064 && offsetof(D3DADAPTER_IDENTIFIER9, DeviceId) == 1068);
 
 constexpr std::uint32_t token(Interface type, std::uint32_t slot) noexcept {
     return token_base + static_cast<std::uint32_t>(type) * interface_stride + slot * slot_stride;
@@ -49,6 +53,7 @@ constexpr std::array thunk_pages_table{
 
 // Slots are offsets in the SDK vtable. The guest stores four-byte thunk tokens.
 constexpr auto adapter_count = offsetof(IDirect3D9Vtbl, GetAdapterCount) / sizeof(void*);
+constexpr auto adapter_identifier = offsetof(IDirect3D9Vtbl, GetAdapterIdentifier) / sizeof(void*);
 constexpr auto device_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
@@ -68,7 +73,8 @@ struct Method {
 };
 
 constexpr std::array common_methods{Method{0, 3, "QueryInterface"}, Method{1, 1, "AddRef"}, Method{2, 1, "Release"}};
-constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}, Method{device_caps, 4, "GetDeviceCaps"},
+constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"},
+                                     Method{adapter_identifier, 4, "GetAdapterIdentifier"}, Method{device_caps, 4, "GetDeviceCaps"},
                                      Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
     Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
@@ -161,8 +167,10 @@ constexpr std::size_t footprint(Interface type) noexcept {
 
 class Win32D3d9::Impl {
 public:
-    Impl(std::uint32_t address, std::uint32_t size, std::shared_ptr<Win32D3d9Backend> backend)
-        : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)) {
+    Impl(std::uint32_t address, std::uint32_t size, std::shared_ptr<Win32D3d9Backend> backend,
+         Win32D3d9AdapterIdentity adapter)
+        : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)),
+          adapter_(std::move(adapter)) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
             throw std::invalid_argument("D3D9 bridge requires a dedicated writable guest arena and a backend");
         }
@@ -185,6 +193,7 @@ private:
     std::uint64_t next_;
     std::array<std::uint32_t, 2> free_{};
     std::shared_ptr<Win32D3d9Backend> backend_;
+    Win32D3d9AdapterIdentity adapter_;
     std::unordered_map<std::uint32_t, Object> objects_;
 };
 
@@ -343,6 +352,21 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         if (thunk.slot == adapter_count) {
             return 1;
         }
+        if (thunk.slot == adapter_identifier) {
+            if (args[1] != D3DADAPTER_DEFAULT || (args[2] != 0 && args[2] != D3DENUM_WHQL_LEVEL) || !args[3]) {
+                return invalid_call;
+            }
+            const auto identifier = output(memory, args[3], guest_adapter_identifier_size);
+            std::ranges::fill(identifier, std::byte{});
+            constexpr auto description_offset = offsetof(D3DADAPTER_IDENTIFIER9, Description);
+            constexpr auto description_capacity = sizeof(D3DADAPTER_IDENTIFIER9::Description);
+            const auto description_size = std::min({adapter_.description.size(), adapter_.description.find('\0'),
+                                                    description_capacity - 1});
+            std::memcpy(identifier.data() + description_offset, adapter_.description.data(), description_size);
+            write32(identifier, offsetof(D3DADAPTER_IDENTIFIER9, VendorId), adapter_.vendor_id);
+            write32(identifier, offsetof(D3DADAPTER_IDENTIFIER9, DeviceId), adapter_.device_id);
+            return S_OK;
+        }
         if (thunk.slot == device_caps) {
             if (args[1] != D3DADAPTER_DEFAULT) {
                 return invalid_call;
@@ -414,7 +438,11 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
 }
 
 Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend)
-    : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend))) {}
+    : Win32D3d9(arena_address, arena_size, std::move(backend), {}) {}
+
+Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+                     Win32D3d9AdapterIdentity adapter)
+    : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend), std::move(adapter))) {}
 
 Win32D3d9::~Win32D3d9() = default;
 
@@ -441,6 +469,9 @@ bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
         try {
             return impl_->dispatch(*thunk, args, memory);
         } catch (const X86MemoryFault&) {
+            if (thunk->type == Interface::factory && thunk->slot == adapter_identifier) {
+                return invalid_call;
+            }
             return thunk->type == Interface::exports ? 0 : bad_pointer;
         } catch (const std::bad_alloc&) {
             return thunk->type == Interface::exports ? 0 : static_cast<std::uint32_t>(E_OUTOFMEMORY);

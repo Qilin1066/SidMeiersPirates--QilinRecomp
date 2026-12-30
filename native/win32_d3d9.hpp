@@ -2,7 +2,15 @@
 
 #include "win32_thunks.hpp"
 
+#include <string>
+
 namespace pirates {
+
+struct Win32D3d9AdapterIdentity {
+    std::string description = "Pirates Direct3D9 surface bridge";
+    std::uint32_t vendor_id{};
+    std::uint32_t device_id{};
+};
 
 struct Win32D3d9Rect {
     std::int32_t left;
@@ -49,6 +57,8 @@ public:
 class Win32D3d9 {
 public:
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend);
+    Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+              Win32D3d9AdapterIdentity adapter);
     ~Win32D3d9();
     Win32D3d9(const Win32D3d9&) = delete;
     Win32D3d9& operator=(const Win32D3d9&) = delete;

@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -18,6 +21,7 @@ constexpr auto invalid_call = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
 constexpr auto invalid_device = static_cast<std::uint32_t>(D3DERR_INVALIDDEVICE);
 constexpr auto not_available = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
 constexpr auto bad_pointer = static_cast<std::uint32_t>(E_POINTER);
+constexpr std::uint32_t adapter_identifier_size = 1100;
 
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -85,9 +89,16 @@ public:
     static constexpr std::uint32_t scratch = 0x100400;
     static constexpr std::uint32_t arena = 0x200000;
     static constexpr std::uint32_t read_only = 0x300000;
+    static constexpr std::uint32_t identifier = 0x400004;
 
     explicit Fixture(std::uint32_t arena_capacity = 4096)
         : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend)),
+          thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
+        put(parameters + 32, 1);
+    }
+
+    explicit Fixture(Win32D3d9AdapterIdentity identity)
+        : graphics(std::make_shared<Win32D3d9>(arena, 4096, backend, std::move(identity))),
           thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
         put(parameters + 32, 1);
     }
@@ -151,11 +162,93 @@ private:
 
     std::array<std::byte, 0x500> heap{};
     std::array<std::byte, 4096> backing{};
-    std::array<std::byte, sizeof(D3DCAPS9)> read_only_caps{};
-    const std::array<X86MemoryRegion, 3> regions{{{0x100000, heap}, {arena, backing},
-                                                  {read_only, read_only_caps, false}}};
+    std::array<std::byte, adapter_identifier_size> read_only_output{};
+    std::array<std::byte, adapter_identifier_size + 8> adapter_output{};
+    const std::array<X86MemoryRegion, 4> regions{{{0x100000, heap}, {arena, backing},
+                                                  {read_only, read_only_output, false},
+                                                  {identifier - 4, adapter_output}}};
     const X86Memory memory{regions};
 };
+
+void verify_adapter_identifier() {
+    constexpr std::uint32_t slot = 5;
+    constexpr auto output = Fixture::identifier;
+    constexpr std::uint32_t canary = 0xa5a5a5a5;
+    constexpr std::string_view authored_name{"Authored Vulkan surface adapter"};
+    static_assert(offsetof(D3DADAPTER_IDENTIFIER9, Description) == 512 &&
+                  offsetof(D3DADAPTER_IDENTIFIER9, VendorId) == 1064 &&
+                  offsetof(D3DADAPTER_IDENTIFIER9, DeviceId) == 1068 &&
+                  offsetof(D3DADAPTER_IDENTIFIER9, WHQLLevel) + sizeof(DWORD) == adapter_identifier_size);
+
+    const auto fill = [&](Fixture& guest) {
+        guest.put(output - 4, canary);
+        for (std::uint32_t offset = 0; offset <= adapter_identifier_size; offset += 4) {
+            guest.put(output + offset, canary);
+        }
+    };
+    const auto verify_record = [&](const Fixture& guest, std::span<const std::byte> expected) {
+        check(guest.get(output - 4) == canary && guest.get(output + adapter_identifier_size) == canary,
+              "GetAdapterIdentifier wrote outside its 1100-byte guest record");
+        for (std::uint32_t offset = 0; offset < adapter_identifier_size; offset += 4) {
+            check(guest.get(output + offset) == x86_abi::read32(expected, offset),
+                  "GetAdapterIdentifier returned unexpected identity or padding bytes");
+        }
+    };
+    const auto expected_record = [](std::string_view name, std::uint32_t vendor, std::uint32_t device) {
+        std::array<std::byte, adapter_identifier_size> expected{};
+        std::memcpy(expected.data() + 512, name.data(), name.size());
+        x86_abi::write32(expected, 1064, vendor);
+        x86_abi::write32(expected, 1068, device);
+        return expected;
+    };
+
+    Fixture guest(Win32D3d9AdapterIdentity{std::string(authored_name), 0x1234, 0xabcd});
+    const auto factory = guest.factory();
+    const auto description = guest.thunks.describe(guest.entry(factory, slot));
+    check(description && description->interface_name == "IDirect3D9" &&
+              description->symbol == Pe32ImportSymbol{std::string_view{"GetAdapterIdentifier"}},
+          "GetAdapterIdentifier was not published in the guest IDirect3D9 vtable");
+    const auto expected = expected_record(authored_name, 0x1234, 0xabcd);
+    for (const auto flags : {0u, static_cast<std::uint32_t>(D3DENUM_WHQL_LEVEL)}) {
+        fill(guest);
+        check(guest.method(factory, slot, {0, flags, output}) == 0, "GetAdapterIdentifier rejected valid flags");
+        verify_record(guest, expected);
+    }
+
+    fill(guest);
+    check(guest.method(factory, slot, {1, 0, output}) == invalid_call &&
+              guest.method(factory, slot, {UINT32_MAX, 0, 0}) == invalid_call,
+          "GetAdapterIdentifier accepted an invalid adapter");
+    for (const auto flags : {1u, 4u, UINT32_MAX}) {
+        check(guest.method(factory, slot, {0, flags, output}) == invalid_call,
+              "GetAdapterIdentifier accepted unsupported flags");
+    }
+    std::array<std::byte, adapter_identifier_size> unchanged;
+    unchanged.fill(std::byte{0xa5});
+    verify_record(guest, unchanged);
+
+    guest.put(Fixture::scratch, canary);
+    const auto vtable = guest.get(factory);
+    for (const auto address : {0u, Fixture::scratch, Fixture::read_only, factory}) {
+        check(guest.method(factory, slot, {0, 0, address}) == invalid_call,
+              "GetAdapterIdentifier accepted an invalid, short, read-only or reserved output");
+    }
+    check(guest.get(Fixture::scratch) == canary && guest.get(Fixture::read_only) == 0 && guest.get(factory) == vtable,
+          "GetAdapterIdentifier modified a rejected output");
+    check(guest.method(factory, 2, {}) == 0, "GetAdapterIdentifier retained the factory");
+
+    Fixture fallback;
+    const auto default_factory = fallback.factory();
+    fill(fallback);
+    check(fallback.method(default_factory, slot, {0, 0, output}) == 0, "Default adapter identity lookup failed");
+    verify_record(fallback, expected_record("Pirates Direct3D9 surface bridge", 0, 0));
+
+    Fixture long_name(Win32D3d9AdapterIdentity{std::string(600, 'x'), 1, 2});
+    const auto long_name_factory = long_name.factory();
+    fill(long_name);
+    check(long_name.method(long_name_factory, slot, {0, 0, output}) == 0, "Long adapter description lookup failed");
+    verify_record(long_name, expected_record(std::string(511, 'x'), 1, 2));
+}
 
 void verify_factory_caps() {
     constexpr std::uint32_t slot = 14;
@@ -345,12 +438,13 @@ void verify_arena_reuse() {
 
 int main() {
     try {
+        verify_adapter_identifier();
         verify_factory_caps();
         verify_color_and_ownership();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
-        std::puts("PASS: guest D3D9 stdcall factory capabilities, device and surface lifetime, color pixels and depth restrictions");
+        std::puts("PASS: guest D3D9 stdcall adapter identity, factory capabilities, lifetime, color pixels and depth restrictions");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
