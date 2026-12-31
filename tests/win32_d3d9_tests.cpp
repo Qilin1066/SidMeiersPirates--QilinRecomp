@@ -1086,32 +1086,55 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     if (color_format == D3DFMT_X8R8G8B8) {
         constexpr std::uint32_t window = 0x10073;
         constexpr Win32D3d9DisplayMode mode{4, 4, 60, D3DFMT_X8R8G8B8};
-        const Win32D3d9HeadlessFullscreen fullscreen{mode, window};
+        bool window_live = true;
+        const Win32D3d9HeadlessFullscreen fullscreen{mode, 0, {}, [&](std::uint32_t candidate) {
+            return window_live && candidate == window;
+        }};
         Fixture rotation({mode}, desktop, 4096, [](Win32D3d9Frame) { return true; }, fullscreen, backend);
         write_parameters(rotation);
         write_vertices(rotation);
         rotation.put(Fixture::parameters + 12, 2);
         const auto rotation_factory = rotation.factory();
-        const auto rejects_draw = [&](std::uint32_t focus) {
+        const auto create_rotating = [&](std::uint32_t focus) {
             check(rotation.method(rotation_factory, 16, {0, D3DDEVTYPE_HAL, focus, multithreaded_software,
                                                          Fixture::parameters, Fixture::out}) == S_OK,
-                  "Could not create the excluded rotating draw profile");
-            const auto rotated_device = rotation.get(Fixture::out);
-            check(rotation.method(rotated_device, 89, {fvf}) == S_OK && rotation.method(rotated_device, 41, {}) == S_OK &&
-                      rotation.method(rotated_device, 83, {D3DPT_TRIANGLELIST, 1, data, stride}) == invalid_call &&
-                      backend->draws == 2 && rotation.method(rotated_device, 42, {}) == S_OK &&
-                      rotation.method(rotated_device, 2, {}) == 0,
-                  "Windowed X8 draw support enabled an unverified rotating profile");
+                  "Could not create the rotating draw profile");
+            const auto rotating_device = rotation.get(Fixture::out);
+            check(rotation.method(rotating_device, 89, {fvf}) == S_OK, "Could not configure rotating UP vertices");
+            return rotating_device;
         };
-        rejects_draw(0);
+        const auto draw_rotating = [&](std::uint32_t rotating_device, std::uint32_t expected_status) {
+            check(rotation.method(rotating_device, 41, {}) == S_OK &&
+                      rotation.method(rotating_device, 83, {D3DPT_TRIANGLELIST, 1, data, stride}) == expected_status &&
+                      rotation.method(rotating_device, 42, {}) == S_OK, "Rotating UP draw returned the wrong status");
+        };
+        const auto dual_windowed = create_rotating(0);
+        draw_rotating(dual_windowed, invalid_call);
+        check(backend->draws == 2 && rotation.method(dual_windowed, 2, {}) == 0,
+              "X8 UP support extended to an unverified windowed two-buffer profile");
         rotation.put(Fixture::parameters + 28, window);
         rotation.put(Fixture::parameters + 32, 0);
         rotation.put(Fixture::parameters + 44, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
         rotation.put(Fixture::parameters + 52, D3DPRESENT_INTERVAL_IMMEDIATE);
-        rejects_draw(window);
-        check(rotation.method(rotation_factory, 2, {}) == 0 && !backend->live, "Excluded draw profiles leaked surfaces");
+        const auto full = create_rotating(window);
+        check(rotation.method(full, 18, {0, 0, D3DBACKBUFFER_TYPE_MONO, Fixture::out}) == S_OK,
+              "Could not obtain the active virtual fullscreen buffer");
+        const auto active = rotation.get(Fixture::out);
+        check(rotation.method(active, 13, {Fixture::out, 0, D3DLOCK_READONLY}) == S_OK,
+              "Could not lock the active virtual fullscreen buffer");
+        draw_rotating(full, invalid_call);
+        check(backend->draws == 2 && rotation.method(active, 14, {}) == S_OK,
+              "Virtual fullscreen submitted a draw while its active buffer was locked");
+        backend->draw_result = S_OK;
+        draw_rotating(full, S_OK);
+        check(backend->draws == 3, "Live virtual fullscreen did not dispatch the bounded draw");
+        window_live = false;
+        draw_rotating(full, invalid_call);
+        check(backend->draws == 3 && rotation.method(active, 2, {}) == 0 && rotation.method(full, 2, {}) == 0 &&
+                  rotation.method(rotation_factory, 2, {}) == 0 && !backend->live,
+              "Revoked virtual fullscreen dispatched a draw or retained surfaces");
     }
-    std::printf("PASS: optional D3D9 UP draw format %u checks exact vertices and bounded windowed state\n", color_format);
+    std::printf("PASS: optional D3D9 UP draw format %u checks exact vertices and bounded state\n", color_format);
 }
 
 void verify_windowed_packed_pair(std::uint32_t color, std::uint32_t depth) {

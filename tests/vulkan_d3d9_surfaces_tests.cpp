@@ -446,6 +446,87 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                                 "Vulkan discard sequence did not present the correct backing image");
                     }
                 }
+                constexpr std::size_t draw_frames = 4;
+                if (fullscreen_queue) {
+                    const auto depth_surface = [&] {
+                        require(call(method(dual, 40), {dual, destination_out}) == S_OK,
+                                "Virtual fullscreen lost its shared depth attachment");
+                        return get(destination_out);
+                    };
+                    const auto shared_depth = depth_surface();
+                    require(call(method(dual, 89), {dual, D3DFVF_XYZRHW | D3DFVF_DIFFUSE}) == S_OK,
+                            "Could not configure virtual fullscreen UP geometry");
+                    constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+                    constexpr auto vertex_data = base + 0x600;
+                    const auto draw_range = [&](float left, float right, float z, std::uint32_t color,
+                                                std::uint32_t status = S_OK) {
+                        constexpr float top = -0.5f;
+                        constexpr float bottom = 3.5f;
+                        const std::array points{std::pair{left, top}, std::pair{right, top}, std::pair{left, bottom},
+                                                std::pair{left, bottom}, std::pair{right, top}, std::pair{right, bottom}};
+                        auto offset = vertex_data;
+                        for (const auto& [x, y] : points) {
+                            put(offset, std::bit_cast<std::uint32_t>(x));
+                            put(offset + 4, std::bit_cast<std::uint32_t>(y));
+                            put(offset + 8, std::bit_cast<std::uint32_t>(z));
+                            put(offset + 12, std::bit_cast<std::uint32_t>(1.0f));
+                            put(offset + 16, color);
+                            offset += 20;
+                        }
+                        require(call(method(dual, 41), {dual}) == S_OK &&
+                                    call(method(dual, 83), {dual, D3DPT_TRIANGLELIST, 2, vertex_data, 20}) == status &&
+                                    call(method(dual, 42), {dual}) == S_OK,
+                                "Virtual fullscreen draw returned the wrong status");
+                    };
+                    constexpr auto red = 0x127e2311u;
+                    constexpr auto blue = 0x25ac07b1u;
+                    constexpr auto green = 0x1b3fa629u;
+                    constexpr auto rejected = 0x10d025a6u;
+                    require(call(method(buffers[0], 13), {buffers[0], description_out, 0, D3DLOCK_READONLY}) == S_OK,
+                            "Could not lock the active virtual fullscreen backing");
+                    draw_range(-0.5f, 1.5f, 0.125f, rejected, invalid);
+                    require(call(method(buffers[0], 14), {buffers[0]}) == S_OK,
+                            "Could not unlock the active virtual fullscreen backing");
+                    const auto before_draws = frames.size();
+                    for (std::size_t turn = 0; turn < draw_frames; ++turn) {
+                        if (turn == 0) {
+                            draw_range(-0.5f, 1.5f, 0.25f, red);
+                        } else if (turn == 1) {
+                            draw_range(-0.5f, 1.5f, 0.75f, rejected);
+                            draw_range(1.5f, 3.5f, 0.375f, blue);
+                        } else if (turn == 2) {
+                            draw_range(-0.5f, 1.5f, 0.5f, rejected);
+                            draw_range(1.5f, 3.5f, 0.125f, green);
+                        } else {
+                            draw_range(-0.5f, 3.5f, 0.5f, rejected);
+                        }
+                        require(call(method(dual, 17), {dual, 0, 0, 0, 0}) == S_OK &&
+                                    get_buffer(0) == buffers[0] && get_buffer(1) == buffers[1] &&
+                                    depth_surface() == shared_depth && call(method(shared_depth, 2), {shared_depth}) == 1 &&
+                                    call(method(buffers[0], 2), {buffers[0]}) == 1 &&
+                                    call(method(buffers[1], 2), {buffers[1]}) == 1 && frames.size() == before_draws + turn + 1,
+                                "Virtual fullscreen draw and present changed an attachment identity");
+                        const auto& frame = frames.back();
+                        require(frame.guest_format == D3DFMT_X8R8G8B8 && frame.width == 4 && frame.height == 4 &&
+                                    frame.bgra.size() == sizeof(Pixels), "Virtual fullscreen UP frame lost its shape or format");
+                        for (std::uint32_t index = 0; index < 16; ++index) {
+                            const bool left = index % 4 < 2;
+                            auto expected_color = turn == 2 ? 0u : pixel(index) + (turn == 1 ? second_offset : 0u);
+                            if ((turn == 0 || turn == 3) && left) {
+                                expected_color = red;
+                            } else if (turn == 1 && !left) {
+                                expected_color = blue;
+                            } else if (turn == 2 && !left) {
+                                expected_color = green;
+                            }
+                            require(x86_abi::read32(frame.bgra, index * 4) == (expected_color | 0xff000000u),
+                                    "Virtual fullscreen UP draw lost rotated color, opaque alpha or shared depth");
+                        }
+                    }
+                    require(call(method(shared_depth, 2), {shared_depth}) == 0,
+                            "Virtual fullscreen UP draw retained an extra depth reference");
+                    std::puts("PASS: four virtual X8 DrawPrimitiveUP frames preserved rotating color, opaque alpha, locked rejection and shared depth");
+                }
                 for (const auto object : {buffers[0], buffers[1], dual}) {
                     require(call(method(object, 2), {object}) == 0, "Two-buffer Vulkan profile retained an object");
                 }
@@ -457,9 +538,13 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     if (scheduler) {
                         using Nanoseconds = std::chrono::nanoseconds;
                         constexpr auto period = Nanoseconds{16'666'667};
-                        require(scheduler->waits == std::vector{period, 2 * period, 3 * period} && scheduler->now == 3 * period,
+                        std::vector<Nanoseconds> expected_waits;
+                        for (std::int64_t frame = 1; frame <= 3 + static_cast<std::int64_t>(draw_frames); ++frame) {
+                            expected_waits.push_back(frame * period);
+                        }
+                        require(scheduler->waits == expected_waits && scheduler->now == expected_waits.back(),
                                 "Physical Vulkan frames missed one virtual refresh per accepted output");
-                        std::puts("PASS: owned single-mode virtual display delivered 48 exact X8 Vulkan pixels at three refreshes");
+                        std::puts("PASS: owned single-mode virtual display delivered exact X8 Vulkan pixels at seven refreshes");
                     } else {
                         std::puts("PASS: immediate-only headless fullscreen Vulkan delivered 48 exact X8 pixels in discard order");
                     }

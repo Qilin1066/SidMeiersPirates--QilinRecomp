@@ -609,10 +609,19 @@ bool Win32D3d9::Impl::supports_headless_fullscreen() const {
 
 std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X86Memory& memory) {
     const auto [render_target, depth_target, secondary] = device.attachments;
-    if (!draw_backend_ || !device.inside_scene || !device.xyzrhw_diffuse || device.fullscreen_window ||
-        !render_target || !depth_target || secondary || is_locked(render_target) || presenting_device_ == args[0] ||
+    const bool virtual_fullscreen = device.fullscreen_window != 0;
+    if (!draw_backend_ || !device.inside_scene || !device.xyzrhw_diffuse ||
+        !render_target || !depth_target || is_locked(render_target) || presenting_device_ == args[0] ||
         args[1] != D3DPT_TRIANGLELIST || args[2] == 0 || args[2] > max_up_triangles || !args[3] ||
         args[4] != xyzrhw_diffuse_stride) {
+        return invalid_call;
+    }
+    if (virtual_fullscreen) {
+        if (!headless_fullscreen_ || !secondary || !device.discard_spare ||
+            !accepts_fullscreen_window(device.fullscreen_window)) {
+            return invalid_call;
+        }
+    } else if (secondary) {
         return invalid_call;
     }
     const auto& color = objects_.at(render_target);
@@ -620,7 +629,7 @@ std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X8
     const auto color_format = color.description.format;
     if (!color.surface || !depth.surface || !color.implicit_surface || !depth.implicit_surface ||
         (color_format != D3DFMT_A8R8G8B8 && color_format != D3DFMT_X8R8G8B8) ||
-        depth.description.format != D3DFMT_D24S8) {
+        (virtual_fullscreen && color_format != D3DFMT_X8R8G8B8) || depth.description.format != D3DFMT_D24S8) {
         return invalid_call;
     }
     const auto count = static_cast<std::size_t>(args[2]) * 3;
