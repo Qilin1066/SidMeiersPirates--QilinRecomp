@@ -518,15 +518,19 @@ if(WIN32)
         target_link_libraries(PiratesPe32Diagnostic PRIVATE PiratesPe32 PiratesVulkanHost unicorn nlohmann_json::nlohmann_json)
         pirates_strict_warnings(PiratesPe32Diagnostic)
         if(BUILD_TESTING)
-            add_test(NAME pirates-pe32-diagnostic
-                COMMAND Python3::Interpreter
-                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py" $<TARGET_FILE:PiratesPe32Diagnostic>)
-            # The suite launches independent native and guest parity fixtures.
+            set(pe32_diagnostic_test "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py")
+            add_test(NAME pirates-pe32-diagnostic COMMAND Python3::Interpreter
+                "${pe32_diagnostic_test}" $<TARGET_FILE:PiratesPe32Diagnostic> --suite startup)
+            foreach(suite IN ITEMS crt win32)
+                add_test(NAME pirates-pe32-diagnostic-${suite} COMMAND Python3::Interpreter
+                    "${pe32_diagnostic_test}" $<TARGET_FILE:PiratesPe32Diagnostic> --suite ${suite})
+            endforeach()
             # Each diagnostic subprocess still has its own timeout.
-            set_tests_properties(pirates-pe32-diagnostic PROPERTIES TIMEOUT 120)
+            set_tests_properties(pirates-pe32-diagnostic pirates-pe32-diagnostic-crt
+                pirates-pe32-diagnostic-win32 PROPERTIES TIMEOUT 120)
             if(PIRATES_ENABLE_GPU_TEST)
                 add_test(NAME pirates-pe32-diagnostic-vulkan-d3d9
-                    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py"
+                    COMMAND Python3::Interpreter "${pe32_diagnostic_test}"
                         $<TARGET_FILE:PiratesPe32Diagnostic> --vulkan-d3d9)
                 set_tests_properties(pirates-pe32-diagnostic-vulkan-d3d9
                     PROPERTIES LABELS gpu TIMEOUT 45 SKIP_RETURN_CODE 77)

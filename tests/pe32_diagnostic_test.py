@@ -1,5 +1,6 @@
 """Exercise diagnostic IAT tracing with an original synthetic x86 PE32 image."""
 
+import argparse
 import ctypes
 import json
 from pathlib import Path
@@ -4230,11 +4231,8 @@ def test_vulkan_d3d9(exe):
         return 0
 
 
-def main():
-    exe = Path(sys.argv[1]).resolve()
-    if sys.argv[2:] == ["--vulkan-d3d9"]:
-        return test_vulkan_d3d9(exe)
-    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-") as folder:
+def test_diagnostic_startup(exe):
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-startup-") as folder:
         root = Path(folder)
         target = root / "fixture.exe"
         first_return_rva = fixture(target)
@@ -4330,6 +4328,10 @@ def main():
         test_widechar_acp(exe, root)
         test_headless_message_box(exe, root)
 
+
+def test_diagnostic_crt(exe):
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-crt-") as folder:
+        root = Path(folder)
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)
         heap_report = root / "heap-stubs.hpp"
@@ -4658,6 +4660,10 @@ def main():
             assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
         print("PASS: diagnostic CRT vsprintf decimal and hexadecimal formats, guest memory and cdecl stack")
 
+
+def test_diagnostic_win32(exe):
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-win32-") as folder:
+        root = Path(folder)
         library_target = root / "dynamic-library.exe"
         library_report = root / "dynamic-library-stubs.hpp"
         dynamic_library_fixture(library_target)
@@ -4934,6 +4940,26 @@ def main():
 
 
 
+
+
+def main():
+    suites = {
+        "startup": test_diagnostic_startup,
+        "crt": test_diagnostic_crt,
+        "win32": test_diagnostic_win32,
+    }
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("diagnostic", type=Path)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--suite", choices=suites)
+    selection.add_argument("--vulkan-d3d9", action="store_true")
+    options = parser.parse_args()
+    exe = options.diagnostic.resolve()
+    if options.vulkan_d3d9:
+        return test_vulkan_d3d9(exe)
+    selected_suites = (suites[options.suite],) if options.suite else suites.values()
+    for run in selected_suites:
+        run(exe)
 
 
 if __name__ == "__main__":
