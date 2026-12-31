@@ -4434,27 +4434,19 @@ def d3d9_create_device_fixture(path, mode):
     return returns, unsupported_return
 
 
-def d3d9_format_trace_fixture(path, unreadable=None):
+def d3d9_factory_query_fixture(path, unreadable=None, *, mode_catalog=False):
     image = single_module_fixture(path, ("Direct3DCreate9",), b"d3d9.dll")
     code = bytearray(bytes.fromhex("89e56a20ff15"))
     relocations = [0x3000 | len(code)]
     code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
     code.extend(bytes.fromhex("85c075020f0b89c3"))  # EBX holds the factory.
-    calls = {
-        "CheckDeviceFormat": (10, (3, 2, 22, 1, 4, 20)),
-        "CheckDepthStencilMatch": (12, (7, 3, 21, 22, 75)),
-    }
-    if unreadable is None:
-        for slot, arguments in calls.values():
-            for value in reversed(arguments):
-                code.extend(bytes((0x6A, value)))
-            code.extend(bytes.fromhex("538b13ff52") + bytes((slot * 4,)))
-            code.extend(bytes.fromhex("3d6c08768874020f0b"))  # Both use an unsupported adapter ordinal.
-        code.extend(bytes.fromhex("8b1353ff520839ec74020f0b31c0c3"))
-    else:
-        slot, arguments = calls[unreadable]
+    if unreadable is not None:
+        slot, argument_count = {
+            "CheckDeviceFormat": (10, 6), "CheckDepthStencilMatch": (12, 5),
+            "GetAdapterModeCount": (6, 2), "EnumAdapterModes": (7, 4),
+        }[unreadable]
         # The initial stack ends just after EBP. Leave only the last dword outside the mapped stack.
-        code.extend(bytes.fromhex("8d65") + struct.pack("<b", -4 * len(arguments)))
+        code.extend(bytes.fromhex("8d65") + struct.pack("<b", -4 * argument_count))
         code.extend(bytes.fromhex("c70424"))
         offset = len(code)
         relocations.append(0x3000 | offset)
@@ -4462,6 +4454,23 @@ def d3d9_format_trace_fixture(path, unreadable=None):
         code.extend(bytes.fromhex("8b13ff62") + bytes((slot * 4,)))
         struct.pack_into("<I", code, offset, IMAGE_BASE + TEXT_RVA + len(code))
         code.extend(bytes.fromhex("0f0b"))
+    elif mode_catalog:
+        code.extend(bytes.fromhex("83ec10"))   # Guest D3DDISPLAYMODE output.
+        for format_selector, count in ((22, 1), (23, 0)):
+            code.extend(bytes((0x6A, format_selector)) + bytes.fromhex("6a00538b13ff5218"))
+            code.extend(bytes.fromhex("83f8") + bytes((count,)) + bytes.fromhex("74020f0b"))
+        for mode_index, hresult in ((0, 0), (1, 0x8876086C)):
+            code.extend(bytes.fromhex("8d45f050") + bytes((0x6A, mode_index)) + bytes.fromhex("6a166a00538b13ff521c"))
+            code.extend(bytes((0x3D,)) + struct.pack("<I", hresult) + bytes.fromhex("74020f0b"))
+        code.extend(bytes.fromhex("89ec"))
+    else:
+        for slot, arguments in ((10, (3, 2, 22, 1, 4, 20)), (12, (7, 3, 21, 22, 75))):
+            for value in reversed(arguments):
+                code.extend(bytes((0x6A, value)))
+            code.extend(bytes.fromhex("538b13ff52") + bytes((slot * 4,)))
+            code.extend(bytes.fromhex("3d6c08768874020f0b"))  # Both use an unsupported adapter ordinal.
+    if unreadable is None:
+        code.extend(bytes.fromhex("8b1353ff520839ec74020f0b31c0c3"))
     write_kernel_fixture(path, image, code, relocations)
 
 
@@ -4868,7 +4877,7 @@ def test_vulkan_d3d9(exe):
         print("PASS: exact CreateDevice HRESULTs and checked return addresses for strict unsupported D3D9 slots")
         print("PASS: exact scalar CreateDevice inputs, with fields omitted for an unreadable presentation record")
 
-        d3d9_format_trace_fixture(target)
+        d3d9_factory_query_fixture(target)
         result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
         events = list(map(json.loads, result.stderr.splitlines()))
         assert result.returncode == 0 and report_rows(report) == [], events
@@ -4888,8 +4897,9 @@ def test_vulkan_d3d9(exe):
         result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9")
         assert result.returncode == 0 and report_rows(report) == [], result.stderr
         assert list(map(json.loads, result.stderr.splitlines())) == [completion], result.stderr
-        for method, size in (("CheckDeviceFormat", 32), ("CheckDepthStencilMatch", 28)):
-            d3d9_format_trace_fixture(target, unreadable=method)
+        for method, size in (("CheckDeviceFormat", 32), ("CheckDepthStencilMatch", 28),
+                             ("GetAdapterModeCount", 16), ("EnumAdapterModes", 24)):
+            d3d9_factory_query_fixture(target, unreadable=method)
             result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return",
                             "--trace-thunk-entry")
             events = list(map(json.loads, result.stderr.splitlines()))
@@ -4902,6 +4912,31 @@ def test_vulkan_d3d9(exe):
                 "Direct3DCreate9",
             ], events
         print("PASS: exact scalar D3D9 capability selectors, tracing opt-in and unreturned short frames")
+
+        d3d9_factory_query_fixture(target, mode_catalog=True)
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9-headless-fullscreen",
+                        "800", "600", "60", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        factory, first_count, second_count, first_mode, missing_mode, release, fullscreen_done, completion = events
+        assert factory["symbol"] == "Direct3DCreate9" and release["symbol"] == "Release", events
+        assert fullscreen_done == {"event": "headless_fullscreen_complete", "frames_delivered": 0,
+                                   "virtual_elapsed_ns": 0}, events
+        assert completion == {"event": "execution_complete", "guest_exit_code": 0}, events
+        for event, method, key, selectors, eax in (
+            (first_count, "GetAdapterModeCount", "get_adapter_mode_count_inputs",
+             {"adapter": 0, "format": 22}, "0x00000001"),
+            (second_count, "GetAdapterModeCount", "get_adapter_mode_count_inputs",
+             {"adapter": 0, "format": 23}, "0x00000000"),
+            (first_mode, "EnumAdapterModes", "enum_adapter_modes_inputs",
+             {"adapter": 0, "format": 22, "index": 0}, "0x00000000"),
+            (missing_mode, "EnumAdapterModes", "enum_adapter_modes_inputs",
+             {"adapter": 0, "format": 22, "index": 1}, "0x8876086c"),
+        ):
+            assert event == {"event": "d3d9_call_return", "module": "d3d9.dll", "interface": "IDirect3D9",
+                             "symbol": method, "eip": event["eip"], "guest_return": event["guest_return"],
+                             "result_eax": eax, key: selectors}, event
+        print("PASS: exact D3D9 adapter and format selectors for mode counts and indexed enumeration")
 
         d3d9_create_device_fixture(target, "caps_trace")
         for profile in (("--vulkan-d3d9",), ("--vulkan-d3d9-headless-fullscreen", "800", "600", "60")):

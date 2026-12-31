@@ -811,6 +811,16 @@ private:
         if (symbol == "CreateDevice") {
             return D3d9Inputs{"create_device_inputs", create_device_inputs(thread, memory)};
         }
+        if (symbol == "GetAdapterModeCount") {
+            const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t)); // Return, this, adapter, format.
+            return D3d9Inputs{"get_adapter_mode_count_inputs",
+                {{"adapter", read32(stack, 8)}, {"format", read32(stack, 12)}}};
+        }
+        if (symbol == "EnumAdapterModes") {
+            const auto stack = memory.read(thread.esp, 6 * sizeof(std::uint32_t)); // Includes the output pointer.
+            return D3d9Inputs{"enum_adapter_modes_inputs",
+                {{"adapter", read32(stack, 8)}, {"format", read32(stack, 12)}, {"index", read32(stack, 16)}}};
+        }
         if (symbol == "CheckDeviceFormat") {
             const auto stack = memory.read(thread.esp, 8 * sizeof(std::uint32_t)); // Return, this, six scalars.
             return D3d9Inputs{"check_device_format_inputs",
