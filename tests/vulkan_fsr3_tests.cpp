@@ -3,6 +3,8 @@
 #include "vulkan_display_overlay.hpp"
 #include "vulkan_fsr3_source.hpp"
 #include "vulkan_surface_store.hpp"
+#include "win32_d3d9.hpp"
+#include "win32_presenter.hpp"
 #else
 #include "vulkan_fsr3.hpp"
 #endif
@@ -10,14 +12,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -233,6 +241,71 @@ void check_overlay_pixels(const vk::raii::DeviceMemory& memory) {
     }
     memory.unmapMemory();
 }
+
+template<class Predicate>
+PresenterStats wait_for_presenter(Win32Presenter& presenter, Predicate reached, const char* failure) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        presenter.check_failure();
+        const auto state = presenter.stats();
+        if (reached(state)) {
+            return state;
+        }
+        if (state.closed || std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error(failure);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+void present_overlay_pixels(Win32Presenter& presenter, const vk::raii::DeviceMemory& memory, std::size_t frame) {
+    const auto size = pirates::Win32D3d9Frame::bgra_size(display_size.width, display_size.height);
+    if (!size || *size != readback_bytes) {
+        throw std::runtime_error("Invalid FSR overlay readback size for BGRA presentation");
+    }
+    pirates::Win32D3d9Frame pixels{.width = display_size.width, .height = display_size.height,
+                                  .guest_format = 21, .bgra = std::vector<std::byte>(*size)}; // A8R8G8B8.
+    constexpr std::uint64_t hash_basis = 14695981039346656037ull;
+    constexpr std::uint64_t hash_prime = 1099511628211ull;
+    constexpr std::array bgra_order{2u, 1u, 0u, 3u};
+    auto expected_hash = hash_basis;
+    const auto* composited = static_cast<const std::uint8_t*>(memory.mapMemory(0, 2 * readback_bytes)) + readback_bytes;
+    for (std::size_t offset = 0; offset < *size; offset += bgra_order.size()) {
+        const auto* rgba_pixel = composited + offset;
+        pixels.bgra[offset] = std::byte{rgba_pixel[2]};
+        pixels.bgra[offset + 1] = std::byte{rgba_pixel[1]};
+        pixels.bgra[offset + 2] = std::byte{rgba_pixel[0]};
+        pixels.bgra[offset + 3] = std::byte{rgba_pixel[3]};
+        for (const auto channel : bgra_order) {
+            expected_hash = (expected_hash ^ rgba_pixel[channel]) * hash_prime;
+        }
+    }
+    memory.unmapMemory();
+    auto actual_hash = hash_basis;
+    for (const auto byte : pixels.bgra) {
+        actual_hash = (actual_hash ^ std::to_integer<std::uint8_t>(byte)) * hash_prime;
+    }
+    if (actual_hash != expected_hash) {
+        throw std::runtime_error("The owned BGRA bytes differ from the verified RGBA readback");
+    }
+
+    const auto before = wait_for_presenter(presenter, [](const PresenterStats& state) {
+        return state.drawable && state.width == display_size.width && state.height == display_size.height;
+    }, "The FSR desktop fixture did not reach the readback extent");
+    if (before.bgra_presented != frame || before.presented != frame ||
+        !presenter.present_bgra(std::make_shared<const pirates::Win32D3d9Frame>(std::move(pixels)))) {
+        throw std::runtime_error("The presenter did not accept the verified FSR frame");
+    }
+    // Only this fixture enqueues frames. Wait before publishing the next payload.
+    const auto after = wait_for_presenter(presenter, [frame](const PresenterStats& state) {
+        return state.bgra_presented > frame || state.bgra_discarded != 0;
+    }, "The desktop swapchain did not acknowledge the verified FSR frame");
+    if (after.bgra_presented != frame + 1 || after.presented != frame + 1 || after.bgra_discarded || after.coalesced) {
+        throw std::runtime_error("The desktop swapchain did not acknowledge exactly one FSR BGRA frame");
+    }
+    std::printf("PASS: FSR HUD frame %zu queue-presented at %ux%u BGRA_HASH=%016llx\n",
+                frame + 1, display_size.width, display_size.height, static_cast<unsigned long long>(actual_hash));
+}
 #endif
 
 vk::raii::Device create_fsr_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family) {
@@ -365,7 +438,7 @@ void write_scene(const vk::raii::DeviceMemory& memory, const Scene& scene) {
 }
 
 void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalDevice& physical,
-                     std::uint32_t family) {
+                     std::uint32_t family, bool present) {
     const auto device = create_fsr_device(physical, family);
     const auto queue = device.getQueue(family, 0);
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
@@ -397,7 +470,13 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     overlay_staging.bindMemory(*overlay_memory, 0);
     write_overlay(overlay_memory);
     constexpr auto frame_readback_bytes = 2 * readback_bytes;
+    std::optional<Win32Presenter> presenter;
+    if (present) {
+        presenter.emplace(PresentationOptions{.bgra_upload = true},
+                          PresentationExtent{display_size.width, display_size.height});
+    }
 #else
+    static_cast<void>(present);
     const auto scene_image = create_image(physical, device, render_size, rgba, input_usage);
     const auto output_image = create_image(physical, device, display_size, rgba, output_usage);
     const auto color = scene_image.description;
@@ -517,8 +596,16 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
         check_pixels(memory, scene, first ? nullptr : &scenes[frame - 1]);
 #ifdef PIRATES_TEST_SOURCE_FSR3
         check_overlay_pixels(memory);
+        if (presenter) {
+            present_overlay_pixels(*presenter, memory, frame);
+        }
 #endif
     }
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    if (presenter) {
+        presenter->finish();
+    }
+#endif
 }
 
 bool supports_sdk(const vk::raii::PhysicalDevice& physical) {
@@ -560,7 +647,7 @@ void check_feature_gate(const vk::raii::PhysicalDevice& physical, std::uint32_t 
 
 #endif
 
-bool run(const std::filesystem::path& dll, VulkanValidationLog& validation, bool feature_gate) {
+bool run(const std::filesystem::path& dll, VulkanValidationLog& validation, bool feature_gate, bool present = false) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, &validation);
     const auto messenger = validation.watch(instance);
@@ -579,7 +666,7 @@ bool run(const std::filesystem::path& dll, VulkanValidationLog& validation, bool
         }
 #endif
         if (supports_sdk(physical)) {
-            check_upscaling(dll, physical, adapter->queue_family);
+            check_upscaling(dll, physical, adapter->queue_family, present);
             return true;
         }
     }
@@ -592,9 +679,11 @@ int main(int argc, char** argv) {
     try {
         VulkanValidationLog validation;
 #ifdef PIRATES_TEST_SOURCE_FSR3
-        static_cast<void>(argc);
-        static_cast<void>(argv);
-        const bool supported = run({}, validation, false);
+        const bool present = argc == 2 && std::string_view(argv[1]) == "--present";
+        if (argc != 1 && !present) {
+            throw std::invalid_argument("Expected no arguments or --present");
+        }
+        const bool supported = run({}, validation, false, present);
         validation.require_clean();
 #else
         if (argc != 2) {
