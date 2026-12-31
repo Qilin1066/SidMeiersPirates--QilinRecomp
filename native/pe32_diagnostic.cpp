@@ -28,6 +28,7 @@
 #include <optional>
 #include <sstream>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -153,6 +154,11 @@ class DiagnosticDxDiag {
         Container container{};
     };
 
+    struct VersionResult {
+        HRESULT status = E_FAIL;
+        std::uint32_t major{};
+    };
+
     static constexpr GUID provider_class{0xa65b8071, 0x3bfe, 0x4213, {0x9a, 0x5b, 0x49, 0x1d, 0xa4, 0x46, 0x1c, 0xa7}};
     static constexpr GUID provider_iid{0x9c6b4cb0, 0x23f8, 0x49cc, {0xa3, 0xed, 0x45, 0xa5, 0x50, 0x00, 0xa6, 0xd2}};
     static constexpr GUID container_iid{0x7d0f462f, 0x4064, 0x4862, {0xbc, 0x7f, 0x93, 0x3e, 0x50, 0x58, 0xc1, 0x0f}};
@@ -171,6 +177,7 @@ class DiagnosticDxDiag {
     static constexpr std::uint32_t object_size = sizeof(std::uint32_t);
     static constexpr std::uint32_t max_objects = 128;
     static constexpr std::string_view system_info_name = "DxDiag_SystemInfo";
+    static constexpr std::string_view version_major_name = "dwDirectXVersionMajor";
     static_assert(object_offset + max_objects * object_size <= DiagnosticCpu::com_size);
 
 public:
@@ -193,7 +200,7 @@ public:
             if (!args[4]) {
                 return static_cast<std::uint32_t>(E_INVALIDARG);
             }
-            const auto output = output_pointer(memory, args[4]);
+            const auto output = checked_output(memory, args[4]);
             pirates::x86_abi::write32(output, 0, 0);
             if (!com_initialized) {
                 return static_cast<std::uint32_t>(CO_E_NOTINITIALIZED);
@@ -259,6 +266,10 @@ public:
                         return *child;
                     }
                 }
+                if (system_info && thunk->method->name == "GetProp" && requested_name &&
+                    *requested_name == version_major_name) {
+                    return write_version_major(memory, args[2]);
+                }
                 unsupported = true;
                 return static_cast<std::uint32_t>(E_NOTIMPL);
             }
@@ -281,7 +292,7 @@ public:
             if (!args[1]) {
                 return static_cast<std::uint32_t>(E_POINTER);
             }
-            return publish(Interface::container, output_pointer(memory, args[1]), memory);
+            return publish(Interface::container, checked_output(memory, args[1]), memory);
         });
         if (unsupported) {
             Json event{{"event", "unsupported_dxdiag_method"}, {"severity", "fatal"}, {"module", "dxdiagn.dll"},
@@ -376,11 +387,12 @@ private:
         }
     }
 
-    std::span<std::byte> output_pointer(const X86Memory& memory, std::uint32_t address) const {
-        if (address < base_ + DiagnosticCpu::com_size && std::uint64_t{address} + 4 > base_) {
-            throw X86MemoryFault("DxDiag output overlaps its guest object arena", {X86MemoryAccess::write, address, 4});
+    std::span<std::byte> checked_output(const X86Memory& memory, std::uint32_t address,
+                                       std::size_t size = sizeof(std::uint32_t)) const {
+        if (address < base_ + DiagnosticCpu::com_size && std::uint64_t{address} + size > base_) {
+            throw X86MemoryFault("DxDiag output overlaps its guest object arena", {X86MemoryAccess::write, address, size});
         }
-        return memory.write(address, 4);
+        return memory.write(address, size);
     }
 
     Object* find_object(std::uint32_t address, Interface type) noexcept {
@@ -422,12 +434,90 @@ private:
         if (!destination) {
             return static_cast<std::uint32_t>(E_POINTER);
         }
-        const auto output = output_pointer(memory, destination);
+        const auto output = checked_output(memory, destination);
         if (parent != Container::root || name != system_info_name) {
             pirates::x86_abi::write32(output, 0, 0);
             return static_cast<std::uint32_t>(E_INVALIDARG);
         }
         return publish(Interface::container, output, memory, Container::system_info);
+    }
+
+    static VersionResult query_host_version_major() noexcept {
+        // This runs in a private STA. Guest identifiers and pointers never enter the host apartment.
+        auto status = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(status)) {
+            return {status};
+        }
+        struct Apartment {
+            ~Apartment() { ::CoUninitialize(); }
+        } apartment;
+        const auto release = [](IUnknown* object) { object->Release(); };
+
+        void* raw_provider{};
+        status = ::CoCreateInstance(provider_class, nullptr, CLSCTX_INPROC_SERVER | CLSCTX_NO_CODE_DOWNLOAD,
+                                    provider_iid, &raw_provider);
+        const std::unique_ptr<IDxDiagProvider, decltype(release)> provider(static_cast<IDxDiagProvider*>(raw_provider),
+                                                                         release);
+        if (FAILED(status) || !provider) {
+            return {FAILED(status) ? status : E_UNEXPECTED};
+        }
+        DXDIAG_INIT_PARAMS params{sizeof(DXDIAG_INIT_PARAMS), DXDIAG_DX9_SDK_VERSION, FALSE, nullptr};
+        status = provider->Initialize(&params);
+        if (FAILED(status)) {
+            return {status};
+        }
+
+        IDxDiagContainer* raw_root{};
+        status = provider->GetRootContainer(&raw_root);
+        const std::unique_ptr<IDxDiagContainer, decltype(release)> root(raw_root, release);
+        if (FAILED(status) || !root) {
+            return {FAILED(status) ? status : E_UNEXPECTED};
+        }
+
+        IDxDiagContainer* raw_system{};
+        status = root->GetChildContainer(L"DxDiag_SystemInfo", &raw_system);
+        const std::unique_ptr<IDxDiagContainer, decltype(release)> system(raw_system, release);
+        if (FAILED(status) || !system) {
+            return {FAILED(status) ? status : E_UNEXPECTED};
+        }
+
+        VARIANT value{};
+        status = system->GetProp(L"dwDirectXVersionMajor", &value);
+        const bool scalar = V_VT(&value) == VT_UI4;
+        const auto major = scalar ? V_UI4(&value) : 0u;
+        ::VariantClear(&value);
+        if (FAILED(status)) {
+            return {status};
+        }
+        return scalar ? VersionResult{status, major} : VersionResult{DISP_E_TYPEMISMATCH};
+    }
+
+    std::uint32_t write_version_major(const X86Memory& memory, std::uint32_t address) {
+        if (!address) {
+            return static_cast<std::uint32_t>(E_INVALIDARG);
+        }
+        const auto output = checked_output(memory, address, 16);
+        if ((pirates::x86_abi::read32(output) & 0xffff) != VT_EMPTY) {
+            // The compatibility profile accepts initialized storage without owning other guest variant payloads.
+            return static_cast<std::uint32_t>(E_INVALIDARG);
+        }
+        if (!version_major_) {
+            VersionResult result;
+            try {
+                std::jthread worker([&] { result = query_host_version_major(); });
+            } catch (const std::system_error&) {
+                result.status = HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES);
+            } catch (const std::bad_alloc&) {
+                result.status = E_OUTOFMEMORY;
+            }
+            version_major_ = result;
+        }
+        if (SUCCEEDED(version_major_->status)) {
+            std::ranges::fill(output, std::byte{});
+            pirates::x86_abi::write32(output, 0, VT_UI4);
+            pirates::x86_abi::write32(output, 8, version_major_->major);
+        }
+        return static_cast<std::uint32_t>(version_major_->status);
     }
 
     static std::uint32_t add_ref(Object& object) noexcept {
@@ -441,7 +531,7 @@ private:
         if (!args[2]) {
             return static_cast<std::uint32_t>(E_POINTER);
         }
-        const auto output = output_pointer(memory, args[2]);
+        const auto output = checked_output(memory, args[2]);
         const auto requested = read_guid(memory, args[1]);
         const auto& own = object.type == Interface::provider ? provider_iid : container_iid;
         if (requested != IID_IUnknown && requested != own) {
@@ -455,6 +545,7 @@ private:
 
     const std::uint32_t base_;
     std::array<Object, max_objects> objects_{};
+    std::optional<VersionResult> version_major_;
 };
 
 struct ThunkEntryTrace {
