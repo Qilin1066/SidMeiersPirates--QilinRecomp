@@ -83,7 +83,8 @@ enum class Api : std::uint32_t {
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
     RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
-    CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi, GetCursor, SetCursor
+    CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi, GetCursor, SetCursor,
+    InterlockedDecrement
 };
 
 struct Definition {
@@ -182,10 +183,11 @@ constexpr std::array definitions{
     Definition{"user32.dll", "LoadCursorFromFileA", 1, 0},
     Definition{"user32.dll", "GetCursor", 0, 0},
     Definition{"user32.dll", "SetCursor", 1, 0},
+    Definition{"kernel32.dll", "InterlockedDecrement", 1, 0},
 };
 constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
 constexpr auto end_mapping_api = static_cast<std::size_t>(Api::UnmapFileView) + 1;
-static_assert(definitions.size() == static_cast<std::size_t>(Api::SetCursor) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::InterlockedDecrement) + 1);
 
 bool is_mapping_api(std::size_t index) noexcept {
     return index >= first_mapping_api && index < end_mapping_api;
@@ -2212,6 +2214,17 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
             api_error(GetLastError());
         }
         return status;
+    }
+    case Api::InterlockedDecrement: {
+        static_assert(sizeof(LONG) == sizeof(std::uint32_t) && alignof(LONG) == 4);
+        const auto address = args[0];
+        const auto bytes = memory.write(address, sizeof(LONG));
+        if (address % alignof(LONG) || reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(LONG)) {
+            throw X86MemoryFault("InterlockedDecrement requires aligned guest and host addresses",
+                                 {X86MemoryAccess::write, address, sizeof(LONG)});
+        }
+        // Use the Windows atomic primitive on guest storage without requiring a live C++ atomic object.
+        return std::bit_cast<std::uint32_t>(::InterlockedDecrement(reinterpret_cast<volatile LONG*>(bytes.data())));
     }
     case Api::InitializeCriticalSection:
     case Api::EnterCriticalSection:

@@ -1458,6 +1458,102 @@ void guest_thread_calls(const std::filesystem::path& root) {
     std::puts("PASS: opt-in guest thread ID, bounded workers, wait, handle close and cooperative shutdown");
 }
 
+void interlocked_decrement_calls(Win32Thunks& runtime) {
+    constexpr std::string_view api = "InterlockedDecrement";
+    constexpr auto target = Guest::data;
+    constexpr auto guard = 0x13579bdfu;
+    constexpr auto last_error = ERROR_BUSY;
+    Guest guest;
+    guest.put(target - 4, guard);
+    guest.put(target + 4, guard);
+    for (const auto initial : {1u, 0u, 0x80000000u, 0x80000001u, 0xffffffffu}) {
+        volatile LONG native = std::bit_cast<LONG>(initial);
+        SetLastError(last_error);
+        const auto expected = std::bit_cast<std::uint32_t>(::InterlockedDecrement(&native));
+        check(expected == initial - 1u && GetLastError() == last_error,
+              "Native InterlockedDecrement did not preserve its DWORD bit pattern or LastError");
+        guest.put(target, initial);
+        guest.cpu.last_error = last_error;
+        check(guest.call(runtime, api, {target}) == expected && guest.get(target) == expected &&
+              guest.cpu.last_error == last_error && guest.get(target - 4) == guard && guest.get(target + 4) == guard,
+              "Guest InterlockedDecrement changed the result, LastError, or adjacent DWORDs");
+    }
+
+    const auto imports = Win32Thunks::imports();
+    const auto entry = std::ranges::find(imports, pirates::Pe32ImportSymbol{api}, &pirates::Pe32ImportThunk::symbol);
+    check(entry != imports.end() && entry != imports.begin() && entry->module == "kernel32.dll" &&
+          (entry - 1)->symbol == pirates::Pe32ImportSymbol{std::string_view{"SetCursor"}} &&
+          entry->guest_address == (entry - 1)->guest_address + 16,
+          "InterlockedDecrement did not append after the existing import addresses");
+    const auto invoke = [&](const X86Memory& memory, std::uint32_t address) {
+        constexpr auto return_pc = 0x401168u;
+        const std::array frame{return_pc, address};
+        std::memcpy(memory.write(Guest::stack, sizeof(frame)).data(), frame.data(), sizeof(frame));
+        X86ThreadState cpu{0, Guest::stack, entry->guest_address, last_error};
+        check(runtime.invoke(cpu, memory) && cpu.eip == return_pc && cpu.esp == Guest::stack + sizeof(frame),
+              "InterlockedDecrement did not return with x86 stdcall stack cleanup");
+        return cpu;
+    };
+
+    constexpr auto short_region = 0x200000u;
+    constexpr auto mismatched_alignment = 0x300000u;
+    alignas(LONG) std::array<std::byte, 8> rejected_bytes{};
+    const std::array regions{guest.regions[0], guest.regions[1],
+        X86MemoryRegion{short_region, std::span(rejected_bytes).first(3)},
+        X86MemoryRegion{mismatched_alignment, std::span(rejected_bytes).subspan(1, 4)}};
+    const X86Memory checked_memory(regions);
+    guest.put(target, guard);
+    guest.ro.fill(std::byte{0x42});
+    for (const auto invalid : {0u, Guest::read_only, target + 1, short_region, mismatched_alignment}) {
+        const auto cpu = invoke(checked_memory, invalid);
+        check(cpu.eax == 0 && cpu.last_error == ERROR_NOACCESS,
+              "InterlockedDecrement accepted an inaccessible, short or unaligned guest DWORD");
+    }
+    check(guest.get(target) == guard && guest.get(target - 4) == guard && guest.get(target + 4) == guard &&
+          guest.get(Guest::read_only) == 0x42424242u &&
+          std::ranges::all_of(rejected_bytes, [](std::byte value) { return value == std::byte{}; }),
+          "An invalid InterlockedDecrement changed guest memory");
+
+    constexpr std::size_t worker_count = 4;
+    constexpr std::size_t operations = 1024;
+    constexpr auto total = static_cast<std::uint32_t>(worker_count * operations);
+    constexpr auto shared_address = 0x200000u;
+    alignas(LONG) std::array<std::byte, sizeof(LONG)> counter{};
+    std::memcpy(counter.data(), &total, sizeof(total));
+    std::array<std::future<std::array<std::uint32_t, operations>>, worker_count> workers;
+    std::promise<void> start;
+    const auto gate = start.get_future().share();
+    for (auto& worker : workers) {
+        worker = std::async(std::launch::async, [&, gate] {
+            std::array<std::byte, 8> stack{};
+            const std::array ranges{X86MemoryRegion{Guest::stack, stack}, X86MemoryRegion{shared_address, counter}};
+            const X86Memory memory(ranges);
+            std::array<std::uint32_t, operations> results{};
+            gate.wait();
+            for (auto& result : results) {
+                const auto cpu = invoke(memory, shared_address);
+                check(cpu.last_error == last_error, "Concurrent InterlockedDecrement changed LastError");
+                result = cpu.eax;
+            }
+            return results;
+        });
+    }
+    start.set_value();
+    std::array<std::uint32_t, total> observed{};
+    auto output = observed.begin();
+    for (auto& worker : workers) {
+        output = std::ranges::copy(worker.get(), output).out;
+    }
+    std::ranges::sort(observed);
+    for (std::uint32_t value = 0; value < total; ++value) {
+        check(observed[value] == value, "Concurrent InterlockedDecrement duplicated or skipped a result");
+    }
+    std::uint32_t final{};
+    std::memcpy(&final, counter.data(), sizeof(final));
+    check(final == 0, "Concurrent InterlockedDecrement did not retire every operation");
+    std::puts("PASS: Win32 InterlockedDecrement wrap, exact bounds and 4096 atomic decrements");
+}
+
 void critical_calls(Win32Thunks& runtime) {
     constexpr auto address = Guest::data;
     Guest guest;
@@ -1862,19 +1958,20 @@ void file_cursor_calls(const std::filesystem::path& root) {
     Guest guest;
     const auto imports = Win32Thunks::imports();
     const auto mappings = Win32Thunks::file_mapping_imports();
-    check(mappings.size() == 3 && imports.size() >= 4, "Cursor imports changed the size of the mapping range");
-    const auto& cursor_import = imports[imports.size() - 3];
+    const auto cursor = std::ranges::find(imports, pirates::Pe32ImportSymbol{std::string_view{"LoadCursorFromFileA"}},
+                                          &pirates::Pe32ImportThunk::symbol);
+    check(mappings.size() == 3 && cursor != imports.begin() && imports.end() - cursor >= 3,
+          "Cursor imports changed the size of the mapping range");
     const auto thunk_stride = mappings[1].guest_address - mappings[0].guest_address;
     check(mappings[0].symbol == pirates::Pe32ImportSymbol{std::string_view{"CreateFileMappingA"}} &&
           mappings[1].symbol == pirates::Pe32ImportSymbol{std::string_view{"MapViewOfFile"}} &&
           mappings[2].symbol == pirates::Pe32ImportSymbol{std::string_view{"UnmapViewOfFile"}} &&
-          imports[imports.size() - 4].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetFileSize"}} &&
-          cursor_import.symbol == pirates::Pe32ImportSymbol{std::string_view{"LoadCursorFromFileA"}} &&
-          imports[imports.size() - 2].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetCursor"}} &&
-          imports.back().symbol == pirates::Pe32ImportSymbol{std::string_view{"SetCursor"}} &&
-          cursor_import.guest_address == mappings[2].guest_address + thunk_stride &&
-          imports[imports.size() - 2].guest_address == cursor_import.guest_address + thunk_stride &&
-          imports.back().guest_address == cursor_import.guest_address + 2 * thunk_stride,
+          cursor[-1].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetFileSize"}} &&
+          cursor[1].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetCursor"}} &&
+          cursor[2].symbol == pirates::Pe32ImportSymbol{std::string_view{"SetCursor"}} &&
+          cursor->guest_address == mappings[2].guest_address + thunk_stride &&
+          cursor[1].guest_address == cursor->guest_address + thunk_stride &&
+          cursor[2].guest_address == cursor->guest_address + 2 * thunk_stride,
           "The cursor import changed the fixed Win32 mapping range");
     const auto load = [&](std::string_view name) {
         guest.string(Guest::data, name);
@@ -3139,6 +3236,7 @@ int main(int argc, char** argv) {
         mutex_calls(runtime);
         dynamic_tls_calls(data.path);
         guest_thread_calls(data.path);
+        interlocked_decrement_calls(runtime);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         session_notification_calls(data.path);
