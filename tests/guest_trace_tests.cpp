@@ -56,7 +56,9 @@ std::uint32_t get(const X86Memory& mem, std::uint32_t address) {
 
 void handled_native_exception() {
     __try {
-        __ud2();
+        // Deliver the Windows exception explicitly so the inner handler is
+        // exercised by both compilers. The unhandled modes still use UD2.
+        RaiseException(EXCEPTION_ILLEGAL_INSTRUCTION, 0, 0, nullptr);
     } __except (GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION ?
                 EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         // A first-chance exception handled by the executor should never become a fatal trace.
