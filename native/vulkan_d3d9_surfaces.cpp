@@ -568,8 +568,10 @@ std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease colo
     constexpr auto depth_stages = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
     const auto color_format = color ? color->description().format : vk::Format::eUndefined;
     const auto depth_format = depth_stencil ? depth_stencil->description().format : vk::Format::eUndefined;
+    const bool alpha_only_pair = color_format == vk::Format::eA8UnormKHR && depth_format == vk::Format::eD16Unorm;
     const bool supported_color = color_format == vk::Format::eB8G8R8A8Unorm ||
-        color_format == vk::Format::eR5G6B5UnormPack16 || color_format == vk::Format::eA1R5G5B5UnormPack16;
+        color_format == vk::Format::eR5G6B5UnormPack16 || color_format == vk::Format::eA1R5G5B5UnormPack16 ||
+        alpha_only_pair;
     const bool has_stencil = depth_format == vk::Format::eD24UnormS8Uint;
     const bool depth_only = depth_format == vk::Format::eD16Unorm || depth_format == vk::Format::eX8D24UnormPack32;
     if (!color || !depth_stencil || !color->view() || !depth_stencil->view() ||
@@ -794,6 +796,51 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9
     return static_cast<std::uint32_t>(E_OUTOFMEMORY);
 } catch (const vk::OutOfHostMemoryError&) {
     return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+}
+
+bool VulkanD3d9Surfaces::supports_explicit_alpha_depth_clear() const {
+    return transfer_queue_ && maintenance5_enabled_ && supports_surface_format(D3DFMT_A8, false) &&
+           supports_surface_format(D3DFMT_D16, true);
+}
+
+std::uint32_t VulkanD3d9Surfaces::clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+    std::uint32_t argb, float z) try {
+    if (!transfer_queue_ || !maintenance5_enabled_) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    }
+    constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    auto color_lease = acquire_surface(color);
+    auto depth_lease = acquire_surface(depth);
+    if (!color_lease || !depth_lease) {
+        return invalid;
+    }
+    auto& color_surface = static_cast<OwnedSurface&>(color);
+    auto& depth_surface = static_cast<OwnedSurface&>(depth);
+    const auto extent = color_lease->description().extent;
+    const auto limits = physical_.getProperties().limits;
+    if (color_surface.implicit_color || color_surface.guest_format != D3DFMT_A8 || depth_surface.guest_format != D3DFMT_D16 ||
+        color_lease->description().format != vk::Format::eA8UnormKHR ||
+        depth_lease->description().format != vk::Format::eD16Unorm ||
+        extent != depth_lease->description().extent || extent.width > limits.maxFramebufferWidth ||
+        extent.height > limits.maxFramebufferHeight ||
+        color_lease->range().aspectMask != vk::ImageAspectFlagBits::eColor ||
+        depth_lease->range().aspectMask != vk::ImageAspectFlagBits::eDepth) {
+        return invalid;
+    }
+    const auto alpha = static_cast<float>(argb >> 24) / 255.0f;
+    const auto status = transfer_queue_->clear_attachments(std::move(color_lease), std::move(depth_lease),
+        color_surface.initialized, depth_surface.initialized, {.float32 = std::array{0.0f, 0.0f, 0.0f, alpha}}, {z, 0});
+    if (status == S_OK) {
+        color_surface.initialized = true;
+        depth_surface.initialized = true;
+    }
+    return status;
+} catch (const vk::OutOfDeviceMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::OutOfHostMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::SystemError&) {
+    return static_cast<std::uint32_t>(E_FAIL);
 }
 
 std::uint32_t VulkanD3d9Surfaces::draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,

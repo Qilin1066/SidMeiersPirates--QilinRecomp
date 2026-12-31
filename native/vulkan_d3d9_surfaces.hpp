@@ -52,7 +52,8 @@ private:
 // No device/swapchain is created here. An injected
 // scheduler supplies recording and retains submitted work through completion.
 // Keep the physical and logical Vulkan devices alive through pending work.
-class VulkanD3d9Surfaces final : public Win32D3d9Backend, public Win32D3d9DrawBackend {
+class VulkanD3d9Surfaces final : public Win32D3d9Backend, public Win32D3d9DrawBackend,
+                                 public Win32D3d9ExplicitClearBackend {
 public:
     using Schedule = std::function<std::uint32_t(VulkanD3d9Blit)>;
 
@@ -77,6 +78,9 @@ public:
     std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface& color, std::span<const std::byte> bgra) override;
     std::uint32_t draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) override;
+    [[nodiscard]] bool supports_explicit_alpha_depth_clear() const override;
+    std::uint32_t clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+                                            std::uint32_t argb, float z) override;
     // Acquire an image created by this backend. Keep its device alive through the lease.
     [[nodiscard]] VulkanSurfaceLease acquire_surface(const Win32D3d9Surface& surface) const;
 

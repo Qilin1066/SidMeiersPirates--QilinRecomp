@@ -144,6 +144,15 @@ public:
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) = 0;
 };
 
+// Optional support for full clears of standalone A8 and D16 attachments.
+class Win32D3d9ExplicitClearBackend {
+public:
+    virtual ~Win32D3d9ExplicitClearBackend() = default;
+    [[nodiscard]] virtual bool supports_explicit_alpha_depth_clear() const = 0;
+    virtual std::uint32_t clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+                                                     std::uint32_t argb, float z) = 0;
+};
+
 // The bridge serializes dispatch to its dedicated writable x86 arena and backend.
 // The backend must be exclusive to the bridge during dispatch and must not reenter it.
 // Concurrent callers keep their object references live and use stacks and outputs disjoint

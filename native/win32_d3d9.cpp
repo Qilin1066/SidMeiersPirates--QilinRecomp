@@ -83,6 +83,9 @@ constexpr auto get_indices = offsetof(IDirect3DDevice9Vtbl, GetIndices) / sizeof
 constexpr auto set_fvf = offsetof(IDirect3DDevice9Vtbl, SetFVF) / sizeof(void*);
 constexpr auto set_render_state = offsetof(IDirect3DDevice9Vtbl, SetRenderState) / sizeof(void*);
 constexpr auto draw_primitive_up = offsetof(IDirect3DDevice9Vtbl, DrawPrimitiveUP) / sizeof(void*);
+constexpr auto set_render_target = offsetof(IDirect3DDevice9Vtbl, SetRenderTarget) / sizeof(void*);
+constexpr auto set_depth_stencil = offsetof(IDirect3DDevice9Vtbl, SetDepthStencilSurface) / sizeof(void*);
+constexpr auto clear_attachments = offsetof(IDirect3DDevice9Vtbl, Clear) / sizeof(void*);
 constexpr std::uint32_t xyzrhw_diffuse_fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
 constexpr std::uint32_t xyzrhw_diffuse_stride = 20;
 constexpr std::uint32_t max_up_triangles = 4096;
@@ -95,6 +98,7 @@ constexpr std::size_t guest_locked_rect_size = 2 * sizeof(std::uint32_t);
 static_assert(lock_rect == 13 && unlock_rect == 14);
 static_assert(set_indices == 104 && get_indices == 105);
 static_assert(set_fvf == 89 && set_render_state == 57 && draw_primitive_up == 83);
+static_assert(set_render_target == 37 && set_depth_stencil == 39 && clear_attachments == 43);
 
 struct Method {
     std::uint32_t slot;
@@ -130,6 +134,10 @@ constexpr Method create_factory{0, 1, "Direct3DCreate9"};
 constexpr Method present_method{present_frame, 5, "Present"};
 constexpr std::array draw_methods{Method{set_fvf, 2, "SetFVF"}, Method{set_render_state, 3, "SetRenderState"},
                                   Method{draw_primitive_up, 5, "DrawPrimitiveUP"}};
+constexpr std::array explicit_clear_methods{
+    Method{set_render_target, 3, "SetRenderTarget"}, Method{set_depth_stencil, 2, "SetDepthStencilSurface"},
+    Method{clear_attachments, 7, "Clear"},
+};
 
 struct Thunk {
     Interface type;
@@ -148,7 +156,7 @@ std::optional<Thunk> decode(std::uint32_t address) noexcept {
     return Thunk{static_cast<Interface>(index), slot};
 }
 
-const Method* method(Thunk thunk, bool presents = false, bool draws = false) noexcept {
+const Method* method(Thunk thunk, bool presents = false, bool draws = false, bool explicit_clears = false) noexcept {
     if (thunk.type == Interface::exports) {
         return &create_factory;
     }
@@ -161,6 +169,12 @@ const Method* method(Thunk thunk, bool presents = false, bool draws = false) noe
     if (draws && thunk.type == Interface::device) {
         const auto found = std::ranges::find(draw_methods, thunk.slot, &Method::slot);
         if (found != draw_methods.end()) {
+            return &*found;
+        }
+    }
+    if (explicit_clears && thunk.type == Interface::device) {
+        const auto found = std::ranges::find(explicit_clear_methods, thunk.slot, &Method::slot);
+        if (found != explicit_clear_methods.end()) {
             return &*found;
         }
     }
@@ -204,6 +218,11 @@ Win32D3d9DrawBackend* optional_draw_backend(Win32D3d9Backend* backend) {
                     backend->supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8)) ? draw : nullptr;
 }
 
+Win32D3d9ExplicitClearBackend* optional_explicit_clear_backend(Win32D3d9Backend* backend) {
+    auto* clear = dynamic_cast<Win32D3d9ExplicitClearBackend*>(backend);
+    return clear && clear->supports_explicit_alpha_depth_clear() ? clear : nullptr;
+}
+
 std::optional<Win32D3d9Rect> read_rect(const X86Memory& memory, std::uint32_t address) {
     if (!address) {
         return std::nullopt;
@@ -229,11 +248,13 @@ struct Object {
     std::uint32_t next_free{};
     bool inside_scene{};
     bool implicit_surface{};
+    bool bound_standalone{};
     bool refresh_paced{};
     std::uint32_t fullscreen_window{};
     bool xyzrhw_diffuse{};
     Win32D3d9DrawState draw_state{};
     std::array<std::uint32_t, 3> attachments{}; // Color 0, depth/stencil, color 1.
+    std::array<std::uint32_t, 2> current{}; // Render target zero and depth/stencil.
     Win32D3d9SurfaceDesc description{};
     std::unique_ptr<Win32D3d9Surface> surface{};
     std::unique_ptr<Win32D3d9Surface> discard_spare{};
@@ -294,6 +315,7 @@ public:
          std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen)
         : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)),
           draw_backend_(optional_draw_backend(backend_.get())),
+          explicit_clear_backend_(optional_explicit_clear_backend(backend_.get())),
           adapter_(std::move(adapter)), display_modes_(std::move(display_modes)), current_display_mode_(current_display_mode),
           frame_sink_(std::move(frame_sink)), headless_fullscreen_(std::move(headless_fullscreen)) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
@@ -325,6 +347,7 @@ public:
     std::uint32_t present(Thunk thunk, Args args, const X86Memory& memory);
     [[nodiscard]] bool has_frame_sink() const noexcept { return static_cast<bool>(frame_sink_); }
     [[nodiscard]] bool has_draw_backend() const noexcept { return draw_backend_ != nullptr; }
+    [[nodiscard]] bool has_explicit_clear_backend() const noexcept { return explicit_clear_backend_ != nullptr; }
 
 private:
     std::span<std::byte> output(const X86Memory& memory, std::uint32_t address, std::size_t size) const;
@@ -336,7 +359,10 @@ private:
     std::uint32_t make_device(Args args, const X86Memory& memory);
     std::uint32_t draw_up(const Object& device, Args args, const X86Memory& memory);
     std::uint32_t write_device_caps(std::uint32_t type, std::uint32_t destination, const X86Memory& memory) const;
-    std::uint32_t get_attachment(Object& device, std::size_t index, std::uint32_t destination, const X86Memory& memory);
+    std::uint32_t get_attachment(Object& device, std::uint32_t address, std::uint32_t destination, const X86Memory& memory);
+    std::uint32_t set_attachment(Object& device, std::size_t index, std::uint32_t address, std::uint32_t owner);
+    void unbind_attachment(std::uint32_t address) noexcept;
+    std::uint32_t clear_explicit_pair(const Object& device, Args args);
     std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
     std::uint32_t stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory);
     std::uint32_t get_parent(const Object& object, std::uint32_t destination, const X86Memory& memory);
@@ -358,6 +384,7 @@ private:
     std::array<std::uint32_t, 2> free_{};
     std::shared_ptr<Win32D3d9Backend> backend_;
     Win32D3d9DrawBackend* const draw_backend_;
+    Win32D3d9ExplicitClearBackend* const explicit_clear_backend_;
     Win32D3d9AdapterIdentity adapter_;
     const std::vector<Win32D3d9DisplayMode> display_modes_;
     const std::optional<Win32D3d9DisplayMode> current_display_mode_;
@@ -427,14 +454,17 @@ std::uint32_t Win32D3d9::Impl::release(std::uint32_t address) noexcept {
     const auto refs = --object.refs;
     if (!refs) {
         const auto parent = object.parent;
-        if (object.implicit_surface) {
+        if (object.implicit_surface || object.bound_standalone) {
             if (const auto locked = lock_index(address)) {
                 backbuffer_locks_[*locked].reset();
             }
-            // The wrapper stays cached at zero external refs. Its device may
-            // retire it during release of this final external parent pin.
+            // Device-owned storage survives zero public refs. Dropping its
+            // external parent pin can retire both device and attachment.
             release(parent);
             return 0;
+        }
+        for (auto& current : object.current) {
+            unbind_attachment(std::exchange(current, 0u));
         }
         for (auto& attachment : object.attachments) {
             if (attachment) {
@@ -455,6 +485,7 @@ void Win32D3d9::Impl::retire(std::uint32_t address, Object& object) noexcept {
         presenting_device_.reset();
     }
     object.parent = 0;
+    object.bound_standalone = false;
     object.surface.reset();
     object.discard_spare.reset();
     auto& free = free_[footprint(object.type)];
@@ -598,6 +629,8 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
         release(device);
         throw;
     }
+    auto& published = objects_.at(device);
+    published.current = {published.attachments[0], published.attachments[1]};
     write32(result, 0, device);
     return S_OK;
 }
@@ -612,6 +645,7 @@ std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X8
     const bool virtual_fullscreen = device.fullscreen_window != 0;
     if (!draw_backend_ || !device.inside_scene || !device.xyzrhw_diffuse ||
         !render_target || !depth_target || is_locked(render_target) || presenting_device_ == args[0] ||
+        device.current[0] != render_target || device.current[1] != depth_target ||
         args[1] != D3DPT_TRIANGLELIST || args[2] == 0 || args[2] > max_up_triangles || !args[3] ||
         args[4] != xyzrhw_diffuse_stride) {
         return invalid_call;
@@ -692,10 +726,9 @@ bool Win32D3d9::Impl::accepts_fullscreen_window(std::uint32_t guest_window) cons
     }
 }
 
-std::uint32_t Win32D3d9::Impl::get_attachment(Object& device, std::size_t index, std::uint32_t destination,
+std::uint32_t Win32D3d9::Impl::get_attachment(Object& device, std::uint32_t address, std::uint32_t destination,
                                              const X86Memory& memory) {
     const auto result = output(memory, destination, 4);
-    const auto address = device.attachments[index];
     write32(result, 0, address);
     if (!address) {
         return static_cast<std::uint32_t>(D3DERR_NOTFOUND);
@@ -706,6 +739,72 @@ std::uint32_t Win32D3d9::Impl::get_attachment(Object& device, std::size_t index,
     }
     add_ref(surface);
     return S_OK;
+}
+
+void Win32D3d9::Impl::unbind_attachment(std::uint32_t address) noexcept {
+    if (!address) {
+        return;
+    }
+    auto& attachment = objects_.at(address);
+    if (std::exchange(attachment.bound_standalone, false) && !attachment.refs) {
+        retire(address, attachment);
+    }
+}
+
+std::uint32_t Win32D3d9::Impl::set_attachment(Object& device, std::size_t index, std::uint32_t address, std::uint32_t owner) {
+    if (!explicit_clear_backend_ || device.fullscreen_window || device.attachments[2] ||
+        !device.attachments[0] || !device.attachments[1] || is_locked(device.attachments[0]) ||
+        presenting_device_ == owner || (!address && index == 0)) {
+        return invalid_call;
+    }
+    const auto& implicit_color = objects_.at(device.attachments[0]).description;
+    const auto& implicit_depth = objects_.at(device.attachments[1]).description;
+    if ((implicit_color.format != D3DFMT_A8R8G8B8 && implicit_color.format != D3DFMT_X8R8G8B8) ||
+        implicit_depth.format != D3DFMT_D24S8) {
+        return invalid_call;
+    }
+    if (address) {
+        const auto candidate = objects_.find(address);
+        if (candidate == objects_.end() || candidate->second.type != Interface::surface ||
+            !candidate->second.refs || !candidate->second.surface ||
+            candidate->second.parent != owner || is_locked(address)) {
+            return invalid_call;
+        }
+        auto& surface = candidate->second;
+        const auto& desc = surface.description;
+        const bool depth = index == 1;
+        const auto expected_format = static_cast<std::uint32_t>(depth ? D3DFMT_D16 : D3DFMT_A8);
+        if (desc.depth_stencil != depth || desc.width != implicit_color.width || desc.height != implicit_color.height ||
+            (surface.implicit_surface ? address != device.attachments[index]
+                                      : (desc.discardable || desc.format != expected_format))) {
+            return invalid_call;
+        }
+        if (!surface.implicit_surface) {
+            surface.bound_standalone = true;
+        }
+    }
+    const auto previous = std::exchange(device.current[index], address);
+    if (previous != address) {
+        unbind_attachment(previous);
+    }
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::clear_explicit_pair(const Object& device, Args args) {
+    constexpr std::uint32_t color_and_depth = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER;
+    const auto z = std::bit_cast<float>(args[5]);
+    if (!explicit_clear_backend_ || args[1] || args[2] || args[3] != color_and_depth || args[6] ||
+        !(z >= 0.0f && z <= 1.0f) || !device.current[0] || !device.current[1] ||
+        is_locked(device.attachments[0]) || presenting_device_ == args[0]) {
+        return invalid_call;
+    }
+    const auto& color = objects_.at(device.current[0]);
+    const auto& depth = objects_.at(device.current[1]);
+    if (!color.bound_standalone || !depth.bound_standalone ||
+        color.description.format != D3DFMT_A8 || depth.description.format != D3DFMT_D16) {
+        return invalid_call;
+    }
+    return explicit_clear_backend_->clear_explicit_alpha_depth(*color.surface, *depth.surface, args[4], z);
 }
 
 std::uint32_t Win32D3d9::Impl::create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory) {
@@ -1100,6 +1199,10 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             switch (args[2]) {
             case D3DDEVTYPE_HAL:
+                if (explicit_clear_backend_ && current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
+                    args[3] == current_display_mode_->format && args[4] == D3DFMT_A8 && args[5] == D3DFMT_D16) {
+                    return S_OK;
+                }
                 if (args[3] == D3DFMT_X8R8G8B8 && args[4] == D3DFMT_X8R8G8B8 && args[5] == D3DFMT_D24S8 &&
                     supports_headless_fullscreen()) {
                     return S_OK;
@@ -1141,10 +1244,13 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 }
                 return invalid_call;
             }
-            return get_attachment(object, args[2] ? 2 : 0, args[4], memory);
+            return get_attachment(object, object.attachments[args[2] ? 2 : 0], args[4], memory);
         }
-        case get_target: return args[1] == 0 ? get_attachment(object, 0, args[2], memory) : invalid_call;
-        case get_depth: return get_attachment(object, 1, args[1], memory);
+        case get_target: return args[1] == 0 ? get_attachment(object, object.current[0], args[2], memory) : invalid_call;
+        case get_depth: return get_attachment(object, object.current[1], args[1], memory);
+        case set_render_target: return args[1] == 0 ? set_attachment(object, 0, args[2], args[0]) : invalid_call;
+        case set_depth_stencil: return set_attachment(object, 1, args[1], args[0]);
+        case clear_attachments: return clear_explicit_pair(object, args);
         // The bridge has no index buffer objects, so the binding always stays unbound.
         case set_indices: return args[1] ? invalid_call : S_OK;
         case get_indices:
@@ -1271,7 +1377,8 @@ std::optional<Win32ThunkDescription> Win32D3d9::describe(std::uint32_t address) 
 
 bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
     const auto thunk = decode(thread.eip);
-    const auto* entry = thunk ? method(*thunk, impl_->has_frame_sink(), impl_->has_draw_backend()) : nullptr;
+    const auto* entry = thunk
+        ? method(*thunk, impl_->has_frame_sink(), impl_->has_draw_backend(), impl_->has_explicit_clear_backend()) : nullptr;
     if (!entry) {
         return false;
     }
