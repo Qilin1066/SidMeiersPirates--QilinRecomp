@@ -4477,6 +4477,211 @@ def d3d9_lockable_backbuffer_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def d3d9_headless_fullscreen_fixture(path, mode):
+    image = single_module_fixture(path, ("Direct3DCreate9",), b"d3d9.dll")
+    struct.pack_into("<I", image, 0x80 + 24 + 108, 80)
+    for descriptor, lookup, table, module, entries in (
+        (20, 0x60, 0x80, 0x160, (0x100, 0x120)),
+        (40, 0x70, 0x90, 0x170, (0x140,)),
+    ):
+        struct.pack_into("<5I", image, IDATA_RAW + descriptor, IDATA_RVA + lookup, 0, 0,
+                         IDATA_RVA + module, IDATA_RVA + table)
+        for offset in (lookup, table):
+            struct.pack_into(f"<{len(entries)}I", image, IDATA_RAW + offset,
+                             *(IDATA_RVA + entry for entry in entries))
+    for offset, text in ((0x100, b"\0\0CreateWindowExA\0"), (0x120, b"\0\0DestroyWindow\0"),
+                         (0x140, b"\0\0QueryPerformanceCounter\0"), (0x160, b"user32.dll\0"),
+                         (0x170, b"kernel32.dll\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(text)] = text
+
+    params, hwnd, device, front, back, lock, ticks, factory, other = -116, -4, -8, -12, -16, -24, -40, -44, -48
+    code = bytearray(bytes.fromhex("89e583ec7489e731c0b91d000000fcf3ab"))
+    relocations = []
+
+    def expect(comparison, branch=0x74):
+        code.extend(comparison + bytes((branch, 2, 0x0F, 0x0B)))
+
+    def expect_result(value=0):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def assign(local, value):
+        code.extend(b"\xc7\x45" + struct.pack("<bI", local, value))
+
+    def expect_local(local, value):
+        expect(b"\x81\x7d" + struct.pack("<bI", local, value))
+
+    def load(opcode, local):
+        code.extend(bytes.fromhex(opcode) + struct.pack("<b", local))
+
+    def push_address(local):
+        load("8d45", local)
+        code.append(0x50)
+
+    def push(*values):
+        for value in values:
+            code.extend(bytes((0x6A, value)))
+
+    def call(slot):
+        relocations.append(0x3000 | (len(code) + 2))
+        code.extend(b"\xff\x15" + struct.pack("<I", IMAGE_BASE + slot))
+
+    def method(local, slot):
+        load("8b45", local)
+        code.extend(bytes.fromhex("8b1050ff52") + bytes((4 * slot,)))
+
+    def create_window(local, parent=None):
+        push(0, 0, 0)
+        if parent is None:
+            push(0)
+        else:
+            load("ff75", parent)
+        push(64, 64, 0, 0, 0, 0, 1, 0)
+        call(FIXTURE_IAT)
+        expect(bytes.fromhex("85c0"), branch=0x75)
+        load("8945", local)
+
+    def destroy_window():
+        load("ff75", hwnd)
+        call(FIXTURE_IAT + 4)
+        expect_result(1)
+
+    def query_clock(expected):
+        push_address(ticks)
+        call(IDATA_RVA + 0x90)
+        expect_result(1)
+        expect_local(ticks, expected)
+        expect_local(ticks + 4, 0)
+
+    def present(expected=0):
+        push(0, 0, 0, 0)
+        method(device, 17)
+        expect_result(expected)
+
+    def get_backbuffer(surface, index):
+        push_address(surface)
+        push(0, index, 0)
+        method(device, 18)
+        expect_result()
+
+    def lock_backbuffer(surface, flags):
+        push(flags, 0)
+        push_address(lock)
+        method(surface, 13)
+        expect_result()
+        expect_local(lock, 3200)
+        load("8b75", lock + 4)
+
+    push(32)
+    call(KERNEL_IAT)
+    expect(bytes.fromhex("85c0"), branch=0x75)
+    load("8945", factory)
+    if mode == "live":
+        push(22, 0)
+        method(factory, 6)
+        expect_result(1)
+        push_address(ticks)
+        push(0)
+        method(factory, 8)
+        expect_result()
+        for offset, value in ((0, 800), (4, 600), (8, 60), (12, 22)):
+            expect_local(ticks + offset, value)
+    if mode == "foreign":
+        assign(hwnd, 0x12345678)
+    else:
+        create_window(hwnd)
+    if mode == "child":
+        create_window(other, hwnd)
+        load("8b45", other)
+        load("8945", hwnd)
+    elif mode == "mismatched":
+        create_window(other)
+    elif mode == "destroyed":
+        destroy_window()
+    for offset, value in ((0, 800), (4, 600), (8, 22), (12, 2), (24, 1),
+                          (36, 1), (40, 75), (44, 1), (52, 1)):
+        assign(params + offset, value)
+    load("8b45", other if mode == "mismatched" else hwnd)
+    load("8945", params + 28)
+    push_address(device)
+    push_address(params)
+    push(0x24)
+    load("ff75", hwnd)
+    push(1, 0)
+    method(factory, 16)
+
+    if mode == "live":
+        expect_result()
+        get_backbuffer(front, 0)
+        get_backbuffer(back, 1)
+        for surface, color in ((front, 0x112233), (back, 0x445566)):
+            lock_backbuffer(surface, 0)
+            code.extend(b"\xc7\x06" + struct.pack("<I", color))
+        for surface in (front, back):
+            method(surface, 14)
+            expect_result()
+        present()
+        query_clock(16_666_667)
+        lock_backbuffer(front, 0x10)
+        expect(b"\x81\x3e" + struct.pack("<I", 0xFF445566))
+        method(front, 14)
+        expect_result()
+        present()
+        query_clock(33_333_334)
+        for surface in (front, back, device):
+            method(surface, 2)
+        destroy_window()
+    elif mode == "stale-present":
+        expect_result()
+        destroy_window()
+        present(0x8876086C)
+        query_clock(0)
+        method(device, 2)
+    else:
+        expect_result(0x8876086C)
+        expect_local(device, 0)
+    method(factory, 2)
+    code.extend(bytes.fromhex("83c474"))
+    expect(bytes.fromhex("39ec"))
+    code.extend(bytes.fromhex("31c0c3"))
+
+    assert len(code) <= 0x400, len(code)
+    write_kernel_fixture(path, image, code[:0x200], relocations)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:IDATA_RAW] = code[0x200:].ljust(0x200, b"\0")
+    header = 0x80 + 24 + 224
+    struct.pack_into("<I", image, header + 8, 0x400)
+    struct.pack_into("<I", image, header + 16, 0x400)
+    struct.pack_into("<I", image, header + 40 + 20, IDATA_RAW + 0x200)
+    struct.pack_into("<I", image, header + 80 + 20, RELOC_RAW + 0x200)
+    path.write_bytes(image)
+
+
+def test_d3d9_headless_fullscreen(exe, target, report):
+    option = "--vulkan-d3d9-headless-fullscreen"
+    profile = (option, "800", "600", "60")
+    for args in ((option, "800", "600"), (option, "-1", "600", "60"), (option, "800", "600", "0"),
+                 (option, "4294967296", "600", "60"), (option, "3840", "2160", "60"),
+                 (*profile, *profile)):
+        result = invoke(exe, target, report, *args)
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 2 and event["event"] == "diagnostic_error", (args, event)
+        detail = event["detail"]
+        assert detail == "Missing option value" or "fullscreen" in detail, (args, event)
+
+    for mode in ("disabled", "foreign", "mismatched", "child", "destroyed", "stale-present", "live"):
+        d3d9_headless_fullscreen_fixture(target, mode)
+        flags = ("--vulkan-d3d9",) if mode == "disabled" else profile
+        result = invoke(exe, target, report, "--strict-stubs", *flags)
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], (mode, events)
+        expected = [{"event": "execution_complete", "guest_exit_code": 0}]
+        if mode != "disabled":
+            expected.insert(0, {"event": "headless_fullscreen_complete", "frames_delivered": 2 if mode == "live" else 0,
+                                "virtual_elapsed_ns": 33_333_334 if mode == "live" else 0})
+        assert events == expected, (mode, events)
+    print("PASS: explicit virtual fullscreen mode, live guest HWNDs, two lockable buffers, paced frames and shared QPC")
+
+
 def test_vulkan_d3d9(exe):
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-d3d9-") as folder:
         root = Path(folder)
@@ -4578,6 +4783,7 @@ def test_vulkan_d3d9(exe):
             ("Release", "0x00000000"), ("Release", "0x00000000"), ("Release", "0x00000000"),
         ], events
         print("PASS: 800x600 Vulkan X8/D24S8 backbuffer upload, exact 3200-byte pitch and read-only replay")
+        test_d3d9_headless_fullscreen(exe, target, report)
 
         return 0
 

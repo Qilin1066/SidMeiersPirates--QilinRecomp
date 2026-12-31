@@ -8,6 +8,7 @@
 #include "x86_abi.hpp"
 
 #include <windows.h>
+#include <d3d9.h>
 #include <dxdiag.h>
 #include <winver.h>
 
@@ -17,6 +18,7 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <clocale>
 #include <cstring>
 #include <fcntl.h>
@@ -62,6 +64,7 @@ struct Options {
     std::vector<std::wstring> guest_arguments;
     std::vector<std::wstring> guest_environment;
     std::vector<std::uint32_t> trace_addresses;
+    std::optional<pirates::Win32D3d9DisplayMode> fullscreen_mode;
     std::uint64_t instruction_limit = 1'000'000;
     bool strict{};
     bool vulkan_d3d9{};
@@ -102,6 +105,29 @@ Options parse_args(int argc, wchar_t** argv) {
         if (argument == L"--strict-stubs") {
             options.strict = true;
         } else if (argument == L"--vulkan-d3d9") {
+            options.vulkan_d3d9 = true;
+        } else if (argument == L"--vulkan-d3d9-headless-fullscreen") {
+            if (options.fullscreen_mode) {
+                throw std::invalid_argument("Specify the headless fullscreen mode once");
+            }
+            const auto positive_decimal = [&] {
+                const auto value = next();
+                if (value.empty() || value.size() > 10 ||
+                    !std::ranges::all_of(value, [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+                    throw std::invalid_argument("Headless fullscreen requires positive decimal width, height and refresh rate");
+                }
+                const auto parsed = std::stoull(std::wstring(value));
+                if (!parsed || parsed > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::invalid_argument("Headless fullscreen mode field exceeds its positive 32-bit range");
+                }
+                return static_cast<std::uint32_t>(parsed);
+            };
+            const pirates::Win32D3d9DisplayMode mode{positive_decimal(), positive_decimal(), positive_decimal(),
+                                                    D3DFMT_X8R8G8B8};
+            if (!Win32D3d9::headless_fullscreen_mode_fits(mode, DiagnosticCpu::graphics_size)) {
+                throw std::invalid_argument("Headless fullscreen backbuffers exceed the diagnostic graphics arena");
+            }
+            options.fullscreen_mode = mode;
             options.vulkan_d3d9 = true;
         } else if (argument == L"--trace-thunk-entry") {
             options.trace_thunk_entry = true;
@@ -147,6 +173,24 @@ Options parse_args(int argc, wchar_t** argv) {
 }
 
 std::string hex32(std::uint32_t value) { return std::format("0x{:08x}", value); }
+
+class DiagnosticRefreshScheduler final : public pirates::Win32D3d9RefreshScheduler {
+public:
+    explicit DiagnosticRefreshScheduler(std::shared_ptr<pirates::ManualWin32Clock> clock) : clock_(std::move(clock)) {}
+
+    std::chrono::nanoseconds elapsed() const noexcept override { return clock_->elapsed(); }
+
+    bool wait_until(std::chrono::nanoseconds deadline) override {
+        const auto now = clock_->elapsed();
+        if (deadline > now) {
+            clock_->advance(deadline - now);
+        }
+        return true;
+    }
+
+private:
+    std::shared_ptr<pirates::ManualWin32Clock> clock_;
+};
 
 void print_trace(const Json& event) {
     std::cerr << event.dump(-1, ' ', true, Json::error_handler_t::replace) << '\n' << std::flush;
@@ -2153,6 +2197,7 @@ int wmain(int argc, wchar_t** argv) {
                          "                            [--data-dir DIR] [--max-instructions N]\n"
                          "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
                          "                            [--instruction-budget-only] [--vulkan-d3d9]\n"
+                         "                            [--vulkan-d3d9-headless-fullscreen WIDTH HEIGHT HZ]\n"
                          "                            [--trace-thunk-entry] [--trace-thunk-address ADDRESS]\n"
                          "                            [--trace-d3d9-return] TARGET\n";
             return options.help ? 0 : 2;
@@ -2260,10 +2305,28 @@ int wmain(int argc, wchar_t** argv) {
                                                                        DiagnosticCpu::media_size, true});
         const auto clock = std::make_shared<pirates::ManualWin32Clock>();
         const auto validation = options.vulkan_d3d9 ? std::make_shared<pirates::smoke::VulkanValidationLog>() : nullptr;
-        auto d3d9 = validation ? pirates::smoke::make_vulkan_d3d9_bridge(cpu.graphics_address(),
-                                                                      DiagnosticCpu::graphics_size, validation)
-                               : nullptr;
-        std::optional<Win32Thunks> thunks(std::in_place,
+        std::uint64_t fullscreen_frames{};
+        std::optional<Win32Thunks> thunks;
+        std::shared_ptr<Win32D3d9> d3d9;
+        if (const auto mode = options.fullscreen_mode) {
+            d3d9 = pirates::smoke::make_vulkan_d3d9_headless_fullscreen(cpu.graphics_address(), DiagnosticCpu::graphics_size,
+                validation,
+                pirates::Win32D3d9HeadlessFullscreen{
+                    .mode = *mode, .scheduler = std::make_shared<DiagnosticRefreshScheduler>(clock),
+                    .guest_window_is_live = [&](std::uint32_t window) {
+                        return thunks && thunks->owns_live_top_level_window(window);
+                    }},
+                [mode = *mode, &fullscreen_frames](const pirates::Win32D3d9Frame& frame) {
+                    if (frame.width != mode.width || frame.height != mode.height || frame.guest_format != mode.format) {
+                        return false;
+                    }
+                    ++fullscreen_frames;
+                    return true;
+                });
+        } else if (validation) {
+            d3d9 = pirates::smoke::make_vulkan_d3d9_bridge(cpu.graphics_address(), DiagnosticCpu::graphics_size, validation);
+        }
+        thunks.emplace(
             options.data_directory.empty() ? target.parent_path() : options.data_directory, Win32Thunks::MessageHandler{},
             media, pirates::Win32ThunkOptions{.clock = clock, .headless_diagnostics = true, .d3d9 = std::move(d3d9)});
         thunks->configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
@@ -3000,6 +3063,10 @@ int wmain(int argc, wchar_t** argv) {
             return static_cast<int>(GuestRunResult::fault);
         }
         if (result == GuestRunResult::completed) {
+            if (options.fullscreen_mode) {
+                print_trace(Json{{"event", "headless_fullscreen_complete"}, {"frames_delivered", fullscreen_frames},
+                                 {"virtual_elapsed_ns", clock->elapsed().count()}});
+            }
             print_trace(Json{{"event", "execution_complete"}, {"guest_exit_code", cpu.exit_code()}});
         }
         return static_cast<int>(result);
