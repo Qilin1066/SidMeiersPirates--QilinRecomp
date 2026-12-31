@@ -165,8 +165,12 @@ bool supports_iid(Interface type, const GUID& iid) noexcept {
            (type == Interface::surface && (iid == IID_IDirect3DSurface9 || iid == IID_IDirect3DResource9));
 }
 
+bool packed_color_format(std::uint32_t format) noexcept {
+    return format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5;
+}
+
 bool standalone_copy_format(std::uint32_t format) noexcept {
-    return format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5 || format == D3DFMT_A8;
+    return packed_color_format(format) || format == D3DFMT_A8;
 }
 
 bool supports_format(std::uint32_t format, bool depth) noexcept {
@@ -175,7 +179,7 @@ bool supports_format(std::uint32_t format, bool depth) noexcept {
 }
 
 bool supports_windowed_pair(std::uint32_t color, std::uint32_t depth) noexcept {
-    return (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8 || color == D3DFMT_R5G6B5) &&
+    return (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8 || packed_color_format(color)) &&
            (depth == D3DFMT_D16 || depth == D3DFMT_D24S8 || depth == D3DFMT_D24X8);
 }
 
@@ -475,7 +479,7 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
             return invalid_call;
         }
         if (!supports_windowed_pair(color_format, depth_format) || (depth_format != D3DFMT_D24S8 && backbuffers != 1) ||
-            (color_format == D3DFMT_R5G6B5 && (backbuffers != 1 || flags || !frame_sink_)) ||
+            (packed_color_format(color_format) && (backbuffers != 1 || flags || !frame_sink_)) ||
             !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
             !backend_->supports_attachment_pair(color_format, depth_format)) {
             return unavailable;
@@ -913,7 +917,7 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 }
                 return args[4] == D3DFMT_A8R8G8B8 ||
                        (args[4] == D3DFMT_X8R8G8B8 && backend_->supports_attachment_pair(args[4], D3DFMT_D24S8)) ||
-                       (args[4] == D3DFMT_R5G6B5 && frame_sink_ &&
+                       (packed_color_format(args[4]) && frame_sink_ &&
                         (backend_->supports_attachment_pair(args[4], D3DFMT_D16) ||
                          backend_->supports_attachment_pair(args[4], D3DFMT_D24S8) ||
                          backend_->supports_attachment_pair(args[4], D3DFMT_D24X8)))
@@ -1007,7 +1011,7 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 }
                 if (current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
                     args[3] == current_display_mode_->format &&
-                    (args[4] != D3DFMT_R5G6B5 || frame_sink_) &&
+                    (!packed_color_format(args[4]) || frame_sink_) &&
                     supports_windowed_pair(args[4], args[5]) && backend_->supports_attachment_pair(args[4], args[5])) {
                     return S_OK;
                 }

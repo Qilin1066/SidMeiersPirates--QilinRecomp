@@ -83,8 +83,12 @@ public:
     bool initialized{};
 };
 
+bool packed_color_format(std::uint32_t format) noexcept {
+    return format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5;
+}
+
 bool standalone_copy_format(std::uint32_t format) noexcept {
-    return format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5 || format == D3DFMT_A8;
+    return packed_color_format(format) || format == D3DFMT_A8;
 }
 
 std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexcept {
@@ -99,14 +103,11 @@ std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexc
     if (desc.format == D3DFMT_A8R8G8B8 || desc.format == D3DFMT_X8R8G8B8) {
         return vk::Format::eB8G8R8A8Unorm;
     }
-    if (desc.format == D3DFMT_R5G6B5 && !desc.lockable) {
-        return vk::Format::eR5G6B5UnormPack16;
+    if (packed_color_format(desc.format) && !desc.lockable) {
+        return desc.format == D3DFMT_R5G6B5 ? vk::Format::eR5G6B5UnormPack16 : vk::Format::eA1R5G5B5UnormPack16;
     }
-    if (!desc.implicit_color && !desc.lockable) {
-        switch (desc.format) {
-        case D3DFMT_X1R5G5B5: return vk::Format::eA1R5G5B5UnormPack16;
-        case D3DFMT_A8: return vk::Format::eA8UnormKHR;
-        }
+    if (desc.format == D3DFMT_A8 && !desc.implicit_color && !desc.lockable) {
+        return vk::Format::eA8UnormKHR;
     }
     return std::nullopt;
 }
@@ -125,7 +126,7 @@ std::optional<VulkanSurfaceDesc> surface_description(const Win32D3d9SurfaceDesc&
 }
 
 bool attachment_pair_formats(std::uint32_t color, std::uint32_t depth) noexcept {
-    return (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8 || color == D3DFMT_R5G6B5) &&
+    return (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8 || packed_color_format(color)) &&
            (depth == D3DFMT_D16 || depth == D3DFMT_D24S8 || depth == D3DFMT_D24X8);
 }
 
@@ -346,7 +347,8 @@ std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease colo
     constexpr auto depth_stages = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
     const auto color_format = color ? color->description().format : vk::Format::eUndefined;
     const auto depth_format = depth_stencil ? depth_stencil->description().format : vk::Format::eUndefined;
-    const bool supported_color = color_format == vk::Format::eB8G8R8A8Unorm || color_format == vk::Format::eR5G6B5UnormPack16;
+    const bool supported_color = color_format == vk::Format::eB8G8R8A8Unorm ||
+        color_format == vk::Format::eR5G6B5UnormPack16 || color_format == vk::Format::eA1R5G5B5UnormPack16;
     const bool has_stencil = depth_format == vk::Format::eD24UnormS8Uint;
     const bool depth_only = depth_format == vk::Format::eD16Unorm || depth_format == vk::Format::eX8D24UnormPack32;
     if (!color || !depth_stencil || !color->view() || !depth_stencil->view() ||
@@ -558,7 +560,8 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9
     if (!attachment_pair_formats(color_surface.guest_format, depth_surface.guest_format)) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
-    const auto alpha = color_surface.guest_format == D3DFMT_X8R8G8B8 ? 1.0f : 0.0f;
+    const auto alpha = color_surface.guest_format == D3DFMT_X8R8G8B8 ||
+                       color_surface.guest_format == D3DFMT_X1R5G5B5 ? 1.0f : 0.0f;
     const auto result = transfer_queue_->clear_attachments(std::move(color_lease), std::move(depth_lease),
         color_surface.initialized, depth_surface.initialized, {.float32 = std::array{0.0f, 0.0f, 0.0f, alpha}});
     if (result == S_OK) {
@@ -584,7 +587,10 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::capture_frame(const Win32D3d9Su
     const auto& surface = static_cast<const OwnedSurface&>(color);
     const auto& description = image->description();
     const bool rgb565 = surface.guest_format == D3DFMT_R5G6B5 && description.format == vk::Format::eR5G6B5UnormPack16;
-    if (!surface.implicit_color || !surface.initialized || (!rgb565 && description.format != vk::Format::eB8G8R8A8Unorm)) {
+    const bool x1rgb555 = surface.guest_format == D3DFMT_X1R5G5B5 && description.format == vk::Format::eA1R5G5B5UnormPack16;
+    const bool packed_color = rgb565 || x1rgb555;
+    if (!surface.implicit_color || !surface.initialized ||
+        (!packed_color && description.format != vk::Format::eB8G8R8A8Unorm)) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
     const auto [width, height] = description.extent;
@@ -594,20 +600,22 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::capture_frame(const Win32D3d9Su
     }
     Win32D3d9Frame captured{.width = width, .height = height, .guest_format = surface.guest_format,
                             .bgra = std::vector<std::byte>(*size)};
-    std::vector<std::byte> packed(rgb565 ? *size / 2 : 0);
-    const auto output = rgb565 ? std::span<std::byte>(packed) : std::span<std::byte>(captured.bgra);
+    std::vector<std::byte> packed(packed_color ? *size / 2 : 0);
+    const auto output = packed_color ? std::span<std::byte>(packed) : std::span<std::byte>(captured.bgra);
     const auto status = transfer_queue_->read_color(physical_, *image, output);
     if (status == S_OK) {
-        if (rgb565) {
+        if (packed_color) {
             const auto expand = [](std::uint32_t channel, std::uint32_t maximum) {
                 return static_cast<std::byte>((channel * 255 + maximum / 2) / maximum);
             };
+            const auto green_mask = rgb565 ? 63u : 31u;
+            const auto red_shift = rgb565 ? 11u : 10u;
             for (std::size_t index = 0; index < packed.size() / 2; ++index) {
                 std::uint16_t value{};
                 std::memcpy(&value, packed.data() + index * 2, sizeof(value));
                 captured.bgra[index * 4] = expand(value & 31u, 31);
-                captured.bgra[index * 4 + 1] = expand((value >> 5) & 63u, 63);
-                captured.bgra[index * 4 + 2] = expand(value >> 11, 31);
+                captured.bgra[index * 4 + 1] = expand((value >> 5) & green_mask, green_mask);
+                captured.bgra[index * 4 + 2] = expand((value >> red_shift) & 31u, 31);
                 captured.bgra[index * 4 + 3] = std::byte{0xff};
             }
         }

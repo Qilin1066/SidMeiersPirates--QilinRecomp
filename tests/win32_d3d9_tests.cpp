@@ -74,7 +74,7 @@ struct ProbeBackend final : Win32D3d9Backend {
     }
 
     bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override {
-        return (rgb565_depth_format && color == D3DFMT_R5G6B5 && depth == rgb565_depth_format) ||
+        return (packed_color && color == packed_color && depth == packed_depth) ||
                (offer_depth_only_pair && (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) &&
                 (depth == D3DFMT_D16 || depth == D3DFMT_D24X8)) ||
                (offer_pair && (color == D3DFMT_A8R8G8B8 || (offer_opaque_pair && color == D3DFMT_X8R8G8B8)) &&
@@ -164,7 +164,8 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t frame_captures{};
     std::size_t frame_uploads{};
     bool offer_pair{};
-    std::uint32_t rgb565_depth_format{};
+    std::uint32_t packed_color{};
+    std::uint32_t packed_depth{};
     bool offer_depth_only_pair{};
     bool offer_opaque_pair{};
     bool offer_lock{};
@@ -956,8 +957,7 @@ void verify_standalone_d24x8_depth() {
     std::puts("PASS: standalone D24X8 reports exact depth-only format, descriptor and transfer roles");
 }
 
-void verify_windowed_rgb565_pair(std::uint32_t depth) {
-    constexpr std::uint32_t color = D3DFMT_R5G6B5;
+void verify_windowed_packed_pair(std::uint32_t color, std::uint32_t depth) {
     constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
     const std::array<std::uint32_t, 14> params{
@@ -983,36 +983,38 @@ void verify_windowed_rgb565_pair(std::uint32_t depth) {
         guest.put(guest.parameters + 4 * index, params[index]);
     }
     check(type(true) == not_available && pair(depth) == not_available && create() == not_available,
-          "RGB565 pairing ignored backend capability");
-    guest.backend->rgb565_depth_format = depth;
+          "Packed color pairing ignored backend capability");
+    guest.backend->packed_color = color;
+    guest.backend->packed_depth = depth;
     check(type(true) == S_OK && type(false) == not_available && pair(depth) == S_OK &&
               pair(D3DFMT_D32) == not_available && !guest.backend->creations,
-          "RGB565 advertised an unsupported display or depth tuple, or allocated during a query");
+          "Packed color advertised an unsupported display or depth tuple, or allocated during a query");
     Fixture no_sink({desktop}, desktop);
-    no_sink.backend->rgb565_depth_format = depth;
+    no_sink.backend->packed_color = color;
+    no_sink.backend->packed_depth = depth;
     const auto no_sink_factory = no_sink.factory();
     check(no_sink.method(no_sink_factory, 9, {0, D3DDEVTYPE_HAL, display, color, 1}) == not_available &&
               no_sink.method(no_sink_factory, 12, {0, D3DDEVTYPE_HAL, display, color, depth}) == not_available &&
               no_sink.method(no_sink_factory, 2, {}) == 0,
-          "RGB565 pairing advertised without a frame sink");
+          "Packed color pairing advertised without a frame sink");
     guest.put(guest.parameters + 12, 2);
-    check(create() == not_available && !guest.get(guest.out), "RGB565 pairing accepted two backbuffers");
+    check(create() == not_available && !guest.get(guest.out), "Packed color pairing accepted two backbuffers");
     guest.put(guest.parameters + 12, 1);
     guest.put(guest.parameters + 44, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
-    check(create() == not_available && !guest.get(guest.out), "RGB565 pairing accepted a lockable backbuffer");
+    check(create() == not_available && !guest.get(guest.out), "Packed color pairing accepted a lockable backbuffer");
     guest.put(guest.parameters + 44, 0);
     check(create() == S_OK && guest.backend->pair_clears == 1 && guest.backend->creations == 2,
-          "RGB565 pair did not initialize an exact single backbuffer and depth surface");
+          "Packed color pair did not initialize an exact single backbuffer and depth surface");
     const auto device = guest.get(guest.out);
-    check(guest.method(device, 38, {0, guest.out}) == S_OK, "RGB565 device lost its render target");
+    check(guest.method(device, 38, {0, guest.out}) == S_OK, "Packed color device lost its render target");
     const auto target = guest.get(guest.out);
     check(guest.method(target, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == color &&
               guest.method(target, 13, {guest.scratch, 0, 0}) == invalid_call &&
               guest.method(device, 17, {0, 0, 0, 0}) == S_OK && delivered == 1 &&
               guest.method(target, 2, {}) == 0 && guest.method(device, 2, {}) == 0 &&
               guest.method(factory, 2, {}) == 0 && !guest.backend->live,
-          "RGB565 device did not present and retire within its nonlockable windowed profile");
-    std::printf("PASS: windowed RGB565 depth format %u exact capability, owned Present and retirement\n", depth);
+          "Packed color device did not present and retire within its nonlockable windowed profile");
+    std::printf("PASS: windowed packed color %u depth %u exact capability, owned Present and retirement\n", color, depth);
 }
 
 void verify_windowed_depth_only_pair(std::uint32_t depth) {
@@ -1979,9 +1981,11 @@ int main() {
         verify_standalone_copy_targets(D3DFMT_X1R5G5B5);
         verify_standalone_copy_targets(D3DFMT_A8);
         verify_standalone_d24x8_depth();
-        verify_windowed_rgb565_pair(D3DFMT_D16);
-        verify_windowed_rgb565_pair(D3DFMT_D24S8);
-        verify_windowed_rgb565_pair(D3DFMT_D24X8);
+        for (const auto color : {D3DFMT_R5G6B5, D3DFMT_X1R5G5B5}) {
+            for (const auto depth : {D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D24X8}) {
+                verify_windowed_packed_pair(color, depth);
+            }
+        }
         verify_windowed_depth_only_pair(D3DFMT_D16);
         verify_windowed_depth_only_pair(D3DFMT_D24X8);
         verify_standalone_x8_targets();
