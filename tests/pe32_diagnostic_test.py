@@ -2071,15 +2071,16 @@ def crt_case_fixture(path, symbol, mode, *, native_cp1252=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def crt_format_fixture(path, mode, *, via_argument_list=True):
+def crt_format_fixture(path, mode, *, via_argument_list=True, zero_ansi=None):
     stricmp_fixture(path, invalid="left")
     image = bytearray(path.read_bytes())
     version_path = mode == "version-path"
-    script_record = not via_argument_list and not version_path and mode != "dotted"
+    script_record = not via_argument_list and not version_path and mode != "dotted" and zero_ansi is None
     script_suffix = b" Type" if mode == "script-type" else b" ID"
     expected_success = mode in ("valid", "version-path", "dotted", "script-type")
     format_text = (
         b"\\StringFileInfo\\%04x%04x\\FileVersion\0" if version_path
+        else b"-%03d%s\0" if zero_ansi is not None
         else b"Script%d" + script_suffix + b"\0" if script_record else b"%d.%d.%d.%d\0"
     )
     symbol = b"vsprintf" if via_argument_list else b"sprintf"
@@ -2095,6 +2096,9 @@ def crt_format_fixture(path, mode, *, via_argument_list=True):
             ((0x10000, 0xFFFFFFFF), b"\\StringFileInfo\\10000ffffffff\\FileVersion"),
             ((0, 0), b"\\StringFileInfo\\00000000\\FileVersion"),
         )
+    elif zero_ansi is not None:
+        operand, suffix, expected = zero_ansi
+        cases = (((operand,), expected),)
     elif script_record:
         cases = (
             ((1,), b"Script1" + script_suffix),
@@ -2140,10 +2144,25 @@ def crt_format_fixture(path, mode, *, via_argument_list=True):
                 absolute(data_offset)
             data_offset += len(arguments)
             cleanup = 12
-        elif mode in ("bad-args", "unsupported"):
-            # The fixed arguments and return fit. The first variadic word would be above the mapped stack.
+        elif mode in ("bad-args", "unsupported", "truncated-suffix"):
+            # Set ESP one byte past the stack. Keep only the integer word for the truncated two-word case.
             code.extend(bytes.fromhex("8d6504"))
             cleanup = 8
+            if mode == "truncated-suffix":
+                code.extend(b"\x68" + struct.pack("<i", values[0]))
+                cleanup += 4
+        elif zero_ansi is not None:
+            # cdecl pushes the ANSI pointer before the signed decimal argument.
+            code.append(0x68)
+            if mode == "bad-suffix" or suffix is None:
+                code.extend(struct.pack("<I", 0x1000C if mode == "bad-suffix" else 0))
+            else:
+                assert IDATA_RAW + data_offset + len(suffix) + 1 <= RELOC_RAW
+                image[IDATA_RAW + data_offset:IDATA_RAW + data_offset + len(suffix) + 1] = suffix + b"\0"
+                absolute(data_offset)
+                data_offset += len(suffix) + 1
+            code.extend(b"\x68" + struct.pack("<i", values[0]))
+            cleanup = 16
         else:
             for value in reversed(values):
                 code.extend(b"\x68" + struct.pack("<I", value & 0xFFFFFFFF))
@@ -7277,6 +7296,33 @@ def test_diagnostic_crt(exe):
             if size is not None:
                 assert event["size"] == size, event
         print("PASS: diagnostic CRT sprintf script ID/type, checked formatted output, variadic words and cdecl stack")
+
+        for case in (
+            (0, b"", b"-000"),
+            (9, b"x%\xe9y", b"-009x%\xe9y"),
+            (8, None, b"-008(null)"),
+            (-1, b"x", b"--01x"),
+            (-42, b".bin", b"--42.bin"),
+            (-0x80000000, b"min", b"--2147483648min"),
+            (0x7FFFFFFF, b"max", b"-2147483647max"),
+        ):
+            crt_format_fixture(sprintf_target, "valid", via_argument_list=False, zero_ansi=case)
+            result = invoke(exe, sprintf_target, sprintf_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(sprintf_report) == [], (case, result.stderr)
+        for mode, address, access, size in (
+            ("bad-suffix", 0x1000C, "read_string", None),
+            ("bad-output", 0x10008, "write", 11),
+            ("short-output", 0x7003FFF6, "write", 11),
+            ("truncated-suffix", 0x7003FFFC, "read", 8),
+        ):
+            crt_format_fixture(sprintf_target, mode, via_argument_list=False, zero_ansi=(9, b"suffix", b"-009suffix"))
+            result = invoke(exe, sprintf_target, sprintf_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
+            if size is not None:
+                assert event["size"] == size, event
+        print("PASS: diagnostic CRT sprintf signed width, ANSI suffix and checked cdecl bounds")
 
         vsnprintf_target = root / "vsnprintf.exe"
         vsnprintf_report = root / "vsnprintf-stubs.hpp"

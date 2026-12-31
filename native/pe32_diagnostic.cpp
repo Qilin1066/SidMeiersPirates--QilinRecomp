@@ -3730,7 +3730,8 @@ int wmain(int argc, wchar_t** argv) {
                         const bool script_id = !via_argument_list && format == "Script%d ID";
                         const bool script_type = !via_argument_list && format == "Script%d Type";
                         const bool script_record = script_id || script_type;
-                        if (!version_path && !script_record && format != "%d.%d.%d.%d") {
+                        const bool audio_suffix = !via_argument_list && format == "-%03d%s";
+                        if (!version_path && !script_record && !audio_suffix && format != "%d.%d.%d.%d") {
                             unsupported = true;
                             Json event{{"event", "unsupported_crt_format"},
                                        {"severity", fatal_unsupported ? "fatal" : "warning"},
@@ -3747,7 +3748,7 @@ int wmain(int argc, wchar_t** argv) {
                         constexpr std::uint32_t word_size = sizeof(std::uint32_t);
                         // The cdecl frame check covers the return address and both fixed sprintf arguments.
                         const auto first_word = via_argument_list ? args[2] : current.esp + 3 * word_size;
-                        const auto count = script_record ? 1u : (version_path ? 2u : 4u);
+                        const auto count = script_record ? 1u : (version_path || audio_suffix ? 2u : 4u);
                         const auto values = guest.read(first_word, count * word_size);
                         const auto word = [&](std::size_t index) {
                             return pirates::x86_abi::read32(values, index * word_size);
@@ -3758,6 +3759,10 @@ int wmain(int argc, wchar_t** argv) {
                         std::string text;
                         if (script_record) {
                             text = std::format("Script{} {}", signed_word(0), script_id ? "ID" : "Type");
+                        } else if (audio_suffix) {
+                            const auto suffix_address = word(1);
+                            const auto suffix = suffix_address ? guest.string(suffix_address) : std::string_view{"(null)"};
+                            text = std::format("-{:03d}{}", signed_word(0), suffix);
                         } else if (version_path) {
                             text = std::format("\\StringFileInfo\\{:04x}{:04x}\\FileVersion", word(0), word(1));
                         } else {
