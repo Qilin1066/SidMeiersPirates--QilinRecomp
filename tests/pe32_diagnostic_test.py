@@ -3091,6 +3091,135 @@ def test_miles_lifecycle(exe, root):
     print("PASS: Miles startup/shutdown stdcall memory hooks, allocation sizes, FIFO release and checked callback failures")
 
 
+def miles_digital_driver_fixture(path, output_mask):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+    cursor = 0xD0
+
+    def data(offset, value):
+        assert IDATA_RAW + offset + len(value) <= RELOC_RAW
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        return IDATA_RVA + offset
+
+    for index, (module, module_offset, lookup, iat, names) in enumerate((
+        (b"mss32.dll", 0xB0, 0x40, 0x80, (
+            b"_AIL_mem_use_malloc@4", b"_AIL_mem_use_free@4", b"_AIL_startup@0", b"_AIL_shutdown@0",
+            b"_AIL_open_digital_driver@16", b"_AIL_close_digital_driver@4", b"_AIL_digital_configuration@16",
+        )),
+        (b"msvcr71.dll", 0xC0, 0x60, 0xA0, (b"malloc", b"free")),
+    )):
+        struct.pack_into("<5I", image, IDATA_RAW + index * 20, IDATA_RVA + lookup, 0, 0,
+                         data(module_offset, module + b"\0"), IDATA_RVA + iat)
+        for entry, name in enumerate(names):
+            symbol = b"\0\0" + name + b"\0"
+            name_rva = data(cursor, symbol)
+            cursor += len(symbol)
+            for table in (lookup, iat):
+                struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, name_rva)
+
+    sizes = (37888, 19200, 884, 1440, 58640, 43520, 448, 884, 1440, 58640, 43520)
+    release_indices = (5, 3, 4, 2, 10, 8, 9, 7, 0, 1, 6)
+    sizes_offset = (cursor + 3) & ~3
+    sizes_rva = data(sizes_offset, struct.pack(f"<{len(sizes)}I", *sizes))
+    releases_rva = data(sizes_offset + 4 * len(sizes), bytes(release_indices))
+
+    # EBX points to two counters, saved guest allocation addresses, and canary-filled query storage.
+    code = bytearray(bytes.fromhex("89e581ec8000000089e389e7b920000000b8a5a5a5a5fcf3ab31c08903894304"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        address(b"\xff\x15", slot)
+
+    def expect(comparison, condition=0x74):
+        code.extend(comparison + bytes((condition, 2, 0x0F, 0x0B)))
+
+    def expect_field(offset, value):
+        expect(bytes((0x81, 0x7B, offset)) + struct.pack("<I", value))
+
+    def set_callback(slot):
+        code.append(0x68)
+        relocation = len(code)
+        relocations.append(0x3000 | relocation)
+        code.extend(bytes(4))
+        call(FIXTURE_IAT + slot)
+        return relocation
+
+    def open_driver(allocation_index):
+        code.extend(bytes.fromhex("6a006a026a106822560000"))
+        call(FIXTURE_IAT + 16)
+        expect(bytes((0x3B, 0x43, 8 + 4 * allocation_index)))
+        code.extend(bytes.fromhex("89c6"))
+        expect(bytes.fromhex("39dc"))
+
+    alloc_callback = set_callback(0)
+    free_callback = set_callback(4)
+    call(FIXTURE_IAT + 8)
+    expect(bytes.fromhex("83f801"))
+    open_driver(2)
+    expect_field(0, 7)
+    for bit, offset in ((4, 0x50), (2, 0x48), (1, 0x40)):
+        code.extend(bytes((0x8D, 0x43, offset, 0x50)) if output_mask & bit else b"\x6a\0")
+    code.append(0x56)
+    call(FIXTURE_IAT + 24)
+    expect(bytes.fromhex("83f801"))
+    expect(bytes.fromhex("39dc"))
+    expect_field(0x40, 22050 if output_mask & 1 else 0xA5A5A5A5)
+    expect_field(0x44, 0xA5A5A5A5)
+    expect_field(0x48, 3 if output_mask & 2 else 0xA5A5A5A5)
+    expect_field(0x4C, 0xA5A5A5A5)
+    description = b"DirectSound - MSS Mixer\0"
+    if not output_mask & 4:
+        description = b"\xa5" * len(description)
+    for index, (word,) in enumerate(struct.iter_unpack("<I", description)):
+        expect_field(0x50 + index * 4, word)
+    expect_field(0x68, 0xA5A5A5A5)
+
+    code.append(0x56)
+    call(FIXTURE_IAT + 20)
+    expect(bytes.fromhex("85c0"))
+    expect_field(4, 4)
+    open_driver(7)
+    expect_field(0, 11)
+    call(FIXTURE_IAT + 12)  # Shutdown retires the reopened driver before releasing startup pools and cache.
+    expect(bytes.fromhex("83f801"))
+    expect_field(4, 11)
+    expect(bytes.fromhex("39dc"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+
+    struct.pack_into("<I", code, alloc_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes.fromhex("8b0b83f90b"), condition=0x72)
+    address(b"\xba", sizes_rva)
+    expect(bytes.fromhex("8b048a39442404"))
+    code.extend(bytes.fromhex("51ff742408"))
+    call(KERNEL_IAT)
+    code.extend(bytes.fromhex("83c4045989448b08ff03c20400"))
+
+    struct.pack_into("<I", code, free_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes.fromhex("8b4b0483f90b"), condition=0x72)
+    address(b"\xba", releases_rva)
+    expect(bytes.fromhex("0fb60c0a8b448b0839442404"))
+    code.append(0x50)
+    call(KERNEL_IAT + 4)
+    code.extend(bytes.fromhex("83c404ff4304c20400"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def test_miles_digital_driver(exe, root):
+    target, report = root / "miles-digital-driver.exe", root / "miles-digital-driver-stubs.hpp"
+    for output_mask in range(8):
+        miles_digital_driver_fixture(target, output_mask)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (output_mask, result.stderr)
+    print("PASS: Miles digital open/reopen, optional PCM configuration, ordered close and shutdown callbacks")
+
+
 def legacy_string_import_fixture(path, length):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -6264,6 +6393,7 @@ def test_diagnostic_crt(exe):
             assert event["event"] == "runtime_error" and event["detail"] == detail, event
         print("PASS: diagnostic CRT qsort complete records, guest comparators with nested imports, cdecl and bounds")
         test_miles_lifecycle(exe, root)
+        test_miles_digital_driver(exe, root)
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pcm_ring.hpp"
 #include "win32_thunks.hpp"
 
 #include <guiddef.h>
@@ -51,6 +52,9 @@ public:
     bool invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented = nullptr,
                 Win32Trace* trace = nullptr);
     [[nodiscard]] Win32MilesMemoryHooks miles_memory_hooks() const;
+    void open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes);
+    [[nodiscard]] bool close_miles_digital_driver(std::uint32_t handle);
+    [[nodiscard]] std::optional<PcmFormat> miles_digital_driver_format(std::uint32_t handle) const;
     void on_message(const X86WindowMessage& message);
     // Publish completed waveform header flags at a guest-memory synchronization point.
     void service(const X86Memory& memory);

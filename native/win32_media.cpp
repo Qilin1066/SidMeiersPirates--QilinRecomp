@@ -659,6 +659,27 @@ public:
         const std::lock_guard lock(mutex_);
         return {miles_malloc_, miles_free_};
     }
+
+    void open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes) {
+        const std::lock_guard lock(mutex_);
+        if (!handle || ring_bytes > max_audio_bytes || !miles_drivers_.try_emplace(handle, format, ring_bytes).second) {
+            throw std::invalid_argument("Invalid Miles digital driver registration");
+        }
+    }
+
+    bool close_miles_digital_driver(std::uint32_t handle) {
+        const std::lock_guard lock(mutex_);
+        return miles_drivers_.erase(handle) != 0;
+    }
+
+    std::optional<PcmFormat> miles_digital_driver_format(std::uint32_t handle) {
+        const std::lock_guard lock(mutex_);
+        if (const auto driver = miles_drivers_.find(handle); driver != miles_drivers_.end()) {
+            return driver->second.format;
+        }
+        return std::nullopt;
+    }
+
     void message(const X86WindowMessage& message) {
         const std::lock_guard lock(mutex_);
         if (focus_message(message)) { return; }
@@ -741,6 +762,7 @@ private:
     Arena::Block redist_directory_{};
     std::uint32_t miles_malloc_ = miles_default_malloc;
     std::uint32_t miles_free_ = miles_default_free;
+    std::unordered_map<std::uint32_t, PcmRing> miles_drivers_;
     bool headless_;
     std::function<std::optional<Win32GamepadState>()> poll_gamepad_;
     XInputGamepad physical_gamepad_;
@@ -1533,6 +1555,7 @@ void Win32Media::Impl::replace_audio_endpoint(std::uint64_t generation) noexcept
         for (auto& [handle, wave] : waves_) {
             for (auto& job : wave.jobs) { job.pcm.discard_unretired(); }
         }
+        for (auto& [handle, pcm] : miles_drivers_) { pcm.discard_unretired(); }
         submitted_frames_ = 0;
     }
     endpoint_generation_ = generation;
@@ -1550,6 +1573,7 @@ void Win32Media::Impl::retire_audio(std::uint32_t padding, std::uint64_t generat
         if (object.buffer) { object.buffer->pcm.retire(played); }
     }
     for (auto& [handle, wave] : waves_) { retire_wave(wave, played); }
+    for (auto& [handle, pcm] : miles_drivers_) { pcm.retire(played); }
 }
 
 template<class Submit>
@@ -1575,6 +1599,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         for (auto& [address, object] : objects_) {
             if (object.buffer) { mix(object.buffer->pcm, 0); }
         }
+        for (auto& [handle, pcm] : miles_drivers_) { mix(pcm, 0); }
         for (auto& [handle, wave] : waves_) {
             if (wave.paused) { continue; }
             std::size_t offset = 0;
@@ -1601,6 +1626,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         for (auto& [address, object] : objects_) {
             if (object.buffer) { object.buffer->pcm.retire(submitted_frames_); }
         }
+        for (auto& [handle, pcm] : miles_drivers_) { pcm.retire(submitted_frames_); }
     }
 }
 
@@ -1610,6 +1636,16 @@ Win32Media::~Win32Media() = default;
 std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_table; }
 
 Win32MilesMemoryHooks Win32Media::miles_memory_hooks() const { return impl_->miles_memory_hooks(); }
+
+void Win32Media::open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes) {
+    impl_->open_miles_digital_driver(handle, format, ring_bytes);
+}
+
+bool Win32Media::close_miles_digital_driver(std::uint32_t handle) { return impl_->close_miles_digital_driver(handle); }
+
+std::optional<PcmFormat> Win32Media::miles_digital_driver_format(std::uint32_t handle) const {
+    return impl_->miles_digital_driver_format(handle);
+}
 
 std::optional<Win32ThunkDescription> Win32Media::describe(std::uint32_t address) noexcept {
     if (const auto hook = miles_default_memory_hook(address); !hook.empty()) {

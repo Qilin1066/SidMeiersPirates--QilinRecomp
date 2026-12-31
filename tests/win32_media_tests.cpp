@@ -196,6 +196,50 @@ void miles_memory_hooks() {
     verify_default(default_free, "AIL_default_free");
 }
 
+void miles_digital_driver() {
+    Fixture guest;
+    Fixture other;
+    constexpr auto handle = Fixture::data;
+    constexpr PcmFormat requested_format{22050, 2, 16};
+    constexpr std::uint32_t ring_bytes = 32768;
+    guest.media->open_miles_digital_driver(handle, requested_format, ring_bytes);
+    const auto configured = guest.media->miles_digital_driver_format(handle);
+    check(configured && configured->rate == requested_format.rate && configured->channels == requested_format.channels &&
+              configured->bits == requested_format.bits && configured->frame_bytes() == 4,
+          "Miles digital driver did not retain the requested PCM format");
+    check(!other.media->miles_digital_driver_format(handle) && !other.media->close_miles_digital_driver(handle),
+          "Another media instance unexpectedly owned the digital driver");
+
+    try {
+        guest.media->open_miles_digital_driver(handle, {44100, 1, 8}, 1024);
+        check(false, "Miles accepted reuse of a live driver identity");
+    } catch (const std::invalid_argument&) {
+        const auto retained = guest.media->miles_digital_driver_format(handle);
+        check(retained && retained->rate == 22050 && retained->channels == 2 && retained->bits == 16,
+              "Failed Miles driver open changed the live format");
+    }
+    try {
+        guest.media->open_miles_digital_driver(handle + 4, requested_format, ring_bytes - 1);
+        check(false, "Miles accepted a partial PCM frame");
+    } catch (const std::invalid_argument&) {
+        check(!guest.media->miles_digital_driver_format(handle + 4), "Invalid PCM geometry registered a driver");
+    }
+
+    std::array<std::int16_t, 32> output;
+    output.fill(1234);
+    guest.media->render_headless(output);
+    check(std::ranges::all_of(output, [](auto value) { return value == 0; }),
+          "Miles driver submitted audio without a guest voice");
+    check(guest.media->close_miles_digital_driver(handle) && !guest.media->miles_digital_driver_format(handle) &&
+              !guest.media->close_miles_digital_driver(handle),
+          "Miles digital driver was not retired exactly once");
+    guest.media->open_miles_digital_driver(handle, requested_format, ring_bytes);
+    const auto reopened = guest.media->miles_digital_driver_format(handle);
+    check(reopened && reopened->rate == 22050 && guest.media->close_miles_digital_driver(handle),
+          "Miles could not reuse an address after its guest allocation was retired");
+    std::puts("PASS: Miles guest driver PCM format, silent open, independent ownership and checked retirement");
+}
+
 std::uint32_t make_sound(Fixture& guest, std::uint32_t bytes) {
     check(guest.call("DirectSoundCreate8", {0, out, 0}) == DS_OK, "DirectSoundCreate8 failed");
     const auto sound = guest.get(out);
@@ -2005,6 +2049,7 @@ int main(int argc, char* argv[]) {
         }
         miles_redist_directory();
         miles_memory_hooks();
+        miles_digital_driver();
         Fixture guest;
         sound_wrap(guest);
         Fixture waveform;
