@@ -1705,6 +1705,7 @@ constexpr Pe32ImportThunk send_input{"user32.dll", std::string_view("SendInput")
 constexpr Pe32ImportThunk crt_exit{"msvcr71.dll", std::string_view("exit"), 0xf1100360};
 constexpr Pe32ImportThunk crt_ci_pow{"msvcr71.dll", std::string_view("_CIpow"), 0xf1100370};
 constexpr Pe32ImportThunk crt_sprintf{"msvcr71.dll", std::string_view("sprintf"), 0xf1100380};
+constexpr Pe32ImportThunk crt_vsnprintf{"msvcr71.dll", std::string_view("_vsnprintf"), 0xf1100390};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2513,6 +2514,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_strncmp,
             crt_vsprintf,
             crt_sprintf,
+            crt_vsnprintf,
             crt_tolower,
             crt_delete_scalar,
             crt_strlwr,
@@ -2998,6 +3000,41 @@ int wmain(int argc, wchar_t** argv) {
                         return static_cast<std::uint32_t>(text.size());
                     });
                     if (unsupported && fatal_unsupported) {
+                        return false;
+                    }
+                    current = result;
+                    return true;
+                }
+                if (current.eip == crt_vsnprintf.guest_address) {
+                    auto result = current;
+                    bool unsupported = false;
+                    pirates::x86_abi::cdecl_call(result, guest, 4, [&](auto args) {
+                        const auto literal = guest.string(args[2]);
+                        if (literal.find('%') != std::string_view::npos) {
+                            unsupported = true;
+                            Json event{{"event", "unsupported_crt_format"},
+                                       {"severity", "fatal"},
+                                       {"module", crt_vsnprintf.module},
+                                       {"symbol", std::get<std::string_view>(crt_vsnprintf.symbol)},
+                                       {"eip", hex32(current.eip)},
+                                       {"format_address", hex32(args[2])}};
+                            if (options.strict) {
+                                event.update(cpu.snapshot());
+                            }
+                            print_trace(event);
+                            return UINT32_MAX;
+                        }
+                        const std::size_t capacity = args[1];
+                        const auto copied = std::min(literal.size(), capacity);
+                        // MSVCR71 includes the NUL only when the literal is shorter than the buffer.
+                        const auto write_size = copied + (literal.size() < capacity ? 1u : 0u);
+                        if (write_size != 0) {
+                            const auto output = guest.write(args[0], write_size);
+                            std::memmove(output.data(), literal.data(), output.size());
+                        }
+                        return literal.size() > capacity ? UINT32_MAX : static_cast<std::uint32_t>(literal.size());
+                    });
+                    if (unsupported) {
                         return false;
                     }
                     current = result;

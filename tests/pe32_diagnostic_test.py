@@ -2149,6 +2149,63 @@ def crt_format_fixture(path, mode, *, via_argument_list=True):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def vsnprintf_fixture(path, literal, capacity, expected_return=None, expected_output=b"", *, mode="valid"):
+    stricmp_fixture(path, invalid="left")
+    image = bytearray(path.read_bytes())
+    for offset, value in ((0xD0, b"\0\0_vsnprintf\0"), (0x140, literal + b"\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0)
+
+    code = bytearray(bytes.fromhex("89e583ec408d7424046a00"))
+    relocations = []
+
+    def reloc32(rva):
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        reloc32(slot)
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    call(KERNEL_IAT + 4)  # Seed LastError via CloseHandle(NULL).
+    expect(bytes.fromhex("3d00000000"))
+    code.extend(bytes.fromhex("89e7b910000000b8a5a5a5a5fcf3ab"))
+    if mode in ("end-with-room", "end-exact", "short-output"):
+        # The entry return address occupies the final four bytes of the stack region.
+        code.extend(bytes.fromhex("8b5d008d75ff" if mode == "end-with-room" else "8b5d0089ee"))
+    code.extend(bytes.fromhex("680000010068"))  # Unmapped va_list, followed by format address.
+    if mode == "bad-format":
+        code.extend(struct.pack("<I", 0x10004))
+    else:
+        reloc32(IDATA_RVA + 0x140)
+    code.extend(b"\x68" + struct.pack("<I", capacity))
+    if mode in ("bad-output", "no-output", "unsupported"):
+        code.extend(bytes.fromhex("6808000100"))
+    else:
+        code.append(0x56)
+    call(FIXTURE_IAT)
+    code.extend(bytes.fromhex("83c410"))  # cdecl argument cleanup
+    if expected_return is not None:
+        expect(b"\x3d" + struct.pack("<i", expected_return))
+        for offset, value in enumerate(expected_output):
+            expect(bytes((0x80, 0x7E, offset, value)))
+        if mode in ("end-with-room", "end-exact"):
+            code.extend(bytes.fromhex("895d00"))  # Restore the entry return address.
+        else:
+            expect(bytes.fromhex("807effa5"))
+            expect(bytes((0x80, 0x7E, len(expected_output), 0xA5)))
+        call(KERNEL_IAT)
+        expect(bytes.fromhex("3d06000000"))
+        expect(bytes.fromhex("8d45c039c4"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def module_filename_fixture(path, *, invalid_output=None):
     image = single_module_fixture(path, ("GetModuleFileNameA", "GetLastError"))
     expected = str(path.absolute()).encode("mbcs", errors="replace")
@@ -5913,6 +5970,38 @@ def test_diagnostic_crt(exe):
             if size is not None:
                 assert event["size"] == size, event
         print("PASS: diagnostic CRT sprintf script ID/type, checked formatted output, variadic words and cdecl stack")
+
+        vsnprintf_target = root / "vsnprintf.exe"
+        vsnprintf_report = root / "vsnprintf-stubs.hpp"
+        for literal, capacity, expected_return, output, mode in (
+            (b"ahoy", 0, -1, b"", "no-output"), (b"ahoy", 1, -1, b"a", "valid"),
+            (b"ahoy", 3, -1, b"aho", "valid"), (b"ahoy", 4, 4, b"ahoy", "valid"),
+            (b"ahoy", 5, 4, b"ahoy\0", "valid"), (b"ahoy", 512, 4, b"ahoy\0", "valid"),
+            (b"", 0, 0, b"", "no-output"), (b"", 1, 0, b"\0", "valid"),
+            (b"", 512, 0, b"\0", "valid"),
+            (b"ahoy", 512, 4, b"ahoy\0", "end-with-room"), (b"ahoy", 4, 4, b"ahoy", "end-exact"),
+        ):
+            vsnprintf_fixture(vsnprintf_target, literal, capacity, expected_return, output, mode=mode)
+            result = invoke(exe, vsnprintf_target, vsnprintf_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(vsnprintf_report) == [], (literal, capacity, mode, result.stderr)
+        vsnprintf_fixture(vsnprintf_target, b"%s", 8, mode="unsupported")
+        for options in (("--strict-stubs",), ()):
+            result = invoke(exe, vsnprintf_target, vsnprintf_report, *options)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(vsnprintf_report) == [], event
+            assert (event["event"], event["severity"], event["module"], event["symbol"]) == (
+                "unsupported_crt_format", "fatal", "msvcr71.dll", "_vsnprintf"), event
+            assert event["format_address"] == f"0x{IMAGE_BASE + IDATA_RVA + 0x140:08x}", event
+        for mode, address, access, size in (
+            ("bad-format", 0x10004, "read_string", 1), ("bad-output", 0x10008, "write", 5),
+            ("short-output", 0x7003FFFC, "write", 5),
+        ):
+            vsnprintf_fixture(vsnprintf_target, b"ahoy", 512, mode=mode)
+            result = invoke(exe, vsnprintf_target, vsnprintf_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert (event["guest_address"], event["access"], event["size"]) == (f"0x{address:08x}", access, size), event
+        print("PASS: diagnostic CRT _vsnprintf literal truncation, exact fit, bounded writes and cdecl stack")
 
 
 def test_diagnostic_win32(exe):
