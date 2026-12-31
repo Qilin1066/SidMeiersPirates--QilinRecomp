@@ -2935,7 +2935,7 @@ def test_com_creation_metadata(exe, root):
 
 
 def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_DisplayDevices",
-                   expected_major=None):
+                   expected_versions=None):
     fixture(path)
     image = bytearray(path.read_bytes())
     names = {
@@ -2970,6 +2970,10 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
         offset = IDATA_RAW + rva - IDATA_RVA
         image[offset:offset + len(name)] = name
     request_offset = 0xF0
+    version_query = mode.startswith("system-version")
+    request_names = request_name if isinstance(request_name, tuple) else (request_name,)
+    request_data = tuple((value + "\0").encode("utf-16le") if isinstance(value, str) else value
+                         for value in request_names)
 
     # Hold interface pointers and out slots in a guest stack frame independent of stdcall cleanup.
     code = bytearray(bytes.fromhex("89e583ec4089e3"))  # mov ebp,esp / sub esp,64 / mov ebx,esp
@@ -3054,11 +3058,12 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
         expect_eax(result)
         expect_local(destination, 0, equal=bool(result))
 
-    def push_request():
-        if isinstance(request_name, int):
-            code.extend(b"\x68" + struct.pack("<I", request_name))
+    def push_request(index=0):
+        value = request_data[index]
+        if isinstance(value, int):
+            code.extend(b"\x68" + struct.pack("<I", value))
         else:
-            address(b"\x68", RELOC_RVA + request_offset)
+            address(b"\x68", RELOC_RVA + request_offset + sum(map(len, request_data[:index])))
 
     push(0)
     call(KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError=6.
@@ -3137,11 +3142,13 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                 expect(bytes.fromhex("833800"))  # Retired root vptr was cleared.
                 code.extend(bytes.fromhex("50ffd6"))  # A cached Release on retired this is safe.
                 expect_eax(0x80070057)
-            elif mode in ("system-info", "system-property") or mode.startswith("system-major"):
-                get_child(first_root, second_root, wrong_child_name, 0x80070057)
+            elif mode in ("system-info", "system-property") or version_query:
+                if not version_query:
+                    get_child(first_root, second_root, wrong_child_name, 0x80070057)
                 get_child(first_root, second_root, child_name, 0)
-                code.extend(bytes.fromhex("8b4304"))
-                expect(bytes.fromhex("394308"), equal=False)
+                if not version_query:
+                    code.extend(bytes.fromhex("8b4304"))
+                    expect(bytes.fromhex("394308"), equal=False)
                 for receiver in (provider, first_root):
                     method(receiver, 2)
                     expect_eax(0)
@@ -3151,33 +3158,34 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                     for references in (1, 0):
                         method(second_root, 2)
                         expect_eax(references)
-                elif mode.startswith("system-major"):
-                    values = (0xA5A50013 if mode == "system-major-occupied" else 0xA5A50000,
-                              0xA5A5A5A5, 0x5A5A5A5A, 0x5A5A5A5A)
+                elif version_query:
                     guards = {local_params - 4: 0x13579BDF, local_params + 16: 0x2468ACE0}
                     for offset, value in guards.items():
                         set_local(offset, value)
-                    for index, value in enumerate(values):
-                        set_local(local_params + 4 * index, value)
-                    if mode == "system-major-null":
-                        push(0)
-                    elif mode == "system-major-readonly":
-                        address(b"\x68", params)
-                    else:
-                        local(local_params)
-                    push_request()
-                    method(second_root, 8)
-                    if mode == "system-major":
-                        status, major = expected_major
-                        expect_eax(status)
-                        if major is not None:
-                            values = (19, 0, major, 0)
-                    elif mode != "system-major-readonly":
-                        expect_eax(0x80070057)
-                    for index, value in enumerate(values):
-                        expect_local(local_params + 4 * index, value)
-                    for offset, value in guards.items():
-                        expect_local(offset, value)
+                    for query_index, name in enumerate(request_names):
+                        values = (0xA5A50013 if mode == "system-version-occupied" else 0xA5A50000,
+                                  0xA5A5A5A5, 0x5A5A5A5A, 0x5A5A5A5A)
+                        for index, value in enumerate(values):
+                            set_local(local_params + 4 * index, value)
+                        if mode == "system-version-null":
+                            push(0)
+                        elif mode == "system-version-readonly":
+                            address(b"\x68", params)
+                        else:
+                            local(local_params)
+                        push_request(query_index)
+                        method(second_root, 8)
+                        if mode == "system-version":
+                            status, scalar = expected_versions[name]
+                            expect_eax(status)
+                            if scalar is not None:
+                                values = (19, 0, scalar, 0)
+                        elif mode != "system-version-readonly":
+                            expect_eax(0x80070057)
+                        for index, value in enumerate(values):
+                            expect_local(local_params + 4 * index, value)
+                        for offset, value in guards.items():
+                            expect_local(offset, value)
                     method(second_root, 2)
                     expect_eax(0)
                 else:
@@ -3205,12 +3213,12 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
     code.extend(bytes.fromhex("89ec31c0c3"))
     assert len(code) <= IDATA_RAW - TEXT_RAW, len(code)
     write_kernel_fixture(path, image, code, relocations)
-    if (mode in ("unsupported", "system-property") or mode.startswith("system-major")) and not isinstance(request_name, int):
-        request_data = (request_name + "\0").encode("utf-16le") if isinstance(request_name, str) else request_name
+    if (mode in ("unsupported", "system-property") or version_query) and not isinstance(request_name, int):
+        data = b"".join(request_data)
         image = bytearray(path.read_bytes())
         offset = RELOC_RAW + request_offset
-        assert offset + len(request_data) <= len(image)
-        image[offset:offset + len(request_data)] = request_data
+        assert offset + len(data) <= len(image)
+        image[offset:offset + len(data)] = data
         path.write_bytes(image)
     return unsupported_return
 
@@ -3248,19 +3256,19 @@ def test_dxdiag(exe, root):
                 assert "requested_name" not in event, event
             else:
                 assert event["requested_name"] == expected, event
-    continuation = dxdiag_fixture(target, "system-property", request_name="dwDirectXVersionMinor")
+    continuation = dxdiag_fixture(target, "system-property", request_name="szDirectXVersionLetter")
     for options in (("--strict-stubs",), ()):
         result = invoke(exe, target, report, *options)
         event, = map(json.loads, result.stderr.splitlines())
         assert result.returncode == 1 and report_rows(report) == [], event
         assert event["event"] == "unsupported_dxdiag_method" and event["symbol"] == "GetProp", event
         assert int(event["guest_return"], 16) == continuation, event
-        assert (event["container_name"], event["requested_name"]) == ("DxDiag_SystemInfo", "dwDirectXVersionMinor"), event
+        assert (event["container_name"], event["requested_name"]) == ("DxDiag_SystemInfo", "szDirectXVersionLetter"), event
     print("PASS: diagnostic DxDiag COM lifetime, exact SystemInfo child and bounded named-query stops")
 
 
 
-def native_dxdiag_major():
+def native_dxdiag_versions(properties):
     class InitParams(ctypes.Structure):
         _fields_ = [("size", ctypes.c_uint32), ("version", ctypes.c_uint32),
                     ("whql", ctypes.c_int32), ("reserved", ctypes.c_void_p)]
@@ -3283,7 +3291,7 @@ def native_dxdiag_major():
         return entry(instance, *arguments)
 
     def failed(status):
-        return status & 0xFFFFFFFF, None
+        return dict.fromkeys(properties, (status & 0xFFFFFFFF, None))
 
     status = ole32.CoInitializeEx(None, 2)
     if status < 0:
@@ -3304,11 +3312,14 @@ def native_dxdiag_major():
         status = method(root, 5, hresult, (ctypes.c_wchar_p, ptr), "DxDiag_SystemInfo", ctypes.byref(system))
         if status < 0 or not system:
             return failed(status if status < 0 else 0x8000FFFF)
-        status = method(system, 8, hresult, (ctypes.c_wchar_p, ptr), "dwDirectXVersionMajor", value)
-        if status < 0:
-            return failed(status)
-        tag, major = struct.unpack_from("<H6xI", value)
-        return (status, major) if tag == 19 else failed(0x80020005)
+        results = {}
+        for property_name in properties:
+            status = method(system, 8, hresult, (ctypes.c_wchar_p, ptr), property_name, value)
+            tag, scalar = struct.unpack_from("<H6xI", value)
+            results[property_name] = ((status & 0xFFFFFFFF, None) if status < 0 else
+                                      (status, scalar) if tag == 19 else (0x80020005, None))
+            oleaut32.VariantClear(value)
+        return results
     finally:
         oleaut32.VariantClear(value)
         for instance in (system, root, provider):
@@ -3317,20 +3328,22 @@ def native_dxdiag_major():
         ole32.CoUninitialize()
 
 
-def test_dxdiag_major(exe, root):
-    target = root / "dxdiag-major.exe"
-    report = root / "dxdiag-major-stubs.hpp"
-    expected = native_dxdiag_major()
-    for mode in ("system-major", "system-major-occupied", "system-major-null", "system-major-readonly"):
-        dxdiag_fixture(target, mode, request_name="dwDirectXVersionMajor", expected_major=expected)
+def test_dxdiag_versions(exe, root):
+    target = root / "dxdiag-versions.exe"
+    report = root / "dxdiag-versions-stubs.hpp"
+    properties = ("dwDirectXVersionMajor", "dwDirectXVersionMinor")
+    expected = native_dxdiag_versions(properties)
+    for mode in ("system-version", "system-version-occupied", "system-version-null", "system-version-readonly"):
+        requests = properties if mode == "system-version" else properties[1]
+        dxdiag_fixture(target, mode, request_name=requests, expected_versions=expected)
         result = invoke(exe, target, report, "--strict-stubs")
         event, = map(json.loads, result.stderr.splitlines())
-        assert result.returncode == int(mode == "system-major-readonly") and report_rows(report) == [], (mode, event)
-        if mode == "system-major-readonly":
+        assert result.returncode == int(mode == "system-version-readonly") and report_rows(report) == [], (mode, event)
+        if mode == "system-version-readonly":
             assert event["event"] == "invalid_guest_memory" and event["access"] == "write" and event["size"] == 16, event
         else:
             assert event == {"event": "execution_complete", "guest_exit_code": 0}, event
-    print(f"PASS: diagnostic DxDiag DirectX major variant matches native HRESULT/value {expected}")
+    print(f"PASS: diagnostic DxDiag DirectX major and minor variants match native HRESULT and values {expected}")
 
 
 def variant_init_fixture(path, mode):
@@ -3779,7 +3792,7 @@ def main():
         test_thunk_entry_trace(exe, root)
         test_com_creation_metadata(exe, root)
         test_dxdiag(exe, root)
-        test_dxdiag_major(exe, root)
+        test_dxdiag_versions(exe, root)
         test_variant_init(exe, root)
         test_variant_clear(exe, root)
 
