@@ -4386,6 +4386,28 @@ def d3d9_create_device_fixture(path, mode):
         else:
             assert mode == "unsupported_missing"
             code.extend(bytes.fromhex("bc00000100ff6244"))  # ESP = unmapped 0x10000.
+    elif mode == "caps_trace":
+        code.extend(bytes.fromhex("81ec30010000"))  # Reserve a writable x86 D3DCAPS9 (304 bytes).
+
+        def factory_caps(adapter, device_type, result, *, null_output=False):
+            code.extend(bytes.fromhex("6a00" if null_output else "54"))
+            code.extend(bytes((0x6A, device_type, 0x6A, adapter)))
+            code.extend(bytes.fromhex("538b13ff5238"))
+            expect(b"\x3d" + struct.pack("<I", result))
+
+        factory_caps(0, 1, 0)
+        code.extend(bytes.fromhex("c7042488776655"))
+        factory_caps(7, 1, 0x8876086C)
+        expect(bytes.fromhex("813c2488776655"))  # An invalid adapter leaves the sentinel untouched.
+        factory_caps(0, 2, 0x8876086A)
+        factory_caps(0, 1, 0x80004003, null_output=True)
+        for null_output in (False, True):
+            code.extend(bytes.fromhex("6a00" if null_output else "54"))
+            code.extend(bytes.fromhex("8b463c8b1050ff521c"))
+            expect(b"\x3d" + struct.pack("<I", 0x80004003 if null_output else 0))
+        code.extend(bytes.fromhex("81c4300100008b463c8b1050ff52088b1353ff520883c440"))
+        expect(bytes.fromhex("39ec"))
+        code.extend(bytes.fromhex("31c0c3"))
     elif mode == "invalid_return":
         # Set up a normally supported GetAdapterCount with its return in the mapped, non-executable IAT.
         code.extend(bytes.fromhex("538b1368"))
@@ -4880,6 +4902,42 @@ def test_vulkan_d3d9(exe):
                 "Direct3DCreate9",
             ], events
         print("PASS: exact scalar D3D9 capability selectors, tracing opt-in and unreturned short frames")
+
+        d3d9_create_device_fixture(target, "caps_trace")
+        for profile in (("--vulkan-d3d9",), ("--vulkan-d3d9-headless-fullscreen", "800", "600", "60")):
+            result = invoke(exe, target, report, "--strict-stubs", *profile, "--trace-d3d9-return")
+            events = list(map(json.loads, result.stderr.splitlines()))
+            assert result.returncode == 0 and report_rows(report) == [], events
+            caps = [event for event in events if event.get("symbol") == "GetDeviceCaps"]
+            expected = [("IDirect3D9", "0x00000000", (0, 1, True)),
+                        ("IDirect3D9", "0x8876086c", (7, 1, True)),
+                        ("IDirect3D9", "0x8876086a", (0, 2, True)),
+                        ("IDirect3D9", "0x80004003", (0, 1, False)),
+                        ("IDirect3DDevice9", "0x00000000", None), ("IDirect3DDevice9", "0x80004003", None)]
+            assert len(caps) == len(expected), events
+            for event, (interface, hresult, selectors) in zip(caps, expected):
+                assert (event["interface"], event["result_eax"]) == (interface, hresult), event
+                if selectors:
+                    assert event["get_device_caps_inputs"] == dict(zip(
+                        ("adapter", "device_type", "output_present"), selectors)), event
+                else:
+                    assert "get_device_caps_inputs" not in event, event
+                if hresult == "0x00000000":
+                    assert event["get_device_caps_outputs"] == {
+                        "device_type": 1, "adapter_ordinal": 0,
+                        "presentation_intervals": 0 if len(profile) == 1 else 0x80000001,
+                        "device_caps": 0, "primitive_misc_caps": 0, "raster_caps": 0, "texture_caps": 0,
+                        "max_texture_width": 0, "max_texture_height": 0, "max_simultaneous_textures": 0,
+                        "vertex_shader_version": 0, "pixel_shader_version": 0,
+                    }, event
+                else:
+                    assert "get_device_caps_outputs" not in event, event
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9")
+        assert result.returncode == 0 and report_rows(report) == [], result.stderr
+        assert list(map(json.loads, result.stderr.splitlines())) == [
+            {"event": "execution_complete", "guest_exit_code": 0},
+        ], result.stderr
+        print("PASS: factory and device caps expose only selected successful output scalars under opt-in tracing")
 
         d3d9_lockable_backbuffer_fixture(target)
         result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")

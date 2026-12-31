@@ -758,13 +758,14 @@ struct ThunkEntryTrace {
         std::uint32_t thunk;
         std::uint32_t continuation;
         std::optional<D3d9Inputs> inputs{};
+        std::uint32_t caps_address{};
     };
     std::optional<D3d9Return> pending{};
 
     static pirates::GuestStep step(void* context, X86ThreadState& thread, const X86Memory& memory) {
         auto& trace = *static_cast<ThunkEntryTrace*>(context);
         if (const auto call = std::exchange(trace.pending, std::nullopt); call && thread.eip == call->continuation) {
-            trace.emit_d3d9_return(*call, thread.eax);
+            trace.emit_d3d9_return(*call, thread.eax, memory);
         }
         const auto result = DiagnosticCpu::step(&trace.cpu, thread, memory);
         if (result.kind == pirates::GuestStepKind::import_call) {
@@ -825,6 +826,36 @@ private:
         return std::nullopt;
     }
 
+    static void remember_caps(D3d9Return& call, const X86ThreadState& thread, const X86Memory& memory) {
+        using pirates::x86_abi::read32;
+        if (call.interface_name == "IDirect3D9") {
+            const auto stack = memory.read(thread.esp, 5 * sizeof(std::uint32_t));
+            call.caps_address = read32(stack, 16);
+            call.inputs = D3d9Inputs{"get_device_caps_inputs",
+                {{"adapter", read32(stack, 8)}, {"device_type", read32(stack, 12)},
+                 {"output_present", call.caps_address != 0}}};
+        } else if (call.interface_name == "IDirect3DDevice9") {
+            const auto stack = memory.read(thread.esp, 3 * sizeof(std::uint32_t));
+            call.caps_address = read32(stack, 8);
+        }
+    }
+
+    static Json caps_outputs(std::span<const std::byte> caps) {
+        using pirates::x86_abi::read32;
+        return {{"device_type", read32(caps, offsetof(D3DCAPS9, DeviceType))},
+                {"adapter_ordinal", read32(caps, offsetof(D3DCAPS9, AdapterOrdinal))},
+                {"presentation_intervals", read32(caps, offsetof(D3DCAPS9, PresentationIntervals))},
+                {"device_caps", read32(caps, offsetof(D3DCAPS9, DevCaps))},
+                {"primitive_misc_caps", read32(caps, offsetof(D3DCAPS9, PrimitiveMiscCaps))},
+                {"raster_caps", read32(caps, offsetof(D3DCAPS9, RasterCaps))},
+                {"texture_caps", read32(caps, offsetof(D3DCAPS9, TextureCaps))},
+                {"max_texture_width", read32(caps, offsetof(D3DCAPS9, MaxTextureWidth))},
+                {"max_texture_height", read32(caps, offsetof(D3DCAPS9, MaxTextureHeight))},
+                {"max_simultaneous_textures", read32(caps, offsetof(D3DCAPS9, MaxSimultaneousTextures))},
+                {"vertex_shader_version", read32(caps, offsetof(D3DCAPS9, VertexShaderVersion))},
+                {"pixel_shader_version", read32(caps, offsetof(D3DCAPS9, PixelShaderVersion))}};
+    }
+
     void remember_d3d9_call(const X86ThreadState& thread, const X86Memory& memory) noexcept {
         const auto identity = thunks.describe(thread.eip);
         if (!identity || identity->module != "d3d9.dll") {
@@ -837,7 +868,9 @@ private:
         try {
             if (const auto continuation = checked_image_return(image, thread, memory)) {
                 pending = D3d9Return{*symbol, identity->interface_name, thread.eip, *continuation};
-                if (identity->interface_name == "IDirect3D9") {
+                if (*symbol == "GetDeviceCaps") {
+                    remember_caps(*pending, thread, memory);
+                } else if (identity->interface_name == "IDirect3D9") {
                     pending->inputs = factory_inputs(*symbol, thread, memory);
                 }
             }
@@ -846,7 +879,7 @@ private:
         }
     }
 
-    static void emit_d3d9_return(const D3d9Return& call, std::uint32_t eax) noexcept {
+    static void emit_d3d9_return(const D3d9Return& call, std::uint32_t eax, const X86Memory& memory) noexcept {
         try {
             Json event{{"event", "d3d9_call_return"}, {"module", "d3d9.dll"}, {"symbol", call.symbol},
                        {"eip", hex32(call.thunk)}, {"guest_return", hex32(call.continuation)}, {"result_eax", hex32(eax)}};
@@ -855,6 +888,14 @@ private:
             }
             if (call.inputs) {
                 event[call.inputs->field] = call.inputs->values;
+            }
+            if (eax == S_OK && call.caps_address) {
+                try {
+                    static_assert(sizeof(D3DCAPS9) == 304);
+                    event["get_device_caps_outputs"] = caps_outputs(memory.read(call.caps_address, sizeof(D3DCAPS9)));
+                } catch (const X86MemoryFault&) {
+                    // Preserve the call return independently of optional output metadata.
+                }
             }
             print_trace(event);
         } catch (...) {
