@@ -546,7 +546,7 @@ if(WIN32)
             if(PIRATES_ENABLE_GPU_TEST)
                 foreach(suite IN ITEMS vulkan-d3d9 vulkan-d3d9-headless-fullscreen)
                     add_test(NAME pirates-pe32-diagnostic-${suite}
-                        COMMAND Python3::Interpreter "${pe32_diagnostic_test}"
+                        COMMAND Python3::Interpreter -u "${pe32_diagnostic_test}"
                             $<TARGET_FILE:PiratesPe32Diagnostic> --${suite})
                     set_tests_properties(pirates-pe32-diagnostic-${suite}
                         PROPERTIES LABELS gpu TIMEOUT 45 SKIP_RETURN_CODE 77)
