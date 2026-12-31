@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -45,6 +46,49 @@ constexpr std::size_t max_callback_entries = 65536;
 constexpr std::uint32_t max_sort_records = 1024;
 constexpr std::uint32_t max_sort_bytes = 1024 * 1024;
 constexpr std::uint32_t comparator_frame_size = 3 * sizeof(std::uint32_t);
+constexpr std::uint16_t x87_exception_mask = 0x003f;
+constexpr std::uint16_t x87_condition_c1 = 0x0200;
+constexpr std::uint16_t x87_top_mask = 0x3800;
+constexpr unsigned x87_top_shift = 11;
+constexpr auto binary64_fraction_mask = (std::uint64_t{1} << 52) - 1;
+constexpr std::uint32_t mxcsr_status_mask = 0x003f;
+constexpr std::uint32_t mxcsr_precision = 0x0020;
+
+struct NormalizedByteInputs {
+    std::array<double, 254> divided{};
+    std::array<double, 254> rounded_product{};
+    std::array<double, 255> unrounded_product{};
+};
+
+constexpr auto normalized_byte_inputs = [] {
+    NormalizedByteInputs values;
+    constexpr float reciprocal = 1.0f / 255.0f;
+    for (std::size_t index = 0; index < values.unrounded_product.size(); ++index) {
+        const auto byte = static_cast<float>(index + 1);
+        const auto product = static_cast<double>(byte) * static_cast<double>(reciprocal);
+        values.unrounded_product[index] = product;
+        if (index < values.divided.size()) {
+            values.divided[index] = static_cast<double>(byte / 255.0f);
+            values.rounded_product[index] = static_cast<double>(static_cast<float>(product));
+        }
+    }
+    return values;
+}();
+
+using X87Bytes = std::array<std::byte, 10>;
+static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559 &&
+              std::endian::native == std::endian::little);
+
+struct X87Environment {
+    std::uint16_t status{};
+    std::uint16_t tag{};
+    std::uint16_t control{};
+
+    [[nodiscard]] bool pending() const noexcept { return (status & x87_exception_mask & ~control) != 0; }
+    [[nodiscard]] unsigned top() const noexcept {
+        return static_cast<unsigned>((status & x87_top_mask) >> x87_top_shift);
+    }
+};
 
 struct FreePages {
     void operator()(std::byte* address) const noexcept { VirtualFree(address, 0, MEM_RELEASE); }
@@ -58,6 +102,89 @@ void checked(uc_err error, std::string_view operation) {
     if (error != UC_ERR_OK) {
         throw std::runtime_error(std::format("{}: {}", operation, uc_strerror(error)));
     }
+}
+
+X87Environment read_x87_environment(uc_engine* engine) {
+    X87Environment environment;
+    constexpr std::array<int, 3> read_ids{UC_X86_REG_FPSW, UC_X86_REG_FPTAG, UC_X86_REG_FPCW};
+    std::array<void*, 3> read_values{&environment.status, &environment.tag, &environment.control};
+    checked(uc_reg_read_batch(engine, read_ids.data(), read_values.data(), 3), "Read guest x87 state");
+    return environment;
+}
+
+X87Bytes encode_binary64(double value) {
+    const auto bits = std::bit_cast<std::uint64_t>(value);
+    const auto fraction = bits & binary64_fraction_mask;
+    const auto exponent = (bits >> 52) & 0x7ff;
+    if (exponent == 0x7ff || (!exponent && fraction)) {
+        throw std::invalid_argument("Expected a finite normal or zero x87 return value");
+    }
+    const auto mantissa = exponent ? ((fraction | (std::uint64_t{1} << 52)) << 11) : 0;
+    const auto sign = (bits >> 48) & 0x8000;
+    const auto sign_and_exponent = static_cast<std::uint16_t>(sign | (exponent ? exponent + (16383 - 1023) : 0));
+    X87Bytes extended{};
+    std::memcpy(extended.data(), &mantissa, sizeof(mantissa));
+    std::memcpy(extended.data() + sizeof(mantissa), &sign_and_exponent, sizeof(sign_and_exponent));
+    return extended;
+}
+
+std::optional<double> decode_exact_binary64(const X87Bytes& extended) {
+    std::uint64_t mantissa{};
+    std::uint16_t sign_and_exponent{};
+    std::memcpy(&mantissa, extended.data(), sizeof(mantissa));
+    std::memcpy(&sign_and_exponent, extended.data() + sizeof(mantissa), sizeof(sign_and_exponent));
+    const auto sign = (std::uint64_t{sign_and_exponent} & 0x8000u) << 48;
+    const auto extended_exponent = sign_and_exponent & 0x7fff;
+    if (!extended_exponent && !mantissa) {
+        return std::bit_cast<double>(sign);
+    }
+    const auto exponent = extended_exponent - (16383 - 1023);
+    constexpr auto integer_bit = std::uint64_t{1} << 63;
+    constexpr auto discarded_bits = (std::uint64_t{1} << 11) - 1;
+    if (exponent <= 0 || exponent >= 0x7ff || !(mantissa & integer_bit) || (mantissa & discarded_bits)) {
+        return std::nullopt;
+    }
+    const auto fraction = (mantissa & ~integer_bit) >> 11;
+    return std::bit_cast<double>(sign | (static_cast<std::uint64_t>(exponent) << 52) | fraction);
+}
+
+std::optional<double> exact_binary64_power(double base, double exponent) {
+    if (exponent == 0.0) {
+        return 1.0;
+    }
+    constexpr int max_exponent = std::numeric_limits<double>::max_exponent;
+    constexpr int min_exponent = std::numeric_limits<double>::min_exponent;
+    if (exponent < -max_exponent || exponent > max_exponent) {
+        return std::nullopt;
+    }
+
+    const auto integer = static_cast<int>(exponent);
+    const bool integral = exponent == integer;
+    const bool negative_base = std::signbit(base);
+    const bool negative_result = negative_base && integral && integer % 2 != 0;
+    if (base == 0.0 && integral && integer > 0) {
+        return negative_result ? -0.0 : 0.0;
+    }
+
+    // Restrict the general case to exact power-of-two results verified against the CRT's SSE status behavior.
+    const auto base_bits = std::bit_cast<std::uint64_t>(base);
+    if (base == 0.0 || (base_bits & binary64_fraction_mask)) {
+        return std::nullopt;
+    }
+    const auto base_power = static_cast<int>((base_bits >> 52) & 0x7ff) - 1023;
+    int result_power{};
+    if (integral) {
+        result_power = base_power * integer;
+    } else if (!negative_base && exponent == 0.5 && base_power % 2 == 0) {
+        result_power = base_power / 2;
+    } else {
+        return std::nullopt;
+    }
+    if (result_power < min_exponent - 1 || result_power >= max_exponent) {
+        return std::nullopt;
+    }
+    const auto sign = static_cast<std::uint64_t>(negative_result) << 63;
+    return std::bit_cast<double>(sign | (static_cast<std::uint64_t>(result_power + 1023) << 52));
 }
 
 std::uint32_t permissions(DWORD protection) {
@@ -81,6 +208,18 @@ std::string hex_bytes(std::span<const std::byte> bytes) {
         result.push_back(hex[value & 15]);
     }
     return result;
+}
+
+Json x87_snapshot(uc_engine* engine, int count) {
+    const auto environment = read_x87_environment(engine);
+    Json values{{"fpcw", hex32(environment.control)}, {"fpsw", hex32(environment.status)},
+                {"fptag", hex32(environment.tag)}};
+    for (int index = 0; index < count; ++index) {
+        alignas(std::uint64_t) X87Bytes st{};
+        checked(uc_reg_read(engine, UC_X86_REG_ST0 + index, st.data()), "Read x87 register");
+        values[std::format("st{}", index)] = hex_bytes(st);
+    }
+    return values;
 }
 
 std::uint64_t segment(std::uint32_t base, std::uint8_t access) {
@@ -109,10 +248,12 @@ public:
     std::uint32_t crt_arguments_address() const noexcept { return crt_data_address() + page_size; }
     std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
     X87Return push_x87_return(double value);
+    X87Power evaluate_x87_power();
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     std::uint32_t register_exit_callback(std::uint32_t target);
     void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory, bool terminate);
     void begin_qsort(X86ThreadState& thread, const X86Memory& memory);
+    Json x87_operands() const { return x87_snapshot(engine_.get(), 2); }
     Json snapshot() const;
     GuestStep step(X86ThreadState& thread, const X86Memory& memory);
 
@@ -437,7 +578,6 @@ std::uint32_t DiagnosticCpu::Impl::control_fp(std::uint32_t value, std::uint32_t
     constexpr std::uint32_t crt_precision_mask = 0x00030000;
     constexpr std::uint32_t crt_precision_53 = 0x00010000;
     constexpr std::uint32_t crt_all_exceptions_masked = 0x0008001f;
-    constexpr std::uint32_t mxcsr_status_mask = 0x3f;
     const auto control = reg(UC_X86_REG_FPCW);
     const auto precision = control & x87_precision_mask;
     const auto mxcsr_controls = reg(UC_X86_REG_MXCSR) & ~mxcsr_status_mask;
@@ -457,46 +597,79 @@ std::uint32_t DiagnosticCpu::Impl::control_fp(std::uint32_t value, std::uint32_t
 }
 
 DiagnosticCpu::X87Return DiagnosticCpu::Impl::push_x87_return(double value) {
-    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559 &&
-                  std::endian::native == std::endian::little);
-    constexpr std::uint16_t exception_mask = 0x003f;
-    constexpr std::uint16_t condition_c1 = 0x0200;
-    constexpr std::uint16_t top_mask = 0x3800;
-    constexpr unsigned top_shift = 11;
-    std::uint16_t status{}, tag{}, control{};
-    constexpr std::array<int, 3> read_ids{UC_X86_REG_FPSW, UC_X86_REG_FPTAG, UC_X86_REG_FPCW};
-    std::array<void*, 3> read_values{&status, &tag, &control};
-    checked(uc_reg_read_batch(engine_.get(), read_ids.data(), read_values.data(), 3), "Read guest x87 return state");
-    if ((status & exception_mask & ~control) != 0) {
+    const auto environment = read_x87_environment(engine_.get());
+    if (environment.pending()) {
         return X87Return::pending_exception;
     }
-    const auto slot = (((status & top_mask) >> top_shift) + 7u) & 7u;
+    const auto slot = (environment.top() + 7u) & 7u;
     const auto slot_tag = 3u << (2u * slot);
-    if ((tag & slot_tag) != slot_tag) {
+    if ((environment.tag & slot_tag) != slot_tag) {
         return X87Return::stack_full;
     }
 
-    constexpr auto fraction_mask = (std::uint64_t{1} << 52) - 1;
-    const auto bits = std::bit_cast<std::uint64_t>(value);
-    const auto fraction = bits & fraction_mask;
-    const auto exponent = (bits >> 52) & 0x7ff;
-    if (exponent == 0x7ff || (!exponent && fraction)) {
-        throw std::invalid_argument("Expected a finite normal or zero x87 return value");
-    }
-    const auto mantissa = exponent ? ((fraction | (std::uint64_t{1} << 52)) << 11) : 0;
-    const auto sign = (bits >> 48) & 0x8000;
-    const auto sign_and_exponent = static_cast<std::uint16_t>(sign | (exponent ? exponent + (16383 - 1023) : 0));
-    alignas(std::uint64_t) std::array<std::byte, 10> extended{};
-    std::memcpy(extended.data(), &mantissa, sizeof(mantissa));
-    std::memcpy(extended.data() + sizeof(mantissa), &sign_and_exponent, sizeof(sign_and_exponent));
-
     // FP registers are physical; the tag write only changes whether a slot is empty.
-    status = static_cast<std::uint16_t>((status & ~(top_mask | condition_c1)) | (slot << top_shift));
-    tag = static_cast<std::uint16_t>(tag & ~slot_tag);
+    alignas(std::uint64_t) auto extended = encode_binary64(value);
+    auto status = static_cast<std::uint16_t>((environment.status & ~(x87_top_mask | x87_condition_c1)) |
+                                             (slot << x87_top_shift));
+    auto tag = static_cast<std::uint16_t>(environment.tag & ~slot_tag);
     const std::array<int, 3> write_ids{UC_X86_REG_FP0 + static_cast<int>(slot), UC_X86_REG_FPTAG, UC_X86_REG_FPSW};
     const std::array<void*, 3> write_values{extended.data(), &tag, &status};
     checked(uc_reg_write_batch(engine_.get(), write_ids.data(), write_values.data(), 3), "Push guest x87 return value");
     return X87Return::pushed;
+}
+
+DiagnosticCpu::X87Power DiagnosticCpu::Impl::evaluate_x87_power() {
+    const auto environment = read_x87_environment(engine_.get());
+    if (environment.pending()) {
+        return X87Power::pending_exception;
+    }
+    const auto exponent_slot = environment.top();
+    const auto base_slot = (exponent_slot + 1u) & 7u;
+    const auto exponent_tag = 3u << (2u * exponent_slot);
+    const auto base_tag = 3u << (2u * base_slot);
+    if ((environment.tag & exponent_tag) == exponent_tag || (environment.tag & base_tag) == base_tag) {
+        return X87Power::stack_underflow;
+    }
+    // The diagnostic profile uses masked exceptions and nearest rounding with either CRT precision setting.
+    auto mxcsr = reg(UC_X86_REG_MXCSR);
+    if ((environment.control != 0x027f && environment.control != 0x037f) ||
+        (mxcsr & ~mxcsr_status_mask) != x86::SseState{}.mxcsr) {
+        return X87Power::control_profile;
+    }
+
+    alignas(std::uint64_t) X87Bytes exponent_bytes{};
+    alignas(std::uint64_t) X87Bytes base_bytes{};
+    const auto exponent_id = UC_X86_REG_FP0 + static_cast<int>(exponent_slot);
+    const auto base_id = UC_X86_REG_FP0 + static_cast<int>(base_slot);
+    const std::array<int, 2> operand_ids{exponent_id, base_id};
+    std::array<void*, 2> operands{exponent_bytes.data(), base_bytes.data()};
+    checked(uc_reg_read_batch(engine_.get(), operand_ids.data(), operands.data(), 2), "Read guest x87 power operands");
+    const auto exponent = decode_exact_binary64(exponent_bytes);
+    const auto base = decode_exact_binary64(base_bytes);
+    if (!base || !exponent) {
+        return X87Power::numeric_profile;
+    }
+    // MSVCR71 returns these normalized values unchanged at exponent one and raises SSE precision.
+    const bool normalized_identity = *exponent == 1.0 &&
+        (std::ranges::binary_search(normalized_byte_inputs.divided, *base) ||
+         std::ranges::binary_search(normalized_byte_inputs.rounded_product, *base) ||
+         std::ranges::binary_search(normalized_byte_inputs.unrounded_product, *base));
+    const auto result = normalized_identity ? base : exact_binary64_power(*base, *exponent);
+    if (!result) {
+        return X87Power::numeric_profile;
+    }
+
+    // Pop the exponent and replace the base, which becomes the new logical ST(0).
+    alignas(std::uint64_t) auto extended = encode_binary64(*result);
+    auto tag = static_cast<std::uint16_t>((environment.tag | exponent_tag) & ~base_tag);
+    auto status = static_cast<std::uint16_t>((environment.status & ~(x87_top_mask | x87_condition_c1)) |
+                                             (base_slot << x87_top_shift));
+    mxcsr |= mxcsr_precision;
+    const std::array<int, 4> write_ids{base_id, UC_X86_REG_FPTAG, UC_X86_REG_FPSW, UC_X86_REG_MXCSR};
+    const std::array<void*, 4> write_values{extended.data(), &tag, &status, &mxcsr};
+    checked(uc_reg_write_batch(engine_.get(), write_ids.data(), write_values.data(), normalized_identity ? 4 : 3),
+            "Commit guest x87 power result");
+    return X87Power::completed;
 }
 
 void DiagnosticCpu::Impl::begin_initializers(X86ThreadState& thread, const X86Memory& memory) {
@@ -787,16 +960,8 @@ Json DiagnosticCpu::Impl::snapshot() const {
         std::array<std::uint64_t, 2> xmm{};
         checked(uc_reg_read(engine_.get(), UC_X86_REG_XMM0 + index, xmm.data()), "Read x86 SIMD register");
         values[std::format("xmm{}", index)] = hex_bytes(std::as_bytes(std::span(xmm)));
-        std::array<std::byte, 10> st{};
-        checked(uc_reg_read(engine_.get(), UC_X86_REG_ST0 + index, st.data()), "Read x87 register");
-        values[std::format("st{}", index)] = hex_bytes(st);
     }
-    for (const auto& [name, id] : std::array{Register{"fpcw", UC_X86_REG_FPCW}, Register{"fpsw", UC_X86_REG_FPSW},
-                                            Register{"fptag", UC_X86_REG_FPTAG}}) {
-        std::uint16_t value{};
-        checked(uc_reg_read(engine_.get(), id, &value), "Read x87 state register");
-        values[name] = hex32(value);
-    }
+    values.update(x87_snapshot(engine_.get(), 8));
     const auto esp = reg(UC_X86_REG_ESP);
     const auto region = std::ranges::find_if(regions_, [&](const X86MemoryRegion& entry) {
         return esp >= entry.address && esp - entry.address < entry.bytes.size();
@@ -843,6 +1008,8 @@ std::uint32_t DiagnosticCpu::control_fp(std::uint32_t value, std::uint32_t mask)
 }
 
 DiagnosticCpu::X87Return DiagnosticCpu::push_x87_return(double value) { return impl_->push_x87_return(value); }
+DiagnosticCpu::X87Power DiagnosticCpu::evaluate_x87_power() { return impl_->evaluate_x87_power(); }
+Json DiagnosticCpu::x87_operands() const { return impl_->x87_operands(); }
 
 void DiagnosticCpu::begin_initializers(X86ThreadState& thread, const X86Memory& memory) {
     impl_->begin_initializers(thread, memory);

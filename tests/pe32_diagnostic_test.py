@@ -1526,6 +1526,136 @@ def atof_fixture(path, mode):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def ci_pow_fixture(path, mode):
+    imports = ("_CIpow", "_controlfp") if mode == "normalized-byte" else ("_CIpow",)
+    image = single_module_fixture(path, imports, b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e583ec20dbe3"))  # mov ebp,esp / sub esp,32 / fninit
+    relocations = []
+    data_offset = 0x120
+
+    def absolute(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def load_float(value, *, extended=False):
+        nonlocal data_offset
+        data = value if extended else struct.pack("<d", value)
+        start = IDATA_RAW + data_offset
+        image[start:start + len(data)] = data
+        absolute(bytes.fromhex("db2d" if extended else "dd05"), IDATA_RVA + data_offset)  # fld tbyte/qword
+        data_offset += len(data)
+
+    def expect(instruction):
+        code.extend(instruction + bytes.fromhex("74020f0b"))  # je next / ud2
+
+    def expect_word(offset, value):
+        expect(bytes.fromhex("66817c24") + struct.pack("<BH", offset, value))
+
+    def expect_dword(offset, value):
+        expect(bytes.fromhex("817c24") + struct.pack("<BI", offset, value))
+
+    controls = {"wrap": 0x037F, "normalized-sticky": 0x037F, "control": 0x067F}
+    control = controls.get(mode, 0x027F)
+    mxcsr = {"sentinels": 0x1FA0, "normalized-sticky": 0x1F84, "mxcsr-control": 0x3F80}.get(mode, 0x1F80)
+    code.extend(bytes.fromhex("66c70424") + struct.pack("<H", control) + bytes.fromhex("d92c24"))  # fldcw
+    code.extend(bytes.fromhex("c70424") + struct.pack("<I", mxcsr) + bytes.fromhex("0fae1424"))  # ldmxcsr
+
+    sentinels = ()
+    if mode == "sentinels":
+        sentinels = (16.25, -7.5)
+    elif mode == "wrap":
+        code.extend(bytes.fromhex("d9f7d9f7"))  # Start at TOP=2 so the exponent is in physical slot seven.
+        sentinels = (16.25,)
+    for sentinel in sentinels:
+        load_float(sentinel)
+
+    operands = {
+        "observed": (0.0, 1.0),
+        "normalized-byte": (float.fromhex("0x1.010102p-8"), 1.0),
+        "normalized-sticky": (float.fromhex("0x1.010102p-1"), 1.0),
+        "reciprocal-byte": (float.fromhex("0x1.818183p-7"), 1.0),
+        "reciprocal-rounded": (float.fromhex("0x1.818184p-7"), 1.0),
+        "reciprocal-endpoint": (float.fromhex("0x1.000000fep+0"), 1.0),
+        "signed-zero": (-0.0, 3.0),
+        "zero-exponent": (1.5, 0.0),
+        "exact-square-root": (4.0, 0.5),
+        "wrap": (2.0, -3.0),
+        "negative-power": (-2.0, 3.0),
+        "inexact-square-root": (2.0, 0.5),
+        "nonpower-base": (1.5, 1.0),
+        "normalized-other-exponent": (float.fromhex("0x1.010102p-8"), 2.0),
+        "negative-fraction": (-2.0, 0.5),
+        "overflow": (2.0, 1024.0),
+        "underflow": (2.0, -1023.0),
+    }
+    base, exponent = operands.get(mode, (2.0, 3.0))
+    if mode == "wide-operand":
+        load_float(struct.pack("<QH", 0x8000000000000001, 0x3FFF), extended=True)
+    elif mode not in ("missing-base", "empty"):
+        load_float(base)
+    if mode != "empty":
+        load_float(exponent)
+    if mode == "missing-exponent":
+        code.extend(bytes.fromhex("ddc0"))  # ffree st(0), leaving the physical base occupied
+    if mode in ("sentinels", "pending"):
+        code.extend(bytes.fromhex("d93424"))  # fnstenv [esp]
+        flags = 0x6704 if mode == "sentinels" else 0xB081
+        if mode == "pending":
+            code.extend(bytes.fromhex("66c704247e02"))  # Unmask invalid operation.
+        code.extend(bytes.fromhex("66c7442404") + struct.pack("<H", flags) + bytes.fromhex("d92424"))
+    code.extend(b"\xb8" + struct.pack("<I", REGISTER_MARKER))
+    absolute(bytes.fromhex("ff15"), KERNEL_IAT)
+
+    # Native 32-bit MSVCR71 x87 results, with its separately observed sticky-bit behavior.
+    results = {
+        "observed": ("00000000000000000000", 0x3800, 0x7FFF),
+        "normalized-byte": ("0000000000818080f73f", 0x3800, 0x3FFF),
+        "normalized-sticky": ("0000000000818080fe3f", 0x3800, 0x3FFF),
+        "reciprocal-byte": ("0000000080c1c0c0f83f", 0x3800, 0x3FFF),
+        "reciprocal-rounded": ("0000000000c2c0c0f83f", 0x3800, 0x3FFF),
+        "reciprocal-endpoint": ("000000007f000080ff3f", 0x3800, 0x3FFF),
+        "sentinels": ("00000000000000800240", 0x6D04, 0x03FF),
+        "signed-zero": ("00000000000000000080", 0x3800, 0x7FFF),
+        "zero-exponent": ("0000000000000080ff3f", 0x3800, 0x3FFF),
+        "exact-square-root": ("00000000000000800040", 0x3800, 0x3FFF),
+        "wrap": ("0000000000000080fc3f", 0x0000, 0xFFF0),
+        "negative-power": ("000000000000008002c0", 0x3800, 0x3FFF),
+    }
+    if mode in results:
+        raw, status, tags = results[mode]
+        expect(b"\x3d" + struct.pack("<I", REGISTER_MARKER))
+        expect(bytes.fromhex("8d54242039ea"))  # Check cdecl ESP without caller arguments.
+        code.extend(bytes.fromhex("d934240fae5c241c"))  # fnstenv [esp] / stmxcsr [esp+28]
+        expect_word(0, control)
+        expect_word(4, status)
+        expect_word(8, tags)
+        precision = mode.startswith(("normalized-", "reciprocal-"))
+        expect_dword(28, mxcsr | (0x20 if precision else 0))
+        if mode == "normalized-byte":
+            code.extend(bytes.fromhex("6a006a00"))  # Query _controlfp with the native PE flag set.
+            absolute(bytes.fromhex("ff15"), KERNEL_IAT + 4)
+            code.extend(bytes.fromhex("83c408"))
+            expect(b"\x3d" + struct.pack("<I", 0x0009001F))
+            code.extend(bytes.fromhex("0fae5c241c"))
+            expect_dword(28, 0x1FA0)
+        code.extend(bytes.fromhex("db3c24"))  # fstp tbyte [esp]
+        lo, hi, sign_and_exponent = struct.unpack("<IIH", bytes.fromhex(raw))
+        expect_dword(0, lo)
+        expect_dword(4, hi)
+        expect_word(8, sign_and_exponent)
+        for sentinel in reversed(sentinels):
+            code.extend(bytes.fromhex("dd1c24"))  # fstp qword [esp]
+            lo, hi = struct.unpack("<II", struct.pack("<d", sentinel))
+            expect_dword(0, lo)
+            expect_dword(4, hi)
+        code.extend(bytes.fromhex("d93424"))
+        expect_word(8, 0xFFFF)
+    code.extend(bytes.fromhex("83c42031c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW and IDATA_RAW + data_offset <= RELOC_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def qsort_fixture(path, mode):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -5554,6 +5684,40 @@ def test_diagnostic_crt(exe):
         assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
         assert event["guest_address"] == "0x00010000" and event["access"] == "read_string", event
         print("PASS: diagnostic CRT atof decimal/locale parsing, x87 return/state, cdecl and typed guards")
+
+        ci_pow_target = root / "ci-pow.exe"
+        ci_pow_report = root / "ci-pow-stubs.hpp"
+        for mode in ("observed", "normalized-byte", "normalized-sticky", "reciprocal-byte", "reciprocal-rounded",
+                     "reciprocal-endpoint", "sentinels", "signed-zero", "zero-exponent", "exact-square-root", "wrap",
+                     "negative-power"):
+            ci_pow_fixture(ci_pow_target, mode)
+            result = invoke(exe, ci_pow_target, ci_pow_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(ci_pow_report) == [], (mode, result.stderr)
+        for mode, reason in (("empty", "x87_stack_underflow"), ("missing-base", "x87_stack_underflow"),
+                             ("missing-exponent", "x87_stack_underflow"), ("pending", "x87_pending_exception"),
+                             ("control", "x87_control_profile"), ("mxcsr-control", "x87_control_profile"),
+                             ("wide-operand", "numeric_profile"), ("negative-fraction", "numeric_profile"),
+                             ("inexact-square-root", "numeric_profile"), ("nonpower-base", "numeric_profile"),
+                             ("normalized-other-exponent", "numeric_profile"), ("overflow", "numeric_profile"),
+                             ("underflow", "numeric_profile")):
+            ci_pow_fixture(ci_pow_target, mode)
+            for options in (("--strict-stubs",), ()):
+                result = invoke(exe, ci_pow_target, ci_pow_report, *options)
+                event, = map(json.loads, result.stderr.splitlines())
+                assert result.returncode == 1 and report_rows(ci_pow_report) == [], (mode, event)
+                assert event["event"] == "unsupported_crt_ci_pow" and event["severity"] == "fatal", event
+                assert (event["module"], event["symbol"], event["reason"]) == ("msvcr71.dll", "_CIpow", reason), event
+                assert event["eip"] == "0xf1100370" and event["guest_return"].startswith("0x420010"), event
+                if options:
+                    assert set(event["x87"]) == {"fpcw", "fpsw", "fptag", "st0", "st1"}, event
+                    if mode == "nonpower-base":
+                        assert event["x87"] == {
+                            "fpcw": "0x0000027f", "fpsw": "0x00003000", "fptag": "0x00000fff",
+                            "st0": "0000000000000080ff3f", "st1": "00000000000000c0ff3f",
+                        }, event
+                else:
+                    assert "x87" not in event, event
+        print("PASS: diagnostic CRT _CIpow exact native x87 results, stack and SSE state, and typed profile guards")
 
         qsort_target = root / "qsort.exe"
         qsort_report = root / "qsort-stubs.hpp"

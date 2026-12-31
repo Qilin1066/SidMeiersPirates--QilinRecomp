@@ -1679,6 +1679,7 @@ constexpr std::string_view crt_string_destructor_name =
 constexpr Pe32ImportThunk crt_string_destruct{"msvcp71.dll", crt_string_destructor_name, 0xf1100340};
 constexpr Pe32ImportThunk send_input{"user32.dll", std::string_view("SendInput"), 0xf1100350};
 constexpr Pe32ImportThunk crt_exit{"msvcr71.dll", std::string_view("exit"), 0xf1100360};
+constexpr Pe32ImportThunk crt_ci_pow{"msvcr71.dll", std::string_view("_CIpow"), 0xf1100370};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2492,6 +2493,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_strupr,
             crt_isspace,
             crt_atof,
+            crt_ci_pow,
             crt_qsort,
             variant_init,
             variant_clear,
@@ -2874,6 +2876,35 @@ int wmain(int argc, wchar_t** argv) {
                         print_trace(Json{{"event", "unsupported_crt_atof"}, {"severity", "fatal"},
                                          {"module", crt_atof.module}, {"symbol", "atof"},
                                          {"reason", unsupported}, {"eip", hex32(current.eip)}});
+                        return false;
+                    }
+                    current = result;
+                    return true;
+                }
+                if (current.eip == crt_ci_pow.guest_address) {
+                    auto result = current;
+                    using Power = DiagnosticCpu::X87Power;
+                    auto outcome = Power::completed;
+                    pirates::x86_abi::cdecl_call(result, guest, 0, [&](auto) {
+                        outcome = cpu.evaluate_x87_power();
+                        return current.eax;
+                    });
+                    std::string_view reason;
+                    switch (outcome) {
+                    case Power::completed: break;
+                    case Power::stack_underflow: reason = "x87_stack_underflow"; break;
+                    case Power::pending_exception: reason = "x87_pending_exception"; break;
+                    case Power::control_profile: reason = "x87_control_profile"; break;
+                    case Power::numeric_profile: reason = "numeric_profile"; break;
+                    }
+                    if (!reason.empty()) {
+                        Json event{{"event", "unsupported_crt_ci_pow"}, {"severity", "fatal"},
+                                   {"module", crt_ci_pow.module}, {"symbol", "_CIpow"}, {"reason", reason},
+                                   {"eip", hex32(current.eip)}, {"guest_return", hex32(result.eip)}};
+                        if (options.strict) {
+                            event["x87"] = cpu.x87_operands();
+                        }
+                        print_trace(event);
                         return false;
                     }
                     current = result;
