@@ -4412,6 +4412,37 @@ def d3d9_create_device_fixture(path, mode):
     return returns, unsupported_return
 
 
+def d3d9_format_trace_fixture(path, unreadable=None):
+    image = single_module_fixture(path, ("Direct3DCreate9",), b"d3d9.dll")
+    code = bytearray(bytes.fromhex("89e56a20ff15"))
+    relocations = [0x3000 | len(code)]
+    code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+    code.extend(bytes.fromhex("85c075020f0b89c3"))  # EBX holds the factory.
+    calls = {
+        "CheckDeviceFormat": (10, (3, 2, 22, 1, 4, 20)),
+        "CheckDepthStencilMatch": (12, (7, 3, 21, 22, 75)),
+    }
+    if unreadable is None:
+        for slot, arguments in calls.values():
+            for value in reversed(arguments):
+                code.extend(bytes((0x6A, value)))
+            code.extend(bytes.fromhex("538b13ff52") + bytes((slot * 4,)))
+            code.extend(bytes.fromhex("3d6c08768874020f0b"))  # Both use an unsupported adapter ordinal.
+        code.extend(bytes.fromhex("8b1353ff520839ec74020f0b31c0c3"))
+    else:
+        slot, arguments = calls[unreadable]
+        # The initial stack ends just after EBP. Leave only the last dword outside the mapped stack.
+        code.extend(bytes.fromhex("8d65") + struct.pack("<b", -4 * len(arguments)))
+        code.extend(bytes.fromhex("c70424"))
+        offset = len(code)
+        relocations.append(0x3000 | offset)
+        code.extend(bytes(4))
+        code.extend(bytes.fromhex("8b13ff62") + bytes((slot * 4,)))
+        struct.pack_into("<I", code, offset, IMAGE_BASE + TEXT_RVA + len(code))
+        code.extend(bytes.fromhex("0f0b"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def d3d9_lockable_backbuffer_fixture(path):
     image = single_module_fixture(path, ("Direct3DCreate9",), b"d3d9.dll")
     width, height = 800, 600
@@ -4814,6 +4845,41 @@ def test_vulkan_d3d9(exe):
                 }, events
         print("PASS: exact CreateDevice HRESULTs and checked return addresses for strict unsupported D3D9 slots")
         print("PASS: exact scalar CreateDevice inputs, with fields omitted for an unreadable presentation record")
+
+        d3d9_format_trace_fixture(target)
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        factory, format_check, depth_check, release, completion = events
+        assert factory["symbol"] == "Direct3DCreate9" and release["symbol"] == "Release", events
+        assert completion == {"event": "execution_complete", "guest_exit_code": 0}, events
+        common = {"event": "d3d9_call_return", "module": "d3d9.dll", "interface": "IDirect3D9",
+                  "result_eax": "0x8876086c"}
+        for event, method, key, inputs in (
+            (format_check, "CheckDeviceFormat", "check_device_format_inputs",
+             {"adapter": 3, "device_type": 2, "adapter_format": 22, "usage": 1, "resource_type": 4, "check_format": 20}),
+            (depth_check, "CheckDepthStencilMatch", "check_depth_stencil_match_inputs",
+             {"adapter": 7, "device_type": 3, "adapter_format": 21, "render_target_format": 22, "depth_stencil_format": 75}),
+        ):
+            assert event == {**common, "symbol": method, "eip": event["eip"], "guest_return": event["guest_return"],
+                             key: inputs}, event
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9")
+        assert result.returncode == 0 and report_rows(report) == [], result.stderr
+        assert list(map(json.loads, result.stderr.splitlines())) == [completion], result.stderr
+        for method, size in (("CheckDeviceFormat", 32), ("CheckDepthStencilMatch", 28)):
+            d3d9_format_trace_fixture(target, unreadable=method)
+            result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return",
+                            "--trace-thunk-entry")
+            events = list(map(json.loads, result.stderr.splitlines()))
+            assert result.returncode == 1 and report_rows(report) == [], events
+            entry, failure = events[-2:]
+            assert entry["event"] == "iat_call_enter" and entry["symbol"] == method, events
+            assert failure["event"] == "invalid_guest_memory" and failure["access"] == "read", events
+            assert failure["size"] == size and failure["eip"] == entry["eip"], events
+            assert [event["symbol"] for event in events if event["event"] == "d3d9_call_return"] == [
+                "Direct3DCreate9",
+            ], events
+        print("PASS: exact scalar D3D9 capability selectors, tracing opt-in and unreturned short frames")
 
         d3d9_lockable_backbuffer_fixture(target)
         result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")

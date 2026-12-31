@@ -748,12 +748,16 @@ struct ThunkEntryTrace {
     bool trace_d3d9_return;
     std::span<const std::uint32_t> entry_addresses;
 
+    struct D3d9Inputs {
+        const char* field;
+        Json values;
+    };
     struct D3d9Return {
         std::string_view symbol;
         std::string_view interface_name;
         std::uint32_t thunk;
         std::uint32_t continuation;
-        std::optional<Json> create_device_inputs{};
+        std::optional<D3d9Inputs> inputs{};
     };
     std::optional<D3d9Return> pending{};
 
@@ -800,6 +804,27 @@ private:
                 {"fullscreen_refresh_rate_hz", read32(presentation, 48)}, {"presentation_interval", read32(presentation, 52)}};
     }
 
+    static std::optional<D3d9Inputs> factory_inputs(std::string_view symbol, const X86ThreadState& thread,
+                                                    const X86Memory& memory) {
+        using pirates::x86_abi::read32;
+        if (symbol == "CreateDevice") {
+            return D3d9Inputs{"create_device_inputs", create_device_inputs(thread, memory)};
+        }
+        if (symbol == "CheckDeviceFormat") {
+            const auto stack = memory.read(thread.esp, 8 * sizeof(std::uint32_t)); // Return, this, six scalars.
+            return D3d9Inputs{"check_device_format_inputs",
+                {{"adapter", read32(stack, 8)}, {"device_type", read32(stack, 12)}, {"adapter_format", read32(stack, 16)},
+                 {"usage", read32(stack, 20)}, {"resource_type", read32(stack, 24)}, {"check_format", read32(stack, 28)}}};
+        }
+        if (symbol == "CheckDepthStencilMatch") {
+            const auto stack = memory.read(thread.esp, 7 * sizeof(std::uint32_t)); // Return, this, five scalars.
+            return D3d9Inputs{"check_depth_stencil_match_inputs",
+                {{"adapter", read32(stack, 8)}, {"device_type", read32(stack, 12)}, {"adapter_format", read32(stack, 16)},
+                 {"render_target_format", read32(stack, 20)}, {"depth_stencil_format", read32(stack, 24)}}};
+        }
+        return std::nullopt;
+    }
+
     void remember_d3d9_call(const X86ThreadState& thread, const X86Memory& memory) noexcept {
         const auto identity = thunks.describe(thread.eip);
         if (!identity || identity->module != "d3d9.dll") {
@@ -812,8 +837,8 @@ private:
         try {
             if (const auto continuation = checked_image_return(image, thread, memory)) {
                 pending = D3d9Return{*symbol, identity->interface_name, thread.eip, *continuation};
-                if (*symbol == "CreateDevice" && identity->interface_name == "IDirect3D9") {
-                    pending->create_device_inputs = create_device_inputs(thread, memory);
+                if (identity->interface_name == "IDirect3D9") {
+                    pending->inputs = factory_inputs(*symbol, thread, memory);
                 }
             }
         } catch (...) {
@@ -828,8 +853,8 @@ private:
             if (!call.interface_name.empty()) {
                 event["interface"] = call.interface_name;
             }
-            if (call.create_device_inputs) {
-                event["create_device_inputs"] = *call.create_device_inputs;
+            if (call.inputs) {
+                event[call.inputs->field] = call.inputs->values;
             }
             print_trace(event);
         } catch (...) {
