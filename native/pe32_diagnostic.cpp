@@ -862,6 +862,24 @@ std::uint32_t convert_guest_acp(X86ThreadState& thread, const X86Memory& memory,
     return static_cast<std::uint32_t>(written);
 }
 
+constexpr std::size_t message_trace_limit = 512;
+
+std::string diagnostic_message_text(std::string_view value) {
+    value = value.substr(0, message_trace_limit);
+    if (value.empty()) {
+        return {};
+    }
+    std::array<wchar_t, message_trace_limit> wide{};
+    std::array<char, message_trace_limit * 4> utf8{};
+    const auto saved_error = GetLastError();
+    const auto units = MultiByteToWideChar(CP_ACP, 0, value.data(), static_cast<int>(value.size()),
+                                          wide.data(), static_cast<int>(wide.size()));
+    const auto size = units ? WideCharToMultiByte(CP_UTF8, 0, wide.data(), units, utf8.data(),
+                                                  static_cast<int>(utf8.size()), nullptr, nullptr) : 0;
+    SetLastError(saved_error);
+    return size ? std::string(utf8.data(), static_cast<std::size_t>(size)) : std::string{};
+}
+
 std::string default_legacy_locale_name(LCID user_locale) {
     const auto get_part = [user_locale](LCTYPE part) -> std::wstring {
         std::array<wchar_t, 128> text{};
@@ -1349,6 +1367,7 @@ constexpr Pe32ImportThunk variant_clear{"oleaut32.dll", std::uint16_t{9}, 0xf110
 constexpr Pe32ImportThunk sys_string_len{"oleaut32.dll", std::uint16_t{7}, 0xf1100300};
 constexpr Pe32ImportThunk wide_char_to_multi_byte{"kernel32.dll", std::string_view("WideCharToMultiByte"), 0xf1100310};
 constexpr Pe32ImportThunk crt_strncpy{"msvcr71.dll", std::string_view("strncpy"), 0xf1100320};
+constexpr Pe32ImportThunk message_box{"user32.dll", std::string_view("MessageBoxA"), 0xf1100330};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2163,6 +2182,7 @@ int wmain(int argc, wchar_t** argv) {
             sys_string_len,
             wide_char_to_multi_byte,
             crt_strncpy,
+            message_box,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -2454,6 +2474,46 @@ int wmain(int argc, wchar_t** argv) {
                                          {"module", wide_char_to_multi_byte.module}, {"symbol", "WideCharToMultiByte"},
                                          {"eip", hex32(current.eip)}, {"guest_return", hex32(result.eip)}});
                         return false;
+                    }
+                    current = result;
+                    return true;
+                }
+                if (current.eip == message_box.guest_address) {
+                    auto result = current;
+                    std::uint32_t type{};
+                    std::string_view text;
+                    std::string_view caption;
+                    pirates::x86_abi::stdcall(result, guest, 4, [&](auto args) -> std::uint32_t {
+                        type = args[3];
+                        if (type != MB_OK) {
+                            return 0;
+                        }
+                        text = args[1] ? guest.string(args[1]) : std::string_view{};
+                        caption = args[2] ? guest.string(args[2]) : std::string_view{};
+                        return IDOK;
+                    });
+                    if (type != MB_OK) {
+                        print_trace(Json{{"event", "unsupported_message_box"}, {"severity", "fatal"},
+                                         {"module", message_box.module}, {"symbol", "MessageBoxA"}, {"type", type},
+                                         {"eip", hex32(current.eip)}, {"guest_return", hex32(result.eip)}});
+                        return false;
+                    }
+                    if (options.trace_thunk_entry) {
+                        try {
+                            Json event{{"event", "headless_message_box"}, {"module", message_box.module},
+                                       {"symbol", "MessageBoxA"}, {"guest_return", hex32(result.eip)},
+                                       {"text", diagnostic_message_text(text)},
+                                       {"caption", diagnostic_message_text(caption)}};
+                            if (text.size() > message_trace_limit) {
+                                event["text_truncated"] = true;
+                            }
+                            if (caption.size() > message_trace_limit) {
+                                event["caption_truncated"] = true;
+                            }
+                            print_trace(event);
+                        } catch (...) {
+                            // A trace sink must not change the headless result.
+                        }
                     }
                     current = result;
                     return true;

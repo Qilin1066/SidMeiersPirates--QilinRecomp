@@ -3913,6 +3913,108 @@ def test_widechar_acp(exe, root):
     print("PASS: diagnostic WideCharToMultiByte ACP sizing, short/output bounds, native bytes and stdcall")
 
 
+def message_box_fixture(path, mode):
+    atoi_fixture(path, invalid=0)
+    image = bytearray(path.read_bytes())
+    for offset, value in ((0xB0, b"user32.dll\0"), (0xD0, b"\0\0MessageBoxA\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+    for table in (0x40, 0x80):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0)
+    edge_offset = 0xFFF
+    text_offset, caption_offset = 0x100, 0x380
+    text = b'Authored "diagnostic"\\message\nsecond line'
+    if mode == "long":
+        text += b"X" * 512
+    caption = b'Authored caption\t\r"end"'
+    code = bytearray(bytes.fromhex("89e5"))  # mov ebp,esp
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def push(value):
+        code.extend(b"\x68" + struct.pack("<I", value))
+
+    def push_string(role, offset):
+        if mode == "nulls":
+            push(0)
+        elif mode in (f"bad-{role}", "unsupported"):
+            push(0x10000)
+        else:
+            rva = RELOC_RVA + (edge_offset if mode == f"unterminated-{role}" else offset)
+            address(b"\x68", rva)
+
+    push(0)
+    address(bytes.fromhex("ff15"), KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError=6.
+    push(4 if mode == "unsupported" else 0)  # MB_YESNO versus the observed MB_OK.
+    push_string("caption", caption_offset)
+    push_string("text", text_offset)
+    push(0 if mode == "nulls" else 9)
+    address(bytes.fromhex("ff15"), FIXTURE_IAT)
+    continuation = IMAGE_BASE + TEXT_RVA + len(code)
+    code.extend(bytes.fromhex("83f80174020f0b"))  # IDOK.
+    address(bytes.fromhex("ff15"), KERNEL_IAT)
+    code.extend(bytes.fromhex("83f80674020f0b39ec74020f0b31c0c3"))  # LastError and stdcall stack.
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    image.extend(bytes(RELOC_RAW + 0x1000 - len(image)))
+    reloc_header = 0x80 + 24 + 224 + 2 * 40
+    struct.pack_into("<I", image, reloc_header + 8, 0x1000)
+    struct.pack_into("<I", image, reloc_header + 16, 0x1000)
+    image[RELOC_RAW + text_offset:RELOC_RAW + text_offset + len(text) + 1] = text + b"\0"
+    image[RELOC_RAW + caption_offset:RELOC_RAW + caption_offset + len(caption) + 1] = caption + b"\0"
+    image[-1] = ord("Z")  # Last mapped byte has no terminator.
+    path.write_bytes(image)
+    return continuation, text.decode("ascii"), caption.decode("ascii")
+
+
+def test_headless_message_box(exe, root):
+    target = root / "headless-message-box.exe"
+    report = root / "headless-message-box-stubs.hpp"
+    for mode in ("ordinary", "nulls"):
+        message_box_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 0 and report_rows(report) == [], (mode, event)
+        assert event == {"event": "execution_complete", "guest_exit_code": 0}, event
+        assert "Authored" not in result.stderr and "Authored" not in result.stdout, result.stderr
+
+    for mode in ("ordinary", "long", "nulls"):
+        continuation, text, caption = message_box_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs", "--trace-thunk-entry")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        dialog, = (event for event in events if event["event"] == "headless_message_box")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, events)
+        assert events[-1] == {"event": "execution_complete", "guest_exit_code": 0}, events
+        assert dialog["text"] == ("" if mode == "nulls" else text[:512]), dialog
+        assert dialog["caption"] == ("" if mode == "nulls" else caption), dialog
+        assert (dialog["module"], dialog["symbol"]) == ("user32.dll", "MessageBoxA"), dialog
+        assert int(dialog["guest_return"], 16) == continuation, dialog
+        assert dialog.get("text_truncated", False) == (mode == "long") and "caption_truncated" not in dialog, dialog
+
+    for role in ("text", "caption"):
+        for kind, pointer in (("bad", 0x10000), ("unterminated", IMAGE_BASE + RELOC_RVA + 0xFFF)):
+            message_box_fixture(target, f"{kind}-{role}")
+            result = invoke(exe, target, report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(report) == [], (kind, role, event)
+            assert event["event"] == "invalid_guest_memory" and event["access"] == "read_string", event
+            assert int(event["guest_address"], 16) == pointer and event["size"] == 1, event
+            assert "Authored" not in result.stderr, event
+
+    continuation, _, _ = message_box_fixture(target, "unsupported")
+    for options in (("--strict-stubs",), ()):
+        result = invoke(exe, target, report, *options)
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], event
+        assert event["event"] == "unsupported_message_box" and event["severity"] == "fatal", event
+        assert (event["module"], event["symbol"], event["type"]) == ("user32.dll", "MessageBoxA", 4), event
+        assert int(event["guest_return"], 16) == continuation and "Authored" not in result.stderr, event
+    print("PASS: diagnostic headless MessageBoxA IDOK, checked strings, trace escaping and unsupported flags")
+
+
 def test_thunk_entry_trace(exe, root):
     target = root / "trace-message.exe"
     report = root / "trace-message.hpp"
@@ -4202,6 +4304,7 @@ def main():
         test_variant_clear(exe, root)
         test_sys_string_len(exe, root)
         test_widechar_acp(exe, root)
+        test_headless_message_box(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)
