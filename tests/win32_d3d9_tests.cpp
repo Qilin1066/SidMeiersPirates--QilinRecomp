@@ -1373,6 +1373,12 @@ void verify_headless_fullscreen() {
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 75, D3DFMT_X8R8G8B8};
     constexpr std::uint32_t guest_window = 0x10073;
     const Win32D3d9HeadlessFullscreen profile{mode, guest_window};
+    check(Win32D3d9::headless_fullscreen_mode_fits(mode, 864) &&
+              !Win32D3d9::headless_fullscreen_mode_fits(mode, 863) &&
+              !Win32D3d9::headless_fullscreen_mode_fits({4, 3, 0, mode.format}, 4096) &&
+              !Win32D3d9::headless_fullscreen_mode_fits({4, 3, 60, D3DFMT_A8R8G8B8}, 4096) &&
+              !Win32D3d9::headless_fullscreen_mode_fits({UINT32_MAX, UINT32_MAX, 60, mode.format}, UINT32_MAX),
+          "Fullscreen mode preflight lost its exact dual-buffer, X8, refresh or image-size bound");
     const auto sink = [](Win32D3d9Frame) { return true; };
     const auto rejects_profile = [&](std::vector<Win32D3d9DisplayMode> modes, std::uint32_t capacity,
                                      Win32D3d9FrameSink frame_sink, Win32D3d9HeadlessFullscreen config) {

@@ -146,6 +146,10 @@ public:
     Win32D3d9(const Win32D3d9&) = delete;
     Win32D3d9& operator=(const Win32D3d9&) = delete;
 
+    // Preflight the virtual X8 mode and space for both lock spans and the COM objects.
+    [[nodiscard]] static bool headless_fullscreen_mode_fits(Win32D3d9DisplayMode mode,
+                                                            std::uint32_t arena_size) noexcept;
+
     // An opted-in caller binds these exports and installs the bridge in Win32ThunkOptions.
     // Win32Thunks::imports() remains the export table for default runs.
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;

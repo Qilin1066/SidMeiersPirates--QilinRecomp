@@ -85,7 +85,13 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     const auto scheduler = refresh_paced ? std::make_shared<VulkanRefreshProbe>() : nullptr;
     const Win32D3d9HeadlessFullscreen fullscreen{{4, 4, 60, D3DFMT_X8R8G8B8}, 0x3468, scheduler};
     std::shared_ptr<Win32D3d9> bridge;
-    if (fullscreen_queue) {
+    if (refresh_paced) {
+        auto virtual_mode = fullscreen;
+        virtual_mode.guest_window = 0;
+        virtual_mode.guest_window_is_live = [token = fullscreen.guest_window](std::uint32_t window) { return window == token; };
+        bridge = make_vulkan_d3d9_headless_fullscreen(base + arena_offset, arena_size, owning_bridge_validation,
+                                                      std::move(virtual_mode), sink);
+    } else if (fullscreen_queue) {
         bridge = std::make_shared<Win32D3d9>(base + arena_offset, arena_size,
             std::make_shared<VulkanD3d9Surfaces>(physical, device, *fullscreen_queue), Win32D3d9AdapterIdentity{},
             std::vector{desktop, fullscreen.mode}, desktop, sink, fullscreen);
@@ -116,6 +122,19 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     const auto method = [&](std::uint32_t object, std::uint32_t slot) { return get(get(object) + slot * 4); };
     const auto factory = call(Win32D3d9::imports().front().guest_address, {32});
     require(factory != 0, "Guest Direct3DCreate9 failed");
+    const auto matches_mode = [&](const Win32D3d9DisplayMode& mode) {
+        return get(description_out) == mode.width && get(description_out + 4) == mode.height &&
+               get(description_out + 8) == mode.refresh_rate && get(description_out + 12) == mode.format;
+    };
+    if (refresh_paced) {
+        require(call(method(factory, 6), {factory, 0, fullscreen.mode.format}) == 1 &&
+                    call(method(factory, 7), {factory, 0, fullscreen.mode.format, 0, description_out}) == S_OK &&
+                    matches_mode(fullscreen.mode) &&
+                    call(method(factory, 7), {factory, 0, fullscreen.mode.format, 1, description_out}) ==
+                        static_cast<std::uint32_t>(D3DERR_INVALIDCALL) &&
+                    call(method(factory, 8), {factory, 0, description_out}) == S_OK && matches_mode(fullscreen.mode),
+                "The Vulkan headless factory did not expose exactly the chosen virtual mode");
+    }
     if (fullscreen_queue) {
         require(call(method(factory, 9), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8, 0}) == S_OK &&
                     call(method(factory, 11), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, 0, description_out}) == S_OK &&
@@ -267,8 +286,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     require(call(method(object, 2), {object}) == 0, "Two-buffer Vulkan profile retained an object");
                 }
                 if (fullscreen_queue) {
-                    require(call(method(factory, 8), {factory, 0, description_out}) == S_OK && get(description_out) == desktop.width &&
-                                get(description_out + 4) == desktop.height && get(description_out + 8) == desktop.refresh_rate &&
+                    const auto& expected_display = refresh_paced ? fullscreen.mode : desktop;
+                    require(call(method(factory, 8), {factory, 0, description_out}) == S_OK && matches_mode(expected_display) &&
                                 call(method(factory, 2), {factory}) == 0,
                             "Virtual fullscreen changed the adapter snapshot or retained its factory");
                     if (scheduler) {
@@ -276,7 +295,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                         constexpr auto period = Nanoseconds{16'666'667};
                         require(scheduler->waits == std::vector{period, 2 * period, 3 * period} && scheduler->now == 3 * period,
                                 "Physical Vulkan frames missed one virtual refresh per accepted output");
-                        std::puts("PASS: headless fullscreen interval ONE delivered 48 exact X8 Vulkan pixels at three virtual refreshes");
+                        std::puts("PASS: owned single-mode virtual display delivered 48 exact X8 Vulkan pixels at three refreshes");
                     } else {
                         std::puts("PASS: immediate-only headless fullscreen Vulkan delivered 48 exact X8 pixels in discard order");
                     }

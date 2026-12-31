@@ -84,4 +84,10 @@ private:
     std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<VulkanValidationLog> validation,
     Win32D3d9FrameSink frame_sink, std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen);
 
+// Owns a headless Vulkan device and exposes precisely the configured virtual
+// mode as both the sole enumerated mode and current mode, independent of GDI.
+[[nodiscard]] std::shared_ptr<Win32D3d9> make_vulkan_d3d9_headless_fullscreen(
+    std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<VulkanValidationLog> validation,
+    Win32D3d9HeadlessFullscreen fullscreen, Win32D3d9FrameSink frame_sink);
+
 } // namespace pirates::smoke

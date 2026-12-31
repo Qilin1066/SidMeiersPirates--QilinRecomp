@@ -240,11 +240,9 @@ public:
         }
         if (headless_fullscreen_) {
             const auto& [mode, guest_window, scheduler, guest_window_is_live] = *headless_fullscreen_;
-            const auto bytes = Win32D3d9Frame::bgra_size(mode.width, mode.height);
             if (!frame_sink_ || (static_cast<bool>(guest_window) == static_cast<bool>(guest_window_is_live)) ||
-                !bytes || !mode.refresh_rate || mode.format != D3DFMT_X8R8G8B8 ||
-                std::ranges::find(display_modes_, mode) == display_modes_.end() ||
-                *bytes * 2 + dual_backbuffer_arena_overhead > size) {
+                !headless_fullscreen_mode_fits(mode, size) ||
+                std::ranges::find(display_modes_, mode) == display_modes_.end()) {
                 throw std::invalid_argument("Headless fullscreen needs an advertised X8 mode, guest window, frame sink and lock arena");
             }
             if (scheduler) {
@@ -1107,6 +1105,12 @@ Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std:
                                   std::move(headless_fullscreen))) {}
 
 Win32D3d9::~Win32D3d9() = default;
+
+bool Win32D3d9::headless_fullscreen_mode_fits(Win32D3d9DisplayMode mode, std::uint32_t arena_size) noexcept {
+    const auto bytes = Win32D3d9Frame::bgra_size(mode.width, mode.height);
+    return mode.format == D3DFMT_X8R8G8B8 && mode.refresh_rate && bytes &&
+           *bytes * 2 + dual_backbuffer_arena_overhead <= arena_size;
+}
 
 std::span<const Pe32ImportThunk> Win32D3d9::imports() noexcept { return imports_table; }
 std::span<const std::uint32_t> Win32D3d9::thunk_pages() noexcept { return thunk_pages_table; }
