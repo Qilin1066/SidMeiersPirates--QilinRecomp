@@ -94,6 +94,8 @@ constexpr auto get_depth = offsetof(IDirect3DDevice9Vtbl, GetDepthStencilSurface
 constexpr auto stretch = offsetof(IDirect3DDevice9Vtbl, StretchRect) / sizeof(void*);
 constexpr auto begin_scene = offsetof(IDirect3DDevice9Vtbl, BeginScene) / sizeof(void*);
 constexpr auto end_scene = offsetof(IDirect3DDevice9Vtbl, EndScene) / sizeof(void*);
+constexpr auto set_transform = offsetof(IDirect3DDevice9Vtbl, SetTransform) / sizeof(void*);
+constexpr auto get_transform = offsetof(IDirect3DDevice9Vtbl, GetTransform) / sizeof(void*);
 constexpr auto set_indices = offsetof(IDirect3DDevice9Vtbl, SetIndices) / sizeof(void*);
 constexpr auto get_indices = offsetof(IDirect3DDevice9Vtbl, GetIndices) / sizeof(void*);
 constexpr auto set_fvf = offsetof(IDirect3DDevice9Vtbl, SetFVF) / sizeof(void*);
@@ -122,6 +124,14 @@ constexpr std::uint32_t vertex_size_for_fvf(std::uint32_t fvf) noexcept {
 constexpr std::size_t max_managed_texture_bytes = 128u * 1024u * 1024u;
 constexpr std::size_t max_vertex_buffer_bytes = 64u * 1024u * 1024u;
 constexpr std::uint32_t max_draw_triangles = 4096;
+using MatrixWords = std::array<std::uint32_t, 16>;
+constexpr MatrixWords identity_matrix{
+    0x3f800000, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 0x3f800000,
+};
+constexpr std::array<std::uint32_t, 5> stored_transforms{
+    D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_TEXTURE0, D3DTS_TEXTURE1, D3DTS_WORLD,
+};
+using DeviceTransforms = std::array<MatrixWords, stored_transforms.size()>;
 constexpr auto get_device = offsetof(IDirect3DSurface9Vtbl, GetDevice) / sizeof(void*);
 constexpr auto get_type = offsetof(IDirect3DSurface9Vtbl, GetType) / sizeof(void*);
 constexpr auto get_container = offsetof(IDirect3DSurface9Vtbl, GetContainer) / sizeof(void*);
@@ -146,6 +156,7 @@ static_assert(vertex_buffer_lock == 11 && vertex_buffer_unlock == 12 && vertex_b
 static_assert(sizeof(D3DVERTEXBUFFER_DESC) == 24);
 static_assert(set_indices == 104 && get_indices == 105);
 static_assert(test_cooperative_level == 3);
+static_assert(set_transform == 44 && get_transform == 45 && sizeof(D3DMATRIX) == sizeof(MatrixWords));
 static_assert(set_fvf == 89 && set_render_state == 57 && draw_primitive_up == 83);
 static_assert(set_render_target == 37 && set_depth_stencil == 39 && clear_attachments == 43);
 
@@ -175,6 +186,7 @@ constexpr std::array device_methods{
     Method{get_back_buffer, 5, "GetBackBuffer"}, Method{get_target, 3, "GetRenderTarget"},
     Method{get_depth, 2, "GetDepthStencilSurface"},
     Method{begin_scene, 1, "BeginScene"}, Method{end_scene, 1, "EndScene"},
+    Method{set_transform, 3, "SetTransform"}, Method{get_transform, 3, "GetTransform"},
     Method{set_indices, 2, "SetIndices"}, Method{get_indices, 2, "GetIndices"},
 };
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
@@ -449,6 +461,7 @@ struct Object {
     std::uint32_t fvf{};
     bool texture_uploaded{};
     std::uint32_t level_zero{};
+    std::unique_ptr<DeviceTransforms> transforms{};
     std::array<TextureStage, 2> texture_stages{
         TextureStage{}, TextureStage{.color = {D3DTOP_DISABLE}, .alpha = {D3DTOP_DISABLE}, .coordinate = 1},
     };
@@ -581,6 +594,7 @@ private:
     void retire(std::uint32_t address, Object& object) noexcept;
     std::uint32_t query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory);
     std::uint32_t make_device(Args args, const X86Memory& memory);
+    std::uint32_t transform(Object& device, Args args, bool set, const X86Memory& memory);
     std::uint32_t draw_up(Object& device, Args args, const X86Memory& memory);
     std::uint32_t draw_stream(const Object& device, Args args);
     template<typename VertexBytes>
@@ -751,6 +765,7 @@ void Win32D3d9::Impl::retire(std::uint32_t address, Object& object) noexcept {
     std::vector<std::byte>{}.swap(object.vertex_buffer.bytes);
     object.surface.reset();
     object.discard_spare.reset();
+    object.transforms.reset();
     auto& free = free_[footprint(object.type)];
     object.next_free = std::exchange(free, address);
 }
@@ -774,6 +789,27 @@ std::uint32_t Win32D3d9::Impl::get_parent(const Object& object, std::uint32_t de
     const auto owner = object.texture_level_view ? objects_.at(object.parent).parent : object.parent;
     add_ref(objects_.at(owner));
     write32(result, 0, owner);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::transform(Object& device, Args args, bool set, const X86Memory& memory) {
+    const auto selector = std::ranges::find(stored_transforms, args[1]);
+    if (selector == stored_transforms.end() || !args[2]) {
+        return invalid_call;
+    }
+    const auto index = static_cast<std::size_t>(selector - stored_transforms.begin());
+    if (set) {
+        const auto input = memory.read(args[2], sizeof(MatrixWords));
+        if (!device.transforms) {
+            device.transforms = std::make_unique<DeviceTransforms>();
+            device.transforms->fill(identity_matrix);
+        }
+        std::memcpy((*device.transforms)[index].data(), input.data(), input.size());
+    } else {
+        const auto result = output(memory, args[2], sizeof(MatrixWords));
+        const auto& matrix = device.transforms ? (*device.transforms)[index] : identity_matrix;
+        std::memcpy(result.data(), matrix.data(), result.size());
+    }
     return S_OK;
 }
 
@@ -1850,6 +1886,8 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             return object.fullscreen_window && !accepts_fullscreen_window(object.fullscreen_window)
                 ? static_cast<std::uint32_t>(D3DERR_DEVICELOST) : S_OK;
         case get_factory: return get_parent(object, args[1], memory);
+        case set_transform:
+        case get_transform: return transform(object, args, thunk.slot == set_transform, memory);
         case device_caps: return write_device_caps(D3DDEVTYPE_HAL, args[1], memory);
         case create_texture_slot: return create_texture(args, memory);
         case create_vertex_buffer: return make_vertex_buffer(args, memory);

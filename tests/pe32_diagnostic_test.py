@@ -4351,7 +4351,8 @@ def d3d9_create_device_fixture(path, mode):
     parameter(0, 709)
     parameter(4, 363)
     parameter(40, 75)  # D3DFMT_D24S8.
-    for windowed in ((1,) if mode in ("texture_trace", "stream_trace", "texture_level_trace") else (1, 0)):
+    simple_trace = mode in ("texture_trace", "stream_trace", "texture_level_trace", "transform_trace")
+    for windowed in ((1,) if simple_trace else (1, 0)):
         parameter(8, 21 if windowed else 22)  # A8R8G8B8 or X8R8G8B8.
         parameter(16, 0 if windowed else 2)
         parameter(20, 0 if windowed else 3)
@@ -4412,7 +4413,7 @@ def d3d9_create_device_fixture(path, mode):
         expect(bytes.fromhex("39ec"))
         code.extend(bytes.fromhex("31c0c3"))
         assert len(code) <= IDATA_RAW - TEXT_RAW
-    elif mode in ("texture_trace", "stream_trace", "texture_level_trace"):
+    elif simple_trace:
         # A backend can supply surfaces without the opt-in texture profile.
         for argument in (21, 3, 0, 22, 1, 0):
             code.extend(bytes((0x6A, argument)))
@@ -4444,7 +4445,7 @@ def d3d9_create_device_fixture(path, mode):
             device_call(26, (0, 8, 0x144, 1, None, 0), 0x8876086C)
             device_call(100, (1, 0xFFFFFFFF, 12, 32), 0x8876086C)
             device_call(81, (4, 7, 2), 0x8876086C)
-        else:
+        elif mode == "texture_level_trace":
             device_call(23, (2, 1, 1, 0, 21, 1, None, 0), 0)
             parameter(12, 0xFFFFFFFF)
             for level, hresult in ((1, 0x8876086C), (0, 0)):
@@ -4453,6 +4454,14 @@ def d3d9_create_device_fixture(path, mode):
                 expect(b"\x3d" + struct.pack("<I", hresult))
                 expect(bytes.fromhex("837e0c00"), equal=level != 0)
             code.extend(bytes.fromhex("8b460c8b1050ff52088b078b1050ff5208"))
+        else:
+            code.extend(bytes.fromhex("83ec4089e731c0b910000000fcf3ab89e7c7070000803f"))
+            device_call(44, (2, None), 0)
+            code.extend(bytes.fromhex("c70700000000"))
+            device_call(45, (2, None), 0)
+            expect(bytes.fromhex("813f0000803f"))
+            device_call(57, (7, 2), 0x8876086C)
+            code.extend(bytes.fromhex("83c440"))
         struct.pack_into("<i", code, skip_texture, len(code) - skip_texture - 4)
         code.extend(bytes.fromhex("8b463c8b1050ff52088b1353ff520883c440"))
         expect(bytes.fromhex("39ec"))
@@ -4828,7 +4837,7 @@ def test_vulkan_d3d9_headless_fullscreen(exe):
         return 0
 
 
-def test_vulkan_d3d9(exe):
+def test_vulkan_d3d9_base(exe):
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-d3d9-") as folder:
         root = Path(folder)
         target = root / "dynamic-d3d9.exe"
@@ -4992,9 +5001,36 @@ def test_vulkan_d3d9(exe):
                              "result_eax": eax, key: selectors}, event
         print("PASS: exact D3D9 adapter and format selectors for mode counts and indexed enumeration")
 
+        d3d9_lockable_backbuffer_fixture(target)
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        assert events[-1] == {"event": "execution_complete", "guest_exit_code": 0}, events
+        assert all(event["event"] == "d3d9_call_return" for event in events[:-1]), events
+        assert events[0]["symbol"] == "Direct3DCreate9" and int(events[0]["result_eax"], 16), events[0]
+        assert [(event["symbol"], event["result_eax"]) for event in events[1:-1]] == [
+            ("CreateDevice", "0x8876086c"),
+            ("CreateDevice", "0x00000000"), ("GetBackBuffer", "0x00000000"),
+            ("LockRect", "0x00000000"), ("UnlockRect", "0x00000000"),
+            ("LockRect", "0x00000000"), ("UnlockRect", "0x00000000"),
+            ("Release", "0x00000000"), ("Release", "0x00000000"), ("Release", "0x00000000"),
+        ], events
+        print("PASS: 800x600 Vulkan X8/D24S8 backbuffer upload, exact 3200-byte pitch and read-only replay")
+
+        return 0
+
+
+def test_vulkan_d3d9_state(exe):
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-state-") as folder:
+        root = Path(folder)
+        target = root / "state-d3d9.exe"
+        report = root / "stubs.hpp"
         d3d9_create_device_fixture(target, "texture_trace")
         result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
         events = list(map(json.loads, result.stderr.splitlines()))
+        if no_vulkan_d3d9_adapter(result, events):
+            print(f"SKIP: {events[0]['detail']}")
+            return 77
         assert result.returncode == 0 and report_rows(report) == [], events
         capability, = [event for event in events if event.get("symbol") == "CheckDeviceFormat"]
         expected_texture = (
@@ -5067,6 +5103,29 @@ def test_vulkan_d3d9(exe):
             assert capability["result_eax"] == "0x8876086a" and not levels, events
             print("SKIP: Vulkan device does not expose the optional guest texture level profile")
 
+        d3d9_create_device_fixture(target, "transform_trace")
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        capability, = [event for event in events if event.get("symbol") == "CheckDeviceFormat"]
+        expected_state_calls = {
+            "SetTransform": ("0x00000000", "set_transform_inputs", {"state": 2, "matrix_present": True}),
+            "GetTransform": ("0x00000000", "get_transform_inputs", {"state": 2, "matrix_present": True}),
+            "SetRenderState": ("0x8876086c", "set_render_state_inputs", {"state": 7, "value": 2}),
+        }
+        state_calls = [event for event in events if event.get("symbol") in expected_state_calls]
+        if capability["result_eax"] == "0x00000000":
+            assert [event["symbol"] for event in state_calls] == list(expected_state_calls), events
+            for event in state_calls:
+                eax, field, inputs = expected_state_calls[event["symbol"]]
+                assert event == {"event": "d3d9_call_return", "module": "d3d9.dll", "interface": "IDirect3DDevice9",
+                                 "symbol": event["symbol"], "eip": event["eip"], "guest_return": event["guest_return"],
+                                 "result_eax": eax, field: inputs}, event
+            print("PASS: checked transform and render-state selectors without exposing matrix contents")
+        else:
+            assert capability["result_eax"] == "0x8876086a" and not state_calls, events
+            print("SKIP: Vulkan device does not expose the optional guest draw profile")
+
         d3d9_create_device_fixture(target, "caps_trace")
         for profile in (("--vulkan-d3d9",), ("--vulkan-d3d9-headless-fullscreen", "800", "600", "60")):
             result = invoke(exe, target, report, "--strict-stubs", *profile, "--trace-d3d9-return")
@@ -5113,22 +5172,6 @@ def test_vulkan_d3d9(exe):
             {"event": "execution_complete", "guest_exit_code": 0},
         ], result.stderr
         print("PASS: factory and device caps expose only selected successful output scalars under opt-in tracing")
-
-        d3d9_lockable_backbuffer_fixture(target)
-        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
-        events = list(map(json.loads, result.stderr.splitlines()))
-        assert result.returncode == 0 and report_rows(report) == [], events
-        assert events[-1] == {"event": "execution_complete", "guest_exit_code": 0}, events
-        assert all(event["event"] == "d3d9_call_return" for event in events[:-1]), events
-        assert events[0]["symbol"] == "Direct3DCreate9" and int(events[0]["result_eax"], 16), events[0]
-        assert [(event["symbol"], event["result_eax"]) for event in events[1:-1]] == [
-            ("CreateDevice", "0x8876086c"),
-            ("CreateDevice", "0x00000000"), ("GetBackBuffer", "0x00000000"),
-            ("LockRect", "0x00000000"), ("UnlockRect", "0x00000000"),
-            ("LockRect", "0x00000000"), ("UnlockRect", "0x00000000"),
-            ("Release", "0x00000000"), ("Release", "0x00000000"), ("Release", "0x00000000"),
-        ], events
-        print("PASS: 800x600 Vulkan X8/D24S8 backbuffer upload, exact 3200-byte pitch and read-only replay")
 
         return 0
 
@@ -5886,11 +5929,17 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--suite", choices=suites)
     selection.add_argument("--vulkan-d3d9", action="store_true")
+    selection.add_argument("--vulkan-d3d9-base", action="store_true")
+    selection.add_argument("--vulkan-d3d9-state", action="store_true")
     selection.add_argument("--vulkan-d3d9-headless-fullscreen", action="store_true")
     options = parser.parse_args()
     exe = options.diagnostic.resolve()
     if options.vulkan_d3d9:
-        return test_vulkan_d3d9(exe)
+        return test_vulkan_d3d9_base(exe) or test_vulkan_d3d9_state(exe)
+    if options.vulkan_d3d9_base:
+        return test_vulkan_d3d9_base(exe)
+    if options.vulkan_d3d9_state:
+        return test_vulkan_d3d9_state(exe)
     if options.vulkan_d3d9_headless_fullscreen:
         return test_vulkan_d3d9_headless_fullscreen(exe)
     selected_suites = (suites[options.suite],) if options.suite else suites.values()

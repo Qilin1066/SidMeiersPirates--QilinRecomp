@@ -544,12 +544,14 @@ if(WIN32)
             set_tests_properties(pirates-pe32-diagnostic pirates-pe32-diagnostic-crt
                 pirates-pe32-diagnostic-win32 PROPERTIES TIMEOUT 120)
             if(PIRATES_ENABLE_GPU_TEST)
-                foreach(suite IN ITEMS vulkan-d3d9 vulkan-d3d9-headless-fullscreen)
-                    add_test(NAME pirates-pe32-diagnostic-${suite}
+                foreach(suite IN ITEMS vulkan-d3d9-base vulkan-d3d9-state vulkan-d3d9-headless-fullscreen)
+                    string(REGEX REPLACE "-base$" "" test_suffix "${suite}")
+                    add_test(NAME pirates-pe32-diagnostic-${test_suffix}
                         COMMAND Python3::Interpreter -u "${pe32_diagnostic_test}"
                             $<TARGET_FILE:PiratesPe32Diagnostic> --${suite})
-                    set_tests_properties(pirates-pe32-diagnostic-${suite}
-                        PROPERTIES LABELS gpu TIMEOUT 45 SKIP_RETURN_CODE 77)
+                    # These suites start several diagnostic processes, each with its own timeout.
+                    set_tests_properties(pirates-pe32-diagnostic-${test_suffix}
+                        PROPERTIES LABELS gpu TIMEOUT 120 SKIP_RETURN_CODE 77)
                 endforeach()
             endif()
         endif()

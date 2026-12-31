@@ -1619,6 +1619,12 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, multithreaded_software, guest.parameters, guest.out}) == S_OK,
           "Draw fixture could not create a windowed implicit attachment pair");
     const auto device = guest.get(guest.out);
+    for (std::uint32_t offset = 0; offset < sizeof(D3DMATRIX); offset += sizeof(std::uint32_t)) {
+        guest.put(guest.out + offset, 0);
+    }
+    check(guest.method(device, 44, {D3DTS_VIEW, guest.out}) == S_OK &&
+              guest.method(device, 44, {D3DTS_PROJECTION, guest.out}) == S_OK,
+          "Draw fixture could not set transforms independent of pretransformed vertices");
     static constexpr auto data = Fixture::scratch + 1;
     static constexpr std::uint32_t stride = 20;
     constexpr std::array<Win32D3d9XyzrhwDiffuseVertex, 3> expected{{
@@ -3022,6 +3028,59 @@ void verify_dual_texture_stage() {
     std::puts("PASS: guest D3D9 dual texture caps, independent color/alpha, TEXCOORDINDEX and alias-safe binding");
 }
 
+void verify_transform_state() {
+    Fixture guest;
+    const auto factory = guest.factory();
+    const auto device = guest.device(factory);
+    const auto other = guest.device(factory);
+    constexpr std::uint32_t input = Fixture::scratch + 1;
+    constexpr std::uint32_t result = Fixture::out + 1;
+    constexpr std::uint32_t matrix_bytes = sizeof(D3DMATRIX);
+    constexpr std::uint32_t canary = 0x13579bdf;
+    constexpr std::array<std::uint32_t, 5> selectors{
+        D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_TEXTURE0, D3DTS_TEXTURE1, D3DTS_WORLD,
+    };
+    const auto verify = [&](std::uint32_t owner, std::uint32_t selector, bool identity) {
+        check(guest.method(owner, 45, {selector, result}) == S_OK, "GetTransform failed");
+        for (std::uint32_t index = 0; index < matrix_bytes / sizeof(std::uint32_t); ++index) {
+            const auto expected = identity ? (index % 5 == 0 ? 0x3f800000u : 0u)
+                                           : (index == 0 ? 0x80000000u : 0x7fc00000u | (selector << 4) | index);
+            check(guest.get(result + 4 * index) == expected, "GetTransform changed a matrix word");
+        }
+        check(guest.get(result - 4) == canary && guest.get(result + matrix_bytes) == canary,
+              "GetTransform wrote past 64 guest bytes");
+    };
+    guest.put(result - 4, canary);
+    guest.put(result + matrix_bytes, canary);
+    for (const auto selector : selectors) {
+        verify(device, selector, true);
+    }
+    for (const auto selector : selectors) {
+        for (std::uint32_t index = 0; index < matrix_bytes / sizeof(std::uint32_t); ++index) {
+            guest.put(input + 4 * index, index == 0 ? 0x80000000u : 0x7fc00000u | (selector << 4) | index);
+        }
+        check(guest.method(device, 44, {selector, input}) == S_OK, "SetTransform failed on raw guest words");
+    }
+    check(guest.method(device, 44, {D3DTS_VIEW, 0}) == invalid_call &&
+              guest.method(device, 44, {D3DTS_VIEW, Fixture::scratch + 0xfe}) == bad_pointer &&
+              guest.method(device, 44, {D3DTS_VIEW, 0xfffffff0u}) == bad_pointer &&
+              guest.method(device, 44, {D3DTS_TEXTURE2, input}) == invalid_call &&
+              guest.method(device, 45, {D3DTS_VIEW, 0}) == invalid_call &&
+              guest.method(device, 45, {D3DTS_VIEW, guest.read_only}) == bad_pointer &&
+              guest.method(device, 45, {D3DTS_VIEW, guest.arena}) == bad_pointer,
+          "Transform dispatch accepted an unsupported selector or unsafe 64-byte guest range");
+    guest.put(result, canary);
+    check(guest.method(device, 45, {D3DTS_TEXTURE2, result}) == invalid_call && guest.get(result) == canary,
+          "Unsupported GetTransform modified the output");
+    for (const auto selector : selectors) {
+        verify(device, selector, false);
+        verify(other, selector, true);
+    }
+    check(guest.method(device, 2, {}) == 0 && guest.method(other, 2, {}) == 0 && guest.method(factory, 2, {}) == 0,
+          "Transform state retained a device or factory");
+    std::puts("PASS: D3D9 transform identity, exact raw matrix words, distinct device state and checked guest ranges");
+}
+
 void verify_arena_reuse() {
     Fixture guest(624);
     auto factory = guest.factory();
@@ -3065,6 +3124,7 @@ int main() {
         verify_virtual_stage0_texture();
         verify_draw_primitive_up(D3DFMT_A8R8G8B8);
         verify_draw_primitive_up(D3DFMT_X8R8G8B8);
+        verify_transform_state();
         verify_vertex_stream();
         verify_standalone_copy_targets(D3DFMT_R5G6B5);
         verify_standalone_copy_targets(D3DFMT_X1R5G5B5);

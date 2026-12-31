@@ -743,6 +743,33 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the first UP device");
                     up_device = create_up_device();
                     expected.fill(background | alpha_mask);
+                    constexpr std::array world{
+                         2.0f,  0.0f,  0.0f, 0.0f,
+                         0.0f,  3.0f,  0.0f, 0.0f,
+                         0.0f,  0.0f,  4.0f, 0.0f,
+                        64.0f, 32.0f, 16.0f, 1.0f,
+                    };
+                    constexpr std::array view{
+                         0.0f,  1.0f, 0.0f, 0.0f,
+                        -1.0f,  0.0f, 0.0f, 0.0f,
+                         0.0f,  0.0f, 1.0f, 0.0f,
+                         5.0f, -7.0f, 9.0f, 1.0f,
+                    };
+                    constexpr std::array projection{
+                        2.0f, 0.0f,  0.0f, 0.0f,
+                        0.0f, 3.0f,  0.0f, 0.0f,
+                        0.0f, 0.0f,  2.0f, 1.0f,
+                        0.0f, 0.0f, -1.0f, 0.0f,
+                    };
+                    for (const auto& [selector, matrix] : std::array{
+                        std::pair{D3DTS_WORLD, world}, std::pair{D3DTS_VIEW, view}, std::pair{D3DTS_PROJECTION, projection},
+                    }) {
+                        for (std::uint32_t word = 0; word < matrix.size(); ++word) {
+                            put(description_out + word * 4, std::bit_cast<std::uint32_t>(matrix[word]));
+                        }
+                        require(call(method(up_device, 44), {up_device, static_cast<std::uint32_t>(selector), description_out}) == S_OK,
+                                "Could not set nonidentity transforms for the guest XYZRHW control");
+                    }
                     require(call(method(up_device, 57), {up_device, D3DRS_CULLMODE, D3DCULL_NONE}) == S_OK &&
                                 call(method(up_device, 57), {up_device, D3DRS_ZFUNC, D3DCMP_LESS}) == S_OK,
                             "Could not set explicit guest UP depth and cull state");
@@ -784,6 +811,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the second UP device");
             std::printf("PASS: eight guest DrawPrimitiveUP frames matched native RGB, %s alpha, half-pixel, cull and depth behavior\n",
                         alpha_mask ? "opaque X8" : "guest A8");
+            std::printf("PASS: five guest XYZRHW %s frames ignored nonidentity world, view and projection matrices\n",
+                        alpha_mask ? "X8" : "A8");
         }
         if (call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE,
                                        D3DFMT_A8R8G8B8}) == S_OK) {

@@ -855,6 +855,9 @@ private:
         switch (slot) {
         case 23: return "CreateTexture";
         case 26: return "CreateVertexBuffer";
+        case 44: return "SetTransform";
+        case 45: return "GetTransform";
+        case 57: return "SetRenderState";
         case 65: return "SetTexture";
         case 67: return "SetTextureStageState";
         case 69: return "SetSamplerState";
@@ -903,6 +906,16 @@ private:
             const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
             return D3d9Inputs{"set_texture_inputs",
                 {{"stage", read32(stack, 8)}, {"texture_present", read32(stack, 12) != 0}}};
+        }
+        if (symbol == "SetTransform" || symbol == "GetTransform") {
+            const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
+            return D3d9Inputs{symbol == "SetTransform" ? "set_transform_inputs" : "get_transform_inputs",
+                {{"state", read32(stack, 8)}, {"matrix_present", read32(stack, 12) != 0}}};
+        }
+        if (symbol == "SetRenderState") {
+            const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
+            return D3d9Inputs{"set_render_state_inputs",
+                {{"state", read32(stack, 8)}, {"value", read32(stack, 12)}}};
         }
         if (symbol == "SetTextureStageState" || symbol == "SetSamplerState") {
             const auto stack = memory.read(thread.esp, 5 * sizeof(std::uint32_t));
