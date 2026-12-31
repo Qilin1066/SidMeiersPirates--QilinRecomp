@@ -2950,6 +2950,96 @@ void file_time_calls(const std::filesystem::path& root) {
     check(guest_stamp >= before && guest_stamp <= after, "Live guest FILETIME did not match host UTC");
 }
 
+void local_time_calls(const std::filesystem::path& root) {
+    using namespace std::chrono;
+    constexpr std::string_view api = "GetLocalTime";
+    constexpr auto output = Guest::data + 1;
+    constexpr auto short_buffer = Guest::last_byte - 14;
+    constexpr auto marker = std::byte{0xa5};
+    static_assert(sizeof(SYSTEMTIME) == 16);
+    const auto imports = Win32Thunks::imports();
+    const auto entry = std::ranges::find(imports, pirates::Pe32ImportSymbol{api}, &pirates::Pe32ImportThunk::symbol);
+    check(entry != imports.end() && entry != imports.begin() && entry->module == "kernel32.dll" &&
+          (entry - 1)->symbol == pirates::Pe32ImportSymbol{std::string_view{"GetUserDefaultLangID"}} &&
+          entry->guest_address == (entry - 1)->guest_address + 16, "GetLocalTime changed an existing import address");
+
+    constexpr auto elapsed = duration_cast<nanoseconds>(
+        (sys_days{year{2024} / February / 29} + 23h + 59min + 59s + 980ms).time_since_epoch());
+    constexpr std::array utc_times{SYSTEMTIME{2024, 2, 4, 29, 23, 59, 59, 980},
+                                   SYSTEMTIME{2024, 3, 5, 1, 0, 0, 0, 20}};
+    std::array<SYSTEMTIME, 2> expected{};
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        check(::SystemTimeToTzSpecificLocalTime(nullptr, &utc_times[index], &expected[index]) != FALSE,
+              "Native local-time fixture conversion failed");
+    }
+    Guest guest;
+    const auto wire = guest.memory.write(output - 1, sizeof(SYSTEMTIME) + 2);
+    const auto query = [&](Win32Thunks& runtime) {
+        std::ranges::fill(wire, marker);
+        guest.cpu.last_error = ERROR_BUSY;
+        check(guest.call(runtime, api, {output}) == 0 && guest.cpu.last_error == ERROR_BUSY &&
+              wire.front() == marker && wire.back() == marker,
+              "GetLocalTime changed LastError or wrote past the unaligned SYSTEMTIME record");
+        SYSTEMTIME result{};
+        std::memcpy(&result, wire.data() + 1, sizeof(result));
+        return result;
+    };
+    const auto reject = [&](Win32Thunks& runtime) {
+        const auto bytes = guest.memory.write(short_buffer, sizeof(SYSTEMTIME) - 1);
+        std::ranges::fill(bytes, marker);
+        guest.ro.fill(marker);
+        for (const auto invalid : {0u, short_buffer, Guest::read_only}) {
+            check(guest.call(runtime, api, {invalid}) == ERROR_NOACCESS && guest.cpu.last_error == ERROR_NOACCESS,
+                  "GetLocalTime accepted an inaccessible, short or read-only SYSTEMTIME output");
+        }
+        const auto unchanged = [](std::byte value) { return value == marker; };
+        check(std::ranges::all_of(bytes, unchanged) && std::ranges::all_of(guest.ro, unchanged),
+              "GetLocalTime partially wrote a rejected output");
+    };
+    InMemoryTrace trace;
+    const auto clock = std::make_shared<pirates::ManualWin32Clock>(elapsed);
+    Win32Thunks record(root, {}, {}, {.clock = clock, .trace = &trace});
+    for (const auto& reference : expected) {
+        const auto actual = query(record);
+        check(std::memcmp(&actual, &reference, sizeof(actual)) == 0, "Manual GetLocalTime differed from all eight WORDs");
+        clock->advance(40ms);
+    }
+    reject(record);
+    check(trace.entries.size() == 5 && trace.entries.front().api == "kernel32.dll!GetLocalTime" &&
+          trace.entries.front().result.writes.size() == 1 &&
+          trace.entries.front().result.writes.front().bytes.size() == sizeof(SYSTEMTIME) &&
+          std::ranges::all_of(std::span(trace.entries).subspan(2),
+                             [](const auto& event) { return event.result.writes.empty(); }),
+          "Local time replay trace did not retain exactly the successful SYSTEMTIME writes");
+    trace.replay = true;
+    const auto replay_clock = std::make_shared<pirates::ManualWin32Clock>(42ms);
+    Win32Thunks playback(root, {}, {}, {.clock = replay_clock, .trace = &trace});
+    for (const auto& reference : expected) {
+        const auto actual = query(playback);
+        check(std::memcmp(&actual, &reference, sizeof(actual)) == 0, "GetLocalTime playback changed a recorded timestamp");
+    }
+    reject(playback);
+    check(trace.cursor == trace.entries.size() && replay_clock->elapsed() == 42ms,
+          "GetLocalTime playback did not consume the trace without touching its clock");
+
+    const auto stamp = [](const SYSTEMTIME& time) {
+        FILETIME result{};
+        check(::SystemTimeToFileTime(&time, &result) != FALSE, "GetLocalTime produced an invalid calendar value");
+        return (std::uint64_t{result.dwHighDateTime} << 32) | result.dwLowDateTime;
+    };
+    Win32Thunks live(root);
+    SYSTEMTIME before{}, after{};
+    ::GetLocalTime(&before);
+    const auto current = query(live);
+    ::GetLocalTime(&after);
+    const auto lower = stamp(before);
+    const auto upper = stamp(after);
+    const auto actual = stamp(current);
+    check(actual >= std::min(lower, upper) && actual <= std::max(lower, upper),
+          "Live GetLocalTime fell outside the native local-time bracket");
+    std::puts("PASS: GetLocalTime native bracket, exact manual SYSTEMTIME, invalid bounds and replay");
+}
+
 void crt71_random_calls(const std::filesystem::path& root) {
     const auto legacy = [](Win32Thunks& runtime, Guest& guest, std::string_view symbol,
                            std::initializer_list<std::uint32_t> args) {
@@ -3282,6 +3372,7 @@ int main(int argc, char** argv) {
         date_and_time_format_calls(data.path);
         file_time_conversion_calls(data.path);
         file_time_calls(data.path);
+        local_time_calls(data.path);
         crt71_random_calls(data.path);
         replay_calls(data.path);
         std::puts("PASS: x86 thunk ABI, virtual Win32 files, synchronization, messages, registry and timing replay");

@@ -84,7 +84,7 @@ enum class Api : std::uint32_t {
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
     RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
     CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi, GetCursor, SetCursor,
-    InterlockedDecrement, GetUserDefaultLangId
+    InterlockedDecrement, GetUserDefaultLangId, GetLocalTime
 };
 
 struct Definition {
@@ -185,10 +185,11 @@ constexpr std::array definitions{
     Definition{"user32.dll", "SetCursor", 1, 0},
     Definition{"kernel32.dll", "InterlockedDecrement", 1, 0},
     Definition{"kernel32.dll", "GetUserDefaultLangID", 0, 0},
+    Definition{"kernel32.dll", "GetLocalTime", 1, ERROR_NOACCESS},
 };
 constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
 constexpr auto end_mapping_api = static_cast<std::size_t>(Api::UnmapFileView) + 1;
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetUserDefaultLangId) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetLocalTime) + 1);
 
 bool is_mapping_api(std::size_t index) noexcept {
     return index >= first_mapping_api && index < end_mapping_api;
@@ -239,6 +240,7 @@ std::string_view trace_api(Api api) {
     case Api::QueryPerformanceCounter: return "kernel32.dll!QueryPerformanceCounter";
     case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
     case Api::GetSystemTimeAsFileTime: return "kernel32.dll!GetSystemTimeAsFileTime";
+    case Api::GetLocalTime: return "kernel32.dll!GetLocalTime";
     case Api::GetTickCount: return "kernel32.dll!GetTickCount";
     case Api::GetVersionExAnsi: return "kernel32.dll!GetVersionExA";
     case Api::SystemParametersInfoAnsi: return "user32.dll!SystemParametersInfoA";
@@ -268,6 +270,16 @@ BOOL query_ansi_os_version(OSVERSIONINFOEXA& info) {
 #pragma warning(pop)
 #endif
 
+SYSTEMTIME local_system_time(std::uint64_t ticks) {
+    const FILETIME stamp{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+    SYSTEMTIME utc{};
+    SYSTEMTIME local{};
+    if (!::FileTimeToSystemTime(&stamp, &utc) || !::SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) {
+        api_error(GetLastError());
+    }
+    return local;
+}
+
 std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::uint32_t> args,
                                                  std::uint32_t eax) {
     if (api == Api::GetMessage && (eax == TRUE || eax == FALSE)) {
@@ -275,6 +287,9 @@ std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::u
     }
     if (api == Api::GetSystemTimeAsFileTime && eax == 0) {
         return x86_abi::TraceOutput{args[0], sizeof(std::uint64_t)};
+    }
+    if (api == Api::GetLocalTime && eax == 0) {
+        return x86_abi::TraceOutput{args[0], sizeof(SYSTEMTIME)};
     }
     if (eax == TRUE) {
         if (api == Api::GetVersionExAnsi) {
@@ -2146,12 +2161,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
             const auto input = memory.read(args[2], sizeof(time));
             std::memcpy(&time, input.data(), sizeof(time));
         } else {
-            const auto ticks = timing_.system_file_time();
-            const FILETIME file_time{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
-            SYSTEMTIME utc{};
-            if (!::FileTimeToSystemTime(&file_time, &utc) || !::SystemTimeToTzSpecificLocalTime(nullptr, &utc, &time)) {
-                api_error(GetLastError());
-            }
+            time = local_system_time(timing_.system_file_time());
         }
         const auto format = args[3] ? std::string(memory.string(args[3])) : std::string{};
         const auto capacity = std::bit_cast<std::int32_t>(args[5]);
@@ -2412,6 +2422,13 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         const auto value = timing_.system_file_time();
         write32(output, 0, static_cast<std::uint32_t>(value));
         write32(output, 4, static_cast<std::uint32_t>(value >> 32));
+        return 0;
+    }
+    case Api::GetLocalTime: {
+        static_assert(sizeof(SYSTEMTIME) == 16);
+        const auto output = memory.write(args[0], sizeof(SYSTEMTIME));
+        const auto local = local_system_time(timing_.system_file_time());
+        std::memcpy(output.data(), &local, sizeof(local));
         return 0;
     }
     case Api::GetCurrentProcessId:
