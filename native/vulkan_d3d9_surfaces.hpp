@@ -40,7 +40,8 @@ private:
     template<class Vertex>
     [[nodiscard]] std::uint32_t draw_primitive_up(const vk::raii::PhysicalDevice& physical,
         const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
-        std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color);
+        std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color,
+        const Win32D3d9TextureCombiner& combiner);
     [[nodiscard]] std::uint32_t initialize_opaque_color(const VulkanSurface& surface);
     [[nodiscard]] std::uint32_t read_color(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
                                            std::span<std::byte> pixels);
@@ -87,7 +88,7 @@ public:
     std::uint32_t upload_texture(Win32D3d9Surface& texture, std::span<const std::byte> tight_bgra) override;
     std::uint32_t draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
         const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
-        const Win32D3d9DrawState& state) override;
+        const Win32D3d9DrawState& state, const Win32D3d9TextureCombiner& combiner) override;
     [[nodiscard]] bool supports_explicit_alpha_depth_clear(std::uint32_t depth_format) const override;
     std::uint32_t clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
                                             std::uint32_t argb, float z, std::optional<std::uint8_t> stencil) override;
@@ -97,7 +98,7 @@ public:
 private:
     template<class Vertex>
     std::uint32_t draw_up(Win32D3d9Surface& color, Win32D3d9Surface& depth, const Win32D3d9Surface* stage0,
-        std::span<const Vertex> vertices, const Win32D3d9DrawState& state);
+        std::span<const Vertex> vertices, const Win32D3d9DrawState& state, const Win32D3d9TextureCombiner& combiner);
 
     const vk::raii::PhysicalDevice& physical_;
     std::shared_ptr<VulkanSurfaceStore> store_;

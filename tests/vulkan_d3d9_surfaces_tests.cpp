@@ -898,11 +898,50 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 address += 28;
             }
             draw_frame(&replacement_pixels);
+
+            // Native x86 readings for the same texels and diffuse word, including exact alpha selection.
+            constexpr std::array color_modulated{0x24224905u, 0x68161094u, 0xa4025442u, 0xe71a113du};
+            constexpr std::array alpha_modulated{0x12f1b307u, 0x339a28dcu, 0x5111cd62u, 0x72b6295bu};
+            constexpr std::array fully_modulated{0x12224905u, 0x33161094u, 0x51025442u, 0x721a113du};
+            upload(texture_pixels);
+            address = vertex_data;
+            for (const auto corner : vertex_order) {
+                put(address + 20, std::bit_cast<std::uint32_t>(static_cast<float>(corner % 2)));
+                put(address + 24, std::bit_cast<std::uint32_t>(static_cast<float>(corner / 2)));
+                address += 28;
+            }
+            stage(D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+            stage(D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+            stage(D3DTSS_COLOROP, D3DTOP_MODULATE);
+            draw_frame(&color_modulated);
+            stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            stage(D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+            draw_frame(&alpha_modulated);
+            stage(D3DTSS_COLOROP, D3DTOP_MODULATE);
+            draw_frame(&fully_modulated);
+            const auto adapter = physical.getProperties();
+            // The native threshold bytes were measured on this GTX 1080 Ti with NVIDIA 581.80.
+            if (adapter.vendorID == 0x10deu && adapter.deviceID == 0x1b06u && adapter.driverVersion == 0x91540000u) {
+                constexpr std::array modulated_half_edge{0x054d8e02u, 0x0f31204fu, 0x1805a323u, 0x223b2120u};
+                constexpr std::array second_half_edge{0x1fa32404u, 0x5868088du, 0x8c0c2a3fu, 0xc57b083bu};
+                const auto measure = [&](std::uint32_t shade, const std::array<std::uint32_t, 4>& expected) {
+                    auto vertex_address = vertex_data;
+                    for (std::size_t vertex = 0; vertex < vertex_order.size(); ++vertex) {
+                        put(vertex_address + 16, shade);
+                        vertex_address += 28;
+                    }
+                    draw_frame(&expected);
+                };
+                measure(0x2652cb5bu, modulated_half_edge);
+                measure(0xd9ad34a4u, second_half_edge);
+                std::puts("PASS: guest Vulkan MODULATE matched both native reference-driver rounding edges");
+            }
             require(call(method(textured_device, 65), {textured_device, 0, 0}) == S_OK &&
                         call(method(texture, 2), {texture}) == 0 &&
                         call(method(textured_device, 2), {textured_device}) == 0,
                     "Could not retire the guest textured drawing objects");
             std::puts("PASS: guest Vulkan point texture, stage-disabled diffuse and repeated upload matched exact BGRA");
+            std::puts("PASS: guest Vulkan independent RGB/alpha MODULATE matched exact BGRA");
         } else {
             std::puts("SKIP: guest textured UP requires Vulkan BGRA8 sampling and D24S8");
         }

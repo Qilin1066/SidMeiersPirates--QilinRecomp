@@ -228,7 +228,7 @@ struct TextureProbeBackend final : DrawProbeBackend, Win32D3d9TextureBackend {
 
     std::uint32_t draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
         const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
-        const Win32D3d9DrawState& state) override {
+        const Win32D3d9DrawState& state, const Win32D3d9TextureCombiner& combiner) override {
         check(static_cast<const ProbeSurface&>(color).description.implicit_color &&
                   static_cast<const ProbeSurface&>(depth).description.format == D3DFMT_D24S8 &&
                   (!stage0 || stage0 == last_texture) && vertices.size() == 3,
@@ -237,6 +237,7 @@ struct TextureProbeBackend final : DrawProbeBackend, Win32D3d9TextureBackend {
         sampled = stage0 != nullptr;
         last_uv = {vertices[0].u, vertices[0].v, vertices[2].u, vertices[2].v};
         last_diffuse = vertices[1].diffuse;
+        selected_combiner = combiner;
         draw_state = state;
         return draw_result;
     }
@@ -249,6 +250,7 @@ struct TextureProbeBackend final : DrawProbeBackend, Win32D3d9TextureBackend {
     std::uint32_t texture_upload_result{};
     std::uint32_t last_diffuse{};
     std::array<float, 4> last_uv{};
+    Win32D3d9TextureCombiner selected_combiner{};
     ProbeSurface* last_texture{};
 };
 
@@ -1313,11 +1315,14 @@ void verify_stage0_texture() {
     check(guest.method(device, 89, {fvf}) == S_OK && draw() == invalid_call &&
               guest.method(device, 41, {}) == S_OK && draw() == invalid_call && !backend->texture_draws,
           "Textured UP accepted a missing scene or unsupported default stage");
-    check(stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1) == S_OK && stage(D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) == S_OK &&
-              stage(D3DTSS_COLORARG1, D3DTA_TEXTURE) == S_OK && stage(D3DTSS_ALPHAARG1, D3DTA_TEXTURE) == S_OK &&
-              sampler(D3DSAMP_MINFILTER, D3DTEXF_POINT) == S_OK && sampler(D3DSAMP_MAGFILTER, D3DTEXF_POINT) == S_OK &&
+    check(sampler(D3DSAMP_MINFILTER, D3DTEXF_POINT) == S_OK && sampler(D3DSAMP_MAGFILTER, D3DTEXF_POINT) == S_OK &&
               sampler(D3DSAMP_MIPFILTER, D3DTEXF_NONE) == S_OK && sampler(D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP) == S_OK &&
-              sampler(D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP) == S_OK && draw() == S_OK && backend->sampled &&
+              sampler(D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP) == S_OK &&
+              stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1) == S_OK && draw() == invalid_call &&
+              stage(D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) == S_OK && draw() == invalid_call && !backend->texture_draws,
+          "Textured UP accepted implicit or missing stage selection");
+    check(stage(D3DTSS_COLORARG1, D3DTA_TEXTURE) == S_OK && draw() == invalid_call &&
+              stage(D3DTSS_ALPHAARG1, D3DTA_TEXTURE) == S_OK && draw() == S_OK && backend->sampled &&
               backend->texture_draws == 1 && backend->last_uv == std::array{0.0f, 0.0f, 0.0f, 1.0f} &&
               backend->last_diffuse == diffuse,
           "Point-clamp textured UP did not forward valid unaligned UV and diffuse values");
@@ -1329,9 +1334,28 @@ void verify_stage0_texture() {
               stage(D3DTSS_COLORARG1, D3DTA_DIFFUSE) == invalid_call && draw() == S_OK && backend->sampled &&
               backend->texture_draws == 2,
           "Unsupported texture state changed validated point sampling");
+    constexpr auto select = Win32D3d9TextureOp::select_texture;
+    constexpr auto modulate = Win32D3d9TextureOp::modulate_texture_diffuse;
+    const auto selected = [&](Win32D3d9TextureOp color, Win32D3d9TextureOp alpha, std::size_t draw_count) {
+        return backend->sampled && backend->selected_combiner.color == color &&
+               backend->selected_combiner.alpha == alpha && backend->texture_draws == draw_count;
+    };
+    check(selected(select, select, 2) && stage(D3DTSS_COLOROP, D3DTOP_MODULATE) == S_OK &&
+              stage(D3DTSS_COLORARG2, D3DTA_TEXTURE) == invalid_call && draw() == invalid_call &&
+              backend->texture_draws == 2 && stage(D3DTSS_COLORARG2, D3DTA_DIFFUSE) == S_OK &&
+              draw() == S_OK && selected(modulate, select, 3),
+          "Color MODULATE accepted an implicit or non-diffuse second argument");
+    check(stage(D3DTSS_ALPHAOP, D3DTOP_MODULATE) == S_OK && draw() == invalid_call &&
+              backend->texture_draws == 3 && stage(D3DTSS_ALPHAARG2, D3DTA_DIFFUSE) == S_OK &&
+              draw() == S_OK && selected(modulate, modulate, 4) &&
+              stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1) == S_OK && draw() == S_OK && selected(select, modulate, 5),
+          "Independent color and alpha MODULATE choices were not forwarded");
+    check(stage(D3DTSS_ALPHAARG2, D3DTA_TEXTURE) == invalid_call &&
+              stage(D3DTSS_ALPHAOP, D3DTOP_ADD) == invalid_call && draw() == S_OK && selected(select, modulate, 6),
+          "Unsupported alpha state modified the prior MODULATE profile");
     check(stage(D3DTSS_COLOROP, D3DTOP_DISABLE) == S_OK && draw() == invalid_call &&
               stage(D3DTSS_ALPHAOP, D3DTOP_DISABLE) == S_OK && draw() == S_OK &&
-              !backend->sampled && backend->texture_draws == 3 && guest.method(device, 42, {}) == S_OK,
+              !backend->sampled && backend->texture_draws == 7 && guest.method(device, 42, {}) == S_OK,
           "Disabled stage did not use the diffuse-only path");
     check(set_texture(0) == S_OK && get_texture() == S_OK && guest.get(guest.out) == 0 &&
               backend->live == 2 && create(2, 1, D3DPOOL_MANAGED) == S_OK && guest.get(guest.out) == texture,
@@ -1339,7 +1363,7 @@ void verify_stage0_texture() {
     check(set_texture(texture) == S_OK && guest.method(texture, 2, {}) == 0 &&
               guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && backend->live == 0,
           "Texture binding pinned the device after final release");
-    std::puts("PASS: managed stage-0 A8 texture upload, point-clamp draw, disabled stage and COM retention");
+    std::puts("PASS: managed stage-0 A8 upload, independent color and alpha combiners, diffuse fallback and COM retention");
 }
 
 void verify_draw_primitive_up(std::uint32_t color_format) {

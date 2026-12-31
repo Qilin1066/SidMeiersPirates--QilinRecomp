@@ -293,34 +293,68 @@ bool inside(const Win32D3d9Rect& rect, const Win32D3d9Rect& full) noexcept {
            rect.right <= full.right && rect.bottom <= full.bottom;
 }
 
+struct StageOperation {
+    std::uint32_t operation{};
+    bool texture_arg1{};
+    bool diffuse_arg2{};
+
+    [[nodiscard]] std::optional<Win32D3d9TextureOp> selected() const noexcept {
+        if (texture_arg1 && operation == D3DTOP_SELECTARG1) {
+            return Win32D3d9TextureOp::select_texture;
+        }
+        if (texture_arg1 && diffuse_arg2 && operation == D3DTOP_MODULATE) {
+            return Win32D3d9TextureOp::modulate_texture_diffuse;
+        }
+        return std::nullopt;
+    }
+};
+
 struct Stage0 {
     std::uint32_t texture{};
-    std::uint32_t color_op{D3DTOP_MODULATE};
-    std::uint32_t alpha_op{D3DTOP_SELECTARG1};
+    StageOperation color{};
+    StageOperation alpha{};
     std::uint32_t address_u{D3DTADDRESS_WRAP};
     std::uint32_t address_v{D3DTADDRESS_WRAP};
 
     [[nodiscard]] bool disabled() const noexcept {
-        return color_op == D3DTOP_DISABLE && alpha_op == D3DTOP_DISABLE;
+        return color.operation == D3DTOP_DISABLE && alpha.operation == D3DTOP_DISABLE;
     }
-    [[nodiscard]] bool point_texture() const noexcept {
-        return color_op == D3DTOP_SELECTARG1 && alpha_op == D3DTOP_SELECTARG1 &&
-               address_u == D3DTADDRESS_CLAMP && address_v == D3DTADDRESS_CLAMP;
+    [[nodiscard]] std::optional<Win32D3d9TextureCombiner> point_combiner() const noexcept {
+        const auto color_op = color.selected();
+        const auto alpha_op = alpha.selected();
+        if (!color_op || !alpha_op || address_u != D3DTADDRESS_CLAMP || address_v != D3DTADDRESS_CLAMP) {
+            return std::nullopt;
+        }
+        return Win32D3d9TextureCombiner{*color_op, *alpha_op};
     }
 };
 
 std::uint32_t set_stage0_op(Stage0& state, std::uint32_t selector, std::uint32_t value) noexcept {
-    if (selector == D3DTSS_COLORARG1 || selector == D3DTSS_ALPHAARG1) {
-        // Both argument selectors default to TEXTURE and this profile accepts only it.
-        return value == D3DTA_TEXTURE ? S_OK : invalid_call;
-    }
-    if ((selector != D3DTSS_COLOROP && selector != D3DTSS_ALPHAOP) ||
-        (value != D3DTOP_SELECTARG1 && value != D3DTOP_DISABLE &&
-         (selector != D3DTSS_COLOROP || value != D3DTOP_MODULATE))) {
+    switch (selector) {
+    case D3DTSS_COLOROP:
+    case D3DTSS_ALPHAOP:
+        if (value != D3DTOP_SELECTARG1 && value != D3DTOP_MODULATE && value != D3DTOP_DISABLE) {
+            return invalid_call;
+        }
+        (selector == D3DTSS_COLOROP ? state.color : state.alpha).operation = value;
+        return S_OK;
+    case D3DTSS_COLORARG1:
+    case D3DTSS_ALPHAARG1:
+        if (value != D3DTA_TEXTURE) {
+            return invalid_call;
+        }
+        (selector == D3DTSS_COLORARG1 ? state.color : state.alpha).texture_arg1 = true;
+        return S_OK;
+    case D3DTSS_COLORARG2:
+    case D3DTSS_ALPHAARG2:
+        if (value != D3DTA_DIFFUSE) {
+            return invalid_call;
+        }
+        (selector == D3DTSS_COLORARG2 ? state.color : state.alpha).diffuse_arg2 = true;
+        return S_OK;
+    default:
         return invalid_call;
     }
-    (selector == D3DTSS_COLOROP ? state.color_op : state.alpha_op) = value;
-    return S_OK;
 }
 
 std::uint32_t set_stage0_sampler(Stage0& state, std::uint32_t selector, std::uint32_t value) noexcept {
@@ -788,12 +822,14 @@ std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X8
     }
 
     const Win32D3d9Surface* texture = nullptr;
+    Win32D3d9TextureCombiner combiner;
     if (textured_fvf) {
         if (!texture_backend_) {
             return invalid_call;
         }
         if (!device.stage0.disabled()) {
-            if (!device.stage0.point_texture() || !device.stage0.texture || is_locked(device.stage0.texture)) {
+            const auto selected = device.stage0.point_combiner();
+            if (!selected || !device.stage0.texture || is_locked(device.stage0.texture)) {
                 return invalid_call;
             }
             const auto& bound = objects_.at(device.stage0.texture);
@@ -801,6 +837,7 @@ std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X8
                 return invalid_call;
             }
             texture = bound.surface.get();
+            combiner = *selected;
         }
     } else if (device.stage0.texture && !device.stage0.disabled()) {
         return invalid_call;
@@ -841,7 +878,7 @@ std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X8
         }
         if constexpr (with_uv) {
             return texture_backend_->draw_primitive_up_texture(*color.surface, *depth.surface, texture, vertices,
-                                                               device.draw_state);
+                                                               device.draw_state, combiner);
         } else {
             return draw_backend_->draw_primitive_up(*color.surface, *depth.surface, vertices, device.draw_state);
         }

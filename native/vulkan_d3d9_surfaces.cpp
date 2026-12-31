@@ -329,17 +329,61 @@ constexpr std::uint32_t up_fragment_spirv[]{
     0x00010038,
 };
 
-// FS: target = texture(stage0, diffuse.xy). The shared vertex shader forwards UV in the varying for this pipeline.
-constexpr std::uint32_t up_texture_fragment_spirv[]{
+// Textured VS: pass clip position, normalized diffuse RGBA, and independent UV coordinates.
+constexpr std::uint32_t up_texture_vertex_spirv[]{
     0x07230203, 0x00010000, 0, 21, 0,
     0x00020011, 1, // OpCapability Shader
     0x0003000e, 0, 1, // OpMemoryModel Logical GLSL450
-    0x0007000f, 4, 14, 0x6e69616d, 0, 11, 12, // OpEntryPoint Fragment
-    0x00030010, 14, 7, // OriginUpperLeft
-    0x00040047, 11, 30, 0, // coordinate input, Location 0
-    0x00040047, 12, 30, 0, // target output, Location 0
-    0x00040047, 13, 34, 0, // stage0, DescriptorSet 0
-    0x00040047, 13, 33, 0, // stage0, Binding 0
+    0x000b000f, 0, 16, 0x6e69616d, 0, 10, 11, 12, 13, 14, 15, // OpEntryPoint Vertex
+    0x00040047, 10, 30, 0, // position input, Location 0
+    0x00040047, 11, 30, 1, // color input, Location 1
+    0x00040047, 12, 30, 2, // UV input, Location 2
+    0x00040047, 13, 11, 0, // BuiltIn Position
+    0x00040047, 14, 30, 0, // diffuse output, Location 0
+    0x00040047, 15, 30, 1, // UV output, Location 1
+    0x00020013, 1, // void
+    0x00030016, 2, 32, // float
+    0x00040017, 3, 2, 4, // vec4
+    0x00040017, 4, 2, 2, // vec2
+    0x00030021, 5, 1, // void()
+    0x00040020, 6, 1, 3, // input vec4 pointer
+    0x00040020, 7, 1, 4, // input vec2 pointer
+    0x00040020, 8, 3, 3, // output vec4 pointer
+    0x00040020, 9, 3, 4, // output vec2 pointer
+    0x0004003b, 6, 10, 1,
+    0x0004003b, 6, 11, 1,
+    0x0004003b, 7, 12, 1,
+    0x0004003b, 8, 13, 3,
+    0x0004003b, 8, 14, 3,
+    0x0004003b, 9, 15, 3,
+    0x00050036, 1, 16, 0, 5,
+    0x000200f8, 17,
+    0x0004003d, 3, 18, 10,
+    0x0004003d, 3, 19, 11,
+    0x0004003d, 4, 20, 12,
+    0x0003003e, 13, 18,
+    0x0003003e, 14, 19,
+    0x0003003e, 15, 20,
+    0x000100fd,
+    0x00010038,
+};
+
+// FS: sample stage 0 at LOD zero. Two push constants choose SELECTARG1 or
+// MODULATE with diffuse independently for RGB and alpha.
+constexpr std::uint32_t up_texture_fragment_spirv[]{
+    0x07230203, 0x00010000, 0, 41, 0,
+    0x00020011, 1, // OpCapability Shader
+    0x0003000e, 0, 1, // OpMemoryModel Logical GLSL450
+    0x0008000f, 4, 26, 0x6e69616d, 0, 12, 13, 14, // OpEntryPoint Fragment
+    0x00030010, 26, 7, // OriginUpperLeft
+    0x00040047, 12, 30, 0, // diffuse input, Location 0
+    0x00040047, 13, 30, 1, // UV input, Location 1
+    0x00040047, 14, 30, 0, // target output, Location 0
+    0x00040047, 15, 34, 0, // stage0, DescriptorSet 0
+    0x00040047, 15, 33, 0, // stage0, Binding 0
+    0x00030047, 17, 2, // combine flags, Block
+    0x00050048, 17, 0, 35, 0, // color flag, Offset 0
+    0x00050048, 17, 1, 35, 4, // alpha flag, Offset 4
     0x00020013, 1, // void
     0x00030016, 2, 32, // float
     0x00040017, 3, 2, 4, // vec4
@@ -348,19 +392,39 @@ constexpr std::uint32_t up_texture_fragment_spirv[]{
     0x0003001b, 6, 5, // combined image sampler
     0x00030021, 7, 1, // void()
     0x00040020, 8, 1, 3, // input vec4 pointer
-    0x00040020, 9, 3, 3, // output vec4 pointer
-    0x00040020, 10, 0, 6, // uniform constant combined image sampler pointer
-    0x0004003b, 8, 11, 1,
-    0x0004003b, 9, 12, 3,
-    0x0004003b, 10, 13, 0,
-    0x0004002b, 2, 20, 0, // float zero
-    0x00050036, 1, 14, 0, 7,
-    0x000200f8, 15,
-    0x0004003d, 3, 16, 11, // load coordinate varying
-    0x0007004f, 4, 17, 16, 16, 0, 1, // xy
-    0x0004003d, 6, 18, 13, // load sampled image
-    0x00070058, 3, 19, 18, 17, 2, 20, // image sample at LOD zero
-    0x0003003e, 12, 19,
+    0x00040020, 9, 1, 4, // input vec2 pointer
+    0x00040020, 10, 3, 3, // output vec4 pointer
+    0x00040020, 11, 0, 6, // uniform constant combined image sampler pointer
+    0x0004003b, 8, 12, 1,
+    0x0004003b, 9, 13, 1,
+    0x0004003b, 10, 14, 3,
+    0x0004003b, 11, 15, 0,
+    0x00040015, 16, 32, 0, // uint
+    0x0004001e, 17, 16, 16, // struct of two uint flags
+    0x00040020, 18, 9, 17, // push constant block pointer
+    0x00040020, 19, 9, 16, // push constant uint pointer
+    0x0004003b, 18, 20, 9,
+    0x0004002b, 16, 21, 0, // uint zero
+    0x0004002b, 16, 22, 1, // uint one
+    0x00020014, 23, // bool
+    0x00040017, 24, 23, 4, // bvec4
+    0x0004002b, 2, 25, 0, // float zero
+    0x00050036, 1, 26, 0, 7,
+    0x000200f8, 27,
+    0x0004003d, 4, 28, 13, // load UV
+    0x0004003d, 6, 29, 15, // load sampled image
+    0x00070058, 3, 30, 29, 28, 2, 25, // image sample at LOD zero
+    0x0004003d, 3, 31, 12, // load diffuse
+    0x00050085, 3, 32, 30, 31, // multiply texel by diffuse
+    0x00050041, 19, 33, 20, 21, // color flag address
+    0x0004003d, 16, 34, 33,
+    0x000500ab, 23, 35, 34, 21, // color flag != 0
+    0x00050041, 19, 36, 20, 22, // alpha flag address
+    0x0004003d, 16, 37, 36,
+    0x000500ab, 23, 38, 37, 21, // alpha flag != 0
+    0x00070050, 24, 39, 35, 35, 35, 38, // bvec4 of component selection
+    0x000600a9, 3, 40, 39, 32, 30, // select multiplied or plain texture components
+    0x0003003e, 14, 40,
     0x000100fd,
     0x00010038,
 };
@@ -379,7 +443,8 @@ VulkanSurfaceDesc texture_description(std::uint32_t width, std::uint32_t height)
 
 struct UpVertex {
     std::array<float, 4> position;
-    std::array<float, 4> varying; // RGBA or UV for the selected fragment pipeline.
+    std::array<float, 4> diffuse;
+    std::array<float, 2> uv;
 };
 
 vk::raii::RenderPass create_up_pass(const vk::raii::Device& device) {
@@ -402,24 +467,34 @@ vk::raii::RenderPass create_up_pass(const vk::raii::Device& device) {
 }
 
 GraphicsPipelineCache create_up_pipeline_cache(const vk::raii::Device& device, vk::PipelineLayout layout,
-                                               vk::RenderPass pass,
-                                               std::span<const std::uint32_t> fragment = up_fragment_spirv) {
+                                               vk::RenderPass pass, bool textured = false) {
     constexpr std::array bindings{vk::VertexInputBindingDescription{.stride = sizeof(UpVertex)}};
     constexpr std::array attributes{
         vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32A32Sfloat,
             .offset = offsetof(UpVertex, position)},
         vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32A32Sfloat,
-            .offset = offsetof(UpVertex, varying)},
+            .offset = offsetof(UpVertex, diffuse)},
+        vk::VertexInputAttributeDescription{.location = 2, .format = vk::Format::eR32G32Sfloat,
+            .offset = offsetof(UpVertex, uv)},
     };
-    return GraphicsPipelineCache(device, create_shader_module(device, up_vertex_spirv),
-        create_shader_module(device, fragment),
-        GraphicsPipelineFamily{.layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes}, 8);
+    const auto vertex = textured ? std::span<const std::uint32_t>{up_texture_vertex_spirv} : std::span<const std::uint32_t>{up_vertex_spirv};
+    const auto fragment = textured ? std::span<const std::uint32_t>{up_texture_fragment_spirv} : std::span<const std::uint32_t>{up_fragment_spirv};
+    return GraphicsPipelineCache(device, create_shader_module(device, vertex), create_shader_module(device, fragment),
+        GraphicsPipelineFamily{.layout = layout, .render_pass = pass, .bindings = bindings,
+            .attributes = std::span(attributes).first(textured ? attributes.size() : 2)}, 8);
 }
 
 vk::raii::DescriptorSetLayout create_up_texture_set_layout(const vk::raii::Device& device) {
     constexpr vk::DescriptorSetLayoutBinding binding{.descriptorType = vk::DescriptorType::eCombinedImageSampler,
         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment};
     return device.createDescriptorSetLayout({.bindingCount = 1, .pBindings = &binding});
+}
+
+vk::raii::PipelineLayout create_up_texture_layout(const vk::raii::Device& device, vk::DescriptorSetLayout set_layout) {
+    constexpr vk::PushConstantRange combine{.stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0,
+                                            .size = 2 * sizeof(std::uint32_t)};
+    return device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &set_layout,
+                                        .pushConstantRangeCount = 1, .pPushConstantRanges = &combine});
 }
 
 vk::raii::DescriptorPool create_up_texture_pool(const vk::raii::Device& device) {
@@ -437,11 +512,11 @@ public:
               .address_w = vk::SamplerAddressMode::eClampToEdge, .max_lod = 0.0f,
           })),
           set_layout_(create_up_texture_set_layout(device)),
-          layout_(device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*set_layout_})),
+          layout_(create_up_texture_layout(device, *set_layout_)),
           pool_(create_up_texture_pool(device)),
           sets_(device.allocateDescriptorSets({.descriptorPool = *pool_, .descriptorSetCount = 1,
                                                 .pSetLayouts = &*set_layout_})),
-          pipelines_(create_up_pipeline_cache(device, *layout_, pass, up_texture_fragment_spirv)) {}
+          pipelines_(create_up_pipeline_cache(device, *layout_, pass, true)) {}
 
     [[nodiscard]] auto pipeline(const GraphicsPipelineState& state) { return pipelines_.acquire(state); }
 
@@ -452,8 +527,11 @@ public:
             .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &info}, {});
     }
 
-    void bind_draw(const vk::raii::CommandBuffer& command) const {
+    void bind_draw(const vk::raii::CommandBuffer& command, const Win32D3d9TextureCombiner& combiner) const {
         command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout_, 0, *sets_.front(), {});
+        constexpr auto modulate = Win32D3d9TextureOp::modulate_texture_diffuse;
+        const std::array<std::uint32_t, 2> combine_flags{combiner.color == modulate, combiner.alpha == modulate};
+        command.pushConstants<std::uint32_t>(*layout_, vk::ShaderStageFlagBits::eFragment, 0, combine_flags);
     }
 
 private:
@@ -479,7 +557,8 @@ public:
 
     template<class Vertex>
     std::uint32_t draw(const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
-        std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
+        std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color,
+        const Win32D3d9TextureCombiner& combiner) {
         constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
         const auto extent = color.description().extent;
         const float width = static_cast<float>(extent.width);
@@ -497,17 +576,17 @@ public:
             const auto channel = [&](unsigned shift) {
                 return static_cast<float>((input.diffuse >> shift) & 255u) / 255.0f;
             };
-            auto varying = std::array{channel(16), channel(8), channel(0), channel(24)};
+            std::array<float, 2> uv{};
             if constexpr (std::is_same_v<Vertex, Win32D3d9XyzrhwDiffuseTextureVertex>) {
                 if (texture) {
                     if (!(std::abs(input.u) <= win32_d3d9_stage0_texture_uv_bound &&
                           std::abs(input.v) <= win32_d3d9_stage0_texture_uv_bound)) {
                         return invalid;
                     }
-                    varying = {input.u, input.v, 0.0f, 1.0f};
+                    uv = {input.u, input.v};
                 }
             }
-            converted.push_back({position, varying});
+            converted.push_back({position, {channel(16), channel(8), channel(0), channel(24)}, uv});
         }
         GraphicsPipelineState pipeline_state{
             .depth_test = true, .depth_write = true,
@@ -556,7 +635,7 @@ public:
                                     vk::SubpassContents::eInline);
             command.bindPipeline(vk::PipelineBindPoint::eGraphics, **pipeline);
             if (texture) {
-                textured_->bind_draw(command);
+                textured_->bind_draw(command, combiner);
             }
             command.setViewport(0, vk::Viewport{.width = width, .height = height, .maxDepth = 1.0f});
             command.setScissor(0, vk::Rect2D{.extent = extent});
@@ -612,11 +691,12 @@ VulkanD3d9TransferQueue::~VulkanD3d9TransferQueue() = default;
 template<class Vertex>
 std::uint32_t VulkanD3d9TransferQueue::draw_primitive_up(const vk::raii::PhysicalDevice& physical,
     const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
-    std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
+    std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color,
+    const Win32D3d9TextureCombiner& combiner) {
     if (!draw_queue_) {
         draw_queue_ = std::make_unique<DrawQueue>(physical, device_, queue_, queue_family_);
     }
-    return draw_queue_->draw(color, depth, texture, vertices, state, opaque_color);
+    return draw_queue_->draw(color, depth, texture, vertices, state, opaque_color, combiner);
 }
 
 std::uint32_t VulkanD3d9TransferQueue::initialize_opaque_color(const VulkanSurface& surface) {
@@ -1051,18 +1131,19 @@ std::uint32_t VulkanD3d9Surfaces::upload_texture(Win32D3d9Surface& texture,
 
 std::uint32_t VulkanD3d9Surfaces::draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
     std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) {
-    return draw_up(color, depth, nullptr, vertices, state);
+    return draw_up(color, depth, nullptr, vertices, state, {});
 }
 
 std::uint32_t VulkanD3d9Surfaces::draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
     const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
-    const Win32D3d9DrawState& state) {
-    return draw_up(color, depth, stage0, vertices, state);
+    const Win32D3d9DrawState& state, const Win32D3d9TextureCombiner& combiner) {
+    return draw_up(color, depth, stage0, vertices, state, combiner);
 }
 
 template<class Vertex>
 std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
-    const Win32D3d9Surface* stage0, std::span<const Vertex> vertices, const Win32D3d9DrawState& state) try {
+    const Win32D3d9Surface* stage0, std::span<const Vertex> vertices, const Win32D3d9DrawState& state,
+    const Win32D3d9TextureCombiner& combiner) try {
     if (!transfer_queue_) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
@@ -1092,6 +1173,12 @@ std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surf
     }
     VulkanSurfaceLease texture_lease;
     if (stage0) {
+        const auto valid = [](Win32D3d9TextureOp op) {
+            return op == Win32D3d9TextureOp::select_texture || op == Win32D3d9TextureOp::modulate_texture_diffuse;
+        };
+        if (!valid(combiner.color) || !valid(combiner.alpha)) {
+            return invalid;
+        }
         const auto* owned = dynamic_cast<const OwnedSurface*>(stage0);
         if (!owned || owned->store != store_ || !owned->texture || !owned->initialized) {
             return invalid;
@@ -1099,7 +1186,7 @@ std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surf
         texture_lease = store_->acquire(owned->id);
     }
     return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease, texture_lease.get(),
-                                             vertices, state, opaque_color);
+                                             vertices, state, opaque_color, combiner);
 } catch (const vk::DeviceLostError&) {
     return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
 } catch (const vk::OutOfDeviceMemoryError&) {
