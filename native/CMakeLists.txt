@@ -682,6 +682,10 @@ if(WIN32)
             pirates-vulkan-recovery-present-fences pirates-vulkan-recovery-core-wsi
             pirates-vulkan-guest-input pirates-vulkan-native-size-cap pirates-vulkan-bgra-present
             PROPERTIES LABELS "gpu;desktop" RUN_SERIAL TRUE TIMEOUT 30)
+        # Each recovery matrix exercises six swapchain failures across both slot counts.
+        # Each draw and retirement operation retains its own recovery deadline.
+        set_tests_properties(pirates-vulkan-recovery-present-fences pirates-vulkan-recovery-core-wsi
+            PROPERTIES TIMEOUT 120)
     endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(PiratesVulkanHost PUBLIC VK_USE_PLATFORM_WAYLAND_KHR)
