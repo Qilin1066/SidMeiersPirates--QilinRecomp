@@ -2,6 +2,7 @@
 
 #include "win32_thunks.hpp"
 
+#include <chrono>
 #include <functional>
 #include <string>
 #include <vector>
@@ -22,11 +23,24 @@ struct Win32D3d9DisplayMode {
     bool operator==(const Win32D3d9DisplayMode&) const = default;
 };
 
-// Explicit, immediate-only fullscreen emulation for an owned frame sink.
+// Optional clock for virtual refresh pacing. All samples use the same
+// monotonic, nonnegative time base. A failed or short wait rejects delivery.
+// Calls run outside the bridge dispatch mutex. The scheduler must not wait
+// for another thread to Present through the same bridge.
+class Win32D3d9RefreshScheduler {
+public:
+    virtual ~Win32D3d9RefreshScheduler() = default;
+    [[nodiscard]] virtual std::chrono::nanoseconds elapsed() const noexcept = 0;
+    virtual bool wait_until(std::chrono::nanoseconds deadline) = 0;
+};
+
+// Explicit fullscreen emulation for an owned frame sink. A scheduler enables
+// interval ONE on the virtual display clock.
 // guest_window is an authorized guest token. The bridge creates no host window.
 struct Win32D3d9HeadlessFullscreen {
     Win32D3d9DisplayMode mode;
     std::uint32_t guest_window;
+    std::shared_ptr<Win32D3d9RefreshScheduler> scheduler{};
 };
 
 struct Win32D3d9Rect {

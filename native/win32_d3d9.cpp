@@ -189,10 +189,16 @@ struct Object {
     std::uint32_t next_free{};
     bool inside_scene{};
     bool implicit_surface{};
+    bool refresh_paced{};
     std::array<std::uint32_t, 3> attachments{}; // Color 0, depth/stencil, color 1.
     Win32D3d9SurfaceDesc description{};
     std::unique_ptr<Win32D3d9Surface> surface{};
     std::unique_ptr<Win32D3d9Surface> discard_spare{};
+};
+
+struct PresentWork {
+    Win32D3d9Frame frame;
+    bool refresh_paced{};
 };
 
 struct BackbufferLock {
@@ -232,17 +238,26 @@ public:
             throw std::invalid_argument("D3D9 display mode count exceeds the guest limit");
         }
         if (headless_fullscreen_) {
-            const auto& [mode, guest_window] = *headless_fullscreen_;
+            const auto& [mode, guest_window, scheduler] = *headless_fullscreen_;
             const auto bytes = Win32D3d9Frame::bgra_size(mode.width, mode.height);
             if (!frame_sink_ || !guest_window || !bytes || !mode.refresh_rate || mode.format != D3DFMT_X8R8G8B8 ||
                 std::ranges::find(display_modes_, mode) == display_modes_.end() ||
                 *bytes * 2 + dual_backbuffer_arena_overhead > size) {
                 throw std::invalid_argument("Headless fullscreen needs an advertised X8 mode, guest window, frame sink and lock arena");
             }
+            if (scheduler) {
+                constexpr std::uint64_t nanos_per_second = 1'000'000'000;
+                const auto period = (nanos_per_second + mode.refresh_rate - 1) / mode.refresh_rate;
+                refresh_period_ = std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(period));
+                update_virtual_refresh(scheduler->elapsed());
+                if (!next_virtual_refresh_) {
+                    throw std::invalid_argument("Headless fullscreen scheduler has an invalid starting time");
+                }
+            }
         }
     }
 
-    std::uint32_t dispatch(Thunk thunk, Args args, const X86Memory& memory, Win32D3d9Frame* frame = nullptr);
+    std::uint32_t dispatch(Thunk thunk, Args args, const X86Memory& memory, PresentWork* work = nullptr);
     std::uint32_t present(Thunk thunk, Args args, const X86Memory& memory);
     [[nodiscard]] bool has_frame_sink() const noexcept { return static_cast<bool>(frame_sink_); }
 
@@ -262,6 +277,8 @@ private:
     [[nodiscard]] std::optional<std::size_t> lock_index(std::uint32_t address) const noexcept;
     [[nodiscard]] bool is_locked(std::uint32_t address) const noexcept { return lock_index(address).has_value(); }
     void finish_present(bool accepted);
+    void update_virtual_refresh(std::chrono::nanoseconds accepted) noexcept;
+    [[nodiscard]] std::optional<std::chrono::nanoseconds> await_virtual_refresh();
     std::uint32_t capture_backbuffer(const Object& color, std::size_t size, Win32D3d9Frame& frame);
     std::uint32_t lock_backbuffer(const Object& color, Args args, const X86Memory& memory);
     std::uint32_t unlock_backbuffer(Object& color, std::uint32_t address, const X86Memory& memory);
@@ -277,6 +294,8 @@ private:
     const std::optional<Win32D3d9DisplayMode> current_display_mode_;
     const Win32D3d9FrameSink frame_sink_;
     const std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen_;
+    std::chrono::nanoseconds refresh_period_{};
+    std::optional<std::chrono::nanoseconds> next_virtual_refresh_;
     std::unordered_map<std::uint32_t, Object> objects_;
     std::mutex dispatch_mutex_;
     std::recursive_mutex present_mutex_;
@@ -425,6 +444,7 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     const auto device_window = read32(presentation, 28);
     const auto refresh = read32(presentation, 48);
     const auto interval = read32(presentation, 52);
+    const bool refresh_paced = !windowed && interval == D3DPRESENT_INTERVAL_ONE;
     // Per-bridge dispatch serialization covers the multithreaded profile.
     const auto behavior = args[4] & ~static_cast<std::uint32_t>(D3DCREATE_MULTITHREADED);
     constexpr auto max_dimension = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
@@ -443,9 +463,10 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
             return unavailable;
         }
     } else {
-        const auto& [mode, guest_window] = *headless_fullscreen_;
+        const auto& [mode, guest_window, scheduler] = *headless_fullscreen_;
         if (args[3] != guest_window || device_window != guest_window || backbuffers != 2 || flags != lockable_flag ||
-            interval != D3DPRESENT_INTERVAL_IMMEDIATE || width != mode.width || height != mode.height ||
+            (interval != D3DPRESENT_INTERVAL_IMMEDIATE && !(refresh_paced && scheduler)) ||
+            width != mode.width || height != mode.height ||
             (refresh && refresh != mode.refresh_rate)) {
             return invalid_call;
         }
@@ -487,6 +508,7 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
         }
     }
     const auto device = publish({.type = Interface::device, .parent = args[0],
+                                 .refresh_paced = refresh_paced,
                                  .discard_spare = std::move(discard_spare)}, memory);
     try {
         for (std::size_t index = 0; index < attachment_count; ++index) {
@@ -676,15 +698,22 @@ std::uint32_t Win32D3d9::Impl::present(Thunk thunk, Args args, const X86Memory& 
     if (delivering_frame_) {
         return invalid_call;
     }
-    Win32D3d9Frame frame;
-    const auto status = dispatch(thunk, args, memory, &frame);
+    PresentWork work;
+    const auto status = dispatch(thunk, args, memory, &work);
     if (status != S_OK) {
         return status;
     }
     delivering_frame_ = true;
     bool delivered = false;
     try {
-        delivered = frame_sink_(std::move(frame));
+        if (!work.refresh_paced) {
+            delivered = frame_sink_(std::move(work.frame));
+        } else if (const auto reached = await_virtual_refresh()) {
+            delivered = frame_sink_(std::move(work.frame));
+            if (delivered) {
+                update_virtual_refresh(std::max(*reached, headless_fullscreen_->scheduler->elapsed()));
+            }
+        }
     } catch (const std::bad_alloc&) {
         delivering_frame_ = false;
         finish_present(false);
@@ -695,6 +724,32 @@ std::uint32_t Win32D3d9::Impl::present(Thunk thunk, Args args, const X86Memory& 
     delivering_frame_ = false;
     finish_present(delivered);
     return delivered ? S_OK : static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+}
+
+void Win32D3d9::Impl::update_virtual_refresh(std::chrono::nanoseconds accepted) noexcept {
+    if (accepted < std::chrono::nanoseconds::zero() || accepted > std::chrono::nanoseconds::max() - refresh_period_) {
+        next_virtual_refresh_.reset();
+        return;
+    }
+    next_virtual_refresh_ = accepted + refresh_period_;
+}
+
+std::optional<std::chrono::nanoseconds> Win32D3d9::Impl::await_virtual_refresh() {
+    if (!next_virtual_refresh_) {
+        return {};
+    }
+    auto& scheduler = *headless_fullscreen_->scheduler;
+    auto current = scheduler.elapsed();
+    if (current < std::chrono::nanoseconds::zero()) {
+        return {};
+    }
+    if (current < *next_virtual_refresh_) {
+        if (!scheduler.wait_until(*next_virtual_refresh_)) {
+            return {};
+        }
+        current = scheduler.elapsed();
+    }
+    return current >= *next_virtual_refresh_ ? std::optional{current} : std::nullopt;
 }
 
 void Win32D3d9::Impl::finish_present(bool accepted) {
@@ -712,7 +767,7 @@ void Win32D3d9::Impl::finish_present(bool accepted) {
     device.discard_spare = std::move(retired);
 }
 
-std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory& memory, Win32D3d9Frame* frame) {
+std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory& memory, PresentWork* work) {
     const std::lock_guard lock(dispatch_mutex_);
     if (thunk.type == Interface::exports) {
         return (args[0] & 0x7fffffffu) == 32 ? publish({.type = Interface::factory}, memory) : 0;
@@ -914,7 +969,9 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 write32(caps, offsetof(D3DCAPS9, DeviceType), D3DDEVTYPE_HAL);
                 write32(caps, offsetof(D3DCAPS9, AdapterOrdinal), D3DADAPTER_DEFAULT);
                 if (supports_headless_fullscreen()) {
-                    write32(caps, offsetof(D3DCAPS9, PresentationIntervals), D3DPRESENT_INTERVAL_IMMEDIATE);
+                    const auto intervals = D3DPRESENT_INTERVAL_IMMEDIATE |
+                        (headless_fullscreen_->scheduler ? D3DPRESENT_INTERVAL_ONE : 0u);
+                    write32(caps, offsetof(D3DCAPS9, PresentationIntervals), intervals);
                 }
                 return S_OK;
             case D3DDEVTYPE_REF:
@@ -949,7 +1006,7 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         case get_depth: return get_attachment(object, 1, args[1], memory);
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
         case present_frame: {
-            if (!frame || object.inside_scene || !object.attachments[0] || is_locked(object.attachments[0]) ||
+            if (!work || object.inside_scene || !object.attachments[0] || is_locked(object.attachments[0]) ||
                 is_locked(object.attachments[2]) || args[1] || args[2] || args[3] || args[4]) {
                 return invalid_call;
             }
@@ -959,9 +1016,10 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             if (!size) {
                 return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
             }
-            const auto status = capture_backbuffer(attachment, *size, *frame);
+            const auto status = capture_backbuffer(attachment, *size, work->frame);
             if (status == S_OK && object.discard_spare) {
                 presenting_device_ = args[0];
+                work->refresh_paced = object.refresh_paced;
             }
             return status;
         }

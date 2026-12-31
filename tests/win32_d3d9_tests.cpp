@@ -36,6 +36,28 @@ void check(bool condition, const char* message) {
     }
 }
 
+struct ProbeRefreshScheduler final : Win32D3d9RefreshScheduler {
+    std::chrono::nanoseconds elapsed() const noexcept override { return time; }
+
+    bool wait_until(std::chrono::nanoseconds deadline) override {
+        waits.push_back(deadline);
+        if (on_wait) {
+            on_wait();
+        }
+        if (refuse) {
+            return false;
+        }
+        time = deadline - (short_wait ? std::chrono::nanoseconds{1} : std::chrono::nanoseconds{});
+        return true;
+    }
+
+    std::chrono::nanoseconds time{};
+    std::vector<std::chrono::nanoseconds> waits;
+    std::function<void()> on_wait;
+    bool refuse{};
+    bool short_wait{};
+};
+
 struct ProbeSurface final : Win32D3d9Surface {
     ProbeSurface(Win32D3d9SurfaceDesc info, std::size_t& live) : description(info), live_count(live) { ++live_count; }
     ~ProbeSurface() override { --live_count; }
@@ -1349,7 +1371,8 @@ void verify_two_backbuffers() {
 void verify_headless_fullscreen() {
     constexpr Win32D3d9DisplayMode mode{4, 3, 60, D3DFMT_X8R8G8B8};
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 75, D3DFMT_X8R8G8B8};
-    constexpr Win32D3d9HeadlessFullscreen profile{mode, 0x10073};
+    constexpr std::uint32_t guest_window = 0x10073;
+    const Win32D3d9HeadlessFullscreen profile{mode, guest_window};
     const auto sink = [](Win32D3d9Frame) { return true; };
     const auto rejects_profile = [&](std::vector<Win32D3d9DisplayMode> modes, std::uint32_t capacity,
                                      Win32D3d9FrameSink frame_sink, Win32D3d9HeadlessFullscreen config) {
@@ -1363,6 +1386,10 @@ void verify_headless_fullscreen() {
     check(rejects_profile({desktop}, 4096, sink, profile) && rejects_profile({mode}, 4096, {}, profile) &&
               rejects_profile({mode}, 4096, sink, {mode, 0}) && rejects_profile({mode}, 860, sink, profile),
           "Headless fullscreen accepted an unadvertised mode, missing sink or window, or undersized arena");
+    auto exhausted_scheduler = std::make_shared<ProbeRefreshScheduler>();
+    exhausted_scheduler->time = std::chrono::nanoseconds::max();
+    check(rejects_profile({mode}, 4096, sink, {mode, guest_window, exhausted_scheduler}),
+          "Headless fullscreen scheduler accepted a deadline arithmetic overflow");
     std::vector<Win32D3d9Frame> received;
     Fixture guest({desktop, mode}, desktop, 4096, [&](Win32D3d9Frame frame) {
         received.push_back(std::move(frame));
@@ -1406,7 +1433,7 @@ void verify_headless_fullscreen() {
     };
     check(create(0) == invalid_call && !guest.get(guest.out), "Headless CreateDevice used an unapproved focus window");
     static constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 7> rejected{{
-        {0, 5}, {12, 1}, {28, profile.guest_window + 1}, {36, 0}, {44, 0}, {48, 61}, {52, D3DPRESENT_INTERVAL_ONE},
+        {0, 5}, {12, 1}, {28, guest_window + 1}, {36, 0}, {44, 0}, {48, 61}, {52, D3DPRESENT_INTERVAL_ONE},
     }};
     for (const auto& [offset, value] : rejected) {
         guest.put(guest.parameters + offset, value);
@@ -1429,6 +1456,111 @@ void verify_headless_fullscreen() {
               received.front().guest_format == mode.format && guest.method(factory, 2, {}) == 0,
           "Virtual fullscreen mode changed the host adapter snapshot or frame metadata");
     std::puts("PASS: exact opt-in headless fullscreen mode, immediate-only capabilities, checked requests and teardown");
+}
+
+void verify_virtual_refresh() {
+    using Nanoseconds = std::chrono::nanoseconds;
+    constexpr Win32D3d9DisplayMode mode{4, 3, 60, D3DFMT_X8R8G8B8};
+    constexpr std::uint32_t guest_window = 0x10123;
+    constexpr auto start = Nanoseconds{100};
+    constexpr auto period = Nanoseconds{16'666'667};
+    constexpr auto first_deadline = start + period;
+    constexpr auto sink_work = Nanoseconds{11};
+    auto scheduler = std::make_shared<ProbeRefreshScheduler>();
+    scheduler->time = start;
+    std::vector<std::uint32_t> offered;
+    std::vector<Nanoseconds> accepted;
+    bool accept = false;
+    bool throw_from_sink = false;
+    Fixture guest({mode}, mode, 4096, [&](Win32D3d9Frame frame) {
+        offered.push_back(x86_abi::read32(frame.bgra));
+        if (throw_from_sink) {
+            throw std::runtime_error("Authored consumer failure");
+        }
+        if (accept) {
+            scheduler->time += sink_work;
+            accepted.push_back(scheduler->time);
+        }
+        return accept;
+    }, Win32D3d9HeadlessFullscreen{mode, guest_window, scheduler});
+    guest.backend->offer_pair = true;
+    guest.backend->offer_opaque_pair = true;
+    guest.backend->offer_lock = true;
+    const auto factory = guest.factory();
+    check(guest.method(factory, 14, {0, D3DDEVTYPE_HAL, guest.identifier}) == S_OK &&
+              guest.get(guest.identifier + offsetof(D3DCAPS9, PresentationIntervals)) ==
+                  (D3DPRESENT_INTERVAL_IMMEDIATE | D3DPRESENT_INTERVAL_ONE),
+          "The virtual scheduler did not enable exactly the proven intervals");
+    constexpr std::array<std::uint32_t, 14> params{
+        mode.width, mode.height, mode.format, 2, 0, 0, D3DSWAPEFFECT_DISCARD, guest_window, 0, 1, D3DFMT_D24S8,
+        D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_ONE,
+    };
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + index * 4, params[index]);
+    }
+    check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, guest_window, multithreaded_software, guest.parameters, guest.out}) == S_OK,
+          "Headless CreateDevice rejected interval ONE with a configured scheduler");
+    const auto device = guest.get(guest.out);
+    const auto get_buffer = [&](std::uint32_t index) {
+        check(guest.method(device, 18, {0, index, 0, guest.out}) == S_OK, "Timed device lost a backbuffer");
+        return guest.get(guest.out);
+    };
+    const auto first = get_buffer(0);
+    const auto second = get_buffer(1);
+    constexpr std::array<std::uint32_t, 2> colors{0x11223344, 0x55667788};
+    for (const auto surface : {first, second}) {
+        check(guest.method(surface, 13, {guest.scratch, 0, 0}) == S_OK, "Timed buffer could not lock for writing");
+        guest.put(guest.get(guest.scratch + 4), colors[surface == first ? 0 : 1]);
+        check(guest.method(surface, 14, {}) == S_OK, "Timed buffer could not upload its test pixel");
+    }
+    bool protected_wait = false;
+    scheduler->on_wait = [&] {
+        constexpr auto alternate_stack = Fixture::stack + 0x100;
+        constexpr auto alternate_out = Fixture::out + 0x20;
+        protected_wait = guest.method(device, 38, {0, alternate_out}, alternate_stack) == S_OK &&
+            guest.get(alternate_out) == first && guest.method(first, 2, {}, alternate_stack) == 1 &&
+            guest.method(second, 13, {alternate_out, 0, 0}, alternate_stack) == invalid_call &&
+            guest.method(device, 17, {0, 0, 0, 0}, alternate_stack) == invalid_call;
+    };
+    constexpr auto device_lost = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    const auto present = [&] { return guest.method(device, 17, {0, 0, 0, 0}); };
+    guest.backend->capture_result = not_available;
+    check(present() == not_available && scheduler->waits.empty(), "Failed capture consumed a virtual refresh deadline");
+    guest.backend->capture_result = S_OK;
+    scheduler->short_wait = true;
+    check(present() == device_lost && scheduler->waits == std::vector{first_deadline} && offered.empty() && protected_wait,
+          "Short scheduler wait delivered a frame or lost in-flight ownership");
+    scheduler->short_wait = false;
+    scheduler->refuse = true;
+    check(present() == device_lost && scheduler->waits == std::vector{first_deadline, first_deadline} && offered.empty(),
+          "A rejected virtual refresh consumed the same frame's retry deadline");
+    scheduler->refuse = false;
+    check(present() == device_lost && offered == std::vector{colors[0]} && scheduler->waits.size() == 3 &&
+              scheduler->waits.back() == first_deadline,
+          "A sink rejection changed the captured image or first virtual deadline");
+    throw_from_sink = true;
+    check(present() == device_lost && offered == std::vector{colors[0], colors[0]} && scheduler->waits.size() == 3,
+          "A throwing sink consumed an image or virtual refresh");
+    throw_from_sink = false;
+    accept = true;
+    check(present() == S_OK && offered.size() == 3 && offered.back() == colors[0] && accepted.size() == 1 &&
+              accepted.back() == first_deadline + sink_work,
+          "Failed delivery moved the queued image or successful retry missed the same virtual refresh");
+    scheduler->time += 10 * period;
+    const auto resumed = scheduler->time + sink_work;
+    check(present() == S_OK && offered.size() == 4 && offered.back() == colors[1] && accepted.size() == 2 &&
+              accepted.back() == resumed && scheduler->waits.size() == 3,
+          "Present after a long pause waited for or skipped the wrong image");
+    check(present() == S_OK && offered.size() == 5 && offered.back() == 0 && accepted.size() == 3 &&
+              accepted.back() == resumed + period + sink_work &&
+              scheduler->waits.size() == 4 && scheduler->waits.back() == resumed + period && protected_wait,
+          "Virtual refresh did not rebase on accepted output completion after a pause");
+    for (const auto object : {first, second, device, factory}) {
+        check(guest.method(object, 2, {}) == 0, "Timed virtual fullscreen leaked an object");
+    }
+    scheduler->on_wait = {};
+    check(!guest.backend->live, "Timed virtual fullscreen leaked a surface");
+    std::puts("PASS: interval ONE gates real frame delivery, rolls back short waits and sink failures, and rebases after pauses");
 }
 
 void verify_arena_reuse() {
@@ -1469,6 +1601,7 @@ int main() {
         verify_backbuffer_locks();
         verify_two_backbuffers();
         verify_headless_fullscreen();
+        verify_virtual_refresh();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();

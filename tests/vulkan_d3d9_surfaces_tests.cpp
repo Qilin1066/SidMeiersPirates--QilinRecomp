@@ -32,9 +32,22 @@ void require(bool condition, const char* message) {
     }
 }
 
+struct VulkanRefreshProbe final : Win32D3d9RefreshScheduler {
+    std::chrono::nanoseconds elapsed() const noexcept override { return now; }
+
+    bool wait_until(std::chrono::nanoseconds deadline) override {
+        waits.push_back(deadline);
+        now = deadline;
+        return true;
+    }
+
+    std::chrono::nanoseconds now{};
+    std::vector<std::chrono::nanoseconds> waits;
+};
+
 std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                                         const std::shared_ptr<VulkanValidationLog>& owning_bridge_validation = {},
-                                        std::optional<std::uint32_t> fullscreen_queue = {}) {
+                                        std::optional<std::uint32_t> fullscreen_queue = {}, bool refresh_paced = false) {
     constexpr std::uint32_t base = 0x00700000;
     constexpr std::uint32_t parameters = base + 0x100;
     constexpr std::uint32_t device_out = base + 0x180;
@@ -69,7 +82,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     };
     const Win32D3d9FrameSink sink = [&](Win32D3d9Frame frame) { frames.push_back(std::move(frame)); return true; };
     constexpr Win32D3d9DisplayMode desktop{640, 480, 75, D3DFMT_X8R8G8B8};
-    constexpr Win32D3d9HeadlessFullscreen fullscreen{{4, 4, 60, D3DFMT_X8R8G8B8}, 0x3468};
+    const auto scheduler = refresh_paced ? std::make_shared<VulkanRefreshProbe>() : nullptr;
+    const Win32D3d9HeadlessFullscreen fullscreen{{4, 4, 60, D3DFMT_X8R8G8B8}, 0x3468, scheduler};
     std::shared_ptr<Win32D3d9> bridge;
     if (fullscreen_queue) {
         bridge = std::make_shared<Win32D3d9>(base + arena_offset, arena_size,
@@ -202,11 +216,11 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     focus = fullscreen.guest_window;
                     put(parameters + 28, focus);
                     put(parameters + 32, 0);
-                    put(parameters + 52, D3DPRESENT_INTERVAL_ONE);
+                    put(parameters + 52, refresh_paced ? D3DPRESENT_INTERVAL_TWO : D3DPRESENT_INTERVAL_ONE);
                     require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, focus, behavior, parameters, device_out}) ==
                                 static_cast<std::uint32_t>(D3DERR_INVALIDCALL) && !get(device_out),
                             "Virtual fullscreen accepted an unsupported refresh interval");
-                    put(parameters + 52, D3DPRESENT_INTERVAL_IMMEDIATE);
+                    put(parameters + 52, refresh_paced ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE);
                 }
                 require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, focus, behavior, parameters, device_out}) == S_OK,
                         "Owned Vulkan two-buffer lockable device creation failed");
@@ -257,7 +271,15 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                                 get(description_out + 4) == desktop.height && get(description_out + 8) == desktop.refresh_rate &&
                                 call(method(factory, 2), {factory}) == 0,
                             "Virtual fullscreen changed the adapter snapshot or retained its factory");
-                    std::puts("PASS: immediate-only headless fullscreen Vulkan delivered 48 exact X8 pixels in discard order");
+                    if (scheduler) {
+                        using Nanoseconds = std::chrono::nanoseconds;
+                        constexpr auto period = Nanoseconds{16'666'667};
+                        require(scheduler->waits == std::vector{period, 2 * period, 3 * period} && scheduler->now == 3 * period,
+                                "Physical Vulkan frames missed one virtual refresh per accepted output");
+                        std::puts("PASS: headless fullscreen interval ONE delivered 48 exact X8 Vulkan pixels at three virtual refreshes");
+                    } else {
+                        std::puts("PASS: immediate-only headless fullscreen Vulkan delivered 48 exact X8 pixels in discard order");
+                    }
                     return {};
                 }
                 for (std::size_t index = 0; index < paired.size(); ++index) {
@@ -359,6 +381,7 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
                 const std::shared_ptr<VulkanValidationLog>& validation) {
     static_cast<void>(guest_blits(physical, device, validation));
     static_cast<void>(guest_blits(physical, device, validation, family));
+    static_cast<void>(guest_blits(physical, device, validation, family, true));
     auto blit = *guest_blits(physical, device);
     // The bridge and backend have been destroyed; only scheduled work owns the images.
     const Readback readback(physical, device, sizeof(Pixels));
