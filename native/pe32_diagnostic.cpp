@@ -133,6 +133,7 @@ void print_trace(const Json& event) {
 // The local compatibility objects never delegate COM activation or DxDiag work to the host.
 class DiagnosticDxDiag {
     enum class Interface : std::uint32_t { provider, container };
+    enum class Container { root, system_info };
 
     struct Method {
         std::string_view name;
@@ -149,6 +150,7 @@ class DiagnosticDxDiag {
         Interface type{};
         std::uint32_t references{};
         bool initialized{};
+        Container container{};
     };
 
     static constexpr GUID provider_class{0xa65b8071, 0x3bfe, 0x4213, {0x9a, 0x5b, 0x49, 0x1d, 0xa4, 0x46, 0x1c, 0xa7}};
@@ -168,6 +170,7 @@ class DiagnosticDxDiag {
     static constexpr std::uint32_t object_offset = 128;
     static constexpr std::uint32_t object_size = sizeof(std::uint32_t);
     static constexpr std::uint32_t max_objects = 128;
+    static constexpr std::string_view system_info_name = "DxDiag_SystemInfo";
     static_assert(object_offset + max_objects * object_size <= DiagnosticCpu::com_size);
 
 public:
@@ -228,6 +231,7 @@ public:
         auto result = thread;
         bool unsupported = false;
         std::optional<std::string> requested_name;
+        bool system_info = false;
         pirates::x86_abi::stdcall(result, memory, thunk->method->arity, [&](auto args) -> std::uint32_t {
             auto* object = find_object(args[0], thunk->type);
             if (!object) {
@@ -246,10 +250,16 @@ public:
                 return object->references;
             }
             if (thunk->type == Interface::container) {
-                unsupported = true;
+                system_info = object->container == Container::system_info;
                 if (thunk->method->name == "GetChildContainer" || thunk->method->name == "GetProp") {
                     requested_name = read_request_name(memory, args[1]);
                 }
+                if (thunk->method->name == "GetChildContainer" && requested_name) {
+                    if (const auto child = get_child(object->container, *requested_name, args[2], memory)) {
+                        return *child;
+                    }
+                }
+                unsupported = true;
                 return static_cast<std::uint32_t>(E_NOTIMPL);
             }
             if (thunk->slot == 3) {
@@ -279,6 +289,9 @@ public:
                        {"eip", hex32(thread.eip)}, {"guest_return", hex32(result.eip)}};
             if (requested_name) {
                 event["requested_name"] = *requested_name;
+            }
+            if (system_info) {
+                event["container_name"] = system_info_name;
             }
             print_trace(event);
             return false;
@@ -382,7 +395,8 @@ private:
         return &objects_[index];
     }
 
-    std::uint32_t publish(Interface type, std::span<std::byte> output, const X86Memory& memory) {
+    std::uint32_t publish(Interface type, std::span<std::byte> output, const X86Memory& memory,
+                          Container container = Container::root) {
         const auto free = std::ranges::find(objects_, 0u, &Object::references);
         if (free == objects_.end()) {
             pirates::x86_abi::write32(output, 0, 0);
@@ -390,9 +404,30 @@ private:
         }
         const auto guest = base_ + object_offset + static_cast<std::uint32_t>(free - objects_.begin()) * object_size;
         pirates::x86_abi::write32(memory.write(guest, 4), 0, vtable(type));
-        *free = Object{.type = type, .references = 1};
+        *free = Object{.type = type, .references = 1, .container = container};
         pirates::x86_abi::write32(output, 0, guest);
         return S_OK;
+    }
+
+    std::optional<std::uint32_t> get_child(Container parent, std::string_view name, std::uint32_t destination,
+                                           const X86Memory& memory) {
+        const auto fold = [](unsigned char byte) {
+            return byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte;
+        };
+        const auto matches_profile = std::ranges::equal(name, system_info_name, {}, fold, fold);
+        if (parent == Container::root && !matches_profile) {
+            // Other native child containers may exist. Report their requested names explicitly.
+            return std::nullopt;
+        }
+        if (!destination) {
+            return static_cast<std::uint32_t>(E_POINTER);
+        }
+        const auto output = output_pointer(memory, destination);
+        if (parent != Container::root || name != system_info_name) {
+            pirates::x86_abi::write32(output, 0, 0);
+            return static_cast<std::uint32_t>(E_INVALIDARG);
+        }
+        return publish(Interface::container, output, memory, Container::system_info);
     }
 
     static std::uint32_t add_ref(Object& object) noexcept {

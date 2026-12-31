@@ -2934,7 +2934,7 @@ def test_com_creation_metadata(exe, root):
     print("PASS: diagnostic COM creation GUIDs, context, aggregation and safe missing-import metadata")
 
 
-def dxdiag_fixture(path, mode, *, unsupported_slot=None):
+def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_DisplayDevices"):
     fixture(path)
     image = bytearray(path.read_bytes())
     names = {
@@ -2963,9 +2963,12 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None):
     ):
         offset = IDATA_RAW + rva - IDATA_RVA
         image[offset:offset + 16] = bytes.fromhex(value)
-    name = "DxDiag_SystemInfo\0".encode("utf-16le")
-    offset = IDATA_RAW + child_name - IDATA_RVA
-    image[offset:offset + len(name)] = name
+    wrong_child_name = IDATA_RVA + 0x1D8
+    for rva, text in ((child_name, "DxDiag_SystemInfo"), (wrong_child_name, "dxdiag_systeminfo")):
+        name = (text + "\0").encode("utf-16le")
+        offset = IDATA_RAW + rva - IDATA_RVA
+        image[offset:offset + len(name)] = name
+    request_offset = 0xF0
 
     # Hold interface pointers and out slots in a guest stack frame independent of stdcall cleanup.
     code = bytearray(bytes.fromhex("89e583ec4089e3"))  # mov ebp,esp / sub esp,64 / mov ebx,esp
@@ -3041,6 +3044,20 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None):
             expect(bytes.fromhex("3943") + bytes((query,)))
         else:
             expect_local(query, 0)
+
+    def get_child(receiver, destination, name, result):
+        set_local(destination, marker)
+        local(destination)
+        address(b"\x68", name)
+        method(receiver, 5)
+        expect_eax(result)
+        expect_local(destination, 0, equal=bool(result))
+
+    def push_request():
+        if isinstance(request_name, int):
+            code.extend(b"\x68" + struct.pack("<I", request_name))
+        else:
+            address(b"\x68", RELOC_RVA + request_offset)
 
     push(0)
     call(KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError=6.
@@ -3119,6 +3136,26 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None):
                 expect(bytes.fromhex("833800"))  # Retired root vptr was cleared.
                 code.extend(bytes.fromhex("50ffd6"))  # A cached Release on retired this is safe.
                 expect_eax(0x80070057)
+            elif mode in ("system-info", "system-property"):
+                get_child(first_root, second_root, wrong_child_name, 0x80070057)
+                get_child(first_root, second_root, child_name, 0)
+                code.extend(bytes.fromhex("8b4304"))
+                expect(bytes.fromhex("394308"), equal=False)
+                for receiver in (provider, first_root):
+                    method(receiver, 2)
+                    expect_eax(0)
+                if mode == "system-info":
+                    get_child(second_root, first_root, child_name, 0x80070057)
+                    query_interface(second_root, container_id, 0)
+                    for references in (1, 0):
+                        method(second_root, 2)
+                        expect_eax(references)
+                else:
+                    local(local_params)
+                    push_request()
+                    method(second_root, 8)
+                    unsupported_return = IMAGE_BASE + TEXT_RVA + len(code)
+                    code.extend(bytes.fromhex("0f0b"))
             else:
                 assert mode == "unsupported" and unsupported_slot in range(3, 9)
                 if unsupported_slot in (4, 7):
@@ -3127,7 +3164,7 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None):
                 if unsupported_slot in (4, 7):
                     push(0)
                 elif unsupported_slot in (5, 8):
-                    address(b"\x68", child_name)
+                    push_request()
                 method(first_root, unsupported_slot)
                 unsupported_return = IMAGE_BASE + TEXT_RVA + len(code)
                 code.extend(bytes.fromhex("0f0b"))  # No successful continuation for unsupported queries.
@@ -3138,13 +3175,20 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None):
     code.extend(bytes.fromhex("89ec31c0c3"))
     assert len(code) <= IDATA_RAW - TEXT_RAW, len(code)
     write_kernel_fixture(path, image, code, relocations)
+    if mode in ("unsupported", "system-property") and not isinstance(request_name, int):
+        request_data = (request_name + "\0").encode("utf-16le") if isinstance(request_name, str) else request_name
+        image = bytearray(path.read_bytes())
+        offset = RELOC_RAW + request_offset
+        assert offset + len(request_data) <= len(image)
+        image[offset:offset + len(request_data)] = request_data
+        path.write_bytes(image)
     return unsupported_return
 
 
 def test_dxdiag(exe, root):
     target = root / "dxdiag.exe"
     report = root / "dxdiag-stubs.hpp"
-    for mode in ("activation", "provider", "provider-interface", "lifetime"):
+    for mode in ("activation", "provider", "provider-interface", "lifetime", "system-info"):
         dxdiag_fixture(target, mode)
         result = invoke(exe, target, report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
@@ -3158,7 +3202,31 @@ def test_dxdiag(exe, root):
             assert event["event"] == "unsupported_dxdiag_method" and event["severity"] == "fatal", event
             assert (event["module"], event["interface"], event["symbol"]) == ("dxdiagn.dll", "IDxDiagContainer", symbol), event
             assert int(event["guest_return"], 16) == continuation, event
-    print("PASS: diagnostic DxDiag COM activation, provider methods, independent guest lifetimes and typed container stops")
+            if slot in (5, 8):
+                assert event["requested_name"] == "DxDiag_DisplayDevices", event
+            else:
+                assert "requested_name" not in event, event
+    for name, expected in (("", ""), ("D?fini", "D?fini"), ("B" * 128, "B" * 128),
+                           ("B" * 129, None), (0, None), (0x10000, None), (b"\x00\xd8\x00\x00", None)):
+        for slot in (5, 8):
+            continuation = dxdiag_fixture(target, "unsupported", unsupported_slot=slot, request_name=name)
+            result = invoke(exe, target, report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(report) == [], event
+            assert event["event"] == "unsupported_dxdiag_method" and int(event["guest_return"], 16) == continuation, event
+            if expected is None:
+                assert "requested_name" not in event, event
+            else:
+                assert event["requested_name"] == expected, event
+    continuation = dxdiag_fixture(target, "system-property", request_name="dwDirectXVersionMajor")
+    for options in (("--strict-stubs",), ()):
+        result = invoke(exe, target, report, *options)
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], event
+        assert event["event"] == "unsupported_dxdiag_method" and event["symbol"] == "GetProp", event
+        assert int(event["guest_return"], 16) == continuation, event
+        assert (event["container_name"], event["requested_name"]) == ("DxDiag_SystemInfo", "dwDirectXVersionMajor"), event
+    print("PASS: diagnostic DxDiag COM lifetime, exact SystemInfo child and bounded named-query stops")
 
 
 def test_thunk_entry_trace(exe, root):
