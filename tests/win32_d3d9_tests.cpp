@@ -74,7 +74,8 @@ struct ProbeBackend final : Win32D3d9Backend {
     }
 
     bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override {
-        return (offer_depth_only_pair && (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) && depth == D3DFMT_D16) ||
+        return (offer_depth_only_pair && (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) &&
+                (depth == D3DFMT_D16 || depth == D3DFMT_D24X8)) ||
                (offer_pair && (color == D3DFMT_A8R8G8B8 || (offer_opaque_pair && color == D3DFMT_X8R8G8B8)) &&
                 depth == D3DFMT_D24S8);
     }
@@ -953,12 +954,11 @@ void verify_standalone_d24x8_depth() {
     std::puts("PASS: standalone D24X8 reports exact depth-only format, descriptor and transfer roles");
 }
 
-void verify_windowed_d16_pair() {
+void verify_windowed_depth_only_pair(std::uint32_t depth) {
     constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
     constexpr std::uint32_t color = D3DFMT_A8R8G8B8;
-    constexpr auto depth = D3DFMT_D16;
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
-    constexpr std::array<std::uint32_t, 14> params{
+    const std::array<std::uint32_t, 14> params{
         4, 3, color, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, depth, 0, 0, 0,
     };
     Fixture guest({desktop}, desktop);
@@ -974,45 +974,46 @@ void verify_windowed_d16_pair() {
                                          guest.parameters, guest.out});
     };
     check(match(color, depth) == not_available && create() == not_available && !guest.backend->creations,
-          "D16 pairing ignored backend support");
+          "Depth-only pairing ignored backend support");
     guest.backend->offer_depth_only_pair = true;
     check(match(color, depth) == S_OK && match(display, depth) == S_OK &&
               match(color, D3DFMT_D24S8) == not_available && !guest.backend->creations,
-          "D16 pair query crossed its color and depth profile or allocated resources");
+          "Depth-only pair query crossed its color and depth profile or allocated resources");
     guest.put(guest.parameters + 12, 2);
     check(create() == not_available && !guest.get(guest.out) && !guest.backend->creations,
-          "D16 pairing accepted a dual-buffer profile");
+          "A8 depth-only pairing accepted a dual-buffer profile");
     guest.put(guest.parameters + 8, display);
     check(create() == not_available && !guest.get(guest.out) && !guest.backend->creations,
-          "X8/D16 pairing accepted a dual-buffer profile");
+          "X8 depth-only pairing accepted a dual-buffer profile");
     guest.put(guest.parameters + 12, 1);
     guest.put(guest.parameters + 32, 0);
     check(create() == invalid_call && !guest.get(guest.out) && !guest.backend->creations,
-          "D16 pairing accepted a fullscreen profile");
+          "Depth-only pairing accepted a fullscreen profile");
     guest.put(guest.parameters + 32, 1);
     guest.backend->pair_result = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
     check(create() == guest.backend->pair_result && !guest.get(guest.out) && !guest.backend->live,
-          "A failed D16 clear published a device or leaked its attachments");
+          "A failed depth-only clear published a device or leaked its attachments");
     guest.backend->pair_result = S_OK;
     for (const auto target : {color, display}) {
         guest.put(guest.parameters + 8, target);
-        check(create() == S_OK && guest.backend->live == 2, "Windowed D16 CreateDevice failed");
+        check(create() == S_OK && guest.backend->live == 2, "Windowed depth-only CreateDevice failed");
         const auto device = guest.get(guest.out);
-        check(guest.method(device, 38, {0, guest.out}) == S_OK, "D16 device did not expose its color attachment");
+        check(guest.method(device, 38, {0, guest.out}) == S_OK, "Depth-only device did not expose its color attachment");
         const auto color_surface = guest.get(guest.out);
         check(guest.method(color_surface, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == target &&
                   guest.method(device, 40, {guest.out}) == S_OK,
-              "D16 device did not preserve the color/depth format pair");
+              "Depth-only device did not preserve the color/depth format pair");
         const auto depth_surface = guest.get(guest.out);
         check(guest.method(depth_surface, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == depth &&
                   guest.get(guest.scratch + 8) == D3DUSAGE_DEPTHSTENCIL &&
                   guest.get(guest.scratch + 24) == 4 && guest.get(guest.scratch + 28) == 3 &&
                   guest.method(color_surface, 2, {}) == 0 && guest.method(depth_surface, 2, {}) == 0 &&
                   guest.method(device, 2, {}) == 0 && !guest.backend->live,
-              "D16 lost its exact guest descriptor or lifetime");
+              "Depth-only pairing lost its exact guest descriptor or lifetime");
     }
-    check(guest.method(factory, 2, {}) == 0, "D16 pairing retained its factory");
-    std::puts("PASS: windowed A8/X8 and D16 preserve exact attachment descriptors and roll back failed paired creation");
+    check(guest.method(factory, 2, {}) == 0, "Depth-only pairing retained its factory");
+    std::printf("PASS: windowed A8/X8 and %s preserve exact descriptors and roll back failed paired creation\n",
+                depth == D3DFMT_D16 ? "D16" : "D24X8");
 }
 
 void verify_standalone_x8_targets() {
@@ -1681,9 +1682,11 @@ void verify_headless_fullscreen() {
         guest.put(guest.parameters + offset, params[offset / 4]);
     }
     guest.backend->offer_depth_only_pair = true;
-    guest.put(guest.parameters + 40, D3DFMT_D16);
-    check(create(profile.guest_window) == not_available && !guest.get(guest.out) && !guest.backend->creations,
-          "Headless fullscreen accepted the windowed X8/D16 profile");
+    for (const auto depth : {D3DFMT_D16, D3DFMT_D24X8}) {
+        guest.put(guest.parameters + 40, depth);
+        check(create(profile.guest_window) == not_available && !guest.get(guest.out) && !guest.backend->creations,
+              "Headless fullscreen accepted a windowed depth-only profile");
+    }
     guest.put(guest.parameters + 40, params[10]);
     const auto verify_device = [&] {
         check(create(profile.guest_window) == S_OK && guest.get(guest.out), "Valid headless fullscreen creation failed");
@@ -1913,7 +1916,8 @@ int main() {
         verify_factory_caps();
         verify_standalone_rgb565_targets();
         verify_standalone_d24x8_depth();
-        verify_windowed_d16_pair();
+        verify_windowed_depth_only_pair(D3DFMT_D16);
+        verify_windowed_depth_only_pair(D3DFMT_D24X8);
         verify_standalone_x8_targets();
         verify_unbound_indices();
         verify_color_and_ownership();

@@ -146,58 +146,70 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             return call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, D3DRTYPE_SURFACE,
                                              format}) == S_OK;
         };
-        if (!fullscreen_queue && supports(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D16)) {
+        for (const auto depth_format : std::array<std::uint32_t, 2>{D3DFMT_D16, D3DFMT_D24X8}) {
+            if (fullscreen_queue || !supports(D3DUSAGE_DEPTHSTENCIL, depth_format)) {
+                continue;
+            }
             constexpr std::array<std::uint32_t, 2> color_formats{D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8};
             for (const auto format : color_formats) {
                 if (!supports(D3DUSAGE_RENDERTARGET, format)) {
                     continue;
                 }
                 const std::array<std::uint32_t, 14> depth_only{
-                    4, 4, format, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D16,
+                    4, 4, format, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, depth_format,
                     D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, 0,
                 };
                 for (std::uint32_t index = 0; index < depth_only.size(); ++index) {
                     put(parameters + 4 * index, depth_only[index]);
                 }
-                require(call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, format, D3DFMT_D16}) ==
+                require(call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, format, depth_format}) ==
                             S_OK &&
                             call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
                                                        parameters, device_out}) == S_OK,
-                        "Owned Vulkan did not create its advertised windowed D16 pair");
-                const auto device16 = get(device_out);
-                require(call(method(device16, 40), {device16, destination_out}) == S_OK &&
-                            call(method(device16, 38), {device16, 0, source_out}) == S_OK,
-                        "Guest could not obtain its D16 and color attachments");
-                const auto depth16 = get(destination_out);
+                        "Owned Vulkan did not create its advertised windowed depth-only pair");
+                const auto depth_device = get(device_out);
+                require(call(method(depth_device, 40), {depth_device, destination_out}) == S_OK &&
+                            call(method(depth_device, 38), {depth_device, 0, source_out}) == S_OK,
+                        "Guest could not obtain its depth and color attachments");
+                const auto depth = get(destination_out);
                 const auto color = get(source_out);
-                require(call(method(depth16, 12), {depth16, description_out}) == S_OK &&
-                            get(description_out) == D3DFMT_D16 && get(description_out + 8) == D3DUSAGE_DEPTHSTENCIL &&
+                require(call(method(depth, 12), {depth, description_out}) == S_OK &&
+                            get(description_out) == depth_format && get(description_out + 8) == D3DUSAGE_DEPTHSTENCIL &&
                             call(method(color, 12), {color, description_out}) == S_OK && get(description_out) == format &&
                             call(method(color, 13), {color, description_out, 0, 0}) == S_OK &&
                             get(description_out) == 16,
-                        "Windowed guest D16 pair lost its exact descriptors or lock pitch");
+                        "Windowed guest depth-only pair lost its exact descriptors or lock pitch");
                 const auto bits = get(description_out + 4);
                 const auto opacity = format == D3DFMT_X8R8G8B8 ? 0xff000000u : 0u;
                 const auto pixel = [](std::uint32_t index) { return 0x1376a912u + index * 0x01010101u; };
                 for (std::uint32_t index = 0; index < 16; ++index) {
-                    require(get(bits + 4 * index) == opacity, "D16 companion color clear had the wrong alpha");
+                    require(get(bits + 4 * index) == opacity, "Depth-only companion color clear had the wrong alpha");
                     put(bits + 4 * index, pixel(index));
                 }
                 const auto before = frames.size();
                 require(call(method(color, 14), {color}) == S_OK &&
-                            call(method(device16, 17), {device16, 0, 0, 0, 0}) == S_OK && frames.size() == before + 1 &&
+                            call(method(depth_device, 17), {depth_device, 0, 0, 0, 0}) == S_OK && frames.size() == before + 1 &&
                             frames.back().guest_format == format && frames.back().bgra.size() == sizeof(Pixels),
-                        "Windowed guest D16 pair lost its uploaded frame");
+                        "Windowed guest depth-only pair lost its uploaded frame");
                 for (std::uint32_t index = 0; index < 16; ++index) {
                     require(x86_abi::read32(frames.back().bgra, 4 * index) == (pixel(index) | opacity),
-                            "Windowed guest D16 pair presented a wrong color pixel");
+                            "Windowed guest depth-only pair presented a wrong color pixel");
                 }
-                require(call(method(color, 2), {color}) == 0 && call(method(depth16, 2), {depth16}) == 0 &&
-                            call(method(device16, 2), {device16}) == 0,
-                        "Windowed guest D16 device retained attachments");
-                std::puts(format == D3DFMT_X8R8G8B8
-                    ? "PASS: guest X8/D16 Vulkan pair presented 16 exact opaque pixels"
-                    : "PASS: guest A8/D16 Vulkan pair presented 16 exact alpha-preserving pixels");
+                if (depth_format == D3DFMT_D24X8) {
+                    require(call(method(depth_device, 29), {depth_device, 4, 4, depth_format, 0, 0, 0, destination_out, 0}) ==
+                                S_OK,
+                            "Windowed guest could not allocate a D24X8 depth copy destination");
+                    const auto standalone = get(destination_out);
+                    require(call(method(depth_device, 34), {depth_device, depth, 0, standalone, 0, D3DTEXF_NONE}) == S_OK &&
+                                call(method(standalone, 2), {standalone}) == 0,
+                            "Windowed guest could not copy its initialized D24X8 depth");
+                }
+                require(call(method(color, 2), {color}) == 0 && call(method(depth, 2), {depth}) == 0 &&
+                            call(method(depth_device, 2), {depth_device}) == 0,
+                        "Windowed guest depth-only device retained attachments");
+                std::printf("PASS: guest %s/%s Vulkan pair presented 16 exact %s pixels\n",
+                            format == D3DFMT_X8R8G8B8 ? "X8" : "A8", depth_format == D3DFMT_D16 ? "D16" : "D24X8",
+                            format == D3DFMT_X8R8G8B8 ? "opaque" : "alpha-preserving");
                 for (std::uint32_t index = 0; index < depth_only.size(); ++index) {
                     put(parameters + 4 * index, 0);
                 }
@@ -601,10 +613,11 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
     constexpr VulkanSurfaceDesc color_desc{vk::Format::eB8G8R8A8Unorm, output_size, transfer | Usage::eColorAttachment};
     const VulkanSurfaceDesc depth_desc{depth_format, output_size, transfer | Usage::eDepthStencilAttachment};
     const bool has_stencil = depth_format == vk::Format::eD24UnormS8Uint;
+    const bool depth16 = depth_format == vk::Format::eD16Unorm;
     VulkanSurfaceStore store(physical, device);
     if (!store.supports(color_desc) || !store.supports(depth_desc)) {
-        std::puts(has_stencil ? "SKIP: exact paired attachment readback requires BGRA8 and D24S8"
-                              : "SKIP: exact paired attachment readback requires BGRA8 and D16");
+        std::printf("SKIP: exact paired attachment readback requires BGRA8 and %s\n",
+                    has_stencil ? "D24S8" : (depth16 ? "D16" : "D24X8"));
         return;
     }
     const auto color_id = store.create(color_desc);
@@ -632,7 +645,7 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
     constexpr auto stencil_bytes = output_size.width * output_size.height;
     constexpr auto stencil_offset = 2 * sizeof(Pixels);
-    const auto depth_stride = has_stencil ? sizeof(std::uint32_t) : sizeof(std::uint16_t);
+    const auto depth_stride = depth16 ? sizeof(std::uint16_t) : sizeof(std::uint32_t);
     const auto total_bytes = sizeof(Pixels) + stencil_bytes * depth_stride + (has_stencil ? stencil_bytes : 0);
     for (const bool repeated : {false, true}) {
         const auto clear_color = repeated ? std::array{0.0f, 1.0f, 0.0f, 1.0f} : std::array{1.0f, 0.0f, 0.0f, 1.0f};
@@ -674,7 +687,7 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
         std::array<std::byte, stencil_offset + stencil_bytes> pixels{};
         std::memcpy(pixels.data(), mapped, total_bytes);
         readback.storage.unmapMemory();
-        const auto depth_mask = has_stencil ? 0x00ffffffu : 0xffffu;
+        const auto depth_mask = depth16 ? 0xffffu : 0x00ffffffu;
         for (std::size_t index = 0; index < stencil_bytes; ++index) {
             std::uint32_t depth_word{};
             std::memcpy(&depth_word, pixels.data() + sizeof(Pixels) + index * depth_stride, depth_stride);
@@ -684,8 +697,12 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
                     "Paired clear color or depth/stencil readback did not match");
         }
     }
-    std::puts(has_stencil ? "PASS: exact 16 BGRA, D24 and S8 texels from first-use and repeated paired attachment clears"
-                          : "PASS: exact 16 BGRA and D16 texels from first-use and repeated depth-only paired clears");
+    if (has_stencil) {
+        std::puts("PASS: exact 16 BGRA, D24 and S8 texels from first-use and repeated paired attachment clears");
+    } else {
+        std::printf("PASS: exact 16 BGRA and %s texels from first-use and repeated depth-only paired clears\n",
+                    depth16 ? "D16" : "D24X8");
+    }
 }
 
 void verify_rgb565_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
@@ -914,6 +931,7 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
             verify_gpu(physical, device, adapter->queue_family, validation);
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD16Unorm);
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD24UnormS8Uint);
+            verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eX8D24UnormPack32);
             verify_d24x8_copy(physical, device, adapter->queue_family);
             verify_rgb565_copy(physical, device, adapter->queue_family);
             verify_implicit_color_alpha(physical, device, adapter->queue_family);

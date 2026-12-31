@@ -172,7 +172,7 @@ bool supports_format(std::uint32_t format, bool depth) noexcept {
 
 bool supports_windowed_pair(std::uint32_t color, std::uint32_t depth) noexcept {
     return (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) &&
-           (depth == D3DFMT_D16 || depth == D3DFMT_D24S8);
+           (depth == D3DFMT_D16 || depth == D3DFMT_D24S8 || depth == D3DFMT_D24X8);
 }
 
 std::optional<Win32D3d9Rect> read_rect(const X86Memory& memory, std::uint32_t address) {
@@ -470,7 +470,7 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
         if (args[3] || device_window || refresh || interval) {
             return invalid_call;
         }
-        if (!supports_windowed_pair(color_format, depth_format) || (depth_format == D3DFMT_D16 && backbuffers != 1) ||
+        if (!supports_windowed_pair(color_format, depth_format) || (depth_format != D3DFMT_D24S8 && backbuffers != 1) ||
             !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
             !backend_->supports_attachment_pair(color_format, depth_format)) {
             return unavailable;
