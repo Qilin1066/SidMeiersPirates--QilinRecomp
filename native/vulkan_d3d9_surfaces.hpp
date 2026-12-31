@@ -33,8 +33,8 @@ public:
 private:
     friend class VulkanD3d9Surfaces;
     [[nodiscard]] std::uint32_t initialize_opaque_color(const VulkanSurface& surface);
-    [[nodiscard]] std::uint32_t read_bgra(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
-                                          std::span<std::byte> pixels);
+    [[nodiscard]] std::uint32_t read_color(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
+                                           std::span<std::byte> pixels);
     [[nodiscard]] std::uint32_t write_bgra(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
                                            std::span<const std::byte> pixels, bool opaque);
     const vk::raii::Device& device_;

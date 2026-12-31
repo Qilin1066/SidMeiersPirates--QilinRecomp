@@ -74,7 +74,8 @@ struct ProbeBackend final : Win32D3d9Backend {
     }
 
     bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override {
-        return (offer_depth_only_pair && (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) &&
+        return (offer_rgb565_pair && color == D3DFMT_R5G6B5 && depth == D3DFMT_D16) ||
+               (offer_depth_only_pair && (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) &&
                 (depth == D3DFMT_D16 || depth == D3DFMT_D24X8)) ||
                (offer_pair && (color == D3DFMT_A8R8G8B8 || (offer_opaque_pair && color == D3DFMT_X8R8G8B8)) &&
                 depth == D3DFMT_D24S8);
@@ -163,6 +164,7 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t frame_captures{};
     std::size_t frame_uploads{};
     bool offer_pair{};
+    bool offer_rgb565_pair{};
     bool offer_depth_only_pair{};
     bool offer_opaque_pair{};
     bool offer_lock{};
@@ -952,6 +954,64 @@ void verify_standalone_d24x8_depth() {
         check(guest.method(object, 2, {}) == 0, "D24X8 retained a guest object");
     }
     std::puts("PASS: standalone D24X8 reports exact depth-only format, descriptor and transfer roles");
+}
+
+void verify_windowed_rgb565_pair() {
+    constexpr std::uint32_t color = D3DFMT_R5G6B5;
+    constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 3, color, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D16, 0, 0, 0,
+    };
+    std::size_t delivered{};
+    Fixture guest({desktop}, desktop, 4096, [&](Win32D3d9Frame frame) {
+        check(frame.guest_format == color && frame.width == 4 && frame.height == 3 && frame.bgra.size() == 48,
+              "Windowed RGB565 Present lost the owned BGRA contract");
+        ++delivered;
+        return true;
+    });
+    const auto factory = guest.factory();
+    const auto type = [&](bool windowed) { return guest.method(factory, 9, {0, D3DDEVTYPE_HAL, display, color, windowed}); };
+    const auto pair = [&](std::uint32_t depth) {
+        return guest.method(factory, 12, {0, D3DDEVTYPE_HAL, display, color, depth});
+    };
+    const auto create = [&] {
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                         guest.parameters, guest.out});
+    };
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + 4 * index, params[index]);
+    }
+    check(type(true) == not_available && pair(D3DFMT_D16) == not_available && create() == not_available,
+          "RGB565 pairing ignored backend capability");
+    guest.backend->offer_rgb565_pair = true;
+    check(type(true) == S_OK && type(false) == not_available && pair(D3DFMT_D16) == S_OK &&
+              pair(D3DFMT_D24S8) == not_available && pair(D3DFMT_D24X8) == not_available && !guest.backend->creations,
+          "RGB565 advertised an unsupported display or depth tuple, or allocated during a query");
+    Fixture no_sink({desktop}, desktop);
+    no_sink.backend->offer_rgb565_pair = true;
+    const auto no_sink_factory = no_sink.factory();
+    check(no_sink.method(no_sink_factory, 9, {0, D3DDEVTYPE_HAL, display, color, 1}) == not_available &&
+              no_sink.method(no_sink_factory, 12, {0, D3DDEVTYPE_HAL, display, color, D3DFMT_D16}) == not_available,
+          "RGB565 pairing advertised without a frame sink");
+    guest.put(guest.parameters + 12, 2);
+    check(create() == not_available && !guest.get(guest.out), "RGB565 pairing accepted two backbuffers");
+    guest.put(guest.parameters + 12, 1);
+    guest.put(guest.parameters + 44, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
+    check(create() == not_available && !guest.get(guest.out), "RGB565 pairing accepted a lockable backbuffer");
+    guest.put(guest.parameters + 44, 0);
+    check(create() == S_OK && guest.backend->pair_clears == 1 && guest.backend->creations == 2,
+          "RGB565 pair did not initialize an exact single backbuffer and D16 depth surface");
+    const auto device = guest.get(guest.out);
+    check(guest.method(device, 38, {0, guest.out}) == S_OK, "RGB565 device lost its render target");
+    const auto target = guest.get(guest.out);
+    check(guest.method(target, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == color &&
+              guest.method(target, 13, {guest.scratch, 0, 0}) == invalid_call &&
+              guest.method(device, 17, {0, 0, 0, 0}) == S_OK && delivered == 1 &&
+              guest.method(target, 2, {}) == 0 && guest.method(device, 2, {}) == 0 &&
+              guest.method(factory, 2, {}) == 0 && !guest.backend->live,
+          "RGB565 device did not present and retire within its nonlockable windowed profile");
+    std::puts("PASS: windowed RGB565/D16 exact capability, owned Present and attachment retirement");
 }
 
 void verify_windowed_depth_only_pair(std::uint32_t depth) {
@@ -1918,6 +1978,7 @@ int main() {
         verify_standalone_copy_targets(D3DFMT_X1R5G5B5);
         verify_standalone_copy_targets(D3DFMT_A8);
         verify_standalone_d24x8_depth();
+        verify_windowed_rgb565_pair();
         verify_windowed_depth_only_pair(D3DFMT_D16);
         verify_windowed_depth_only_pair(D3DFMT_D24X8);
         verify_standalone_x8_targets();
