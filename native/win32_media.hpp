@@ -28,11 +28,24 @@ struct Win32GamepadState {
 
 struct Win32InputEnumeration {
     static constexpr std::size_t instance_size = 580;
+    static constexpr std::size_t argument_count = 5;
     std::uint32_t status{};
     std::uint32_t callback{};
     std::uint32_t reference{};
     std::size_t count{};
     std::array<std::array<std::byte, instance_size>, 3> devices{};
+    [[nodiscard]] std::span<const std::byte> record(std::size_t index) const noexcept { return devices[index]; }
+};
+
+struct Win32InputObjectEnumeration {
+    static constexpr std::size_t instance_size = 316;
+    static constexpr std::size_t argument_count = 4;
+    std::uint32_t status{};
+    std::uint32_t callback{};
+    std::uint32_t reference{};
+    std::size_t count{};
+    std::array<std::array<std::byte, instance_size>, 8> objects{};
+    [[nodiscard]] std::span<const std::byte> record(std::size_t index) const noexcept { return objects[index]; }
 };
 
 struct Win32MediaConfig {
@@ -85,6 +98,9 @@ public:
     [[nodiscard]] static bool is_input_enumeration(std::uint32_t address) noexcept;
     [[nodiscard]] Win32InputEnumeration plan_input_enumeration(const X86ThreadState& thread,
                                                                 const X86Memory& memory);
+    [[nodiscard]] static bool is_input_object_enumeration(std::uint32_t address) noexcept;
+    [[nodiscard]] Win32InputObjectEnumeration plan_input_object_enumeration(const X86ThreadState& thread,
+                                                                            const X86Memory& memory);
     bool invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented = nullptr,
                 Win32Trace* trace = nullptr);
     [[nodiscard]] Win32MilesMemoryHooks miles_memory_hooks() const;

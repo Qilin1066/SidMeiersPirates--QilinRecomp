@@ -61,6 +61,38 @@ static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == 560 && sizeof(DIDEVICEINSTANCEA) 
 static_assert(sizeof(DIDEVCAPS_DX3) == offsetof(DIDEVCAPS, dwFFSamplePeriod));
 static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == offsetof(DIDEVICEINSTANCEA, guidFFDriver));
 static_assert(sizeof(DIDEVICEINSTANCEA) == Win32InputEnumeration::instance_size);
+static_assert(sizeof(DIDEVICEOBJECTINSTANCEA) == Win32InputObjectEnumeration::instance_size);
+static_assert(sizeof(DIDEVICEOBJECTINSTANCE_DX3A) == 292);
+
+struct MouseObject {
+    const GUID& guid;
+    DWORD offset;
+    DWORD type;
+    DWORD flags;
+    std::string_view name;
+};
+
+const std::array mouse_objects{
+    MouseObject{GUID_XAxis, 0, DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(0), DIDOI_ASPECTPOSITION, "X-axis"},
+    MouseObject{GUID_YAxis, 4, DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(1), DIDOI_ASPECTPOSITION, "Y-axis"},
+    MouseObject{GUID_ZAxis, 8, DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(2), DIDOI_ASPECTPOSITION, "Wheel"},
+    MouseObject{GUID_Button, 12, DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(3), 0, "Button 0"},
+    MouseObject{GUID_Button, 13, DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(4), 0, "Button 1"},
+    MouseObject{GUID_Button, 14, DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(5), 0, "Button 2"},
+    MouseObject{GUID_Button, 15, DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(6), 0, "Button 3"},
+    MouseObject{GUID_Button, 16, DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(7), 0, "Button 4"},
+};
+
+DIDEVICEOBJECTINSTANCEA mouse_object_instance(const MouseObject& object, DWORD size) noexcept {
+    DIDEVICEOBJECTINSTANCEA instance{};
+    instance.dwSize = size;
+    instance.guidType = object.guid;
+    instance.dwOfs = object.offset;
+    instance.dwType = object.type;
+    instance.dwFlags = object.flags;
+    std::ranges::copy(object.name, instance.tszName);
+    return instance;
+}
 
 DIDEVICEINSTANCEA input_device_instance(const InputIdentity& description, DWORD size) noexcept {
     DIDEVICEINSTANCEA identity{};
@@ -127,10 +159,12 @@ constexpr std::array<std::uint8_t, 24> buffer_args{
 };
 constexpr std::array<std::uint8_t, 11> input_args{3, 1, 1, 4, 5, 2, 3, 3, 4, 6, 5};
 constexpr std::uint32_t enum_devices_slot = 4;
-static_assert(input_args[enum_devices_slot] == 5);
+static_assert(input_args[enum_devices_slot] == Win32InputEnumeration::argument_count);
 constexpr std::array<std::uint8_t, 32> device_args{
     3, 1, 1, 2, 4, 3, 3, 1, 1, 3, 5, 2, 2, 3, 4, 2, 3, 4, 5, 4, 3, 2, 2, 4, 2, 1, 5, 5, 5, 4, 4, 2,
 };
+constexpr std::uint32_t enum_objects_slot = 4;
+static_assert(device_args[enum_objects_slot] == Win32InputObjectEnumeration::argument_count);
 
 std::span<const std::uint8_t> arities(Interface type) noexcept {
     switch (type) {
@@ -789,6 +823,7 @@ public:
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
     Win32InputEnumeration plan_input_enumeration(Args args);
+    Win32InputObjectEnumeration plan_input_object_enumeration(Args args);
 
     Win32MilesMemoryHooks miles_memory_hooks() {
         const std::lock_guard lock(mutex_);
@@ -1666,6 +1701,43 @@ Win32InputEnumeration Win32Media::Impl::plan_input_enumeration(Args args) {
     return result;
 }
 
+Win32InputObjectEnumeration Win32Media::Impl::plan_input_object_enumeration(Args args) {
+    const std::lock_guard lock(mutex_);
+    Win32InputObjectEnumeration result{.callback = args[1], .reference = args[2]};
+    const auto object = objects_.find(args[0]);
+    if (object == objects_.end() || object->second.type != Interface::device) {
+        result.status = static_cast<std::uint32_t>(E_POINTER);
+        return result;
+    }
+    if (object->second.device.kind != InputDevice::mouse) {
+        result.status = static_cast<std::uint32_t>(E_NOTIMPL);
+        return result;
+    }
+    constexpr DWORD force_feedback = DIDFT_FFACTUATOR | DIDFT_FFEFFECTTRIGGER;
+    constexpr DWORD supported_flags = DIDFT_AXIS | DIDFT_BUTTON | DIDFT_POV | DIDFT_COLLECTION | DIDFT_NODATA |
+        DIDFT_NOCOLLECTION | force_feedback | DIDFT_VENDORDEFINED | DIDFT_ALIAS | DIDFT_OUTPUT;
+    const auto flags = args[3];
+    if (!result.callback || (flags & ~supported_flags)) {
+        result.status = static_cast<std::uint32_t>(DIERR_INVALIDPARAM);
+        return result;
+    }
+    // System mouse objects are not HID aliases, vendor-defined controls, or outputs.
+    // Native ignores alias and vendor selectors for this device but requires output if requested.
+    const auto filter = flags & ~(DIDFT_VENDORDEFINED | DIDFT_ALIAS);
+    const auto collection = filter & DIDFT_NOCOLLECTION;
+    if ((filter & (force_feedback | DIDFT_OUTPUT)) || (collection && collection != DIDFT_NOCOLLECTION)) {
+        return result;
+    }
+    for (const auto& descriptor : mouse_objects) {
+        if (filter != DIDFT_ALL && !(filter & DIDFT_GETTYPE(descriptor.type))) {
+            continue;
+        }
+        const auto instance = mouse_object_instance(descriptor, sizeof(DIDEVICEOBJECTINSTANCEA));
+        std::memcpy(result.objects[result.count++].data(), &instance, sizeof(instance));
+    }
+    return result;
+}
+
 GamepadControls Win32Media::Impl::sample_gamepad(Device& device, std::optional<std::uint32_t> sequence) {
     const auto sample = poll_gamepad_ ? XInputGamepad::Poll{poll_gamepad_()} : physical_gamepad_.poll();
     if (sample.lost_selection) {
@@ -1883,6 +1955,21 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
         // Virtual devices accept exclusive requests without locking host devices or excluding guest peers.
         return DI_OK;
     }
+    case 14: { // GetObjectInfo, native identity for the modeled relative mouse.
+        if (!mouse) { reject(E_NOTIMPL); }
+        const auto size = read32(memory.read(args[1], sizeof(std::uint32_t)));
+        if (size != sizeof(DIDEVICEOBJECTINSTANCEA) && size != sizeof(DIDEVICEOBJECTINSTANCE_DX3A)) {
+            reject(DIERR_INVALIDPARAM);
+        }
+        if (args[3] != DIPH_BYID) { reject(E_NOTIMPL); }
+        const auto found = std::ranges::find_if(mouse_objects, [&](const MouseObject& object) {
+            return object.type == args[2];
+        });
+        if (found == mouse_objects.end()) { reject(DIERR_OBJECTNOTFOUND); }
+        const auto instance = mouse_object_instance(*found, size);
+        std::memcpy(memory.write(args[1], size).data(), &instance, size);
+        return DI_OK;
+    }
     case 15: { // GetDeviceInfo
         const auto size = read32(memory.read(args[1], 4));
         if (size != sizeof(DIDEVICEINSTANCEA) && size != sizeof(DIDEVICEINSTANCE_DX3A)) {
@@ -2041,8 +2128,8 @@ bool Win32Media::is_input_enumeration(std::uint32_t address) noexcept {
     return address == token(Interface::input, enum_devices_slot);
 }
 
-Win32InputEnumeration Win32Media::plan_input_enumeration(const X86ThreadState& thread, const X86Memory& memory) {
-    constexpr auto arity = input_args[enum_devices_slot];
+template <std::size_t arity>
+auto input_enum_arguments(const X86ThreadState& thread, const X86Memory& memory) {
     constexpr auto frame_size = sizeof(std::uint32_t) * (arity + 1);
     if (std::uint64_t{thread.esp} + frame_size >= x86_abi::address_limit) {
         throw X86MemoryFault("Guest enumeration frame wraps the address space",
@@ -2053,7 +2140,21 @@ Win32InputEnumeration Win32Media::plan_input_enumeration(const X86ThreadState& t
     for (std::size_t index = 0; index < args.size(); ++index) {
         args[index] = read32(stack, (index + 1) * sizeof(std::uint32_t));
     }
-    return impl_->plan_input_enumeration(args);
+    return args;
+}
+
+Win32InputEnumeration Win32Media::plan_input_enumeration(const X86ThreadState& thread, const X86Memory& memory) {
+    return impl_->plan_input_enumeration(input_enum_arguments<Win32InputEnumeration::argument_count>(thread, memory));
+}
+
+bool Win32Media::is_input_object_enumeration(std::uint32_t address) noexcept {
+    return address == token(Interface::device, enum_objects_slot);
+}
+
+Win32InputObjectEnumeration Win32Media::plan_input_object_enumeration(const X86ThreadState& thread,
+                                                                     const X86Memory& memory) {
+    return impl_->plan_input_object_enumeration(
+        input_enum_arguments<Win32InputObjectEnumeration::argument_count>(thread, memory));
 }
 
 Win32MilesMemoryHooks Win32Media::miles_memory_hooks() const { return impl_->miles_memory_hooks(); }

@@ -2361,21 +2361,36 @@ private:
     bool started_{};
 };
 
+template <typename Plan>
 void complete_input_enumeration(X86ThreadState& thread, const X86Memory& memory, std::uint32_t result) {
-    pirates::x86_abi::stdcall(thread, memory, 5, [result](auto) { return result; });
+    pirates::x86_abi::stdcall(thread, memory, Plan::argument_count, [result](auto) { return result; });
 }
 
+template <typename Plan>
 void invoke_input_enum_callback(DiagnosticCpu& cpu, X86ThreadState& thread, const X86Memory& memory,
-                                std::shared_ptr<const pirates::Win32InputEnumeration> plan, std::size_t index) {
-    cpu.begin_stdcall_callback(thread, memory, plan->callback, plan->devices[index], plan->reference,
+                                std::shared_ptr<const Plan> plan, std::size_t index) {
+    cpu.begin_stdcall_callback(thread, memory, plan->callback, plan->record(index), plan->reference,
         [&cpu, plan, index](X86ThreadState& completed, const X86Memory& guest) {
             const auto next = index + 1;
             if (!completed.eax || next == plan->count) {
-                complete_input_enumeration(completed, guest, plan->status);
+                complete_input_enumeration<Plan>(completed, guest, plan->status);
                 return;
             }
             invoke_input_enum_callback(cpu, completed, guest, plan, next);
         });
+}
+
+template <typename Plan>
+bool begin_input_enumeration(DiagnosticCpu& cpu, X86ThreadState& thread, const X86Memory& memory, Plan plan) {
+    if (plan.status == static_cast<std::uint32_t>(E_NOTIMPL)) {
+        return false;
+    }
+    if (plan.count) {
+        invoke_input_enum_callback(cpu, thread, memory, std::make_shared<const Plan>(std::move(plan)), 0);
+    } else {
+        complete_input_enumeration<Plan>(thread, memory, plan.status);
+    }
+    return true;
 }
 
 constexpr std::size_t version_fixed_offset = 40;
@@ -4262,17 +4277,14 @@ int wmain(int argc, wchar_t** argv) {
                 return trace.missing_call(current, guest);
             },
             .begin_import_callback = [&](X86ThreadState& current, const X86Memory& guest) {
-                if (!Win32Media::is_input_enumeration(current.eip)) {
-                    return false;
+                if (Win32Media::is_input_enumeration(current.eip)) {
+                    return begin_input_enumeration(cpu, current, guest, media->plan_input_enumeration(current, guest));
                 }
-                auto plan = media->plan_input_enumeration(current, guest);
-                if (!plan.count) {
-                    complete_input_enumeration(current, guest, plan.status);
-                } else {
-                    invoke_input_enum_callback(cpu, current, guest,
-                                               std::make_shared<const pirates::Win32InputEnumeration>(std::move(plan)), 0);
+                if (Win32Media::is_input_object_enumeration(current.eip)) {
+                    return begin_input_enumeration(cpu, current, guest,
+                                                   media->plan_input_object_enumeration(current, guest));
                 }
-                return true;
+                return false;
             },
         }).run(thread, memory, executor, context);
         thunks.reset();

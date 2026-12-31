@@ -4597,6 +4597,132 @@ def test_input_enumeration(exe, root):
     print("PASS: DirectInput enumeration filters, callback stop, reentrant device info and stdcall stack balance")
 
 
+def mouse_object_enumeration_fixture(path, mode, flags, count, first=0):
+    image = single_module_fixture(path, ("DirectInput8Create",), b"dinput8.dll")
+    for offset, guid in ((0x110, "308079bf3a48a24daa995d64ed369700"),
+                         (0x130, "602b1d6fa0d5cf11bfc7444553540000")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + 16] = bytes.fromhex(guid)
+    for index, offset in enumerate((0, 4, 8, 12, 13, 14, 15, 16)):
+        kind = 1 if index < 3 else 4
+        struct.pack_into("<2I", image, IDATA_RAW + 0x150 + index * 8, offset, (index << 8) | kind)
+
+    code = bytearray()
+    relocations = []
+    cookie = 0x05316e29
+
+    def emit(instructions):
+        code.extend(bytes.fromhex(instructions))
+
+    def dword(value):
+        code.extend(struct.pack("<I", value))
+
+    def absolute(opcode, rva):
+        emit(opcode)
+        relocations.append(0x3000 | len(code))
+        dword(IMAGE_BASE + rva)
+
+    def expect(comparison):
+        emit(comparison + "74020f0b")
+
+    # Interface, mouse, callback count, reference cookie, and stop flag.
+    emit("5589e553565783ec1489e383630800c7430c")
+    dword(cookie)
+    emit("c64310")
+    code.append(int(mode in ("stop", "dx3", "bad-size")))
+    emit("6a0053")
+    absolute("68", IDATA_RVA + 0x110)
+    emit("68000800006a00")
+    absolute("ff15", KERNEL_IAT)
+    expect("85c0")
+    emit("8d43046a0050")
+    absolute("68", IDATA_RVA + 0x130)
+    emit("ff338b038b00ff500c")
+    expect("85c0")
+    expect("39dc")
+
+    emit("68")
+    dword(flags)
+    emit("5368")
+    callback_word = len(code)
+    if mode not in ("null", "unmapped"):
+        relocations.append(0x3000 | callback_word)
+    dword(0x10000 if mode == "unmapped" else 0)
+    emit("ff73048b43048b00ff5010")
+    expect("3d57000780" if mode == "null" or mode.startswith("invalid-flags") else "85c0")
+    expect("39dc")
+    expect(f"837b08{count:02x}")
+    emit("ff73048b43048b00ff5008")
+    expect("85c0")
+    emit("ff338b038b00ff5008")
+    expect("85c0")
+    emit("83c4145f5e5b5d31c0c3")
+
+    if mode not in ("null", "unmapped"):
+        struct.pack_into("<I", code, callback_word, IMAGE_BASE + TEXT_RVA + len(code))
+    # Validate the two callback arguments and independent raw offset/type table.
+    emit("5589e553565781ec400100008b75088b5d0c")
+    expect("817b0c" + struct.pack("<I", cookie).hex())
+    expect("813e3c010000")
+    emit("8b430883c0")
+    code.append(first)
+    absolute("ba", IDATA_RVA + 0x150)
+    emit("8b0cc2")
+    expect("394e14")
+    emit("8b4cc204")
+    expect("394e18")
+
+    # Query the record reentrantly by native object ID, including legacy and rejected output lengths.
+    size = 292 if mode == "dx3" else 312 if mode == "bad-size" else 316
+    emit("c70424")
+    dword(size)
+    emit("c78424")
+    dword(size)
+    emit("efbeadde89e16a02ff761851ff73048b43048b00ff5038")
+    expect("3d57000780" if mode == "bad-size" else "85c0")
+    expect("813c24" + struct.pack("<I", size).hex())
+    expect("81bc24" + struct.pack("<I", size).hex() + "efbeadde")
+    if mode != "bad-size":
+        emit("8d7c240483c604b9")
+        dword((size - 4) // 4)
+        emit("fcf3a7")
+        expect("")
+    emit("ff430831c0837b10000f94c081c4400100005f5e5b5d")
+    emit("c3" if mode == "wrong-cleanup" else "c20800")
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def test_mouse_object_enumeration(exe, root):
+    target, report = root / "mouse-objects.exe", root / "mouse-objects-stubs.hpp"
+    for mode, flags, count, first in (
+        ("all", 0, 8, 0), ("axes", 3, 3, 0), ("buttons", 12, 5, 3),
+        ("stop", 0, 1, 0), ("absolute", 2, 0, 0), ("force", 0x03000000, 0, 0),
+        ("null", 0, 0, 0), ("invalid-flags", 0x80000000, 0, 0),
+        ("no-collection", 0x00FFFF00, 0, 0), ("no-collection-axes", 0x00FFFF03, 3, 0),
+        ("no-collection-buttons", 0x00FFFF0C, 5, 3), ("collection-1-axes", 0x00000103, 0, 0),
+        ("collection-8000-axes", 0x00800003, 0, 0), ("invalid-flags-axes", 0x40000003, 0, 0),
+        ("vendor", 0x04000000, 8, 0), ("vendor-axes", 0x04000003, 3, 0),
+        ("alias", 0x08000000, 8, 0), ("alias-axes", 0x08000003, 3, 0),
+        ("output", 0x10000000, 0, 0), ("output-axes", 0x10000003, 0, 0),
+        ("force-axes", 0x01000003, 0, 0), ("kind-collection", 0x40, 0, 0),
+        ("kind-collection-axes", 0x43, 3, 0), ("no-data", 0x80, 0, 0), ("no-data-axes", 0x83, 3, 0),
+        ("dx3", 0, 1, 0), ("bad-size", 0, 1, 0),
+    ):
+        mouse_object_enumeration_fixture(target, mode, flags, count, first)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
+    for mode, event_type, detail in (
+        ("unmapped", "invalid_guest_memory", "outside executable image memory"),
+        ("wrong-cleanup", "runtime_error", "did not return with callee stack balance"),
+    ):
+        mouse_object_enumeration_fixture(target, mode, 0, 8)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, result.stderr)
+        assert event["event"] == event_type and detail in event["detail"], (mode, event)
+    print("PASS: DirectInput mouse object enumeration, native IDs, reentrant 316-byte info, STOP and stdcall")
+
+
 def headless_send_input_fixture(path, mode):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -7733,6 +7859,7 @@ def test_diagnostic_win32(exe):
         print("PASS: deterministic headless GetKeyState for toggle and ordinary keys")
         test_headless_send_input(exe, root)
         test_input_enumeration(exe, root)
+        test_mouse_object_enumeration(exe, root)
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"
