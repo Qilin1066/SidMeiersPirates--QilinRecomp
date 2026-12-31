@@ -106,6 +106,7 @@ constexpr auto set_indices = offsetof(IDirect3DDevice9Vtbl, SetIndices) / sizeof
 constexpr auto get_indices = offsetof(IDirect3DDevice9Vtbl, GetIndices) / sizeof(void*);
 constexpr auto set_fvf = offsetof(IDirect3DDevice9Vtbl, SetFVF) / sizeof(void*);
 constexpr auto set_render_state = offsetof(IDirect3DDevice9Vtbl, SetRenderState) / sizeof(void*);
+constexpr auto get_render_state = offsetof(IDirect3DDevice9Vtbl, GetRenderState) / sizeof(void*);
 constexpr auto create_vertex_buffer = offsetof(IDirect3DDevice9Vtbl, CreateVertexBuffer) / sizeof(void*);
 constexpr auto set_stream_source = offsetof(IDirect3DDevice9Vtbl, SetStreamSource) / sizeof(void*);
 constexpr auto get_stream_source = offsetof(IDirect3DDevice9Vtbl, GetStreamSource) / sizeof(void*);
@@ -167,7 +168,7 @@ static_assert(set_gamma_ramp == 21 && get_gamma_ramp == 22 && sizeof(D3DGAMMARAM
               offsetof(D3DGAMMARAMP, green) == 512 && offsetof(D3DGAMMARAMP, blue) == 1024);
 static_assert(set_transform == 44 && get_transform == 45 && sizeof(D3DMATRIX) == sizeof(MatrixWords));
 static_assert(set_viewport == 47 && get_viewport == 48 && sizeof(D3DVIEWPORT9) == 24);
-static_assert(set_fvf == 89 && set_render_state == 57 && draw_primitive_up == 83);
+static_assert(set_fvf == 89 && set_render_state == 57 && get_render_state == 58 && draw_primitive_up == 83);
 static_assert(set_render_target == 37 && set_depth_stencil == 39 && clear_attachments == 43);
 
 struct Method {
@@ -224,6 +225,7 @@ constexpr std::array texture_methods{
 constexpr Method create_factory{0, 1, "Direct3DCreate9"};
 constexpr Method present_method{present_frame, 5, "Present"};
 constexpr std::array draw_methods{Method{set_fvf, 2, "SetFVF"}, Method{set_render_state, 3, "SetRenderState"},
+                                  Method{get_render_state, 3, "GetRenderState"},
                                   Method{draw_primitive_up, 5, "DrawPrimitiveUP"},
                                   Method{draw_primitive, 4, "DrawPrimitive"},
                                   Method{create_vertex_buffer, 7, "CreateVertexBuffer"},
@@ -525,6 +527,30 @@ std::uint32_t set_stage_sampler(TextureStage& state, std::uint32_t selector, std
     return S_OK;
 }
 
+// Supported draw FVFs already contain transformed positions and vertex colors.
+// Save these registers for the guest while preserving the submitted diffuse color.
+struct PretransformedRenderState {
+    struct Register {
+        std::uint32_t selector;
+        std::uint32_t initial;
+        std::uint32_t alternate;
+    };
+    static constexpr std::array registers{
+        Register{D3DRS_LIGHTING, TRUE, FALSE},
+        Register{D3DRS_DIFFUSEMATERIALSOURCE, D3DMCS_COLOR1, D3DMCS_MATERIAL},
+        Register{D3DRS_NORMALIZENORMALS, FALSE, TRUE},
+        Register{D3DRS_FOGVERTEXMODE, D3DFOG_NONE, D3DFOG_LINEAR},
+        Register{D3DRS_FOGENABLE, FALSE, FALSE},
+    };
+    std::array<std::uint32_t, registers.size()> values = [] {
+        std::array<std::uint32_t, registers.size()> defaults{};
+        for (std::size_t index = 0; index < defaults.size(); ++index) {
+            defaults[index] = registers[index].initial;
+        }
+        return defaults;
+    }();
+};
+
 struct Object {
     Interface type;
     std::uint32_t parent{};
@@ -556,6 +582,7 @@ struct Object {
         std::vector<std::byte> bytes{};
     } vertex_buffer{};
     Win32D3d9DrawState draw_state{};
+    PretransformedRenderState pretransformed_state{};
     D3DVIEWPORT9 viewport{};
     std::array<std::uint32_t, 3> attachments{}; // Color 0, depth/stencil, color 1.
     std::array<std::uint32_t, 2> current{}; // Render target zero and depth/stencil.
@@ -2146,7 +2173,27 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             object.fvf = args[1];
             return S_OK;
-        case set_render_state: return set_draw_state(object.draw_state, args[1], args[2]);
+        case set_render_state:
+        case get_render_state: {
+            const auto& registers = PretransformedRenderState::registers;
+            const auto descriptor = std::ranges::find(registers, args[1], &PretransformedRenderState::Register::selector);
+            if (descriptor == registers.end()) {
+                return thunk.slot == set_render_state ? set_draw_state(object.draw_state, args[1], args[2]) : invalid_call;
+            }
+            auto& value = object.pretransformed_state.values[static_cast<std::size_t>(descriptor - registers.begin())];
+            if (thunk.slot == set_render_state) {
+                if (args[2] != descriptor->initial && args[2] != descriptor->alternate) {
+                    return invalid_call;
+                }
+                value = args[2];
+            } else {
+                if (!args[2]) {
+                    return invalid_call;
+                }
+                write32(output(memory, args[2], sizeof(std::uint32_t)), 0, value);
+            }
+            return S_OK;
+        }
         case draw_primitive: return draw_stream(object, args);
         case draw_primitive_up: return draw_up(object, args, memory);
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);

@@ -1604,7 +1604,7 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     Fixture without_draw;
     const auto basic_factory = without_draw.factory();
     const auto basic_device = without_draw.device(basic_factory);
-    for (const auto slot : {57u, 83u, 89u}) {
+    for (const auto slot : {57u, 58u, 83u, 89u}) {
         check(without_draw.refuses(without_draw.entry(basic_device, slot)),
               "Surface-only backend resolved an optional draw entry");
     }
@@ -1698,6 +1698,52 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     const auto state = [&](std::uint32_t selector, std::uint32_t value) {
         return guest.method(device, 57, {selector, value});
     };
+    struct PretransformedRegister {
+        std::uint32_t selector;
+        std::uint32_t initial;
+        std::uint32_t changed;
+        std::uint32_t rejected;
+    };
+    constexpr std::array registers{
+        PretransformedRegister{D3DRS_FOGVERTEXMODE, D3DFOG_NONE, D3DFOG_LINEAR, D3DFOG_EXP},
+        PretransformedRegister{D3DRS_NORMALIZENORMALS, FALSE, TRUE, 2},
+        PretransformedRegister{D3DRS_LIGHTING, TRUE, FALSE, 2},
+        PretransformedRegister{D3DRS_DIFFUSEMATERIALSOURCE, D3DMCS_COLOR1, D3DMCS_MATERIAL, D3DMCS_COLOR2},
+        PretransformedRegister{D3DRS_FOGENABLE, FALSE, FALSE, TRUE},
+    };
+    constexpr auto state_output = Fixture::scratch + 0x91;
+    constexpr auto state_canary = 0xfeed1234u;
+    const auto check_register = [&](std::uint32_t owner, std::uint32_t selector, std::uint32_t expected_value) {
+        guest.put(state_output, state_canary);
+        check(guest.method(owner, 58, {selector, state_output}) == S_OK &&
+                  guest.get(state_output) == expected_value &&
+                  guest.get(state_output - 4) == state_canary && guest.get(state_output + 4) == state_canary,
+              "GetRenderState changed the pretransformed register or its surrounding bytes");
+    };
+    guest.put(state_output - 4, state_canary);
+    guest.put(state_output + 4, state_canary);
+    for (const auto& [selector, initial, changed, rejected] : registers) {
+        check_register(device, selector, initial);
+        check(state(selector, changed) == S_OK && state(selector, rejected) == invalid_call,
+              "SetRenderState rejected a proven value or enabled a new drawing effect");
+        check_register(device, selector, changed);
+    }
+    guest.put(state_output, state_canary);
+    check(state(D3DRS_FOGCOLOR, 0) == invalid_call &&
+              guest.method(device, 58, {D3DRS_FOGCOLOR, state_output}) == invalid_call &&
+              guest.get(state_output) == state_canary &&
+              guest.method(device, 58, {D3DRS_LIGHTING, 0}) == invalid_call &&
+              guest.method(device, 58, {D3DRS_LIGHTING, Fixture::scratch + 0xfe}) == bad_pointer &&
+              guest.method(device, 58, {D3DRS_LIGHTING, guest.read_only}) == bad_pointer,
+          "GetRenderState accepted an unsupported selector or invalid guest output");
+    check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, multithreaded_software, guest.parameters, guest.out}) == S_OK,
+          "Draw fixture could not create a second device");
+    const auto second_device = guest.get(guest.out);
+    for (const auto& entry : registers) {
+        check_register(second_device, entry.selector, entry.initial);
+        check_register(device, entry.selector, entry.changed);
+    }
+    check(guest.method(second_device, 2, {}) == 0, "Could not retire the second draw device");
     check(draw() == invalid_call && guest.method(device, 41, {}) == S_OK && draw() == invalid_call &&
               guest.method(device, 89, {D3DFVF_XYZ}) == invalid_call && guest.method(device, 89, {fvf}) == S_OK,
           "DrawPrimitiveUP accepted a missing FVF or scene");

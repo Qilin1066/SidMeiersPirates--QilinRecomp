@@ -1001,6 +1001,42 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the blend-state UP device");
             std::printf("PASS: five guest XYZRHW %s frames matched staged source-alpha blending and exact BGRA\n",
                         alpha_mask ? "X8" : "A8");
+            up_device = create_up_device(blend_background);
+            expected.fill(blend_background | alpha_mask);
+            constexpr Rect prelit_box{1, 1, 7, 6};
+            const auto draw_prelit = [&](std::uint32_t color) {
+                draw_up(prelit_box, 0.375f, color, false);
+                for (auto y = prelit_box.top; y < prelit_box.bottom; ++y) {
+                    for (auto x = prelit_box.left; x < prelit_box.right; ++x) {
+                        expected[y * side + x] = color | alpha_mask;
+                    }
+                }
+                verify_up_frame();
+            };
+            draw_prelit(blend_source);
+            constexpr std::array pretransformed_states{
+                std::pair<std::uint32_t, std::uint32_t>{D3DRS_FOGENABLE, FALSE},
+                std::pair<std::uint32_t, std::uint32_t>{D3DRS_FOGVERTEXMODE, D3DFOG_LINEAR},
+                std::pair<std::uint32_t, std::uint32_t>{D3DRS_NORMALIZENORMALS, TRUE},
+                std::pair<std::uint32_t, std::uint32_t>{D3DRS_LIGHTING, FALSE},
+                std::pair<std::uint32_t, std::uint32_t>{D3DRS_DIFFUSEMATERIALSOURCE, D3DMCS_MATERIAL},
+            };
+            auto prelit_color = near_color;
+            for (const auto& [state, value] : pretransformed_states) {
+                require(call(method(up_device, 57), {up_device, state, value}) == S_OK,
+                        "Guest rejected a supported pretransformed render state");
+                put(description_out, ~value);
+                require(call(method(up_device, 58), {up_device, state, description_out}) == S_OK &&
+                            get(description_out) == value, "Guest could not read the pretransformed render state");
+                draw_prelit(prelit_color);
+                prelit_color = prelit_color == near_color ? blend_source : near_color;
+            }
+            require(call(method(up_device, 57), {up_device, D3DRS_FOGENABLE, TRUE}) ==
+                        static_cast<std::uint32_t>(D3DERR_INVALIDCALL),
+                    "Guest accepted fog blending in the pretransformed profile");
+            require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the pretransformed-state UP device");
+            std::printf("PASS: guest XYZRHW %s render states retained the exact pretransformed diffuse and background\n",
+                        alpha_mask ? "X8" : "A8");
             std::printf("PASS: eight guest DrawPrimitiveUP frames matched native RGB, %s alpha, half-pixel, cull and depth behavior\n",
                         alpha_mask ? "opaque X8" : "guest A8");
             std::printf("PASS: five guest XYZRHW %s frames ignored nonidentity world, view and projection matrices\n",
