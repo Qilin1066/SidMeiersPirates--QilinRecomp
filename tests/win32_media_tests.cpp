@@ -152,6 +152,50 @@ void miles_redist_directory() {
           "Miles did not clear and reuse its buffer");
 }
 
+void miles_memory_hooks() {
+    Fixture guest;
+    Fixture other;
+    constexpr std::string_view set_malloc = "_AIL_mem_use_malloc@4";
+    constexpr std::string_view set_free = "_AIL_mem_use_free@4";
+    constexpr auto first = Fixture::data;
+    constexpr std::uint32_t second = 0x76543210; // The native setter stores even unmapped pointers.
+    const auto default_malloc = guest.call(set_malloc, {0}, true);
+    const auto default_free = guest.call(set_free, {0}, true);
+    check(default_malloc && default_free && default_malloc != default_free,
+          "Miles did not expose distinct default memory hook identities");
+    check(guest.call(set_malloc, {first}, true) == default_malloc &&
+              guest.call(set_free, {second}, true) == default_free &&
+              guest.call(set_malloc, {second}, true) == first &&
+              guest.call(set_free, {first}, true) == second,
+          "Miles did not return the previous opaque memory hook on replacement");
+    check(other.call(set_malloc, {0}, true) == default_malloc && other.call(set_free, {0}, true) == default_free,
+          "Miles hook replacement affected another guest instance");
+    check(guest.call(set_malloc, {0}, true) == second && guest.call(set_free, {0}, true) == first &&
+              guest.call(set_malloc, {0}, true) == default_malloc && guest.call(set_free, {0}, true) == default_free,
+          "Miles did not restore stable default memory hooks on reset");
+
+    const X86Memory unmapped(std::span<const X86MemoryRegion>{});
+    const auto verify_default = [&](std::uint32_t address, std::string_view name) {
+        const auto description = guest.runtime.describe(address);
+        check(description && description->module == "mss32.dll" && description->symbol == Pe32ImportSymbol{name},
+              "Miles default hook lacks an attributable runtime symbol");
+        X86ThreadState state{0x13579BDF, Fixture::stack, address, 0x1234};
+        try {
+            static_cast<void>(guest.runtime.invoke(state, unmapped));
+            check(false, "Miles unexpectedly executed an unsupported default hook");
+        } catch (const X86MemoryFault& fault) {
+            const auto& access = fault.access();
+            check(access && access->operation == X86MemoryAccess::execute && access->address == address && access->size == 1,
+                  "Miles default hook reported the wrong execute fault");
+        }
+        check(state.eip == address && state.esp == Fixture::stack && state.eax == 0x13579BDF &&
+                  state.last_error == 0x1234,
+              "Miles default hook rejection changed guest state");
+    };
+    verify_default(default_malloc, "AIL_default_malloc");
+    verify_default(default_free, "AIL_default_free");
+}
+
 std::uint32_t make_sound(Fixture& guest, std::uint32_t bytes) {
     check(guest.call("DirectSoundCreate8", {0, out, 0}) == DS_OK, "DirectSoundCreate8 failed");
     const auto sound = guest.get(out);
@@ -1960,6 +2004,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         miles_redist_directory();
+        miles_memory_hooks();
         Fixture guest;
         sound_wrap(guest);
         Fixture waveform;

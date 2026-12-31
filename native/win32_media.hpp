@@ -39,7 +39,7 @@ public:
     Win32Media(const Win32Media&) = delete;
     Win32Media& operator=(const Win32Media&) = delete;
 
-    static constexpr std::size_t import_count = 18;
+    static constexpr std::size_t import_count = 20;
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
     [[nodiscard]] static std::optional<Win32ThunkDescription> describe(std::uint32_t address) noexcept;
     [[nodiscard]] static std::string_view thunk_name(std::uint32_t address) noexcept;

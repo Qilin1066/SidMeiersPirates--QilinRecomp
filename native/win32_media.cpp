@@ -64,11 +64,21 @@ static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == offsetof(DIDEVICEINSTANCEA, guidF
 enum Export : std::uint32_t {
     sound_create, sound_create8, time_get, time_begin, time_end, time_caps, input_create,
     wave_count, wave_open, wave_prepare, wave_write, wave_position, wave_reset, wave_unprepare, wave_close,
-    wave_pause, wave_restart, miles_set_redist_directory
+    wave_pause, wave_restart, miles_set_redist_directory, miles_set_malloc, miles_set_free
 };
 
 constexpr auto token(Interface type, std::uint32_t index) {
     return first_token + static_cast<std::uint32_t>(type) * table_stride + index * slot_stride;
+}
+
+// Returned callback identities share the mapped export page without publishing extra DLL exports.
+constexpr auto miles_default_malloc = token(Interface::exports, 0x80);
+constexpr auto miles_default_free = token(Interface::exports, 0x81);
+
+std::string_view miles_default_memory_hook(std::uint32_t address) noexcept {
+    if (address == miles_default_malloc) { return "AIL_default_malloc"; }
+    if (address == miles_default_free) { return "AIL_default_free"; }
+    return {};
 }
 
 constexpr std::array import_table{
@@ -91,11 +101,13 @@ constexpr std::array import_table{
     Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutRestart"}, token(Interface::exports, wave_restart)},
     Pe32ImportThunk{"mss32.dll", std::string_view{"_AIL_set_redist_directory@4"},
                    token(Interface::exports, miles_set_redist_directory)},
+    Pe32ImportThunk{"mss32.dll", std::string_view{"_AIL_mem_use_malloc@4"}, token(Interface::exports, miles_set_malloc)},
+    Pe32ImportThunk{"mss32.dll", std::string_view{"_AIL_mem_use_free@4"}, token(Interface::exports, miles_set_free)},
 };
 
 // Guest stdcall argument counts, including the COM 'this' pointer for each SDK vtable.
 constexpr std::array<std::uint8_t, Win32Media::import_count> export_args{
-    3, 3, 0, 1, 1, 2, 5, 0, 6, 3, 3, 3, 1, 3, 1, 1, 1, 1,
+    3, 3, 0, 1, 1, 2, 5, 0, 6, 3, 3, 3, 1, 3, 1, 1, 1, 1, 1, 1,
 };
 static_assert(import_table.size() == export_args.size());
 constexpr std::array<std::uint8_t, 12> sound_args{3, 1, 1, 4, 2, 3, 3, 1, 2, 2, 2, 2};
@@ -722,6 +734,8 @@ private:
 
     Arena arena_;
     Arena::Block redist_directory_{};
+    std::uint32_t miles_malloc_ = miles_default_malloc;
+    std::uint32_t miles_free_ = miles_default_free;
     bool headless_;
     std::function<std::optional<Win32GamepadState>()> poll_gamepad_;
     XInputGamepad physical_gamepad_;
@@ -863,6 +877,10 @@ std::uint32_t Win32Media::Impl::exports(std::uint32_t slot, Args args, const X86
     switch (slot) {
     case miles_set_redist_directory:
         return set_redist_directory(args[0], memory);
+    case miles_set_malloc:
+        return std::exchange(miles_malloc_, args[0] ? args[0] : miles_default_malloc);
+    case miles_set_free:
+        return std::exchange(miles_free_, args[0] ? args[0] : miles_default_free);
     case sound_create: case sound_create8: {
         const auto result = memory.write(args[1], 4);
         write32(result, 0, 0);
@@ -1587,6 +1605,9 @@ Win32Media::~Win32Media() = default;
 std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_table; }
 
 std::optional<Win32ThunkDescription> Win32Media::describe(std::uint32_t address) noexcept {
+    if (const auto hook = miles_default_memory_hook(address); !hook.empty()) {
+        return Win32ThunkDescription{"mss32.dll", hook};
+    }
     const auto decoded = decode_token(address);
     if (!decoded) {
         return std::nullopt;
@@ -1647,6 +1668,9 @@ std::string_view Win32Media::thunk_name(std::uint32_t address) noexcept {
 bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented, Win32Trace* trace) {
     if (unimplemented) {
         *unimplemented = false;
+    }
+    if (!miles_default_memory_hook(thread.eip).empty()) {
+        throw X86MemoryFault("Unsupported Miles default memory callback", {X86MemoryAccess::execute, thread.eip, 1});
     }
     const auto decoded = decode_token(thread.eip);
     if (!decoded) {
