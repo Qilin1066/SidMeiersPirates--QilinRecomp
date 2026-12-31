@@ -51,10 +51,10 @@ Each ID matches the numbered engineering brief. [RECOMP_STATUS.md](RECOMP_STATUS
 
 | ID | Ticket | Verification criteria |
 | --- | --- | --- |
-| E26 | Mix DirectSound and WinMM PCM | Verify 8/16-bit mono/stereo PCM, sub/equal/supra-48 kHz conversion, frequency changes, gain, stereo pan, looping and finite output against reference samples. Re-run guest DirectSound and WinMM tests at their public thunk entry points. |
+| E26 | Mix DirectSound and WinMM PCM | Verify 8/16-bit mono/stereo PCM, sub/equal/supra-48 kHz conversion, frequency changes, gain, stereo pan, looping and finite output against reference samples. Re-run guest DirectSound and WinMM tests at their public thunk entry points. For observed Miles calls, verify guest callback ownership, the shared voice pool, sandboxed WAV limits, concurrent stream lifetime and silence before playback. |
 | E27 | Recover WASAPI output and maintain accurate cursors | Force empty and full endpoints, device invalidation, and reopen. Verify submitted versus retired cursor math, no queue corruption, and resumption on the new default endpoint. Record a hardware disconnect/reconnect and the corresponding simulated regressions. |
 | E28 | Match waveOut job lifecycle | Verify prepare/write/unprepare/reset/position with x86 headers, back-to-back jobs, partial playback, invalid handles, pause/resume, and queue reset. Check flags and byte/sample/time positions. |
-| E29 | Complete DirectInput8 input state and buffering | Test keyboard/mouse/gamepad polling, bounded buffered queues, acquire/unacquire, overflow, focus loss, and exclusive-mode fallback for multiple devices. |
+| E29 | Complete DirectInput8 input state and buffering | Test keyboard/mouse/gamepad polling, bounded buffered queues, acquire/unacquire, overflow, focus loss, and exclusive-mode fallback for multiple devices. Verify device enumeration class/type filtering, callback STOP, reentrant device queries and exact guest stack cleanup. Verify physical gamepad attachment and removal separately from the simulated transitions. |
 | E30 | Stress deterministic headless audio and input | Run seeded wrapped locks, burst queue updates, and input bursts against independent models. Check exact output and queue order, guard bytes or sanitizers, and deterministic replay of any failure. |
 
 ## Track F — Vulkan 1.3 and shader translation
