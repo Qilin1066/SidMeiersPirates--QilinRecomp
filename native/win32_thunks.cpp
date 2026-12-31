@@ -54,9 +54,11 @@ constexpr std::array module_imports{
 };
 constexpr std::uint32_t create_thread_address = 0xf2a10000u;
 constexpr std::uint32_t thread_exit_code_address = 0xf2a10010u;
+constexpr std::uint32_t resume_thread_address = 0xf2a10020u;
 constexpr std::array thread_imports{
     Pe32ImportThunk{"kernel32.dll", std::string_view{"CreateThread"}, create_thread_address},
     Pe32ImportThunk{"kernel32.dll", std::string_view{"GetExitCodeThread"}, thread_exit_code_address},
+    Pe32ImportThunk{"kernel32.dll", std::string_view{"ResumeThread"}, resume_thread_address},
 };
 constexpr std::size_t guest_worker_limit = 64;
 constexpr std::size_t guest_tls_limit = TLS_MINIMUM_AVAILABLE + 1024; // Base slots plus Win32 expansion slots.
@@ -621,11 +623,34 @@ void write_find_data(std::span<std::byte> output, const WIN32_FIND_DATAW& entry)
 
 enum class HandleType { file, event, semaphore, mutex, thread, file_mapping };
 
+class SuspendedThreadStart {
+public:
+    bool wait(std::stop_token stop) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait(lock, stop, [this] { return resumed_; }) && !stop.stop_requested();
+    }
+
+    std::uint32_t resume() {
+        const std::lock_guard lock(mutex_);
+        if (std::exchange(resumed_, true)) {
+            return 0;
+        }
+        changed_.notify_one();
+        return 1;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    bool resumed_{};
+};
+
 struct Object {
     HandleType type;
     NativeHandle handle;
     std::uint64_t mapping_size{};
     bool file_read_only{};
+    std::shared_ptr<SuspendedThreadStart> suspended_start{};
 };
 
 struct GuestTlsValue {
@@ -642,6 +667,7 @@ struct GuestThreadStart {
     std::uint32_t entry;
     std::uint32_t parameter;
     std::uint32_t id;
+    std::shared_ptr<SuspendedThreadStart> suspended_start;
     GuestTlsValues tls_values{};
     std::uint32_t crt71_random_state = 1;
     std::uint32_t cursor_handle{};
@@ -656,7 +682,9 @@ unsigned __stdcall run_guest_thread(void* context) noexcept {
     // A failing executor ends this worker and still signals its waitable handle.
     std::uint32_t exit_code = ERROR_UNHANDLED_EXCEPTION;
     try {
-        exit_code = (*start->executor)(start->stop, start->entry, start->parameter, start->id);
+        exit_code = !start->suspended_start || start->suspended_start->wait(start->stop)
+            ? (*start->executor)(start->stop, start->entry, start->parameter, start->id)
+            : ERROR_CANCELLED;
     } catch (...) {
     }
     active_guest_thread = nullptr;
@@ -881,11 +909,17 @@ public:
 
     bool invoke_extension(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
         const bool creating_thread = thread.eip == create_thread_address;
-        if (thread_executor_ && (creating_thread || thread.eip == thread_exit_code_address)) {
-            x86_abi::stdcall(thread, memory, creating_thread ? 6 : 2, [&](std::span<const std::uint32_t> args) -> std::uint32_t {
+        const bool resuming_thread = thread.eip == resume_thread_address;
+        if (thread_executor_ && (creating_thread || resuming_thread || thread.eip == thread_exit_code_address)) {
+            const auto argument_count = creating_thread ? 6u : (resuming_thread ? 1u : 2u);
+            x86_abi::stdcall(thread, memory, argument_count, [&](std::span<const std::uint32_t> args) -> std::uint32_t {
                 try {
                     if (creating_thread) {
                         return create_guest_thread(args, memory);
+                    }
+                    if (resuming_thread) {
+                        const auto worker = object(args[0], HandleType::thread);
+                        return worker->suspended_start ? worker->suspended_start->resume() : 0u;
                     }
                     return thread_exit_code(args[0], args[1], memory);
                 } catch (const X86MemoryFault& fault) {
@@ -896,7 +930,7 @@ public:
                 } catch (const std::bad_alloc&) {
                     thread.last_error = ERROR_NOT_ENOUGH_MEMORY;
                 }
-                return 0;
+                return resuming_thread ? UINT32_MAX : 0u;
             });
             return true;
         }
@@ -1076,7 +1110,7 @@ void Win32Thunks::Impl::shutdown_guest_threads() noexcept {
 
 std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32_t> args,
                                                      const X86Memory& memory) {
-    if (headless_diagnostics_ || args[0] || args[1] || args[4]) {
+    if (headless_diagnostics_ || args[0] || args[1] || (args[4] & ~static_cast<std::uint32_t>(CREATE_SUSPENDED))) {
         api_error(ERROR_NOT_SUPPORTED);
     }
     if (!args[2]) {
@@ -1095,9 +1129,13 @@ std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32
         api_error(ERROR_MAX_THRDS_REACHED);
     }
     const auto guest_id = next_thread_id_++;
-    auto start = std::make_unique<GuestThreadStart>(
-        GuestThreadStart{this, thread_executor_, thread_stop_.get_token(), args[2], args[3], guest_id});
     auto worker = std::make_shared<Object>(Object{HandleType::thread, {}});
+    if (args[4] == CREATE_SUSPENDED) {
+        worker->suspended_start = std::make_shared<SuspendedThreadStart>();
+    }
+    auto start = std::make_unique<GuestThreadStart>(
+        GuestThreadStart{this, thread_executor_, thread_stop_.get_token(), args[2], args[3], guest_id,
+                         worker->suspended_start});
     // Publish the token only after the OS handle is valid. No allocations follow a successful start.
     const auto token = insert(worker);
     auto* context = start.release();

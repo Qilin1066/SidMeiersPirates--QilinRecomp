@@ -1319,7 +1319,8 @@ void guest_thread_calls(const std::filesystem::path& root) {
     }
 
     guest.put(id_address, sentinel);
-    check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, entry, 0, CREATE_SUSPENDED, id_address}) == 0 &&
+    check(guest.call_import(runtime, thread_imports, "CreateThread",
+                            {0, 0, entry, 0, STACK_SIZE_PARAM_IS_A_RESERVATION, id_address}) == 0 &&
           guest.cpu.last_error == ERROR_NOT_SUPPORTED && guest.get(id_address) == sentinel,
           "Unsupported flags launched a thread or changed its optional ID");
     check(guest.call_import(runtime, thread_imports, "CreateThread", {0, 0, 0, 0, 0, id_address}) == 0 &&
@@ -1473,6 +1474,46 @@ void guest_thread_calls(const std::filesystem::path& root) {
           "A failed worker prevented a later executor from running at the same active worker limit");
     check(guest.call(faults, "CloseHandle", {failed}) == TRUE &&
           guest.call(faults, "CloseHandle", {next}) == TRUE, "Executor fault fixture handle cleanup failed");
+    std::atomic<unsigned> resumed_calls{};
+    std::promise<std::array<std::uint32_t, 3>> resumed_entry;
+    auto resumed_observation = resumed_entry.get_future();
+    Win32Thunks suspended(root);
+    suspended.configure_guest_thread_executor([&](std::stop_token, std::uint32_t address,
+                                                   std::uint32_t parameter, std::uint32_t id) {
+        if (++resumed_calls == 1) {
+            resumed_entry.set_value({address, parameter, id});
+        }
+        return completed_code;
+    }, 1);
+    const auto pending = guest.call_import(suspended, thread_imports, "CreateThread",
+                                           {0, 0, entry, sentinel, CREATE_SUSPENDED, id_address});
+    const auto pending_id = guest.get(id_address);
+    check(pending && pending_id && pending_id != sentinel && resumed_calls.load() == 0 &&
+          guest.call(suspended, "WaitForSingleObject", {pending, 0}) == WAIT_TIMEOUT &&
+          guest.call_import(suspended, thread_imports, "GetExitCodeThread", {pending, exit_address}) == TRUE &&
+          guest.get(exit_address) == STILL_ACTIVE,
+          "A suspended thread ran early or lacked a valid pending token and ID");
+    check(guest.call_import(suspended, thread_imports, "ResumeThread", {0}) == UINT32_MAX &&
+          guest.cpu.last_error == ERROR_INVALID_HANDLE, "ResumeThread accepted a null handle");
+    guest.cpu.last_error = ERROR_BUSY;
+    check(guest.call_import(suspended, thread_imports, "ResumeThread", {pending}) == 1 &&
+          guest.call_import(suspended, thread_imports, "ResumeThread", {pending}) == 0 &&
+          guest.cpu.last_error == ERROR_BUSY, "ResumeThread did not return the previous suspend count");
+    check(guest.call(suspended, "WaitForSingleObject", {pending, 5000}) == WAIT_OBJECT_0 &&
+          resumed_observation.wait_for(0ms) == std::future_status::ready &&
+          resumed_observation.get() == std::array{entry, sentinel, pending_id} &&
+          guest.call_import(suspended, thread_imports, "GetExitCodeThread", {pending, exit_address}) == TRUE &&
+          guest.get(exit_address) == completed_code, "Resumed entry arguments or exit status changed");
+    check(guest.call(suspended, "CloseHandle", {pending}) == TRUE, "Could not close the resumed worker handle");
+    const auto unresumed = guest.call_import(suspended, thread_imports, "CreateThread",
+                                             {0, 0, entry, 0, CREATE_SUSPENDED, 0});
+    check(unresumed && guest.call(suspended, "CloseHandle", {unresumed}) == TRUE,
+          "Could not close an unresumed worker handle");
+    check(guest.call_import(suspended, thread_imports, "CreateThread", {0, 0, entry, 0, 0, 0}) == 0 &&
+          guest.cpu.last_error == ERROR_MAX_THRDS_REACHED, "A closed suspended handle bypassed the worker limit");
+    suspended.shutdown_guest_threads();
+    check(resumed_calls.load() == 1, "Shutdown ran a suspended entry point");
+    std::puts("PASS: suspended guest thread signaling, resume count and unresumed shutdown");
     std::puts("PASS: guest executor exception signals its handle and permits a replacement worker");
     std::puts("PASS: opt-in guest thread exit codes, invalid handles and guest output validation");
     std::puts("PASS: opt-in guest thread ID, bounded workers, wait, handle close and cooperative shutdown");
