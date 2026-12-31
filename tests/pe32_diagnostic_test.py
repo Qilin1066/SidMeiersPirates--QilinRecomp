@@ -2030,12 +2030,19 @@ def crt_case_fixture(path, symbol, mode, *, native_cp1252=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def vsprintf_fixture(path, mode):
+def crt_format_fixture(path, mode, *, via_argument_list=True):
     stricmp_fixture(path, invalid="left")
     image = bytearray(path.read_bytes())
     version_path = mode == "version-path"
-    format_text = b"\\StringFileInfo\\%04x%04x\\FileVersion\0" if version_path else b"%d.%d.%d.%d\0"
-    for offset, value in ((0xD0, b"\0\0vsprintf\0"), (0x140, format_text)):
+    script_record = not via_argument_list and not version_path and mode != "dotted"
+    script_suffix = b" Type" if mode == "script-type" else b" ID"
+    expected_success = mode in ("valid", "version-path", "dotted", "script-type")
+    format_text = (
+        b"\\StringFileInfo\\%04x%04x\\FileVersion\0" if version_path
+        else b"Script%d" + script_suffix + b"\0" if script_record else b"%d.%d.%d.%d\0"
+    )
+    symbol = b"vsprintf" if via_argument_list else b"sprintf"
+    for offset, value in ((0xD0, b"\0\0" + symbol + b"\0"), (0x140, format_text)):
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
     if mode == "unsupported":
         image[IDATA_RAW + 0x150:IDATA_RAW + 0x153] = b"%s\0"
@@ -2046,6 +2053,13 @@ def vsprintf_fixture(path, mode):
             ((0x0409, 1252), b"\\StringFileInfo\\040904e4\\FileVersion"),
             ((0x10000, 0xFFFFFFFF), b"\\StringFileInfo\\10000ffffffff\\FileVersion"),
             ((0, 0), b"\\StringFileInfo\\00000000\\FileVersion"),
+        )
+    elif script_record:
+        cases = (
+            ((1,), b"Script1" + script_suffix),
+            ((-42,), b"Script-42" + script_suffix),
+            ((-0x80000000,), b"Script-2147483648" + script_suffix),
+            ((0x7FFFFFFF,), b"Script2147483647" + script_suffix),
         )
     else:
         cases = (
@@ -2075,26 +2089,43 @@ def vsprintf_fixture(path, mode):
     def format_case(values, expected):
         nonlocal data_offset
         code.extend(bytes.fromhex("89e7b910000000b8a5a5a5a5fcf3ab"))
-        arguments = struct.pack(f"<{len(values)}I", *(value & 0xFFFFFFFF for value in values))
-        image[IDATA_RAW + data_offset:IDATA_RAW + data_offset + len(arguments)] = arguments
-        code.append(0x68)
-        if mode in ("bad-args", "unsupported"):
-            code.extend(struct.pack("<I", 0x10000))
+        if via_argument_list:
+            arguments = struct.pack(f"<{len(values)}I", *(value & 0xFFFFFFFF for value in values))
+            image[IDATA_RAW + data_offset:IDATA_RAW + data_offset + len(arguments)] = arguments
+            code.append(0x68)
+            if mode in ("bad-args", "unsupported"):
+                code.extend(struct.pack("<I", 0x10000))
+            else:
+                absolute(data_offset)
+            data_offset += len(arguments)
+            cleanup = 12
+        elif mode in ("bad-args", "unsupported"):
+            # The fixed arguments and return fit. The first variadic word would be above the mapped stack.
+            code.extend(bytes.fromhex("8d6504"))
+            cleanup = 8
         else:
-            absolute(data_offset)
-        data_offset += len(arguments)
+            for value in reversed(values):
+                code.extend(b"\x68" + struct.pack("<I", value & 0xFFFFFFFF))
+            cleanup = 8 + 4 * len(values)
         code.append(0x68)
         if mode == "bad-format":
             code.extend(struct.pack("<I", 0x10004))
         else:
             absolute(0x150 if mode == "unsupported" else 0x140)
-        code.extend(bytes.fromhex("6808000100" if mode == "bad-output" else "56"))
+        if mode == "short-output":
+            code.extend(bytes.fromhex("8d45fa50"))
+        elif mode == "bad-output" or (mode == "unsupported" and not via_argument_list):
+            code.extend(bytes.fromhex("6808000100"))
+        else:
+            code.append(0x56)
         call(FIXTURE_IAT)
-        code.extend(bytes.fromhex("83c40c"))
+        if not via_argument_list and expected_success:
+            expect(bytes.fromhex("817c2408") + struct.pack("<I", values[0] & 0xFFFFFFFF))
+        code.extend(b"\x83\xc4" + bytes([cleanup]))
         if mode == "unsupported":
             expect_eax(-1)
             expect(bytes.fromhex("813ea5a5a5a5"))
-        elif mode in ("valid", "version-path"):
+        elif expected_success:
             expect_eax(len(expected))
             assert IDATA_RAW + data_offset + len(expected) + 1 <= RELOC_RAW
             image[IDATA_RAW + data_offset:IDATA_RAW + data_offset + len(expected) + 1] = expected + b"\0"
@@ -2108,7 +2139,7 @@ def vsprintf_fixture(path, mode):
 
     call(KERNEL_IAT + 4)  # Seed LastError via CloseHandle(NULL).
     expect_eax(0)
-    for values, expected in (cases if mode in ("valid", "version-path") else cases[:1]):
+    for values, expected in (cases if expected_success else cases[:1]):
         format_case(values, expected)
     call(KERNEL_IAT)
     expect_eax(6)
@@ -5835,10 +5866,10 @@ def test_diagnostic_crt(exe):
         vsprintf_target = root / "vsprintf.exe"
         vsprintf_report = root / "vsprintf-stubs.hpp"
         for mode in ("valid", "version-path"):
-            vsprintf_fixture(vsprintf_target, mode)
+            crt_format_fixture(vsprintf_target, mode)
             result = invoke(exe, vsprintf_target, vsprintf_report, "--strict-stubs")
             assert result.returncode == 0 and report_rows(vsprintf_report) == [], (mode, result.stderr)
-        vsprintf_fixture(vsprintf_target, "unsupported")
+        crt_format_fixture(vsprintf_target, "unsupported")
         for strict in (True, False):
             result = invoke(exe, vsprintf_target, vsprintf_report, *(("--strict-stubs",) if strict else ()))
             events = list(map(json.loads, result.stderr.splitlines()))
@@ -5850,12 +5881,38 @@ def test_diagnostic_crt(exe):
             assert event["format_address"] == f"0x{IMAGE_BASE + IDATA_RVA + 0x150:08x}", event
         for mode, address, access in (("bad-args", 0x10000, "read"), ("bad-format", 0x10004, "read_string"),
                                       ("bad-output", 0x10008, "write")):
-            vsprintf_fixture(vsprintf_target, mode)
+            crt_format_fixture(vsprintf_target, mode)
             result = invoke(exe, vsprintf_target, vsprintf_report, "--strict-stubs")
             event, = map(json.loads, result.stderr.splitlines())
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
         print("PASS: diagnostic CRT vsprintf decimal and hexadecimal formats, guest memory and cdecl stack")
+
+        sprintf_target = root / "sprintf.exe"
+        sprintf_report = root / "sprintf-stubs.hpp"
+        for mode in ("valid", "script-type", "dotted", "version-path"):
+            crt_format_fixture(sprintf_target, mode, via_argument_list=False)
+            result = invoke(exe, sprintf_target, sprintf_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(sprintf_report) == [], (mode, result.stderr)
+        crt_format_fixture(sprintf_target, "unsupported", via_argument_list=False)
+        for options in (("--strict-stubs",), ()):
+            result = invoke(exe, sprintf_target, sprintf_report, *options)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(sprintf_report) == [], event
+            assert (event["event"], event["severity"], event["module"], event["symbol"]) == (
+                "unsupported_crt_format", "fatal", "msvcr71.dll", "sprintf"), event
+        for mode, address, access, size in (
+            ("bad-args", 0x70040000, "read", 4), ("bad-format", 0x10004, "read_string", None),
+            ("bad-output", 0x10008, "write", 11), ("short-output", 0x7003FFF6, "write", 11),
+        ):
+            crt_format_fixture(sprintf_target, mode, via_argument_list=False)
+            result = invoke(exe, sprintf_target, sprintf_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["guest_address"] == f"0x{address:08x}" and event["access"] == access, event
+            if size is not None:
+                assert event["size"] == size, event
+        print("PASS: diagnostic CRT sprintf script ID/type, checked formatted output, variadic words and cdecl stack")
 
 
 def test_diagnostic_win32(exe):

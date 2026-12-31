@@ -1704,6 +1704,7 @@ constexpr Pe32ImportThunk crt_string_destruct{"msvcp71.dll", crt_string_destruct
 constexpr Pe32ImportThunk send_input{"user32.dll", std::string_view("SendInput"), 0xf1100350};
 constexpr Pe32ImportThunk crt_exit{"msvcr71.dll", std::string_view("exit"), 0xf1100360};
 constexpr Pe32ImportThunk crt_ci_pow{"msvcr71.dll", std::string_view("_CIpow"), 0xf1100370};
+constexpr Pe32ImportThunk crt_sprintf{"msvcr71.dll", std::string_view("sprintf"), 0xf1100380};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2511,6 +2512,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_isdigit,
             crt_strncmp,
             crt_vsprintf,
+            crt_sprintf,
             crt_tolower,
             crt_delete_scalar,
             crt_strlwr,
@@ -2946,18 +2948,24 @@ int wmain(int argc, wchar_t** argv) {
                     });
                     return true;
                 }
-                if (current.eip == crt_vsprintf.guest_address) {
+                const bool via_argument_list = current.eip == crt_vsprintf.guest_address;
+                if (via_argument_list || current.eip == crt_sprintf.guest_address) {
+                    const auto& thunk = via_argument_list ? crt_vsprintf : crt_sprintf;
+                    const bool fatal_unsupported = !via_argument_list || options.strict;
                     auto result = current;
                     bool unsupported = false;
-                    pirates::x86_abi::cdecl_call(result, guest, 3, [&](auto args) {
+                    pirates::x86_abi::cdecl_call(result, guest, via_argument_list ? 3u : 2u, [&](auto args) {
                         const auto format = guest.string(args[1]);
                         const bool version_path = format == "\\StringFileInfo\\%04x%04x\\FileVersion";
-                        if (!version_path && format != "%d.%d.%d.%d") {
+                        const bool script_id = !via_argument_list && format == "Script%d ID";
+                        const bool script_type = !via_argument_list && format == "Script%d Type";
+                        const bool script_record = script_id || script_type;
+                        if (!version_path && !script_record && format != "%d.%d.%d.%d") {
                             unsupported = true;
                             Json event{{"event", "unsupported_crt_format"},
-                                       {"severity", options.strict ? "fatal" : "warning"},
-                                       {"module", crt_vsprintf.module},
-                                       {"symbol", "vsprintf"},
+                                       {"severity", fatal_unsupported ? "fatal" : "warning"},
+                                       {"module", thunk.module},
+                                       {"symbol", std::get<std::string_view>(thunk.symbol)},
                                        {"eip", hex32(current.eip)},
                                        {"format_address", hex32(args[1])}};
                             if (options.strict) {
@@ -2966,22 +2974,30 @@ int wmain(int argc, wchar_t** argv) {
                             print_trace(event);
                             return UINT32_MAX;
                         }
-                        constexpr auto word_size = sizeof(std::uint32_t);
-                        const auto values = guest.read(args[2], (version_path ? 2 : 4) * word_size);
+                        constexpr std::uint32_t word_size = sizeof(std::uint32_t);
+                        // The cdecl frame check covers the return address and both fixed sprintf arguments.
+                        const auto first_word = via_argument_list ? args[2] : current.esp + 3 * word_size;
+                        const auto count = script_record ? 1u : (version_path ? 2u : 4u);
+                        const auto values = guest.read(first_word, count * word_size);
                         const auto word = [&](std::size_t index) {
                             return pirates::x86_abi::read32(values, index * word_size);
                         };
                         const auto signed_word = [&](std::size_t index) {
                             return std::bit_cast<std::int32_t>(word(index));
                         };
-                        const auto text = version_path
-                            ? std::format("\\StringFileInfo\\{:04x}{:04x}\\FileVersion", word(0), word(1))
-                            : std::format("{}.{}.{}.{}", signed_word(0), signed_word(1), signed_word(2), signed_word(3));
+                        std::string text;
+                        if (script_record) {
+                            text = std::format("Script{} {}", signed_word(0), script_id ? "ID" : "Type");
+                        } else if (version_path) {
+                            text = std::format("\\StringFileInfo\\{:04x}{:04x}\\FileVersion", word(0), word(1));
+                        } else {
+                            text = std::format("{}.{}.{}.{}", signed_word(0), signed_word(1), signed_word(2), signed_word(3));
+                        }
                         const auto output = guest.write(args[0], text.size() + 1);
                         std::memcpy(output.data(), text.c_str(), output.size());
                         return static_cast<std::uint32_t>(text.size());
                     });
-                    if (unsupported && options.strict) {
+                    if (unsupported && fatal_unsupported) {
                         return false;
                     }
                     current = result;
