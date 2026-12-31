@@ -1381,6 +1381,9 @@ constexpr Pe32ImportThunk sys_string_len{"oleaut32.dll", std::uint16_t{7}, 0xf11
 constexpr Pe32ImportThunk wide_char_to_multi_byte{"kernel32.dll", std::string_view("WideCharToMultiByte"), 0xf1100310};
 constexpr Pe32ImportThunk crt_strncpy{"msvcr71.dll", std::string_view("strncpy"), 0xf1100320};
 constexpr Pe32ImportThunk message_box{"user32.dll", std::string_view("MessageBoxA"), 0xf1100330};
+constexpr std::string_view crt_string_destructor_name =
+    "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ";
+constexpr Pe32ImportThunk crt_string_destruct{"msvcp71.dll", crt_string_destructor_name, 0xf1100340};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2162,6 +2165,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_memmove,
             crt_setlocale,
             crt_string_construct,
+            crt_string_destruct,
             crt_delete_array,
             crt_is_mb_lead,
             get_startup_info,
@@ -2835,6 +2839,41 @@ int wmain(int argc, wchar_t** argv) {
                         pirates::x86_abi::write32(object, 24, 15);
                         return address;
                     });
+                    return true;
+                }
+                if (current.eip == crt_string_destruct.guest_address) {
+                    auto result = current;
+                    std::string_view unsupported;
+                    const auto address = cpu.guest_ecx();
+                    pirates::x86_abi::stdcall(result, guest, 0, [&](auto) {
+                        constexpr std::uint32_t buffer_offset = 4;
+                        constexpr std::uint32_t size_offset = 20;
+                        constexpr std::size_t capacity_offset = 24;
+                        constexpr std::uint32_t inline_capacity = 15;
+                        const auto object = guest.read(address, 28);
+                        const auto size = pirates::x86_abi::read32(object, size_offset);
+                        const auto capacity = pirates::x86_abi::read32(object, capacity_offset);
+                        if (capacity > inline_capacity) {
+                            unsupported = "external_storage";
+                        } else if (capacity != inline_capacity || size > inline_capacity ||
+                                   object[buffer_offset + size] != std::byte{}) {
+                            unsupported = "invalid_inline_layout";
+                        } else {
+                            const auto first = guest.write(address + buffer_offset, 1);
+                            const auto length = guest.write(address + size_offset, sizeof(std::uint32_t));
+                            first.front() = std::byte{};
+                            pirates::x86_abi::write32(length, 0, 0);
+                        }
+                        return current.eax;
+                    });
+                    if (!unsupported.empty()) {
+                        print_trace(Json{{"event", "unsupported_crt_string_destructor"}, {"severity", "fatal"},
+                                         {"module", crt_string_destruct.module}, {"symbol", crt_string_destructor_name},
+                                         {"reason", unsupported}, {"eip", hex32(current.eip)},
+                                         {"guest_return", hex32(result.eip)}});
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (options.vulkan_d3d9) {

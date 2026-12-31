@@ -2702,6 +2702,104 @@ def legacy_string_fixture(path, *, invalid=False):
     write_kernel_fixture(path, image, code, relocations)
 
 
+LEGACY_STRING_DESTRUCTOR = "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ"
+
+
+def legacy_string_destructor_fixture(path, mode):
+    atoi_fixture(path, invalid=0)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xBC] = b"MSVCP71.dll\0"
+    name_rva = IDATA_RVA + 0x140
+    name = b"\0\0" + LEGACY_STRING_DESTRUCTOR.encode("ascii") + b"\0"
+    image[IDATA_RAW + 0x140:IDATA_RAW + 0x140 + len(name)] = name
+    for table in (0x40, 0x80):
+        struct.pack_into("<3I", image, IDATA_RAW + table, name_rva, 0, 0)
+
+    text = {"inline": b"abc", "max-inline": b"123456789abcdef", "embedded": b"A\0B"}.get(mode, b"")
+    value = bytearray(b"\xa5" * 28)
+    value[4:4 + len(text) + 1] = text + b"\0"
+    size = 16 if mode in ("external", "invalid-size") else len(text)
+    capacity = {"external": 31, "invalid-capacity": 14}.get(mode, 15)
+    struct.pack_into("<II", value, 20, size, capacity)
+    if mode == "external":
+        struct.pack_into("<I", value, 4, 0x10000)
+    elif mode == "unterminated":
+        value[4] = ord("Z")
+    readonly = IDATA_RVA + 0x1B0
+    image[IDATA_RAW + 0x1B0:IDATA_RAW + 0x1B0 + len(value)] = value
+
+    def guarded(object_bytes):
+        return b"\xdf\x9b\x57\x13" + object_bytes + b"\xe0\xac\x68\x24"
+
+    code = bytearray(bytes.fromhex("89e583ec286a00"))  # mov ebp,esp / sub esp,40 / push 0
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    address(bytes.fromhex("ff15"), KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError=6.
+    if mode == "readonly":
+        address(b"\xb9", readonly)
+    elif mode == "null":
+        code.extend(bytes.fromhex("31c9"))
+    elif mode == "truncated":
+        code.extend(bytes.fromhex("8d4df8"))  # Only 12 bytes remain mapped at EBP-8.
+    else:
+        for index, (word,) in enumerate(struct.iter_unpack("<I", guarded(value))):
+            code.extend(bytes.fromhex("c74424") + struct.pack("<BI", index * 4, word))
+        code.extend(bytes.fromhex("8d4c2404"))  # ECX holds the x86 thiscall object.
+    address(bytes.fromhex("ff15"), FIXTURE_IAT)
+    continuation = IMAGE_BASE + TEXT_RVA + len(code)
+    if mode in ("empty", "inline", "max-inline", "embedded"):
+        value[4] = 0
+        struct.pack_into("<I", value, 20, 0)
+        for index, (word,) in enumerate(struct.iter_unpack("<I", guarded(value))):
+            expect(bytes.fromhex("817c24") + struct.pack("<BI", index * 4, word))
+    address(bytes.fromhex("ff15"), KERNEL_IAT)
+    expect(bytes.fromhex("83f806"))
+    code.extend(bytes.fromhex("83c428"))
+    expect(bytes.fromhex("39ec"))  # The destructor consumes only its return address.
+    code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+    return continuation
+
+
+def test_legacy_string_destructor(exe, root):
+    target = root / "legacy-string-dtor.exe"
+    report = root / "legacy-string-dtor-stubs.hpp"
+    for mode in ("empty", "inline", "max-inline", "embedded"):
+        legacy_string_destructor_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
+    for mode, access, address, size in (("null", "read", 0, 28),
+                                         ("truncated", "read", None, 28),
+                                         ("readonly", "write", IMAGE_BASE + IDATA_RVA + 0x1B4, 1)):
+        legacy_string_destructor_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert event["event"] == "invalid_guest_memory" and event["access"] == access and event["size"] == size, event
+        if address is None:
+            address = int(event["esp"], 16) + 36
+        assert int(event["guest_address"], 16) == address, event
+    for mode in ("external", "invalid-capacity", "invalid-size", "unterminated"):
+        continuation = legacy_string_destructor_fixture(target, mode)
+        for options in (("--strict-stubs",), ()):
+            result = invoke(exe, target, report, *options)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+            assert event["event"] == "unsupported_crt_string_destructor" and event["severity"] == "fatal", event
+            assert (event["module"], event["symbol"]) == ("msvcp71.dll", LEGACY_STRING_DESTRUCTOR), event
+            assert event["reason"] == ("external_storage" if mode == "external" else "invalid_inline_layout"), event
+            assert int(event["guest_return"], 16) == continuation, event
+    print("PASS: legacy x86 thiscall string destructor, exact inline bytes and typed layout stops")
+
+
 def legacy_delete_fixture(path, *, invalid=None):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -4830,6 +4928,7 @@ def test_diagnostic_win32(exe):
         result = invoke(exe, string_target, string_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: legacy x86 thiscall string construction, exact write footprint and invalid object rejection")
+        test_legacy_string_destructor(exe, root)
 
         delete_target = root / "crt-delete.exe"
         delete_report = root / "delete-stubs.hpp"
