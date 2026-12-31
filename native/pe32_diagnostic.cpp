@@ -1724,6 +1724,14 @@ constexpr Pe32ImportThunk miles_enumerate_providers{"mss32.dll", std::string_vie
 constexpr Pe32ImportThunk miles_open_provider{"mss32.dll", std::string_view("_AIL_open_3D_provider@4"), 0xf1100640};
 constexpr Pe32ImportThunk miles_close_provider{"mss32.dll", std::string_view("_AIL_close_3D_provider@4"), 0xf1100650};
 constexpr Pe32ImportThunk crt_msize{"msvcr71.dll", std::string_view("_msize"), 0xf1100660};
+constexpr Pe32ImportThunk miles_allocate_2d{"mss32.dll", std::string_view("_AIL_allocate_sample_handle@4"), 0xf1100670};
+constexpr Pe32ImportThunk miles_allocate_3d{"mss32.dll", std::string_view("_AIL_allocate_3D_sample_handle@4"), 0xf1100680};
+constexpr Pe32ImportThunk miles_release_2d{"mss32.dll", std::string_view("_AIL_release_sample_handle@4"), 0xf1100690};
+constexpr Pe32ImportThunk miles_release_3d{"mss32.dll", std::string_view("_AIL_release_3D_sample_handle@4"), 0xf11006a0};
+constexpr Pe32ImportThunk miles_init_2d{"mss32.dll", std::string_view("_AIL_init_sample@4"), 0xf11006b0};
+constexpr Pe32ImportThunk miles_status_2d{"mss32.dll", std::string_view("_AIL_sample_status@4"), 0xf11006c0};
+constexpr Pe32ImportThunk miles_status_3d{"mss32.dll", std::string_view("_AIL_3D_sample_status@4"), 0xf11006d0};
+constexpr Pe32ImportThunk miles_rate_2d{"mss32.dll", std::string_view("_AIL_sample_playback_rate@4"), 0xf11006e0};
 constexpr std::size_t crt_string_object_size = 28;
 constexpr std::uint32_t crt_string_buffer_offset = 4;
 constexpr std::uint32_t crt_string_size_offset = 20;
@@ -1737,6 +1745,8 @@ struct CrtStringStorage {
 
 class DiagnosticMilesLifecycle {
 public:
+    using SampleKind = pirates::Win32MilesSampleKind;
+
     DiagnosticMilesLifecycle(DiagnosticCpu& cpu, Win32Media& media) : cpu_(cpu), media_(media) {}
 
     void startup(X86ThreadState& thread, const X86Memory& memory) {
@@ -1752,10 +1762,9 @@ public:
         if (!started_) {
             return complete(thread, memory, 0, 0);
         }
-        close_media_driver();
-        begin(thread, memory, Operation::shutdown,
-              {&provider_, &output_pool_, &sample_pool_, &mix_pool_, &driver_, &timer_pool_, &service_pool_,
-               &shared_driver_cache_});
+        retire_driver_resources(thread, memory, Operation::shutdown,
+                                {&provider_, &output_pool_, &sample_pool_, &mix_pool_, &driver_, &timer_pool_,
+                                 &service_pool_, &shared_driver_cache_});
     }
 
     void open_driver(X86ThreadState& thread, const X86Memory& memory) {
@@ -1786,8 +1795,8 @@ public:
             thread = closed;
             return;
         }
-        close_media_driver();
-        begin(thread, memory, Operation::close, {&provider_, &output_pool_, &sample_pool_, &mix_pool_, &driver_});
+        retire_driver_resources(thread, memory, Operation::close,
+                                {&provider_, &output_pool_, &sample_pool_, &mix_pool_, &driver_});
     }
 
     void driver_config(X86ThreadState& thread, const X86Memory& memory) const {
@@ -1859,22 +1868,87 @@ public:
             thread = closed;
             return;
         }
-        media_.set_miles_fast_2d_provider(driver_.address, 0);
-        begin(thread, memory, Operation::close_provider, {&provider_});
+        retire_driver_resources(thread, memory, Operation::close_provider, {&provider_});
+    }
+
+    void allocate_sample(X86ThreadState& thread, const X86Memory& memory, SampleKind kind) {
+        require_idle();
+        if (kind == SampleKind::ordinary) {
+            pirates::x86_abi::stdcall(thread, memory, 1, [&](auto args) {
+                return media_.allocate_miles_2d_sample(args[0]);
+            });
+            return;
+        }
+        auto rejected = thread;
+        bool supported = false;
+        pirates::x86_abi::stdcall(rejected, memory, 1, [&](auto args) {
+            supported = args[0] == fast_2d_provider && provider_.address;
+            return 0u;
+        });
+        if (!supported) {
+            thread = rejected;
+            return;
+        }
+        begin(thread, memory, Operation::allocate_sample, {&pending_sample_});
+    }
+
+    void release_sample(X86ThreadState& thread, const X86Memory& memory, SampleKind kind) {
+        require_idle();
+        if (kind == SampleKind::ordinary) {
+            pirates::x86_abi::stdcall(thread, memory, 1, [&](auto args) {
+                return static_cast<std::uint32_t>(media_.release_miles_sample(driver_.address, args[0], kind));
+            });
+            return;
+        }
+        auto rejected = thread;
+        std::uint32_t handle{};
+        pirates::x86_abi::stdcall(rejected, memory, 1, [&](auto args) {
+            handle = args[0];
+            return 0u;
+        });
+        if (!media_.miles_sample_state(driver_.address, handle, kind)) {
+            thread = rejected;
+            return;
+        }
+        pending_sample_.address = handle;
+        begin(thread, memory, Operation::release_sample, {&pending_sample_});
+    }
+
+    void init_sample(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        pirates::x86_abi::stdcall(thread, memory, 1, [&](auto args) {
+            return static_cast<std::uint32_t>(media_.init_miles_2d_sample(driver_.address, args[0]));
+        });
+    }
+
+    void sample_value(X86ThreadState& thread, const X86Memory& memory, SampleKind kind, bool playback_rate) const {
+        pirates::x86_abi::stdcall(thread, memory, 1, [&](auto args) -> std::uint32_t {
+            const auto state = media_.miles_sample_state(driver_.address, args[0], kind);
+            if (!state) {
+                return 0;
+            }
+            return playback_rate ? state->playback_rate.value_or(0) : state->status;
+        });
     }
 
 private:
-    enum class Operation { none, startup, shutdown, open, close, open_provider, close_provider };
+    enum class Operation {
+        none, startup, shutdown, open, close, open_provider, close_provider,
+        allocate_sample, discard_sample, release_sample
+    };
     struct Pool {
         std::uint32_t bytes;
         std::uint32_t address{};
+        bool positional_sample{};
     };
-    using Sequence = std::array<Pool*, 8>;
+    static constexpr auto voice_capacity = pirates::win32_miles_sample_capacity;
+    using Sequence = std::array<Pool*, voice_capacity + 8>;
     static constexpr std::uint32_t rate = 22050;
     static constexpr std::uint16_t bits = 16;
     static constexpr std::uint16_t channels = 2;
     static constexpr std::uint32_t primary_ring_bytes = 32768;
     static constexpr std::uint32_t fast_2d_provider = 21;
+    static constexpr std::uint32_t positional_sample_bytes = 40;
 
     void require_idle() const {
         if (operation_ != Operation::none) {
@@ -1892,6 +1966,29 @@ private:
         }
     }
 
+    void retire_driver_resources(X86ThreadState& thread, const X86Memory& memory, Operation operation,
+                                 const Sequence& driver_pools) {
+        const auto samples = media_.miles_3d_sample_allocations(driver_.address);
+        Sequence release_order{};
+        std::size_t count = 0;
+        for (const auto address : samples) {
+            if (address) {
+                retiring_samples_[count] = {positional_sample_bytes, address, true};
+                release_order[count] = &retiring_samples_[count];
+                ++count;
+            }
+        }
+        for (auto* pool : driver_pools) {
+            if (pool) {
+                release_order[count++] = pool;
+            }
+        }
+        if (operation != Operation::close_provider) {
+            close_media_driver();
+        }
+        begin(thread, memory, operation, release_order);
+    }
+
     void begin(X86ThreadState& thread, const X86Memory& memory, Operation operation, Sequence pools) {
         operation_ = operation;
         sequence_ = pools;
@@ -1901,7 +1998,7 @@ private:
 
     void invoke_next(X86ThreadState& thread, const X86Memory& memory) {
         const bool allocate = operation_ == Operation::startup || operation_ == Operation::open ||
-            operation_ == Operation::open_provider;
+            operation_ == Operation::open_provider || operation_ == Operation::allocate_sample;
         while (next_pool_ < sequence_.size()) {
             auto* pool = sequence_[next_pool_++];
             if (!pool || allocate == (pool->address != 0)) {
@@ -1914,6 +2011,11 @@ private:
                     if (allocate) {
                         record_allocation(*pool, returned.eax, guest);
                     } else {
+                        if (pool->positional_sample &&
+                            (operation_ == Operation::release_sample || operation_ == Operation::close_provider) &&
+                            !media_.release_miles_sample(driver_.address, pool->address, SampleKind::positional)) {
+                            throw std::logic_error("Miles 3D sample lost its live voice slot");
+                        }
                         pool->address = 0;
                     }
                     invoke_next(returned, guest);
@@ -1932,8 +2034,8 @@ private:
             throw X86MemoryFault(detail, access);
         }
         static_cast<void>(memory.write(address, pool.bytes));
-        const Sequence existing{&timer_pool_, &service_pool_, &driver_, &sample_pool_,
-                                &mix_pool_, &output_pool_, &shared_driver_cache_, &provider_};
+        const std::array existing{&timer_pool_, &service_pool_, &driver_, &sample_pool_,
+                                  &mix_pool_, &output_pool_, &shared_driver_cache_, &provider_};
         for (const auto* current : existing) {
             if (current->address && std::uint64_t{current->address} + current->bytes > address &&
                 std::uint64_t{address} + pool.bytes > current->address) {
@@ -1957,7 +2059,8 @@ private:
             complete(thread, memory, 0, 1);
             return;
         case Operation::open:
-            media_.open_miles_digital_driver(driver_.address, {rate, channels, bits}, primary_ring_bytes);
+            media_.open_miles_digital_driver(driver_.address, {rate, channels, bits}, primary_ring_bytes,
+                                             output_pool_.address);
             complete(thread, memory, 4, driver_.address);
             return;
         case Operation::close:
@@ -1968,6 +2071,20 @@ private:
             complete(thread, memory, 1, 0);
             return;
         case Operation::close_provider:
+            media_.set_miles_fast_2d_provider(driver_.address, 0);
+            complete(thread, memory, 1, 1);
+            return;
+        case Operation::allocate_sample:
+            if (media_.register_miles_3d_sample(driver_.address, pending_sample_.address)) {
+                complete(thread, memory, 1, std::exchange(pending_sample_.address, 0u));
+            } else {
+                begin(thread, memory, Operation::discard_sample, {&pending_sample_});
+            }
+            return;
+        case Operation::discard_sample:
+            complete(thread, memory, 1, 0);
+            return;
+        case Operation::release_sample:
             complete(thread, memory, 1, 1);
             return;
         case Operation::none:
@@ -1986,6 +2103,8 @@ private:
     Pool output_pool_{43520};
     Pool shared_driver_cache_{448};
     Pool provider_{252};
+    Pool pending_sample_{positional_sample_bytes, 0, true};
+    std::array<Pool, voice_capacity> retiring_samples_{};
     Sequence sequence_{};
     std::size_t next_pool_{};
     Operation operation_{Operation::none};
@@ -2820,6 +2939,14 @@ int wmain(int argc, wchar_t** argv) {
             miles_enumerate_providers,
             miles_open_provider,
             miles_close_provider,
+            miles_allocate_2d,
+            miles_allocate_3d,
+            miles_release_2d,
+            miles_release_3d,
+            miles_init_2d,
+            miles_status_2d,
+            miles_status_3d,
+            miles_rate_2d,
             variant_init,
             variant_clear,
             sys_string_len,
@@ -3116,6 +3243,29 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == miles_close_provider.guest_address) {
                     miles.close_provider(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_allocate_2d.guest_address || current.eip == miles_allocate_3d.guest_address) {
+                    const auto kind = current.eip == miles_allocate_3d.guest_address
+                        ? DiagnosticMilesLifecycle::SampleKind::positional : DiagnosticMilesLifecycle::SampleKind::ordinary;
+                    miles.allocate_sample(current, guest, kind);
+                    return true;
+                }
+                if (current.eip == miles_release_2d.guest_address || current.eip == miles_release_3d.guest_address) {
+                    const auto kind = current.eip == miles_release_3d.guest_address
+                        ? DiagnosticMilesLifecycle::SampleKind::positional : DiagnosticMilesLifecycle::SampleKind::ordinary;
+                    miles.release_sample(current, guest, kind);
+                    return true;
+                }
+                if (current.eip == miles_init_2d.guest_address) {
+                    miles.init_sample(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_status_2d.guest_address || current.eip == miles_status_3d.guest_address ||
+                    current.eip == miles_rate_2d.guest_address) {
+                    const auto kind = current.eip == miles_status_3d.guest_address
+                        ? DiagnosticMilesLifecycle::SampleKind::positional : DiagnosticMilesLifecycle::SampleKind::ordinary;
+                    miles.sample_value(current, guest, kind, current.eip == miles_rate_2d.guest_address);
                     return true;
                 }
                 if (current.eip == variant_init.guest_address) {

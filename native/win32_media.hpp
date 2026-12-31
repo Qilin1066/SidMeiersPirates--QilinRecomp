@@ -5,6 +5,7 @@
 
 #include <guiddef.h>
 
+#include <array>
 #include <functional>
 #include <optional>
 
@@ -37,6 +38,15 @@ struct Win32MilesMemoryHooks {
     std::uint32_t release;
 };
 
+inline constexpr std::size_t win32_miles_sample_capacity = 64;
+
+enum class Win32MilesSampleKind { ordinary, positional };
+
+struct Win32MilesSampleState {
+    std::uint32_t status;
+    std::optional<std::uint32_t> playback_rate;
+};
+
 class Win32Media {
 public:
     // The caller registers this dedicated arena as writable in X86Memory.
@@ -53,10 +63,20 @@ public:
                 Win32Trace* trace = nullptr);
     [[nodiscard]] Win32MilesMemoryHooks miles_memory_hooks() const;
     void open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes);
+    void open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes,
+                                   std::uint32_t output_pool);
     [[nodiscard]] bool close_miles_digital_driver(std::uint32_t handle);
     [[nodiscard]] std::optional<PcmFormat> miles_digital_driver_format(std::uint32_t handle) const;
     [[nodiscard]] std::uint32_t miles_fast_2d_provider_name(const X86Memory& memory);
     void set_miles_fast_2d_provider(std::uint32_t driver, std::uint32_t allocation);
+    [[nodiscard]] std::uint32_t allocate_miles_2d_sample(std::uint32_t driver);
+    [[nodiscard]] bool register_miles_3d_sample(std::uint32_t driver, std::uint32_t allocation);
+    [[nodiscard]] bool release_miles_sample(std::uint32_t driver, std::uint32_t sample, Win32MilesSampleKind kind);
+    [[nodiscard]] bool init_miles_2d_sample(std::uint32_t driver, std::uint32_t sample);
+    [[nodiscard]] std::optional<Win32MilesSampleState> miles_sample_state(
+        std::uint32_t driver, std::uint32_t sample, Win32MilesSampleKind kind) const;
+    [[nodiscard]] std::array<std::uint32_t, win32_miles_sample_capacity> miles_3d_sample_allocations(
+        std::uint32_t driver) const;
     void on_message(const X86WindowMessage& message);
     // Publish completed waveform header flags at a guest-memory synchronization point.
     void service(const X86Memory& memory);

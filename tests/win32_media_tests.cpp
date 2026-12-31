@@ -240,6 +240,76 @@ void miles_digital_driver() {
     std::puts("PASS: Miles guest driver PCM format, silent open, independent ownership and checked retirement");
 }
 
+void miles_shared_sample_pool() {
+    Fixture guest;
+    auto& media = *guest.media;
+    constexpr auto driver = Fixture::data;
+    constexpr auto provider = Fixture::data + 0x100;
+    constexpr auto output_pool = Fixture::arena_base + 0x4000;
+    constexpr auto first_positional = Fixture::arena_base + 0x10000;
+    constexpr auto ordinary = Win32MilesSampleKind::ordinary;
+    constexpr auto positional = Win32MilesSampleKind::positional;
+    media.open_miles_digital_driver(driver, {22050, 2, 16}, 32768, output_pool);
+    media.set_miles_fast_2d_provider(driver, provider);
+
+    std::array<std::uint32_t, win32_miles_sample_capacity> handles{};
+    for (std::uint32_t index = 0; index < handles.size(); ++index) {
+        const auto handle = media.allocate_miles_2d_sample(driver);
+        check(handle == output_pool + index * 680, "Miles did not allocate the native 2D output slot");
+        handles[index] = handle;
+    }
+    check(!media.allocate_miles_2d_sample(driver) && !media.register_miles_3d_sample(driver, first_positional),
+          "Miles 2D and 3D allocation exceeded the shared sample capacity");
+    const auto initialized = media.miles_sample_state(driver, handles.front(), ordinary);
+    check(initialized && initialized->status == 2 && initialized->playback_rate == 11025u &&
+              media.init_miles_2d_sample(driver, handles.front()),
+          "Miles did not initialize ordinary samples in the native unloaded state");
+
+    constexpr std::size_t reused_slot = 27;
+    check(media.release_miles_sample(driver, handles[reused_slot], ordinary) &&
+              media.register_miles_3d_sample(driver, first_positional),
+          "Miles did not share an available ordinary slot with the 3D provider");
+    const auto state = media.miles_sample_state(driver, first_positional, positional);
+    check(state && state->status == 2 && !state->playback_rate && !media.allocate_miles_2d_sample(driver) &&
+              !media.init_miles_2d_sample(driver, first_positional) &&
+              !media.release_miles_sample(driver, first_positional, ordinary) &&
+              media.miles_3d_sample_allocations(driver)[reused_slot] == first_positional,
+          "Miles accepted a 3D handle as an ordinary sample or lost its slot ownership");
+    try {
+        static_cast<void>(media.register_miles_3d_sample(driver, first_positional + 4));
+        check(false, "Miles published an overlapping 3D allocation");
+    } catch (const std::invalid_argument&) {
+        check(media.miles_3d_sample_allocations(driver)[reused_slot] == first_positional,
+              "Rejected Miles allocation disturbed the live sample");
+    }
+    check(media.release_miles_sample(driver, first_positional, positional) &&
+              !media.release_miles_sample(driver, first_positional, positional) &&
+              media.allocate_miles_2d_sample(driver) == handles[reused_slot],
+          "Miles did not release the 3D wrapper exactly once or recycle the underlying 2D slot");
+
+    for (const auto handle : handles) {
+        check(media.release_miles_sample(driver, handle, ordinary), "Miles could not release its remaining 2D slots");
+    }
+    for (std::uint32_t index = 0; index < handles.size(); ++index) {
+        handles[index] = first_positional + index * 40;
+        check(media.register_miles_3d_sample(driver, handles[index]), "Miles 3D allocation failed before capacity");
+    }
+    check(media.miles_3d_sample_allocations(driver) == handles && !media.allocate_miles_2d_sample(driver) &&
+              !media.register_miles_3d_sample(driver, first_positional + 64 * 40),
+          "Miles 3D capacity or slot-order cleanup snapshot differs from the guest pool");
+    std::array<std::int16_t, 16> silence;
+    silence.fill(1234);
+    media.render_headless(silence);
+    check(std::ranges::all_of(silence, [](auto sample) { return sample == 0; }),
+          "Allocating an unloaded Miles sample queued PCM");
+    for (const auto handle : handles) {
+        check(media.release_miles_sample(driver, handle, positional), "Miles could not retire a live 3D handle");
+    }
+    check(media.close_miles_digital_driver(driver) && !media.miles_sample_state(driver, handles.front(), positional),
+          "A Miles 3D handle survived its owning digital driver");
+    std::puts("PASS: Miles shared 64-voice pool, 680-byte 2D slots, 40-byte 3D ownership and unloaded status");
+}
+
 std::uint32_t make_sound(Fixture& guest, std::uint32_t bytes) {
     check(guest.call("DirectSoundCreate8", {0, out, 0}) == DS_OK, "DirectSoundCreate8 failed");
     const auto sound = guest.get(out);
@@ -2050,6 +2120,7 @@ int main(int argc, char* argv[]) {
         miles_redist_directory();
         miles_memory_hooks();
         miles_digital_driver();
+        miles_shared_sample_pool();
         Fixture guest;
         sound_wrap(guest);
         Fixture waveform;

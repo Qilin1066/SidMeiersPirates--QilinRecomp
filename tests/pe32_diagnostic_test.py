@@ -3433,6 +3433,188 @@ def test_miles_provider(exe, root):
     print("PASS: Miles Fast 2D provider enumeration, stable name, checked outputs and owned open/close callbacks")
 
 
+def miles_voice_fixture(path, *, unmapped_allocation=False):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+    idata = IDATA_RVA
+    symbols = bytearray()
+    names_offset = 0x70
+
+    def data(offset, value):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        return idata + offset
+
+    for index, (module, offset, lookup, iat, names) in enumerate((
+        (b"mss32.dll", 0xE0, 0x40, 0x80, (
+            b"_AIL_mem_use_malloc@4", b"_AIL_mem_use_free@4", b"_AIL_startup@0", b"_AIL_shutdown@0",
+            b"_AIL_open_digital_driver@16", b"_AIL_open_3D_provider@4", b"_AIL_allocate_3D_sample_handle@4",
+            b"_AIL_allocate_sample_handle@4", b"_AIL_release_3D_sample_handle@4", b"_AIL_release_sample_handle@4",
+            b"_AIL_3D_sample_status@4", b"_AIL_sample_status@4", b"_AIL_sample_playback_rate@4", b"_AIL_init_sample@4",
+        )),
+        (b"msvcr71.dll", 0xEC, 0xC0, 0xD0, (b"malloc", b"free")),
+    )):
+        struct.pack_into("<5I", image, IDATA_RAW + index * 20, idata + lookup, 0, 0,
+                         data(offset, module + b"\0"), idata + iat)
+        for entry, name in enumerate(names):
+            symbol_rva = RELOC_RVA + names_offset + len(symbols)
+            symbols.extend(b"\0\0" + name + b"\0")
+            for table in (lookup, iat):
+                struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, symbol_rva)
+
+    sizes = data(0x110, struct.pack("<8I", 37888, 19200, 884, 1440, 58640, 43520, 448, 252))
+    owner_releases = data(0x130, bytes((7, 5, 3, 4, 2, 0, 1, 6)))
+    # EBX holds callback counters and exact guest heap addresses. ESI holds the digital driver.
+    code = bytearray(bytes.fromhex("89e581ec6001000089e331c08903894304"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(index):
+        address(b"\xff\x15", FIXTURE_IAT + index * 4)
+
+    def expect(comparison, condition=0x74):
+        code.extend(comparison + bytes((condition, 2, 0x0F, 0x0B)))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def set_callback(index):
+        code.append(0x68)
+        offset = len(code)
+        relocations.append(0x3000 | offset)
+        code.extend(bytes(4))
+        call(index)
+        return offset
+
+    def callback_location(operand):
+        struct.pack_into("<I", code, operand, IMAGE_BASE + TEXT_RVA + len(code))
+
+    def jump(condition):
+        code.extend(bytes((condition, 0)))
+        return len(code) - 1
+
+    def connect_jmp(operand, target=None):
+        if target is None:
+            target = len(code)
+        struct.pack_into("<b", code, operand, target - operand - 1)
+
+    alloc_callback = set_callback(0)
+    free_callback = set_callback(1)
+    call(2)
+    expect_eax(1)
+    code.extend(bytes.fromhex("6a006a026a106822560000"))
+    call(4)
+    expect(bytes.fromhex("3b4310"))
+    code.extend(bytes.fromhex("89c66a15"))
+    call(5)
+    expect_eax(0)
+    code.extend(bytes.fromhex("31ff"))
+    allocation_loop = len(code)
+    code.extend(bytes.fromhex("6a15"))
+    call(6)
+    expect(bytes.fromhex("3b44bb28"))  # Each handle equals its exact 40-byte callback address.
+    code.extend(bytes.fromhex("4783ff40"))
+    connect_jmp(jump(0x72), allocation_loop)
+    expect(bytes.fromhex("833b48"))
+    code.append(0x56)
+    call(7)
+    expect_eax(0)
+    expect(bytes.fromhex("833b48"))
+    code.extend(bytes.fromhex("6a15"))
+    call(6)
+    expect_eax(0)
+    expect(bytes.fromhex("833b49"))
+    expect(bytes.fromhex("837b0401"))
+
+    code.extend(bytes.fromhex("ff7328"))
+    call(10)
+    expect_eax(2)
+    code.extend(bytes.fromhex("ff7328"))
+    call(8)
+    expect_eax(1)
+    code.append(0x56)
+    call(7)
+    expect(bytes.fromhex("3b431c"))  # Ordinary allocation reuses slot zero inside the owned driver output pool.
+    code.extend(bytes.fromhex("89c757"))
+    call(11)
+    expect_eax(2)
+    code.append(0x57)
+    call(13)
+    expect_eax(1)
+    code.append(0x57)
+    call(12)
+    expect_eax(11025)
+    code.append(0x57)
+    call(9)
+    expect_eax(1)
+    expect(bytes.fromhex("837b0402"))
+    call(3)
+    expect_eax(1)
+    expect(bytes.fromhex("837b0449"))
+    expect(bytes.fromhex("39dc"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+
+    callback_location(alloc_callback)
+    code.extend(bytes.fromhex("8b0b"))
+    expect(bytes.fromhex("83f949"), condition=0x72)
+    code.extend(bytes.fromhex("b82800000083f908"))
+    skip_table = jump(0x73)
+    address(b"\xba", sizes)
+    code.extend(bytes.fromhex("8b048a"))
+    connect_jmp(skip_table)
+    expect(bytes.fromhex("39442404"))
+    if unmapped_allocation:
+        code.extend(bytes.fromhex("83f9087508b800000100c20400"))  # First 3D callback returns unmapped 0x10000.
+    code.extend(bytes.fromhex("51ff742408"))
+    address(b"\xff\x15", idata + 0xD0)
+    code.extend(bytes.fromhex("83c4045989448b08ff03c20400"))
+
+    callback_location(free_callback)
+    code.extend(bytes.fromhex("8b4b04"))
+    expect(bytes.fromhex("83f949"), condition=0x72)
+    code.extend(bytes.fromhex("b84800000085c9"))
+    transient = jump(0x74)
+    code.extend(bytes.fromhex("8d410783f941"))
+    positional = jump(0x72)
+    code.extend(bytes.fromhex("83e941"))
+    address(b"\xba", owner_releases)
+    code.extend(bytes.fromhex("0fb6040a"))
+    connect_jmp(transient)
+    connect_jmp(positional)
+    expect(bytes.fromhex("8b44830839442404"))
+    code.append(0x50)
+    address(b"\xff\x15", idata + 0xD4)
+    code.extend(bytes.fromhex("83c404ff4304c20400"))
+
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    assert 8 + 2 * (len(relocations) + len(relocations) % 2) <= names_offset
+    assert names_offset + len(symbols) <= 0x200
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    first = RELOC_RAW + names_offset
+    image[first:first + len(symbols)] = symbols
+    path.write_bytes(image)
+
+
+
+def test_miles_shared_voice_pool(exe, root):
+    target, report = root / "miles-shared-voices.exe", root / "miles-shared-voices-stubs.hpp"
+    miles_voice_fixture(target)
+    result = invoke(exe, target, report, "--strict-stubs")
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+    miles_voice_fixture(target, unmapped_allocation=True)
+    result = invoke(exe, target, report, "--strict-stubs")
+    event, = map(json.loads, result.stderr.splitlines())
+    assert result.returncode == 1 and report_rows(report) == [], event
+    assert (event["event"], event["access"], event["size"], event["guest_address"]) == (
+        "invalid_guest_memory", "write", 40, "0x00010000"), event
+    print("PASS: Miles shared sample capacity, checked guest ownership, ordinary reuse and shutdown cleanup")
+
+
 def legacy_string_import_fixture(path, length):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -6620,6 +6802,7 @@ def test_diagnostic_crt(exe):
         test_miles_lifecycle(exe, root)
         test_miles_digital_driver(exe, root)
         test_miles_provider(exe, root)
+        test_miles_shared_voice_pool(exe, root)
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"

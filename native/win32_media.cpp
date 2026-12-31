@@ -277,11 +277,25 @@ struct WaveDevice {
     bool paused{};
 };
 
+constexpr std::uint32_t miles_sample_slot_bytes = 680;
+constexpr std::uint32_t miles_sample_pool_bytes = miles_sample_slot_bytes * win32_miles_sample_capacity;
+constexpr std::uint32_t miles_positional_sample_bytes = 40;
+constexpr Win32MilesSampleState miles_ordinary_sample{2, 11025};
+constexpr Win32MilesSampleState miles_positional_sample{2, std::nullopt};
+
+struct MilesSampleSlot {
+    std::uint32_t handle{};
+    Win32MilesSampleKind kind{};
+    Win32MilesSampleState state{};
+};
+
 struct MilesDigitalDriver {
-    MilesDigitalDriver(PcmFormat format, std::uint32_t bytes) : pcm(format, bytes) {}
+    MilesDigitalDriver(PcmFormat format, std::uint32_t bytes, std::uint32_t pool) : pcm(format, bytes), output_pool(pool) {}
 
     PcmRing pcm;
+    std::uint32_t output_pool;
     std::uint32_t fast_2d_provider{};
+    std::array<MilesSampleSlot, win32_miles_sample_capacity> samples{};
 };
 
 struct BufferedInputEvent {
@@ -667,9 +681,15 @@ public:
         return {miles_malloc_, miles_free_};
     }
 
-    void open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes) {
+    void open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes,
+                                   std::uint32_t output_pool) {
         const std::lock_guard lock(mutex_);
-        if (!handle || ring_bytes > max_audio_bytes || !miles_drivers_.try_emplace(handle, format, ring_bytes).second) {
+        if (output_pool && (std::uint64_t{output_pool} + miles_sample_pool_bytes > x86_abi::address_limit ||
+                            miles_sample_addresses_overlap(output_pool, miles_sample_pool_bytes))) {
+            throw std::invalid_argument("Invalid Miles digital driver sample pool");
+        }
+        if (!handle || ring_bytes > max_audio_bytes ||
+            !miles_drivers_.try_emplace(handle, format, ring_bytes, output_pool).second) {
             throw std::invalid_argument("Invalid Miles digital driver registration");
         }
     }
@@ -706,6 +726,68 @@ public:
             throw std::logic_error("Invalid Miles Fast 2D provider state transition");
         }
         driver->second.fast_2d_provider = allocation;
+    }
+
+    std::uint32_t allocate_miles_2d_sample(std::uint32_t handle) {
+        const std::lock_guard lock(mutex_);
+        const auto driver = miles_drivers_.find(handle);
+        if (driver == miles_drivers_.end() || !driver->second.output_pool) { return 0; }
+        auto& samples = driver->second.samples;
+        const auto slot = std::ranges::find(samples, 0u, &MilesSampleSlot::handle);
+        if (slot == samples.end()) { return 0; }
+        const auto index = static_cast<std::uint32_t>(slot - samples.begin());
+        const auto address = driver->second.output_pool + index * miles_sample_slot_bytes;
+        *slot = {address, Win32MilesSampleKind::ordinary, miles_ordinary_sample};
+        return address;
+    }
+
+    bool register_miles_3d_sample(std::uint32_t handle, std::uint32_t allocation) {
+        const std::lock_guard lock(mutex_);
+        const auto driver = miles_drivers_.find(handle);
+        if (driver == miles_drivers_.end() || !driver->second.fast_2d_provider || !driver->second.output_pool ||
+            !allocation || std::uint64_t{allocation} + miles_positional_sample_bytes > x86_abi::address_limit ||
+            miles_sample_addresses_overlap(allocation, miles_positional_sample_bytes)) {
+            throw std::invalid_argument("Invalid Miles 3D sample allocation");
+        }
+        auto& samples = driver->second.samples;
+        const auto slot = std::ranges::find(samples, 0u, &MilesSampleSlot::handle);
+        if (slot == samples.end()) { return false; }
+        *slot = {allocation, Win32MilesSampleKind::positional, miles_positional_sample};
+        return true;
+    }
+
+    bool release_miles_sample(std::uint32_t driver, std::uint32_t handle, Win32MilesSampleKind kind) {
+        const std::lock_guard lock(mutex_);
+        const auto slot = find_miles_sample(driver, handle, kind);
+        if (!slot) { return false; }
+        *slot = {};
+        return true;
+    }
+
+    bool init_miles_2d_sample(std::uint32_t driver, std::uint32_t handle) {
+        const std::lock_guard lock(mutex_);
+        const auto slot = find_miles_sample(driver, handle, Win32MilesSampleKind::ordinary);
+        if (!slot) { return false; }
+        slot->state = miles_ordinary_sample;
+        return true;
+    }
+
+    std::optional<Win32MilesSampleState> miles_sample_state(std::uint32_t driver, std::uint32_t handle,
+                                                           Win32MilesSampleKind kind) {
+        const std::lock_guard lock(mutex_);
+        const auto slot = find_miles_sample(driver, handle, kind);
+        return slot ? std::optional{slot->state} : std::nullopt;
+    }
+
+    std::array<std::uint32_t, win32_miles_sample_capacity> miles_3d_sample_allocations(std::uint32_t handle) {
+        const std::lock_guard lock(mutex_);
+        std::array<std::uint32_t, win32_miles_sample_capacity> result{};
+        if (const auto driver = miles_drivers_.find(handle); driver != miles_drivers_.end()) {
+            std::ranges::transform(driver->second.samples, result.begin(), [](const MilesSampleSlot& slot) {
+                return slot.kind == Win32MilesSampleKind::positional ? slot.handle : 0u;
+            });
+        }
+        return result;
     }
 
     void message(const X86WindowMessage& message) {
@@ -765,6 +847,28 @@ public:
     }
 
 private:
+    MilesSampleSlot* find_miles_sample(std::uint32_t driver, std::uint32_t handle, Win32MilesSampleKind kind) {
+        const auto found = miles_drivers_.find(driver);
+        if (!handle || found == miles_drivers_.end()) { return nullptr; }
+        auto& samples = found->second.samples;
+        const auto slot = std::ranges::find(samples, handle, &MilesSampleSlot::handle);
+        return slot != samples.end() && slot->kind == kind ? &*slot : nullptr;
+    }
+
+    bool miles_sample_addresses_overlap(std::uint32_t address, std::uint32_t size) const {
+        const auto overlaps = [&](std::uint32_t other, std::uint32_t other_size) {
+            return other && std::uint64_t{address} + size > other && std::uint64_t{other} + other_size > address;
+        };
+        return std::ranges::any_of(miles_drivers_, [&](const auto& entry) {
+            const auto& driver = entry.second;
+            return overlaps(driver.output_pool, miles_sample_pool_bytes) ||
+                std::ranges::any_of(driver.samples, [&](const MilesSampleSlot& sample) {
+                    return sample.kind == Win32MilesSampleKind::positional &&
+                        overlaps(sample.handle, miles_positional_sample_bytes);
+                });
+        });
+    }
+
     template<class Submit>
     void render(std::span<std::int16_t> samples, std::uint32_t padding, Sink sink, std::uint64_t generation,
                 const Submit& submit);
@@ -1667,7 +1771,12 @@ std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_
 Win32MilesMemoryHooks Win32Media::miles_memory_hooks() const { return impl_->miles_memory_hooks(); }
 
 void Win32Media::open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes) {
-    impl_->open_miles_digital_driver(handle, format, ring_bytes);
+    open_miles_digital_driver(handle, format, ring_bytes, 0);
+}
+
+void Win32Media::open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes,
+                                           std::uint32_t output_pool) {
+    impl_->open_miles_digital_driver(handle, format, ring_bytes, output_pool);
 }
 
 bool Win32Media::close_miles_digital_driver(std::uint32_t handle) { return impl_->close_miles_digital_driver(handle); }
@@ -1682,6 +1791,32 @@ std::uint32_t Win32Media::miles_fast_2d_provider_name(const X86Memory& memory) {
 
 void Win32Media::set_miles_fast_2d_provider(std::uint32_t driver, std::uint32_t allocation) {
     impl_->set_miles_fast_2d_provider(driver, allocation);
+}
+
+std::uint32_t Win32Media::allocate_miles_2d_sample(std::uint32_t driver) {
+    return impl_->allocate_miles_2d_sample(driver);
+}
+
+bool Win32Media::register_miles_3d_sample(std::uint32_t driver, std::uint32_t allocation) {
+    return impl_->register_miles_3d_sample(driver, allocation);
+}
+
+bool Win32Media::release_miles_sample(std::uint32_t driver, std::uint32_t handle, Win32MilesSampleKind kind) {
+    return impl_->release_miles_sample(driver, handle, kind);
+}
+
+bool Win32Media::init_miles_2d_sample(std::uint32_t driver, std::uint32_t handle) {
+    return impl_->init_miles_2d_sample(driver, handle);
+}
+
+std::optional<Win32MilesSampleState> Win32Media::miles_sample_state(
+    std::uint32_t driver, std::uint32_t handle, Win32MilesSampleKind kind) const {
+    return impl_->miles_sample_state(driver, handle, kind);
+}
+
+std::array<std::uint32_t, win32_miles_sample_capacity> Win32Media::miles_3d_sample_allocations(
+    std::uint32_t driver) const {
+    return impl_->miles_3d_sample_allocations(driver);
 }
 
 std::optional<Win32ThunkDescription> Win32Media::describe(std::uint32_t address) noexcept {
