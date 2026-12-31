@@ -333,6 +333,58 @@ void packet_transactions() {
           "A stale old endpoint blocked its announced replacement or published invalid padding");
 }
 
+
+void final_endpoint_padding() {
+    constexpr std::uint32_t capacity = 8;
+    struct Endpoint {
+        bool can_stop = true;
+        bool stopped{};
+        std::uint32_t padding = 2;
+        unsigned reads{};
+        PumpStatus position = PumpStatus::active;
+
+        bool stop() { return stopped = can_stop; }
+        PumpStatus read_padding(std::uint32_t& frames) {
+            ++reads;
+            frames = padding;
+            return position;
+        }
+    } endpoint;
+    RenderPackets packets;
+    packets.begin_stream(12);
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> observations;
+    bool observed_before_stop{};
+    const auto observe = [&](std::uint32_t padding, std::uint64_t generation) {
+        observed_before_stop |= !endpoint.stopped;
+        observations.emplace_back(padding, generation);
+    };
+    packets.stop_and_observe(endpoint, capacity, observe);
+    check(endpoint.stopped && !observed_before_stop && endpoint.reads == 1 &&
+          observations == std::vector<std::pair<std::uint32_t, std::uint64_t>>{{2, 12}},
+          "Replacement did not sample the final old-generation padding after Stop");
+
+    endpoint.can_stop = false;
+    packets.stop_and_observe(endpoint, capacity, observe);
+    check(endpoint.reads == 1 && observations.size() == 1, "Failed Stop produced a retirement sample");
+    endpoint.can_stop = true;
+    endpoint.position = PumpStatus::reopen;
+    packets.stop_and_observe(endpoint, capacity, observe);
+    check(endpoint.reads == 2 && observations.size() == 1, "Invalidated stopped stream produced a retirement sample");
+    endpoint.position = PumpStatus::active;
+    endpoint.padding = capacity + 1;
+    packets.stop_and_observe(endpoint, capacity, observe);
+    check(endpoint.reads == 3 && observations.size() == 1, "Impossible final padding reached the mixer");
+
+    packets.begin_stream(13);
+    endpoint.padding = 0;
+    packets.stop_and_observe(endpoint, capacity, observe);
+    check(observations.size() == 2 && observations.back() == std::pair<std::uint32_t, std::uint64_t>{0, 13},
+          "Replacement-generation zero padding was not published");
+    packets.stop_and_observe(endpoint, capacity, [](std::uint32_t, std::uint64_t) {
+        throw std::runtime_error("Injected final padding callback error");
+    });
+}
+
 } // namespace
 
 int main() {
@@ -365,11 +417,13 @@ int main() {
         cancel_worker(CancelWhen::recovering, Open::opened, reopen, 1, 1, {running, recovering, stopped}, {});
         cancel_worker(CancelWhen::retry_wait, Open::opened, reopen, 1, 1, {running, recovering, stopped}, {250ms});
         packet_transactions();
+        final_endpoint_padding();
         playback_while_reconnecting();
         default_endpoint_changes();
         std::puts("PASS: WASAPI startup, repeated endpoint recovery, fatal errors and ten stop-token boundaries");
         std::puts("PASS: established WASAPI streams accept queued playback while reconnecting");
         std::puts("PASS: changes to the default WASAPI endpoint coalesce and trigger confirmed-padding handoff");
+        std::puts("PASS: stopped WASAPI endpoints report final confirmed padding in their original generation");
         std::puts("PASS: WASAPI packet backpressure, bounded acquisition retry and release ordering");
         return 0;
     } catch (const std::exception& error) {

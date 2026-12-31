@@ -49,21 +49,23 @@ public:
         reset();
     }
 
+    // A successful stop freezes the old stream before sampling its remaining queued frames.
+    template<class Endpoint, class ObservePadding>
+    void stop_and_observe(Endpoint& endpoint, std::uint32_t capacity, const ObservePadding& observe) {
+        if (!endpoint.stop()) { return; }
+        std::uint32_t padding{};
+        if (endpoint.read_padding(padding) == PumpStatus::active && padding <= capacity) {
+            static_cast<void>(report_padding(padding, observe));
+        }
+    }
+
     template<class Endpoint, class Render, class ObservePadding>
     PumpStatus pump(Endpoint& endpoint, std::uint32_t capacity, const Render& render, const ObservePadding& observe,
                     bool replace_endpoint = false) {
         std::uint32_t padding{};
         const auto position = endpoint.read_padding(padding);
-        const auto report_padding = [&] {
-            try {
-                observe(padding, generation_);
-                return true;
-            } catch (...) {
-                return false;
-            }
-        };
         if (replace_endpoint) {
-            if (position == PumpStatus::active && padding <= capacity && !report_padding()) { return PumpStatus::failed; }
+            if (position == PumpStatus::active && padding <= capacity && !report_padding(padding, observe)) { return PumpStatus::failed; }
             return PumpStatus::reopen;
         }
         if (position != PumpStatus::active) { return position; }
@@ -75,7 +77,7 @@ public:
 
         const auto frames = capacity - padding;
         const auto packet = endpoint.acquire(frames);
-        if (packet.status != AcquireStatus::ready && !report_padding()) { return PumpStatus::failed; }
+        if (packet.status != AcquireStatus::ready && !report_padding(padding, observe)) { return PumpStatus::failed; }
         switch (packet.status) {
         case AcquireStatus::retry:
             // Give the shared engine several regular polls before replacing the stream.
@@ -112,6 +114,16 @@ public:
     }
 
 private:
+    template<class ObservePadding>
+    bool report_padding(std::uint32_t padding, const ObservePadding& observe) const noexcept {
+        try {
+            observe(padding, generation_);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     unsigned unavailable_{};
     std::uint64_t generation_{};
 };

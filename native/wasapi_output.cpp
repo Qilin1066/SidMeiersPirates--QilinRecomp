@@ -122,7 +122,7 @@ struct RenderStream {
             watching = false;
         }
         if (started) {
-            client->Stop();
+            stop();
             started = false;
         }
         renderer.Reset();
@@ -133,9 +133,19 @@ struct RenderStream {
 
     PumpStatus pump(const WasapiOutput::RenderAndSubmit& render) {
         const auto replace = watching && notice.Get()->changes.needs_reopen([&] { return default_matches(); });
-        return packets.pump(*this, capacity, render, [&](std::uint32_t padding, std::uint64_t generation) {
+        const auto status = packets.pump(*this, capacity, render, [&](std::uint32_t padding, std::uint64_t generation) {
             if (observe_padding) { observe_padding(padding, generation); }
         }, replace);
+        if (status == PumpStatus::reopen && observe_padding) {
+            packets.stop_and_observe(*this, capacity, observe_padding);
+        }
+        return status;
+    }
+
+    bool stop() {
+        if (FAILED(client->Stop())) { return false; }
+        started = false;
+        return true;
     }
 
     PumpStatus read_padding(std::uint32_t& padding) {

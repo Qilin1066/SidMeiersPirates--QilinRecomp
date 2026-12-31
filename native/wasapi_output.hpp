@@ -19,7 +19,7 @@ public:
     // Fill the samples before calling Submit on the worker thread. The sample span is invalid after Submit.
     // The callback must neither retain Submit nor transfer it to another thread.
     using RenderAndSubmit = std::function<void(std::span<std::int16_t>, std::uint32_t padding_frames, const Submit&)>;
-    // Delivers valid padding before a default endpoint handoff or after a failed buffer acquisition.
+    // Delivers valid padding during endpoint recovery or after a failed buffer acquisition.
     using ObservePadding = PcmOutputCallbacks::ObservePadding;
 
     explicit WasapiOutput(Render render);
