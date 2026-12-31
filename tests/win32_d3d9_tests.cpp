@@ -882,21 +882,20 @@ void verify_factory_caps() {
     std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
 }
 
-void verify_standalone_rgb565_targets() {
+void verify_standalone_packed_targets(std::uint32_t color) {
     constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
-    constexpr std::uint32_t color = D3DFMT_R5G6B5;
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
     Fixture guest({desktop}, desktop);
     const auto factory = guest.factory();
     const auto format = [&](std::uint32_t resource) {
         return guest.method(factory, 10, {0, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET, resource, color});
     };
-    check(format(D3DRTYPE_SURFACE) == not_available, "RGB565 format query ignored backend support");
+    check(format(D3DRTYPE_SURFACE) == not_available, "Packed color format query ignored backend support");
     guest.backend->color_format = color;
     check(format(D3DRTYPE_SURFACE) == S_OK && format(D3DRTYPE_TEXTURE) == not_available &&
               guest.method(factory, 12, {0, D3DDEVTYPE_HAL, display, color, D3DFMT_D24S8}) == not_available &&
               !guest.backend->creations,
-          "RGB565 advertised unsupported resource roles or performed allocation during a query");
+          "Packed color advertised unsupported resource roles or performed allocation during a query");
     const auto device = guest.device(factory);
     const auto source = guest.make_surface(device, color);
     const auto destination = guest.make_surface(device, color);
@@ -904,18 +903,19 @@ void verify_standalone_rgb565_targets() {
     check(guest.method(source, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == color &&
               guest.get(guest.scratch + 8) == D3DUSAGE_RENDERTARGET &&
               guest.get(guest.scratch + 24) == 4 && guest.get(guest.scratch + 28) == 4,
-          "RGB565 did not retain its standalone target descriptor");
+          "Packed color did not retain its standalone target descriptor");
     check(guest.method(device, 34, {source, 0, destination, 0, D3DTEXF_NONE}) == S_OK &&
               guest.method(device, 34, {source, 0, bgra, 0, D3DTEXF_NONE}) == not_available &&
               guest.method(device, 34, {source, 0, source, 0, D3DTEXF_NONE}) == invalid_call &&
               guest.method(device, 34, {source, guest.scratch, destination, 0, D3DTEXF_NONE}) == invalid_call &&
               guest.method(device, 34, {source, 0, destination, 0, D3DTEXF_LINEAR}) == invalid_call &&
               guest.method(source, 13, {guest.scratch, 0, 0}) == invalid_call && guest.backend->calls == 1,
-          "RGB565 advertised conversion, filtering, aliasing, cropping or locking");
+          "Packed color advertised conversion, filtering, aliasing, cropping or locking");
     for (const auto object : {source, destination, bgra, device, factory}) {
-        check(guest.method(object, 2, {}) == 0, "RGB565 retained a guest object");
+        check(guest.method(object, 2, {}) == 0, "Packed color retained a guest object");
     }
-    std::puts("PASS: standalone RGB565 exact target and full-copy contract");
+    std::printf("PASS: standalone %s exact target and full-copy contract\n",
+                color == D3DFMT_X1R5G5B5 ? "X1R5G5B5" : "RGB565");
 }
 
 void verify_standalone_d24x8_depth() {
@@ -1914,7 +1914,8 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
-        verify_standalone_rgb565_targets();
+        verify_standalone_packed_targets(D3DFMT_R5G6B5);
+        verify_standalone_packed_targets(D3DFMT_X1R5G5B5);
         verify_standalone_d24x8_depth();
         verify_windowed_depth_only_pair(D3DFMT_D16);
         verify_windowed_depth_only_pair(D3DFMT_D24X8);

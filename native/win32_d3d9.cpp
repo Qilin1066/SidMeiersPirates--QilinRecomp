@@ -165,9 +165,13 @@ bool supports_iid(Interface type, const GUID& iid) noexcept {
            (type == Interface::surface && (iid == IID_IDirect3DSurface9 || iid == IID_IDirect3DResource9));
 }
 
+bool packed_render_target(std::uint32_t format) noexcept {
+    return format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5;
+}
+
 bool supports_format(std::uint32_t format, bool depth) noexcept {
     return depth ? (format == D3DFMT_D16 || format == D3DFMT_D24S8 || format == D3DFMT_D24X8 || format == D3DFMT_D32)
-                 : (format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 || format == D3DFMT_R5G6B5);
+                 : (format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 || packed_render_target(format));
 }
 
 bool supports_windowed_pair(std::uint32_t color, std::uint32_t depth) noexcept {
@@ -642,12 +646,12 @@ std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene,
     if (src.depth_stencil != dst.depth_stencil) {
         return invalid_call;
     }
-    const bool rgb565 = src.format == D3DFMT_R5G6B5 || dst.format == D3DFMT_R5G6B5;
-    if (src.format != dst.format && (src.format == D3DFMT_X8R8G8B8 || dst.format == D3DFMT_X8R8G8B8 || rgb565)) {
+    const bool packed_color = packed_render_target(src.format) || packed_render_target(dst.format);
+    if (src.format != dst.format && (src.format == D3DFMT_X8R8G8B8 || dst.format == D3DFMT_X8R8G8B8 || packed_color)) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
-    if (rgb565 && (args[1] == args[3] || args[2] || args[4] || filter != Win32D3d9Filter::none ||
-                   src.width != dst.width || src.height != dst.height)) {
+    if (packed_color && (args[1] == args[3] || args[2] || args[4] || filter != Win32D3d9Filter::none ||
+                         src.width != dst.width || src.height != dst.height)) {
         return invalid_call;
     }
     const auto source_rect = read_rect(memory, args[2]);
