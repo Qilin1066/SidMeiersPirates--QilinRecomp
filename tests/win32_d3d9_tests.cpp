@@ -74,7 +74,7 @@ struct ProbeBackend final : Win32D3d9Backend {
     }
 
     bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override {
-        return (offer_depth_only_pair && color == D3DFMT_A8R8G8B8 && depth == D3DFMT_D16) ||
+        return (offer_depth_only_pair && (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) && depth == D3DFMT_D16) ||
                (offer_pair && (color == D3DFMT_A8R8G8B8 || (offer_opaque_pair && color == D3DFMT_X8R8G8B8)) &&
                 depth == D3DFMT_D24S8);
     }
@@ -882,8 +882,8 @@ void verify_factory_caps() {
 }
 
 void verify_windowed_d16_pair() {
-    constexpr auto display = D3DFMT_X8R8G8B8;
-    constexpr auto color = D3DFMT_A8R8G8B8;
+    constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
+    constexpr std::uint32_t color = D3DFMT_A8R8G8B8;
     constexpr auto depth = D3DFMT_D16;
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
     constexpr std::array<std::uint32_t, 14> params{
@@ -904,12 +904,15 @@ void verify_windowed_d16_pair() {
     check(match(color, depth) == not_available && create() == not_available && !guest.backend->creations,
           "D16 pairing ignored backend support");
     guest.backend->offer_depth_only_pair = true;
-    check(match(color, depth) == S_OK && match(display, depth) == not_available &&
+    check(match(color, depth) == S_OK && match(display, depth) == S_OK &&
               match(color, D3DFMT_D24S8) == not_available && !guest.backend->creations,
           "D16 pair query crossed its color and depth profile or allocated resources");
     guest.put(guest.parameters + 12, 2);
     check(create() == not_available && !guest.get(guest.out) && !guest.backend->creations,
           "D16 pairing accepted a dual-buffer profile");
+    guest.put(guest.parameters + 8, display);
+    check(create() == not_available && !guest.get(guest.out) && !guest.backend->creations,
+          "X8/D16 pairing accepted a dual-buffer profile");
     guest.put(guest.parameters + 12, 1);
     guest.put(guest.parameters + 32, 0);
     check(create() == invalid_call && !guest.get(guest.out) && !guest.backend->creations,
@@ -919,17 +922,25 @@ void verify_windowed_d16_pair() {
     check(create() == guest.backend->pair_result && !guest.get(guest.out) && !guest.backend->live,
           "A failed D16 clear published a device or leaked its attachments");
     guest.backend->pair_result = S_OK;
-    check(create() == S_OK && guest.backend->live == 2, "Windowed A8/D16 CreateDevice failed");
-    const auto device = guest.get(guest.out);
-    check(guest.method(device, 40, {guest.out}) == S_OK, "Created device did not expose its D16 attachment");
-    const auto surface = guest.get(guest.out);
-    check(guest.method(surface, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == depth &&
-              guest.get(guest.scratch + 8) == D3DUSAGE_DEPTHSTENCIL &&
-              guest.get(guest.scratch + 24) == 4 && guest.get(guest.scratch + 28) == 3 &&
-              guest.method(surface, 2, {}) == 0 && guest.method(device, 2, {}) == 0 &&
-              guest.method(factory, 2, {}) == 0 && !guest.backend->live,
-          "D16 lost its exact guest descriptor or lifetime");
-    std::puts("PASS: windowed A8/D16 supports exact depth-only descriptors and rolls back failed paired creation");
+    for (const auto target : {color, display}) {
+        guest.put(guest.parameters + 8, target);
+        check(create() == S_OK && guest.backend->live == 2, "Windowed D16 CreateDevice failed");
+        const auto device = guest.get(guest.out);
+        check(guest.method(device, 38, {0, guest.out}) == S_OK, "D16 device did not expose its color attachment");
+        const auto color_surface = guest.get(guest.out);
+        check(guest.method(color_surface, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == target &&
+                  guest.method(device, 40, {guest.out}) == S_OK,
+              "D16 device did not preserve the color/depth format pair");
+        const auto depth_surface = guest.get(guest.out);
+        check(guest.method(depth_surface, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == depth &&
+                  guest.get(guest.scratch + 8) == D3DUSAGE_DEPTHSTENCIL &&
+                  guest.get(guest.scratch + 24) == 4 && guest.get(guest.scratch + 28) == 3 &&
+                  guest.method(color_surface, 2, {}) == 0 && guest.method(depth_surface, 2, {}) == 0 &&
+                  guest.method(device, 2, {}) == 0 && !guest.backend->live,
+              "D16 lost its exact guest descriptor or lifetime");
+    }
+    check(guest.method(factory, 2, {}) == 0, "D16 pairing retained its factory");
+    std::puts("PASS: windowed A8/X8 and D16 preserve exact attachment descriptors and roll back failed paired creation");
 }
 
 void verify_standalone_x8_targets() {
@@ -1597,6 +1608,11 @@ void verify_headless_fullscreen() {
               "Headless CreateDevice accepted an unsupported mode, window, timing or resource parameter");
         guest.put(guest.parameters + offset, params[offset / 4]);
     }
+    guest.backend->offer_depth_only_pair = true;
+    guest.put(guest.parameters + 40, D3DFMT_D16);
+    check(create(profile.guest_window) == not_available && !guest.get(guest.out) && !guest.backend->creations,
+          "Headless fullscreen accepted the windowed X8/D16 profile");
+    guest.put(guest.parameters + 40, params[10]);
     const auto verify_device = [&] {
         check(create(profile.guest_window) == S_OK && guest.get(guest.out), "Valid headless fullscreen creation failed");
         const auto device = guest.get(guest.out);

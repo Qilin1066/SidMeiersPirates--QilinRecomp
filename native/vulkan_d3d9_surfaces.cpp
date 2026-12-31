@@ -110,8 +110,8 @@ std::optional<VulkanSurfaceDesc> surface_description(const Win32D3d9SurfaceDesc&
 }
 
 bool attachment_pair_formats(std::uint32_t color, std::uint32_t depth) noexcept {
-    return (color == D3DFMT_A8R8G8B8 && depth == D3DFMT_D16) ||
-           ((color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) && depth == D3DFMT_D24S8);
+    return (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) &&
+           (depth == D3DFMT_D16 || depth == D3DFMT_D24S8);
 }
 
 std::optional<ColorBlitRect> rectangle(const std::optional<Win32D3d9Rect>& rect) noexcept {
