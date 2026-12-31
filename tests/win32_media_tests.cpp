@@ -517,6 +517,39 @@ void wave_reset_fault_preserves_queue() {
     check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Could not close the reset waveform");
 }
 
+void wave_close_fault_preserves_headers() {
+    for (const auto read_only_first : {true, false}) {
+        Fixture guest;
+        guest.put(format, 0x00020001);
+        guest.put(format + 4, 48000);
+        guest.put(format + 8, 192000);
+        guest.put(format + 12, 0x00100004);
+        check(guest.call("waveOutOpen", {out, 0, format, 0, 0, 0}) == MMSYSERR_NOERROR,
+              "Could not open waveform for close fault test");
+        const auto wave = guest.get(out);
+        constexpr auto writable = Fixture::data + 0x120;
+        constexpr auto read_only = Fixture::separate_header;
+        constexpr auto audio = Fixture::data + 0x1a0;
+        const auto headers = read_only_first ? std::array{read_only, writable} : std::array{writable, read_only};
+        for (const auto header : headers) {
+            guest.put(header, audio);
+            guest.put(header + 4, 4);
+            check(guest.call("waveOutPrepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR,
+                  "Could not prepare waveform close test header");
+        }
+        guest.set_separate_header_writable(false);
+        check(guest.call("waveOutClose", {wave}) == MMSYSERR_INVALPARAM, "Close accepted a read-only prepared header");
+        guest.set_separate_header_writable(true);
+        for (const auto header : headers) {
+            check(guest.get(header + 16) == WHDR_PREPARED, "Failed close partially unprepared a waveform");
+        }
+        check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Waveform close could not be retried");
+        for (const auto header : headers) {
+            check(guest.get(header + 16) == 0, "Close retry did not unprepare both headers");
+        }
+    }
+}
+
 void wave_position_units(Fixture& guest) {
     // Use stereo PCM at 32 kHz so both byte alignment and conversion from the 48 kHz render clock matter.
     guest.put(format, 0x00020001);
@@ -1854,6 +1887,7 @@ int main(int argc, char* argv[]) {
         Fixture waveform;
         wave_playback(waveform);
         wave_reset_fault_preserves_queue();
+        wave_close_fault_preserves_headers();
         Fixture rejected;
         rejected_audio_packets(rejected);
         Fixture replacement;

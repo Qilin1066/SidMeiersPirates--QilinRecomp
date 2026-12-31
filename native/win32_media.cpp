@@ -899,8 +899,12 @@ std::uint32_t Win32Media::Impl::wave(std::uint32_t slot, Args args, const X86Mem
     }
     if (slot == wave_close) {
         if (!wave.jobs.empty()) { return WAVERR_STILLPLAYING; }
+        std::vector<std::span<std::byte>> headers;
+        headers.reserve(wave.headers.size());
         for (const auto& [address, header] : wave.headers) {
-            auto fields = memory.write(address, 32);
+            headers.push_back(memory.write(address, 32));
+        }
+        for (const auto fields : headers) {
             write32(fields, 16, read32(fields, 16) & ~WHDR_PREPARED);
         }
         waves_.erase(found);
