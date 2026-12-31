@@ -19,6 +19,12 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 | 9 | Recreate console mini-games through overrides (G40) | Outside scope. Generic override infrastructure remains independently testable with original fixtures. |
 | 10 | Add iPadOS ARM64 support (H45) | Partial. The portable PCM contract and Vulkan WSI tests pass on Windows, including isolated compilation of the Metal surface extension path. UIKit, CoreAudio, MoltenVK device verification, and sideloadable packaging need an Apple host. |
 
+## Checkpoint, 2026-12-31
+
+- Windows x64 Release C++23 configure and build through db139c5 passed. Under Khronos core and synchronization validation, the full CTest run passed 65 tests with zero failures in 111.07 seconds. The signed FSR provider test was the single hardware skip. Media passed in 0.06 seconds, D3D9 surface readback in 0.54 seconds, desktop presentation in 1.15 seconds, swapchain recovery in 17.58 seconds and the validation check in 0.29 seconds. All four packaged SDK archives matched their source SHA-256 values. Git diff stat from b461ee5 through db139c5 reports 17 files changed, 809 insertions(+), 55 deletions(-). Logs are ten-final-full-build.log, ten-final-full-ctest.log and ten-final-sdk-hashes.log.
+
+- G39 / plan item 2. Commit 2705da6 adds opt-in pre-dispatch thunk identity logging to the PE32 diagnostic. Each entry is flushed before dispatch and excludes arguments. The authored blocked message-queue fixture proved an entry could be captured while its thunk was still waiting. Strict Windows x64 Clang C++23 CTest passed 3/3 in 28.28 seconds with Khronos core and synchronization validation. The targeted fixture passed in 2.88 seconds. Git diff stat for 2705da6 reports 2 files changed, 118 insertions(+), 2 deletions(-). Logs are d3d9-c20734c-clang/diagnostic-thunk-entry-ctest.log and diagnostic-thunk-entry-targeted.log.
+
 ## Checkpoint, 2026-12-30
 
 - SDK / plan item 1. After the mapping change, the synchronized Windows x64 Release SDK matched all four source archives by SHA-256. The linked replay exited 0 under Khronos core and synchronization validation, received WM_SIZE (462x273), and passed input, RNG, timer and Vulkan frame comparison. Neither the replay log nor its exit status showed an access violation. Linked bring-up exited 0 and passed static TLS, process attach callbacks, PE resources, WinMain call chains and the authored TLS return guard. Logs are ten-mapping-full-build.log, ten-mapping-desktop-replay.log and ten-mapping-linked-bringup.log.
