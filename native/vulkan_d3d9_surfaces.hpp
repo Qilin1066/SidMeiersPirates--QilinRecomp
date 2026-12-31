@@ -37,14 +37,15 @@ private:
     [[nodiscard]] std::uint32_t clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
         bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value,
         vk::ClearDepthStencilValue depth_value, bool clear_stencil);
+    template<class Vertex>
     [[nodiscard]] std::uint32_t draw_primitive_up(const vk::raii::PhysicalDevice& physical,
-        const VulkanSurface& color, const VulkanSurface& depth,
-        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state, bool opaque_color);
+        const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
+        std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color);
     [[nodiscard]] std::uint32_t initialize_opaque_color(const VulkanSurface& surface);
     [[nodiscard]] std::uint32_t read_color(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
                                            std::span<std::byte> pixels);
     [[nodiscard]] std::uint32_t write_bgra(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
-                                           std::span<const std::byte> pixels, bool opaque);
+                                           std::span<const std::byte> pixels, bool opaque, bool initialized = true);
     const vk::raii::Device& device_;
     vk::raii::Queue queue_;
     vk::raii::CommandPool pool_;
@@ -56,7 +57,7 @@ private:
 // scheduler supplies recording and retains submitted work through completion.
 // Keep the physical and logical Vulkan devices alive through pending work.
 class VulkanD3d9Surfaces final : public Win32D3d9Backend, public Win32D3d9DrawBackend,
-                                 public Win32D3d9ExplicitClearBackend {
+                                 public Win32D3d9ExplicitClearBackend, public Win32D3d9TextureBackend {
 public:
     using Schedule = std::function<std::uint32_t(VulkanD3d9Blit)>;
 
@@ -81,6 +82,12 @@ public:
     std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface& color, std::span<const std::byte> bgra) override;
     std::uint32_t draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) override;
+    [[nodiscard]] bool supports_stage0_texture() const override;
+    std::unique_ptr<Win32D3d9Surface> create_texture(std::uint32_t width, std::uint32_t height) override;
+    std::uint32_t upload_texture(Win32D3d9Surface& texture, std::span<const std::byte> tight_bgra) override;
+    std::uint32_t draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
+        const Win32D3d9DrawState& state) override;
     [[nodiscard]] bool supports_explicit_alpha_depth_clear(std::uint32_t depth_format) const override;
     std::uint32_t clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
                                             std::uint32_t argb, float z, std::optional<std::uint8_t> stencil) override;
@@ -88,6 +95,10 @@ public:
     [[nodiscard]] VulkanSurfaceLease acquire_surface(const Win32D3d9Surface& surface) const;
 
 private:
+    template<class Vertex>
+    std::uint32_t draw_up(Win32D3d9Surface& color, Win32D3d9Surface& depth, const Win32D3d9Surface* stage0,
+        std::span<const Vertex> vertices, const Win32D3d9DrawState& state);
+
     const vk::raii::PhysicalDevice& physical_;
     std::shared_ptr<VulkanSurfaceStore> store_;
     Schedule schedule_;

@@ -144,6 +144,33 @@ public:
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) = 0;
 };
 
+struct Win32D3d9XyzrhwDiffuseTextureVertex {
+    float x;
+    float y;
+    float z;
+    float rhw;
+    std::uint32_t diffuse;
+    float u;
+    float v;
+};
+
+inline constexpr std::uint32_t win32_d3d9_stage0_texture_max_extent = 2048;
+inline constexpr float win32_d3d9_stage0_texture_uv_bound = 65536.0f;
+
+// Bounded stage-0 A8R8G8B8 texture profile. Uploads use tightly packed BGRA.
+// A null stage0 selects the diffuse-only pipeline for disabled texture stages.
+// The backend owns all data needed beyond the span's call lifetime.
+class Win32D3d9TextureBackend {
+public:
+    virtual ~Win32D3d9TextureBackend() = default;
+    [[nodiscard]] virtual bool supports_stage0_texture() const = 0;
+    virtual std::unique_ptr<Win32D3d9Surface> create_texture(std::uint32_t width, std::uint32_t height) = 0;
+    virtual std::uint32_t upload_texture(Win32D3d9Surface& texture, std::span<const std::byte> tight_bgra) = 0;
+    virtual std::uint32_t draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
+        const Win32D3d9DrawState& state) = 0;
+};
+
 // Optional support for full clears of standalone A8 and selected depth attachments.
 class Win32D3d9ExplicitClearBackend {
 public:
@@ -158,7 +185,7 @@ public:
 // Concurrent callers keep their object references live and use stacks and outputs disjoint
 // from each other and from the arena. The bridge and memory must outlive all calls.
 // An opted-in backend can provide implicit windowed attachments and deliver a
-// host-owned frame to an explicit sink. The bridge has no swapchain, textures or raster pipeline.
+// host-owned frame to an explicit sink and implement the bounded draw and texture profiles.
 class Win32D3d9 {
 public:
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend);

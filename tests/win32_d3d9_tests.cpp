@@ -183,7 +183,7 @@ struct ProbeBackend : Win32D3d9Backend {
     std::uint32_t result{};
 };
 
-struct DrawProbeBackend final : ProbeBackend, Win32D3d9DrawBackend {
+struct DrawProbeBackend : ProbeBackend, Win32D3d9DrawBackend {
     std::uint32_t draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) override {
         const auto& target = static_cast<const ProbeSurface&>(color).description;
@@ -202,6 +202,54 @@ struct DrawProbeBackend final : ProbeBackend, Win32D3d9DrawBackend {
     std::uint32_t draw_result{};
     Win32D3d9DrawState draw_state{};
     std::vector<Win32D3d9XyzrhwDiffuseVertex> last_vertices;
+};
+
+struct TextureProbeBackend final : DrawProbeBackend, Win32D3d9TextureBackend {
+    [[nodiscard]] bool supports_stage0_texture() const override { return enabled; }
+
+    std::unique_ptr<Win32D3d9Surface> create_texture(std::uint32_t width, std::uint32_t height) override {
+        ++texture_creations;
+        auto texture = std::make_unique<ProbeSurface>(Win32D3d9SurfaceDesc{width, height, D3DFMT_A8R8G8B8}, live);
+        last_texture = texture.get();
+        return texture;
+    }
+
+    std::uint32_t upload_texture(Win32D3d9Surface& texture, std::span<const std::byte> bgra) override {
+        ++texture_uploads;
+        auto& resource = static_cast<ProbeSurface&>(texture);
+        check(&resource == last_texture && bgra.size() ==
+                  Win32D3d9Frame::bgra_size(resource.description.width, resource.description.height),
+              "Texture upload changed identity or tight BGRA byte size");
+        if (texture_upload_result == S_OK) {
+            std::memcpy(resource.pixels.data(), bgra.data(), bgra.size());
+        }
+        return texture_upload_result;
+    }
+
+    std::uint32_t draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
+        const Win32D3d9DrawState& state) override {
+        check(static_cast<const ProbeSurface&>(color).description.implicit_color &&
+                  static_cast<const ProbeSurface&>(depth).description.format == D3DFMT_D24S8 &&
+                  (!stage0 || stage0 == last_texture) && vertices.size() == 3,
+              "Textured UP selected the wrong implicit attachments, texture or primitive count");
+        ++texture_draws;
+        sampled = stage0 != nullptr;
+        last_uv = {vertices[0].u, vertices[0].v, vertices[2].u, vertices[2].v};
+        last_diffuse = vertices[1].diffuse;
+        draw_state = state;
+        return draw_result;
+    }
+
+    bool enabled{true};
+    bool sampled{};
+    std::size_t texture_creations{};
+    std::size_t texture_uploads{};
+    std::size_t texture_draws{};
+    std::uint32_t texture_upload_result{};
+    std::uint32_t last_diffuse{};
+    std::array<float, 4> last_uv{};
+    ProbeSurface* last_texture{};
 };
 
 struct ExplicitClearProbeBackend final : ProbeBackend, Win32D3d9ExplicitClearBackend {
@@ -1142,6 +1190,156 @@ void verify_explicit_alpha_depth_clear(std::uint32_t depth_format) {
           "Bound zero-public-ref surfaces kept their device or factory alive");
     std::printf("PASS: explicit A8/depth%u supports either binding order, checked full clear and native zero-ref ownership\n",
                 depth_format);
+}
+
+void verify_stage0_texture() {
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
+    const auto query = [](Fixture& guest, std::uint32_t factory, std::uint32_t usage = 0,
+                          std::uint32_t format = D3DFMT_A8R8G8B8) {
+        return guest.method(factory, 10, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, D3DRTYPE_TEXTURE, format});
+    };
+    {
+        auto disabled_backend = std::make_shared<TextureProbeBackend>();
+        disabled_backend->enabled = false;
+        Fixture disabled(desktop, disabled_backend);
+        const auto factory = disabled.factory();
+        const auto device = disabled.device(factory);
+        check(query(disabled, factory) == not_available && disabled.refuses(disabled.entry(device, 23)),
+              "A disabled texture backend advertised the optional texture path");
+        check(disabled.method(device, 2, {}) == 0 && disabled.method(factory, 2, {}) == 0,
+              "Disabled texture fixture retained objects");
+    }
+    auto backend = std::make_shared<TextureProbeBackend>();
+    backend->offer_pair = true;
+    Fixture guest(desktop, backend);
+    const auto factory = guest.factory();
+    check(query(guest, factory) == S_OK && query(guest, factory, D3DUSAGE_RENDERTARGET) == not_available &&
+              query(guest, factory, 0, D3DFMT_X8R8G8B8) == not_available && !backend->texture_creations,
+          "CheckDeviceFormat broadened textured capability or allocated a resource");
+
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 4, D3DFMT_A8R8G8B8, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+    };
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + 4 * index, params[index]);
+    }
+    check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, multithreaded_software, guest.parameters, guest.out}) == S_OK,
+          "Texture fixture could not create its windowed device");
+    const auto device = guest.get(guest.out);
+    const auto create = [&](std::uint32_t width, std::uint32_t levels, std::uint32_t pool,
+                            std::uint32_t result = Fixture::out) {
+        return guest.method(device, 23, {width, 2, levels, 0, D3DFMT_A8R8G8B8, pool, result, 0});
+    };
+    check(create(0, 1, D3DPOOL_MANAGED) == invalid_call && !guest.get(guest.out) &&
+              create(win32_d3d9_stage0_texture_max_extent + 1, 1, D3DPOOL_MANAGED) == invalid_call &&
+              create(2, 2, D3DPOOL_MANAGED) == invalid_call && create(2, 1, D3DPOOL_DEFAULT) == invalid_call &&
+              create(2, 1, D3DPOOL_MANAGED, Fixture::read_only) == bad_pointer && !backend->texture_creations,
+          "Malformed texture creation had a side effect");
+    check(create(2, 1, D3DPOOL_MANAGED) == S_OK && backend->texture_creations == 1,
+          "Managed one-level A8 texture creation failed");
+    const auto texture = guest.get(guest.out);
+    check(guest.method(texture, 10, {}) == D3DRTYPE_TEXTURE && guest.method(texture, 13, {}) == 1 &&
+              guest.method(texture, 17, {1, guest.out}) == invalid_call &&
+              guest.method(texture, 17, {0, guest.out}) == S_OK && guest.get(guest.out) == D3DFMT_A8R8G8B8 &&
+              guest.get(guest.out + 12) == D3DPOOL_MANAGED && guest.get(guest.out + 24) == 2 &&
+              guest.get(guest.out + 28) == 2,
+          "Texture level metadata was not marshaled as guest D3D9");
+
+    check(guest.method(device, 28, {2, 2, D3DFMT_A8R8G8B8, 0, 0, 0, guest.out, 0}) == S_OK,
+          "Texture/standalone-surface discrimination fixture could not create its render target");
+    const auto standalone = guest.get(guest.out);
+    check(guest.method(device, 34, {texture, 0, standalone, 0, D3DTEXF_NONE}) == invalid_call &&
+              guest.method(device, 34, {standalone, 0, texture, 0, D3DTEXF_NONE}) == invalid_call &&
+              !backend->calls && guest.method(standalone, 2, {}) == 0,
+          "StretchRect confused a texture object with a surface interface");
+
+    const auto lock = [&](std::uint32_t level, std::uint32_t flags, std::uint32_t result = Fixture::out) {
+        return guest.method(texture, 19, {level, result, 0, flags});
+    };
+    const auto unlock = [&] { return guest.method(texture, 20, {0}); };
+    check(lock(1, 0) == invalid_call && lock(0, D3DLOCK_DISCARD) == invalid_call &&
+              guest.method(texture, 19, {0, guest.out, guest.scratch, 0}) == invalid_call &&
+              lock(0, 0, Fixture::read_only) == bad_pointer && unlock() == invalid_call &&
+              lock(0, 0) == S_OK && guest.get(guest.out) == 8 && lock(0, 0) == invalid_call,
+          "Texture LockRect accepted invalid state or lost tight pitch");
+    const auto bits = guest.get(guest.out + 4);
+    constexpr std::array<std::uint32_t, 4> pixels{0x351f2d44u, 0x697f6639u, 0xab836263u, 0xe44c9382u};
+    for (std::uint32_t index = 0; index < pixels.size(); ++index) {
+        guest.put(bits + index * 4, pixels[index]);
+    }
+    backend->texture_upload_result = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    check(unlock() == backend->texture_upload_result && backend->texture_uploads == 1 && lock(0, 0) == invalid_call,
+          "Failed upload lost the writable staging lock");
+    backend->texture_upload_result = S_OK;
+    check(unlock() == S_OK && backend->texture_uploads == 2 &&
+              std::ranges::equal(std::span(backend->last_texture->pixels).first(pixels.size()), pixels) &&
+              lock(0, D3DLOCK_READONLY) == S_OK && guest.get(guest.get(guest.out + 4)) == pixels.front(),
+          "Managed texture unlock or read-only staging lost authored bytes");
+    guest.put(guest.get(guest.out + 4), 0);
+    check(unlock() == S_OK && backend->texture_uploads == 2 && backend->last_texture->pixels.front() == pixels.front(),
+          "Read-only lock performed an upload");
+
+    const auto set_texture = [&](std::uint32_t value) { return guest.method(device, 65, {0, value}); };
+    const auto get_texture = [&] { return guest.method(device, 64, {0, guest.out}); };
+    const auto stage = [&](std::uint32_t selector, std::uint32_t value) {
+        return guest.method(device, 67, {0, selector, value});
+    };
+    const auto sampler = [&](std::uint32_t selector, std::uint32_t value) {
+        return guest.method(device, 69, {0, selector, value});
+    };
+    check(guest.method(device, 65, {1, texture}) == invalid_call && set_texture(device) == invalid_call &&
+              get_texture() == S_OK && !guest.get(guest.out) && set_texture(texture) == S_OK &&
+              guest.method(texture, 2, {}) == 0 && get_texture() == S_OK && guest.get(guest.out) == texture &&
+              guest.method(texture, 2, {}) == 0 && backend->live == 3,
+          "Texture binding did not retain storage and COM identity independently of public references");
+    constexpr auto fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+    constexpr auto data = Fixture::scratch + 1;
+    constexpr std::uint32_t stride = 28;
+    constexpr std::array<std::array<float, 4>, 3> coordinates{{
+        {0.5f, 0.5f, 0.0f, 0.0f}, {3.5f, 0.5f, 1.0f, 0.0f}, {0.5f, 3.5f, 0.0f, 1.0f},
+    }};
+    constexpr std::uint32_t diffuse = 0x9426bb12u;
+    for (std::uint32_t index = 0; index < coordinates.size(); ++index) {
+        const auto address = data + index * stride;
+        guest.put(address, std::bit_cast<std::uint32_t>(coordinates[index][0]));
+        guest.put(address + 4, std::bit_cast<std::uint32_t>(coordinates[index][1]));
+        guest.put(address + 8, std::bit_cast<std::uint32_t>(0.5f));
+        guest.put(address + 12, std::bit_cast<std::uint32_t>(1.0f));
+        guest.put(address + 16, diffuse);
+        guest.put(address + 20, std::bit_cast<std::uint32_t>(coordinates[index][2]));
+        guest.put(address + 24, std::bit_cast<std::uint32_t>(coordinates[index][3]));
+    }
+    const auto draw = [&] { return guest.method(device, 83, {D3DPT_TRIANGLELIST, 1, data, stride}); };
+    check(guest.method(device, 89, {fvf}) == S_OK && draw() == invalid_call &&
+              guest.method(device, 41, {}) == S_OK && draw() == invalid_call && !backend->texture_draws,
+          "Textured UP accepted a missing scene or unsupported default stage");
+    check(stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1) == S_OK && stage(D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) == S_OK &&
+              stage(D3DTSS_COLORARG1, D3DTA_TEXTURE) == S_OK && stage(D3DTSS_ALPHAARG1, D3DTA_TEXTURE) == S_OK &&
+              sampler(D3DSAMP_MINFILTER, D3DTEXF_POINT) == S_OK && sampler(D3DSAMP_MAGFILTER, D3DTEXF_POINT) == S_OK &&
+              sampler(D3DSAMP_MIPFILTER, D3DTEXF_NONE) == S_OK && sampler(D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP) == S_OK &&
+              sampler(D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP) == S_OK && draw() == S_OK && backend->sampled &&
+              backend->texture_draws == 1 && backend->last_uv == std::array{0.0f, 0.0f, 0.0f, 1.0f} &&
+              backend->last_diffuse == diffuse,
+          "Point-clamp textured UP did not forward valid unaligned UV and diffuse values");
+    guest.put(data + stride + 20, 0x7f800000u);
+    check(draw() == invalid_call && backend->texture_draws == 1,
+          "Textured UP submitted a nonfinite guest UV");
+    guest.put(data + stride + 20, std::bit_cast<std::uint32_t>(1.0f));
+    check(sampler(D3DSAMP_MINFILTER, D3DTEXF_LINEAR) == invalid_call &&
+              stage(D3DTSS_COLORARG1, D3DTA_DIFFUSE) == invalid_call && draw() == S_OK && backend->sampled &&
+              backend->texture_draws == 2,
+          "Unsupported texture state changed validated point sampling");
+    check(stage(D3DTSS_COLOROP, D3DTOP_DISABLE) == S_OK && draw() == invalid_call &&
+              stage(D3DTSS_ALPHAOP, D3DTOP_DISABLE) == S_OK && draw() == S_OK &&
+              !backend->sampled && backend->texture_draws == 3 && guest.method(device, 42, {}) == S_OK,
+          "Disabled stage did not use the diffuse-only path");
+    check(set_texture(0) == S_OK && get_texture() == S_OK && guest.get(guest.out) == 0 &&
+              backend->live == 2 && create(2, 1, D3DPOOL_MANAGED) == S_OK && guest.get(guest.out) == texture,
+          "Unbinding a zero-public-ref texture did not retire its guest slot");
+    check(set_texture(texture) == S_OK && guest.method(texture, 2, {}) == 0 &&
+              guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && backend->live == 0,
+          "Texture binding pinned the device after final release");
+    std::puts("PASS: managed stage-0 A8 texture upload, point-clamp draw, disabled stage and COM retention");
 }
 
 void verify_draw_primitive_up(std::uint32_t color_format) {
@@ -2315,6 +2513,7 @@ int main() {
         verify_explicit_alpha_depth_clear(D3DFMT_D16);
         verify_explicit_alpha_depth_clear(D3DFMT_D24S8);
         verify_explicit_alpha_depth_clear(D3DFMT_D24X8);
+        verify_stage0_texture();
         verify_draw_primitive_up(D3DFMT_A8R8G8B8);
         verify_draw_primitive_up(D3DFMT_X8R8G8B8);
         verify_standalone_copy_targets(D3DFMT_R5G6B5);

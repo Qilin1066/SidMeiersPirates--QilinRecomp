@@ -785,6 +785,127 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             std::printf("PASS: eight guest DrawPrimitiveUP frames matched native RGB, %s alpha, half-pixel, cull and depth behavior\n",
                         alpha_mask ? "opaque X8" : "guest A8");
         }
+        if (call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE,
+                                       D3DFMT_A8R8G8B8}) == S_OK) {
+            constexpr std::uint32_t side = 8;
+            constexpr std::uint32_t vertex_data = base + 0x400;
+            constexpr std::uint32_t guard = 0x13579bdfu;
+            constexpr std::uint32_t diffuse = 0x7e2468acu;
+            constexpr std::array texture_pixels{0x24f1b307u, 0x689a28dcu, 0xa411cd62u, 0xe7b6295bu};
+            constexpr std::array replacement_pixels{0x2f9d63e1u, 0x4d6e1f39u, 0x8b17c6a4u, 0xf8348d21u};
+            constexpr std::array<std::uint32_t, 14> textured_parameters{
+                side, side, D3DFMT_A8R8G8B8, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
+                D3DFMT_D24S8, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_DEFAULT,
+            };
+            for (std::size_t parameter = 0; parameter < textured_parameters.size(); ++parameter) {
+                put(parameters + static_cast<std::uint32_t>(parameter * 4), textured_parameters[parameter]);
+            }
+            require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                               parameters, device_out}) == S_OK,
+                    "Could not create the guest textured drawing device");
+            const auto textured_device = get(device_out);
+            require(call(method(textured_device, 18), {textured_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, source_out}) == S_OK,
+                    "Could not fetch the textured drawing target");
+            const auto target = get(source_out);
+            require(call(method(target, 13), {target, description_out, 0, 0}) == S_OK &&
+                        get(description_out) == side * 4, "Could not lock the textured background");
+            const auto target_pixels = get(description_out + 4);
+            for (std::uint32_t pixel = 0; pixel < side * side; ++pixel) {
+                put(target_pixels + 4 * pixel, guard);
+            }
+            require(call(method(target, 14), {target}) == S_OK && call(method(target, 2), {target}) == 0 &&
+                        call(method(textured_device, 23), {textured_device, 2, 2, 1, 0, D3DFMT_A8R8G8B8,
+                                                           D3DPOOL_MANAGED, source_out, 0}) == S_OK,
+                    "Could not seed the textured background or create the managed guest texture");
+            const auto texture = get(source_out);
+            const auto upload = [&](const std::array<std::uint32_t, 4>& texels) {
+                require(call(method(texture, 19), {texture, 0, description_out, 0, 0}) == S_OK,
+                        "Could not lock the managed guest texture");
+                const auto pitch = get(description_out);
+                const auto data = get(description_out + 4);
+                require(pitch >= 8, "Guest texture lock returned a short pitch");
+                for (std::uint32_t pixel = 0; pixel < texels.size(); ++pixel) {
+                    put(data + (pixel / 2) * pitch + 4 * (pixel % 2), texels[pixel]);
+                }
+                require(call(method(texture, 20), {texture, 0}) == S_OK, "Could not upload the managed guest texture");
+            };
+            const auto stage = [&](std::uint32_t state, std::uint32_t value) {
+                require(call(method(textured_device, 67), {textured_device, 0, state, value}) == S_OK,
+                        "Could not set the guest stage-0 combiner");
+            };
+            stage(D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            stage(D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+            for (const auto [state, value] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{
+                {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
+                 {D3DSAMP_MIPFILTER, D3DTEXF_NONE}, {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP},
+                 {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}}}) {
+                require(call(method(textured_device, 69), {textured_device, 0, state, value}) == S_OK,
+                        "Could not set the guest stage-0 point/clamp sampler");
+            }
+            require(call(method(textured_device, 65), {textured_device, 0, texture}) == S_OK &&
+                        call(method(textured_device, 89), {textured_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1}) == S_OK,
+                    "Could not bind the managed texture and textured FVF");
+            constexpr std::array vertex_order{0u, 1u, 2u, 2u, 1u, 3u};
+            auto address = vertex_data;
+            for (const auto corner : vertex_order) {
+                const auto u = static_cast<float>(corner % 2);
+                const auto v = static_cast<float>(corner / 2);
+                const std::array vertex{
+                    std::bit_cast<std::uint32_t>(0.5f + 6.0f * u), std::bit_cast<std::uint32_t>(0.5f + 6.0f * v),
+                    std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(1.0f), diffuse,
+                    std::bit_cast<std::uint32_t>(u), std::bit_cast<std::uint32_t>(v),
+                };
+                for (const auto word : vertex) {
+                    put(address, word);
+                    address += 4;
+                }
+            }
+            const auto draw_frame = [&](const std::array<std::uint32_t, 4>* sampled) {
+                const auto count = frames.size();
+                require(call(method(textured_device, 41), {textured_device}) == S_OK &&
+                            call(method(textured_device, 83), {textured_device, D3DPT_TRIANGLELIST, 2, vertex_data, 28}) == S_OK &&
+                            call(method(textured_device, 42), {textured_device}) == S_OK &&
+                            call(method(textured_device, 17), {textured_device, 0, 0, 0, 0}) == S_OK &&
+                            frames.size() == count + 1, "Textured UP draw did not deliver one guest frame");
+                const auto& frame = frames.back();
+                require(frame.width == side && frame.height == side && frame.guest_format == D3DFMT_A8R8G8B8 &&
+                            frame.bgra.size() == side * side * 4, "Textured UP frame lost its shape");
+                for (std::size_t y = 0; y < side; ++y) {
+                    for (std::size_t x = 0; x < side; ++x) {
+                        const bool inside = x >= 1 && x < 7 && y >= 1 && y < 7;
+                        const std::size_t texel = (y >= 4 ? 2u : 0u) + (x >= 4 ? 1u : 0u);
+                        const auto expected = inside ? (sampled ? (*sampled)[texel] : diffuse) : guard;
+                        require(x86_abi::read32(frame.bgra, 4 * (y * side + x)) == expected,
+                                "Textured UP frame differed from exact authored BGRA");
+                    }
+                }
+            };
+            upload(texture_pixels);
+            stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            stage(D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+            draw_frame(&texture_pixels);
+            stage(D3DTSS_COLOROP, D3DTOP_DISABLE);
+            stage(D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+            draw_frame(nullptr);
+            upload(replacement_pixels);
+            stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            stage(D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+            // Stretch the UV range beyond both edges. Point clamp still yields the same four blocks.
+            address = vertex_data;
+            for (const auto corner : vertex_order) {
+                put(address + 20, std::bit_cast<std::uint32_t>(2.0f * static_cast<float>(corner % 2) - 0.5f));
+                put(address + 24, std::bit_cast<std::uint32_t>(2.0f * static_cast<float>(corner / 2) - 0.5f));
+                address += 28;
+            }
+            draw_frame(&replacement_pixels);
+            require(call(method(textured_device, 65), {textured_device, 0, 0}) == S_OK &&
+                        call(method(texture, 2), {texture}) == 0 &&
+                        call(method(textured_device, 2), {textured_device}) == 0,
+                    "Could not retire the guest textured drawing objects");
+            std::puts("PASS: guest Vulkan point texture, stage-disabled diffuse and repeated upload matched exact BGRA");
+        } else {
+            std::puts("SKIP: guest textured UP requires Vulkan BGRA8 sampling and D24S8");
+        }
         // The bridge must destroy the still-live guest surfaces before its device.
     } else {
         require(first == static_cast<std::uint32_t>(D3DERR_DEVICELOST) && second == S_OK &&

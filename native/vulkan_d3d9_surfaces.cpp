@@ -2,6 +2,7 @@
 
 #include "vulkan_geometry_staging.hpp"
 #include "vulkan_graphics_pipeline_cache.hpp"
+#include "vulkan_sampler_cache.hpp"
 #include "vulkan_smoke.hpp"
 
 #include <windows.h>
@@ -9,12 +10,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace pirates::smoke {
@@ -67,9 +70,9 @@ DisplaySnapshot primary_display_snapshot() {
 
 class OwnedSurface final : public Win32D3d9Surface {
 public:
-    OwnedSurface(std::shared_ptr<VulkanSurfaceStore> store, const Win32D3d9SurfaceDesc& desc)
+    OwnedSurface(std::shared_ptr<VulkanSurfaceStore> store, const Win32D3d9SurfaceDesc& desc, bool texture = false)
         : store(std::move(store)), guest_format(desc.format), implicit_color(desc.implicit_color && !desc.depth_stencil),
-          lockable(implicit_color && desc.lockable) {}
+          lockable(implicit_color && desc.lockable), texture(texture) {}
 
     ~OwnedSurface() override {
         if (id != VulkanSurfaceId{}) {
@@ -82,6 +85,7 @@ public:
     const std::uint32_t guest_format;
     const bool implicit_color;
     const bool lockable;
+    const bool texture;
     bool initialized{};
 };
 
@@ -325,14 +329,57 @@ constexpr std::uint32_t up_fragment_spirv[]{
     0x00010038,
 };
 
+// FS: target = texture(stage0, diffuse.xy). The shared vertex shader forwards UV in the varying for this pipeline.
+constexpr std::uint32_t up_texture_fragment_spirv[]{
+    0x07230203, 0x00010000, 0, 21, 0,
+    0x00020011, 1, // OpCapability Shader
+    0x0003000e, 0, 1, // OpMemoryModel Logical GLSL450
+    0x0007000f, 4, 14, 0x6e69616d, 0, 11, 12, // OpEntryPoint Fragment
+    0x00030010, 14, 7, // OriginUpperLeft
+    0x00040047, 11, 30, 0, // coordinate input, Location 0
+    0x00040047, 12, 30, 0, // target output, Location 0
+    0x00040047, 13, 34, 0, // stage0, DescriptorSet 0
+    0x00040047, 13, 33, 0, // stage0, Binding 0
+    0x00020013, 1, // void
+    0x00030016, 2, 32, // float
+    0x00040017, 3, 2, 4, // vec4
+    0x00040017, 4, 2, 2, // vec2
+    0x00090019, 5, 2, 1, 0, 0, 0, 1, 0, // sampled 2D image
+    0x0003001b, 6, 5, // combined image sampler
+    0x00030021, 7, 1, // void()
+    0x00040020, 8, 1, 3, // input vec4 pointer
+    0x00040020, 9, 3, 3, // output vec4 pointer
+    0x00040020, 10, 0, 6, // uniform constant combined image sampler pointer
+    0x0004003b, 8, 11, 1,
+    0x0004003b, 9, 12, 3,
+    0x0004003b, 10, 13, 0,
+    0x0004002b, 2, 20, 0, // float zero
+    0x00050036, 1, 14, 0, 7,
+    0x000200f8, 15,
+    0x0004003d, 3, 16, 11, // load coordinate varying
+    0x0007004f, 4, 17, 16, 16, 0, 1, // xy
+    0x0004003d, 6, 18, 13, // load sampled image
+    0x00070058, 3, 19, 18, 17, 2, 20, // image sample at LOD zero
+    0x0003003e, 12, 19,
+    0x000100fd,
+    0x00010038,
+};
+
 constexpr auto up_color_format = vk::Format::eB8G8R8A8Unorm;
 constexpr auto up_depth_format = vk::Format::eD24UnormS8Uint;
 constexpr auto up_color_layout = Layout::eColorAttachmentOptimal;
 constexpr auto up_depth_layout = Layout::eDepthStencilAttachmentOptimal;
 
+constexpr auto up_texture_layout = Layout::eShaderReadOnlyOptimal;
+constexpr auto up_texture_usage = Usage::eSampled | Usage::eTransferDst;
+
+VulkanSurfaceDesc texture_description(std::uint32_t width, std::uint32_t height) noexcept {
+    return {.format = up_color_format, .extent = {width, height}, .usage = up_texture_usage};
+}
+
 struct UpVertex {
     std::array<float, 4> position;
-    std::array<float, 4> color;
+    std::array<float, 4> varying; // RGBA or UV for the selected fragment pipeline.
 };
 
 vk::raii::RenderPass create_up_pass(const vk::raii::Device& device) {
@@ -355,18 +402,70 @@ vk::raii::RenderPass create_up_pass(const vk::raii::Device& device) {
 }
 
 GraphicsPipelineCache create_up_pipeline_cache(const vk::raii::Device& device, vk::PipelineLayout layout,
-                                               vk::RenderPass pass) {
+                                               vk::RenderPass pass,
+                                               std::span<const std::uint32_t> fragment = up_fragment_spirv) {
     constexpr std::array bindings{vk::VertexInputBindingDescription{.stride = sizeof(UpVertex)}};
     constexpr std::array attributes{
         vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32A32Sfloat,
             .offset = offsetof(UpVertex, position)},
         vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32A32Sfloat,
-            .offset = offsetof(UpVertex, color)},
+            .offset = offsetof(UpVertex, varying)},
     };
     return GraphicsPipelineCache(device, create_shader_module(device, up_vertex_spirv),
-        create_shader_module(device, up_fragment_spirv),
+        create_shader_module(device, fragment),
         GraphicsPipelineFamily{.layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes}, 8);
 }
+
+vk::raii::DescriptorSetLayout create_up_texture_set_layout(const vk::raii::Device& device) {
+    constexpr vk::DescriptorSetLayoutBinding binding{.descriptorType = vk::DescriptorType::eCombinedImageSampler,
+        .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment};
+    return device.createDescriptorSetLayout({.bindingCount = 1, .pBindings = &binding});
+}
+
+vk::raii::DescriptorPool create_up_texture_pool(const vk::raii::Device& device) {
+    constexpr vk::DescriptorPoolSize size{.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = 1};
+    return device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size});
+}
+
+class UpTexturePipeline {
+public:
+    UpTexturePipeline(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::RenderPass pass)
+        : device_(device), samplers_(physical, device), sampler_(samplers_.acquire({
+              .address_u = vk::SamplerAddressMode::eClampToEdge,
+              .address_v = vk::SamplerAddressMode::eClampToEdge,
+              .address_w = vk::SamplerAddressMode::eClampToEdge, .max_lod = 0.0f,
+          })),
+          set_layout_(create_up_texture_set_layout(device)),
+          layout_(device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*set_layout_})),
+          pool_(create_up_texture_pool(device)),
+          sets_(device.allocateDescriptorSets({.descriptorPool = *pool_, .descriptorSetCount = 1,
+                                                .pSetLayouts = &*set_layout_})),
+          pipelines_(create_up_pipeline_cache(device, *layout_, pass, up_texture_fragment_spirv)) {}
+
+    [[nodiscard]] auto pipeline(const GraphicsPipelineState& state) { return pipelines_.acquire(state); }
+
+    void bind_texture(const VulkanSurface& texture) const {
+        const vk::DescriptorImageInfo info{.sampler = **sampler_, .imageView = texture.view(),
+                                           .imageLayout = up_texture_layout};
+        device_.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet = *sets_.front(), .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &info}, {});
+    }
+
+    void bind_draw(const vk::raii::CommandBuffer& command) const {
+        command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout_, 0, *sets_.front(), {});
+    }
+
+private:
+    const vk::raii::Device& device_;
+    SamplerCache samplers_;
+    SamplerCache::Lease sampler_;
+    vk::raii::DescriptorSetLayout set_layout_;
+    vk::raii::PipelineLayout layout_;
+    vk::raii::DescriptorPool pool_;
+    std::vector<vk::raii::DescriptorSet> sets_;
+    GraphicsPipelineCache pipelines_;
+};
 
 } // namespace
 
@@ -374,12 +473,13 @@ class VulkanD3d9TransferQueue::DrawQueue {
 public:
     DrawQueue(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
               const vk::raii::Queue& queue, std::uint32_t family)
-        : device_(device), queue_(queue), pass_(create_up_pass(device)), layout_(device.createPipelineLayout({})),
+        : physical_(physical), device_(device), queue_(queue), pass_(create_up_pass(device)), layout_(device.createPipelineLayout({})),
           pipelines_(create_up_pipeline_cache(device, *layout_, *pass_)),
           staging_(physical, device, queue, family, 2, sizeof(UpVertex) * 6) {}
 
-    std::uint32_t draw(const VulkanSurface& color, const VulkanSurface& depth,
-        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
+    template<class Vertex>
+    std::uint32_t draw(const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
+        std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
         constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
         const auto extent = color.description().extent;
         const float width = static_cast<float>(extent.width);
@@ -397,7 +497,17 @@ public:
             const auto channel = [&](unsigned shift) {
                 return static_cast<float>((input.diffuse >> shift) & 255u) / 255.0f;
             };
-            converted.push_back({position, {channel(16), channel(8), channel(0), channel(24)}});
+            auto varying = std::array{channel(16), channel(8), channel(0), channel(24)};
+            if constexpr (std::is_same_v<Vertex, Win32D3d9XyzrhwDiffuseTextureVertex>) {
+                if (texture) {
+                    if (!(std::abs(input.u) <= win32_d3d9_stage0_texture_uv_bound &&
+                          std::abs(input.v) <= win32_d3d9_stage0_texture_uv_bound)) {
+                        return invalid;
+                    }
+                    varying = {input.u, input.v, 0.0f, 1.0f};
+                }
+            }
+            converted.push_back({position, varying});
         }
         GraphicsPipelineState pipeline_state{
             .depth_test = true, .depth_write = true,
@@ -409,7 +519,13 @@ public:
             // X8 surfaces are initialized and uploaded with alpha 255. Retain that byte when rasterizing.
             pipeline_state.blend.colorWriteMask &= ~vk::ColorComponentFlagBits::eA;
         }
-        const auto pipeline = pipelines_.acquire(pipeline_state);
+        if (texture) {
+            if (!textured_) {
+                textured_.emplace(physical_, device_, *pass_);
+            }
+            textured_->bind_texture(*texture);
+        }
+        const auto pipeline = texture ? textured_->pipeline(pipeline_state) : pipelines_.acquire(pipeline_state);
         const std::array views{color.view(), depth.view()};
         const auto framebuffer = device_.createFramebuffer({.renderPass = *pass_, .attachmentCount = 2,
             .pAttachments = views.data(), .width = extent.width, .height = extent.height, .layers = 1});
@@ -429,11 +545,19 @@ public:
                         Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite, true, entering),
                 };
                 command.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers.data()});
+                if (texture) {
+                    const auto sampled = surface_barrier(*texture, up_texture_layout, Stage::eFragmentShader,
+                                                         Access::eShaderSampledRead, true, entering);
+                    command.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &sampled});
+                }
             };
             transition(true);
             command.beginRenderPass({.renderPass = *pass_, .framebuffer = *framebuffer, .renderArea = {.extent = extent}},
                                     vk::SubpassContents::eInline);
             command.bindPipeline(vk::PipelineBindPoint::eGraphics, **pipeline);
+            if (texture) {
+                textured_->bind_draw(command);
+            }
             command.setViewport(0, vk::Viewport{.width = width, .height = height, .maxDepth = 1.0f});
             command.setScissor(0, vk::Rect2D{.extent = extent});
             command.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, 0);
@@ -468,11 +592,13 @@ public:
     }
 
 private:
+    const vk::raii::PhysicalDevice& physical_;
     const vk::raii::Device& device_;
     const vk::raii::Queue& queue_;
     vk::raii::RenderPass pass_;
     vk::raii::PipelineLayout layout_;
     GraphicsPipelineCache pipelines_;
+    std::optional<UpTexturePipeline> textured_;
     DynamicGeometryStaging staging_;
 };
 
@@ -483,13 +609,14 @@ VulkanD3d9TransferQueue::VulkanD3d9TransferQueue(const vk::raii::Device& device,
 
 VulkanD3d9TransferQueue::~VulkanD3d9TransferQueue() = default;
 
+template<class Vertex>
 std::uint32_t VulkanD3d9TransferQueue::draw_primitive_up(const vk::raii::PhysicalDevice& physical,
-    const VulkanSurface& color, const VulkanSurface& depth,
-    std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
+    const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
+    std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
     if (!draw_queue_) {
         draw_queue_ = std::make_unique<DrawQueue>(physical, device_, queue_, queue_family_);
     }
-    return draw_queue_->draw(color, depth, vertices, state, opaque_color);
+    return draw_queue_->draw(color, depth, texture, vertices, state, opaque_color);
 }
 
 std::uint32_t VulkanD3d9TransferQueue::initialize_opaque_color(const VulkanSurface& surface) {
@@ -681,7 +808,7 @@ std::uint32_t VulkanD3d9TransferQueue::read_color(const vk::raii::PhysicalDevice
 }
 
 std::uint32_t VulkanD3d9TransferQueue::write_bgra(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
-                                                 std::span<const std::byte> pixels, bool opaque) {
+                                                 std::span<const std::byte> pixels, bool opaque, bool initialized) {
     const PixelStaging staging(device_, physical, pixels.size(), vk::BufferUsageFlagBits::eTransferSrc);
     if (!*staging.storage) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
@@ -705,7 +832,7 @@ std::uint32_t VulkanD3d9TransferQueue::write_bgra(const vk::raii::PhysicalDevice
     const auto extent = surface.description().extent;
     return submit_surface_work(device_, queue_, *pool_, [&](const vk::raii::CommandBuffer& command) {
         constexpr auto layout = Layout::eTransferDstOptimal;
-        const auto destination = surface_barrier(surface, layout, Stage::eCopy, Access::eTransferWrite, true, true);
+        const auto destination = surface_barrier(surface, layout, Stage::eCopy, Access::eTransferWrite, initialized, true);
         constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eHost, .srcAccessMask = Access::eHostWrite,
             .dstStageMask = Stage::eCopy, .dstAccessMask = Access::eTransferRead};
         command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host,
@@ -870,8 +997,72 @@ std::uint32_t VulkanD3d9Surfaces::clear_explicit_alpha_depth(Win32D3d9Surface& c
     return static_cast<std::uint32_t>(E_FAIL);
 }
 
+bool VulkanD3d9Surfaces::supports_stage0_texture() const {
+    return supports_attachment_pair(D3DFMT_A8R8G8B8, D3DFMT_D24S8) &&
+           store_->supports(texture_description(win32_d3d9_stage0_texture_max_extent, win32_d3d9_stage0_texture_max_extent));
+}
+
+std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_texture(std::uint32_t width, std::uint32_t height) {
+    if (!transfer_queue_ || !width || !height || width > win32_d3d9_stage0_texture_max_extent || height > win32_d3d9_stage0_texture_max_extent ||
+        !store_->supports(texture_description(width, height))) {
+        return nullptr;
+    }
+    auto texture = std::make_unique<OwnedSurface>(store_, Win32D3d9SurfaceDesc{width, height, D3DFMT_A8R8G8B8}, true);
+    try {
+        texture->id = store_->create(texture_description(width, height));
+    } catch (const vk::FormatNotSupportedError&) {
+        return nullptr;
+    } catch (const vk::OutOfDeviceMemoryError&) {
+        throw std::bad_alloc();
+    } catch (const vk::OutOfHostMemoryError&) {
+        throw std::bad_alloc();
+    }
+    return texture;
+}
+
+std::uint32_t VulkanD3d9Surfaces::upload_texture(Win32D3d9Surface& texture,
+                                                   std::span<const std::byte> tight_bgra) try {
+    if (!transfer_queue_) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    }
+    auto* owned = dynamic_cast<OwnedSurface*>(&texture);
+    if (!owned || owned->store != store_ || !owned->texture) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    const auto image = store_->acquire(owned->id);
+    const auto [width, height] = image->description().extent;
+    if (Win32D3d9Frame::bgra_size(width, height) != tight_bgra.size()) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    const auto result = transfer_queue_->write_bgra(physical_, *image, tight_bgra, false, owned->initialized);
+    if (result == S_OK) {
+        owned->initialized = true;
+    }
+    return result;
+} catch (const vk::DeviceLostError&) {
+    return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+} catch (const vk::OutOfDeviceMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::OutOfHostMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::SystemError&) {
+    return static_cast<std::uint32_t>(E_FAIL);
+}
+
 std::uint32_t VulkanD3d9Surfaces::draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
-    std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) try {
+    std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) {
+    return draw_up(color, depth, nullptr, vertices, state);
+}
+
+std::uint32_t VulkanD3d9Surfaces::draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+    const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
+    const Win32D3d9DrawState& state) {
+    return draw_up(color, depth, stage0, vertices, state);
+}
+
+template<class Vertex>
+std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+    const Win32D3d9Surface* stage0, std::span<const Vertex> vertices, const Win32D3d9DrawState& state) try {
     if (!transfer_queue_) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
@@ -899,7 +1090,16 @@ std::uint32_t VulkanD3d9Surfaces::draw_primitive_up(Win32D3d9Surface& color, Win
         !(depth_desc.usage & Usage::eDepthStencilAttachment)) {
         return invalid;
     }
-    return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease, vertices, state, opaque_color);
+    VulkanSurfaceLease texture_lease;
+    if (stage0) {
+        const auto* owned = dynamic_cast<const OwnedSurface*>(stage0);
+        if (!owned || owned->store != store_ || !owned->texture || !owned->initialized) {
+            return invalid;
+        }
+        texture_lease = store_->acquire(owned->id);
+    }
+    return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease, texture_lease.get(),
+                                             vertices, state, opaque_color);
 } catch (const vk::DeviceLostError&) {
     return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
 } catch (const vk::OutOfDeviceMemoryError&) {
@@ -1003,7 +1203,7 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
                                              const Win32D3d9StretchRect& request) {
     auto* from = dynamic_cast<OwnedSurface*>(&source);
     auto* to = dynamic_cast<OwnedSurface*>(&destination);
-    if (!from || !to || from->store != store_ || to->store != store_) {
+    if (!from || !to || from->store != store_ || to->store != store_ || from->texture || to->texture) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
     const bool copy_only = standalone_copy_format(from->guest_format) || standalone_copy_format(to->guest_format);
