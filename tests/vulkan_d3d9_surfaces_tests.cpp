@@ -1085,6 +1085,74 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             require(call(method(textured_device, 65), {textured_device, 1, 0}) == S_OK,
                     "Could not unbind the second guest texture stage");
             std::puts("PASS: guest Vulkan TEX2 matched native independent/shared UV and stage-0-only BGRA, plus aliased sampling");
+
+            stage(D3DTSS_COLOROP, D3DTOP_DISABLE, 1);
+            stage(D3DTSS_ALPHAOP, D3DTOP_DISABLE, 1);
+            require(call(method(textured_device, 23), {textured_device, 2, 1, 1, 0, D3DFMT_A8R8G8B8,
+                                                       D3DPOOL_MANAGED, source_out, 0}) == S_OK,
+                    "Could not create the guest 2x1 level-surface texture");
+            const auto level_texture = get(source_out);
+            require(call(method(level_texture, 18), {level_texture, 0, destination_out}) == S_OK,
+                    "Could not obtain the texture's level-0 surface");
+            const auto level = get(destination_out);
+            require(call(method(level_texture, 18), {level_texture, 0, source_out}) == S_OK && get(source_out) == level &&
+                        call(method(level, 12), {level, description_out}) == S_OK &&
+                        get(description_out) == D3DFMT_A8R8G8B8 && get(description_out + 4) == D3DRTYPE_SURFACE &&
+                        get(description_out + 12) == D3DPOOL_MANAGED &&
+                        get(description_out + 24) == 2 && get(description_out + 28) == 1,
+                    "The level-0 surface lost its COM identity or texture description");
+            require(call(method(level, 2), {level}) == 2,
+                    "The level-0 surface did not share its texture's public reference count");
+            std::memcpy(memory.write(rectangle, sizeof(IID_IDirect3DTexture9)).data(), &IID_IDirect3DTexture9,
+                        sizeof(IID_IDirect3DTexture9));
+            require(call(method(level, 11), {level, rectangle, source_out}) == S_OK && get(source_out) == level_texture &&
+                        call(method(level_texture, 2), {level_texture}) == 2,
+                    "The level-0 surface did not return its texture container");
+            require(call(method(textured_device, 65), {textured_device, 0, level_texture}) == S_OK,
+                    "Could not bind the guest 2x1 level-surface texture");
+
+            const auto locked_pixels = [&] {
+                require(get(description_out) >= 8, "The 2x1 level lock returned a short pitch");
+                return get(description_out + 4);
+            };
+            constexpr std::array surface_texels{0x26bf51a3u, 0xd8429567u};
+            constexpr std::array texture_texels{0x7a1d3fe8u, 0xf504a672u};
+            constexpr std::array surface_frame{surface_texels[0], surface_texels[1], surface_texels[0], surface_texels[1]};
+            constexpr std::array texture_frame{texture_texels[0], texture_texels[1], texture_texels[0], texture_texels[1]};
+            require(call(method(level, 13), {level, description_out, 0, 0}) == S_OK,
+                    "Could not lock the level surface for a Vulkan upload");
+            const auto surface_data = locked_pixels();
+            put(surface_data, surface_texels[0]);
+            put(surface_data + 4, surface_texels[1]);
+            require(call(method(level_texture, 19), {level_texture, 0, description_out, 0, D3DLOCK_READONLY}) == invalid_call &&
+                        call(method(level_texture, 20), {level_texture, 0}) == S_OK &&
+                        call(method(level_texture, 19), {level_texture, 0, description_out, 0, D3DLOCK_READONLY}) == S_OK,
+                    "The texture did not share the surface's active lock and upload");
+            const auto texture_read = locked_pixels();
+            require(get(texture_read) == surface_texels[0] && get(texture_read + 4) == surface_texels[1] &&
+                        call(method(level, 13), {level, description_out, 0, D3DLOCK_READONLY}) == invalid_call &&
+                        call(method(level, 14), {level}) == S_OK,
+                    "The surface did not share the texture's active lock and uploaded pixels");
+            seed_background();
+            draw_frame(&surface_frame);
+
+            require(call(method(level_texture, 19), {level_texture, 0, description_out, 0, 0}) == S_OK,
+                    "Could not lock the texture to replace its level pixels");
+            const auto texture_write = locked_pixels();
+            put(texture_write, texture_texels[0]);
+            put(texture_write + 4, texture_texels[1]);
+            require(call(method(level_texture, 20), {level_texture, 0}) == S_OK &&
+                        call(method(level, 13), {level, description_out, 0, D3DLOCK_READONLY}) == S_OK,
+                    "Could not upload the texture or lock the level surface to read the replacement pixels");
+            const auto surface_read = locked_pixels();
+            require(get(surface_read) == texture_texels[0] && get(surface_read + 4) == texture_texels[1] &&
+                        call(method(level, 14), {level}) == S_OK,
+                    "The level surface lock did not see the texture's replacement pixels");
+            seed_background();
+            draw_frame(&texture_frame);
+            require(call(method(level_texture, 2), {level_texture}) == 1 && call(method(level, 2), {level}) == 0,
+                    "Could not release the level surface and its texture container");
+            std::puts("PASS: guest Vulkan 2x1 texture sampled exact surface-level uploads and shared replacement pixels");
             require(call(method(textured_device, 65), {textured_device, 0, 0}) == S_OK &&
                         call(method(texture, 2), {texture}) == 0 &&
                         call(method(textured_device, 2), {textured_device}) == 0,

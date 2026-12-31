@@ -81,6 +81,7 @@ constexpr auto set_texture_stage_state_slot = offsetof(IDirect3DDevice9Vtbl, Set
 constexpr auto set_sampler_state_slot = offsetof(IDirect3DDevice9Vtbl, SetSamplerState) / sizeof(void*);
 constexpr auto texture_get_level_count = offsetof(IDirect3DTexture9Vtbl, GetLevelCount) / sizeof(void*);
 constexpr auto texture_get_level_desc = offsetof(IDirect3DTexture9Vtbl, GetLevelDesc) / sizeof(void*);
+constexpr auto texture_get_surface_level = offsetof(IDirect3DTexture9Vtbl, GetSurfaceLevel) / sizeof(void*);
 constexpr auto texture_lock_rect = offsetof(IDirect3DTexture9Vtbl, LockRect) / sizeof(void*);
 constexpr auto texture_unlock_rect = offsetof(IDirect3DTexture9Vtbl, UnlockRect) / sizeof(void*);
 constexpr auto create_target = offsetof(IDirect3DDevice9Vtbl, CreateRenderTarget) / sizeof(void*);
@@ -122,6 +123,7 @@ constexpr std::size_t max_vertex_buffer_bytes = 64u * 1024u * 1024u;
 constexpr std::uint32_t max_draw_triangles = 4096;
 constexpr auto get_device = offsetof(IDirect3DSurface9Vtbl, GetDevice) / sizeof(void*);
 constexpr auto get_type = offsetof(IDirect3DSurface9Vtbl, GetType) / sizeof(void*);
+constexpr auto get_container = offsetof(IDirect3DSurface9Vtbl, GetContainer) / sizeof(void*);
 constexpr auto get_desc = offsetof(IDirect3DSurface9Vtbl, GetDesc) / sizeof(void*);
 constexpr auto lock_rect = offsetof(IDirect3DSurface9Vtbl, LockRect) / sizeof(void*);
 constexpr auto unlock_rect = offsetof(IDirect3DSurface9Vtbl, UnlockRect) / sizeof(void*);
@@ -129,10 +131,10 @@ constexpr auto vertex_buffer_lock = offsetof(IDirect3DVertexBuffer9Vtbl, Lock) /
 constexpr auto vertex_buffer_unlock = offsetof(IDirect3DVertexBuffer9Vtbl, Unlock) / sizeof(void*);
 constexpr auto vertex_buffer_description = offsetof(IDirect3DVertexBuffer9Vtbl, GetDesc) / sizeof(void*);
 constexpr std::size_t guest_locked_rect_size = 2 * sizeof(std::uint32_t);
-static_assert(lock_rect == 13 && unlock_rect == 14);
+static_assert(get_container == 11 && lock_rect == 13 && unlock_rect == 14);
 static_assert(create_texture_slot == 23 && get_texture_slot == 64 && set_texture_slot == 65 &&
               set_texture_stage_state_slot == 67 && set_sampler_state_slot == 69);
-static_assert(texture_get_level_count == 13 && texture_get_level_desc == 17 &&
+static_assert(texture_get_level_count == 13 && texture_get_level_desc == 17 && texture_get_surface_level == 18 &&
               texture_lock_rect == 19 && texture_unlock_rect == 20);
 static_assert(offsetof(IDirect3DTexture9Vtbl, GetDevice) / sizeof(void*) == get_device &&
               offsetof(IDirect3DTexture9Vtbl, GetType) / sizeof(void*) == get_type);
@@ -175,6 +177,7 @@ constexpr std::array device_methods{
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
                                      Method{get_desc, 2, "GetDesc"}, Method{lock_rect, 4, "LockRect"},
                                      Method{unlock_rect, 1, "UnlockRect"}};
+constexpr Method container_method{get_container, 3, "GetContainer"};
 constexpr std::array texture_device_methods{
     Method{create_texture_slot, 9, "CreateTexture"}, Method{get_texture_slot, 3, "GetTexture"},
     Method{set_texture_slot, 3, "SetTexture"}, Method{set_texture_stage_state_slot, 4, "SetTextureStageState"},
@@ -183,6 +186,7 @@ constexpr std::array texture_device_methods{
 constexpr std::array texture_methods{
     Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
     Method{texture_get_level_count, 1, "GetLevelCount"}, Method{texture_get_level_desc, 3, "GetLevelDesc"},
+    Method{texture_get_surface_level, 3, "GetSurfaceLevel"},
     Method{texture_lock_rect, 5, "LockRect"}, Method{texture_unlock_rect, 2, "UnlockRect"},
 };
 constexpr Method create_factory{0, 1, "Direct3DCreate9"};
@@ -252,6 +256,9 @@ const Method* method(Thunk thunk, bool presents = false, bool draws = false, boo
         if (found != texture_device_methods.end()) {
             return &*found;
         }
+    }
+    if (textures && thunk.type == Interface::surface && thunk.slot == get_container) {
+        return &container_method;
     }
     std::span<const Method> methods = factory_methods;
     if (thunk.type == Interface::device) {
@@ -432,11 +439,13 @@ struct Object {
     std::uint32_t next_free{};
     bool inside_scene{};
     bool implicit_surface{};
+    bool texture_level_view{};
     bool bound_standalone{};
     bool refresh_paced{};
     std::uint32_t fullscreen_window{};
     std::uint32_t fvf{};
     bool texture_uploaded{};
+    std::uint32_t level_zero{};
     std::array<TextureStage, 2> texture_stages{
         TextureStage{}, TextureStage{.color = {D3DTOP_DISABLE}, .alpha = {D3DTOP_DISABLE}, .coordinate = 1},
     };
@@ -585,8 +594,12 @@ private:
     std::uint32_t create_texture(Args args, const X86Memory& memory);
     [[nodiscard]] bool supports_fvf(std::uint32_t fvf) const noexcept;
     std::uint32_t set_texture(Object& device, Args args);
-    std::uint32_t lock_texture(const Object& texture, Args args, const X86Memory& memory);
-    std::uint32_t unlock_texture(Object& texture, Args args, const X86Memory& memory);
+    std::uint32_t get_texture_level(Object& texture, Args args, const X86Memory& memory);
+    std::uint32_t lock_texture(const Object& texture, std::uint32_t address, std::uint32_t destination,
+                               std::uint32_t rectangle, std::uint32_t flags, const X86Memory& memory);
+    std::uint32_t unlock_texture(Object& texture, std::uint32_t address, const X86Memory& memory);
+    std::uint32_t write_surface_desc(const Win32D3d9SurfaceDesc& desc, bool managed, std::uint32_t destination,
+                                     const X86Memory& memory) const;
     std::uint32_t make_vertex_buffer(Args args, const X86Memory& memory);
     std::uint32_t lock_vertex_buffer(const Object& buffer, Args args, const X86Memory& memory);
     std::uint32_t unlock_vertex_buffer(Object& buffer, std::uint32_t address, const X86Memory& memory);
@@ -723,8 +736,12 @@ void Win32D3d9::Impl::retire(std::uint32_t address, Object& object) noexcept {
     if (const auto locked = lock_index(address)) {
         resource_locks_[*locked].reset();
     }
+    if (const auto level = std::exchange(object.level_zero, 0u)) {
+        retire(level, objects_.at(level));
+    }
     object.parent = 0;
     object.bound_standalone = false;
+    object.texture_level_view = false;
     managed_texture_bytes_ -= object.managed_bgra.size();
     vertex_buffer_bytes_ -= object.vertex_buffer.bytes.size();
     std::vector<std::byte>{}.swap(object.managed_bgra);
@@ -744,15 +761,16 @@ std::uint32_t Win32D3d9::Impl::query_interface(std::uint32_t address, Object& ob
         write32(result, 0, 0);
         return static_cast<std::uint32_t>(E_NOINTERFACE);
     }
-    add_ref(object);
+    add_ref(object.texture_level_view ? objects_.at(object.parent) : object);
     write32(result, 0, address);
     return S_OK;
 }
 
 std::uint32_t Win32D3d9::Impl::get_parent(const Object& object, std::uint32_t destination, const X86Memory& memory) {
     const auto result = output(memory, destination, 4);
-    add_ref(objects_.at(object.parent));
-    write32(result, 0, object.parent);
+    const auto owner = object.texture_level_view ? objects_.at(object.parent).parent : object.parent;
+    add_ref(objects_.at(owner));
+    write32(result, 0, owner);
     return S_OK;
 }
 
@@ -1244,28 +1262,48 @@ std::uint32_t Win32D3d9::Impl::set_texture(Object& device, Args args) {
     return S_OK;
 }
 
-std::uint32_t Win32D3d9::Impl::lock_texture(const Object& texture, Args args, const X86Memory& memory) {
+std::uint32_t Win32D3d9::Impl::get_texture_level(Object& texture, Args args, const X86Memory& memory) {
+    if (!args[2]) {
+        return invalid_call;
+    }
+    const auto result = output(memory, args[2], sizeof(std::uint32_t));
+    write32(result, 0, 0);
+    if (args[1]) {
+        return invalid_call;
+    }
+    if (!texture.level_zero) {
+        // The level has its own guest interface and shares the texture reference count.
+        texture.level_zero = publish({.type = Interface::surface, .parent = args[0], .refs = 0,
+                                      .texture_level_view = true, .description = texture.description}, memory);
+    }
+    add_ref(texture);
+    write32(result, 0, texture.level_zero);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::lock_texture(const Object& texture, std::uint32_t address, std::uint32_t destination,
+                                           std::uint32_t rectangle, std::uint32_t flags, const X86Memory& memory) {
     const auto vacant = std::ranges::find_if(resource_locks_, [](const auto& lock) { return !lock; });
-    if (args[1] || args[3] || (args[4] && args[4] != D3DLOCK_READONLY) || is_locked(args[0]) ||
+    if (rectangle || (flags && flags != D3DLOCK_READONLY) || is_locked(address) ||
         vacant == resource_locks_.end()) {
         return invalid_call;
     }
-    const auto result = output(memory, args[2], guest_locked_rect_size);
+    const auto result = output(memory, destination, guest_locked_rect_size);
     const auto bits = lock_address(texture.managed_bgra.size());
     if (!bits) {
         return static_cast<std::uint32_t>(E_OUTOFMEMORY);
     }
-    const auto destination = memory.write(*bits, texture.managed_bgra.size());
-    std::ranges::copy(texture.managed_bgra, destination.begin());
-    *vacant = ResourceLock{args[0], *bits, texture.managed_bgra.size(), args[4] == D3DLOCK_READONLY};
+    const auto staging = memory.write(*bits, texture.managed_bgra.size());
+    std::ranges::copy(texture.managed_bgra, staging.begin());
+    *vacant = ResourceLock{address, *bits, texture.managed_bgra.size(), flags == D3DLOCK_READONLY};
     write32(result, 0, texture.description.width * 4);
     write32(result, sizeof(std::uint32_t), *bits);
     return S_OK;
 }
 
-std::uint32_t Win32D3d9::Impl::unlock_texture(Object& texture, Args args, const X86Memory& memory) {
-    const auto locked = lock_index(args[0]);
-    if (args[1] || !locked) {
+std::uint32_t Win32D3d9::Impl::unlock_texture(Object& texture, std::uint32_t address, const X86Memory& memory) {
+    const auto locked = lock_index(address);
+    if (!locked) {
         return invalid_call;
     }
     auto& lock = resource_locks_[*locked];
@@ -1279,6 +1317,20 @@ std::uint32_t Win32D3d9::Impl::unlock_texture(Object& texture, Args args, const 
         texture.texture_uploaded = true;
     }
     lock.reset();
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::write_surface_desc(const Win32D3d9SurfaceDesc& desc, bool managed,
+                                                 std::uint32_t destination, const X86Memory& memory) const {
+    const auto usage = managed ? 0u : static_cast<std::uint32_t>(
+        desc.depth_stencil ? D3DUSAGE_DEPTHSTENCIL : D3DUSAGE_RENDERTARGET);
+    const std::array description{
+        desc.format, static_cast<std::uint32_t>(D3DRTYPE_SURFACE), usage,
+        static_cast<std::uint32_t>(managed ? D3DPOOL_MANAGED : D3DPOOL_DEFAULT),
+        static_cast<std::uint32_t>(D3DMULTISAMPLE_NONE), std::uint32_t{0}, desc.width, desc.height,
+    };
+    const auto result = output(memory, destination, sizeof(description));
+    std::memcpy(result.data(), description.data(), sizeof(description));
     return S_OK;
 }
 
@@ -1586,14 +1638,18 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         return (args[0] & 0x7fffffffu) == 32 ? publish({.type = Interface::factory}, memory) : 0;
     }
     const auto entry = objects_.find(args[0]);
-    if (entry == objects_.end() || !entry->second.refs || entry->second.type != thunk.type) {
+    if (entry == objects_.end() || entry->second.type != thunk.type) {
         return thunk.slot == 1 || thunk.slot == 2 ? 0 : invalid_call;
     }
     auto& object = entry->second;
+    auto& reference_owner = object.texture_level_view ? objects_.at(object.parent) : object;
+    if (!reference_owner.refs) {
+        return thunk.slot == 1 || thunk.slot == 2 ? 0 : invalid_call;
+    }
     switch (thunk.slot) {
     case 0: return query_interface(args[0], object, args, memory);
-    case 1: return add_ref(object);
-    case 2: return release(args[0]);
+    case 1: return add_ref(reference_owner);
+    case 2: return release(object.texture_level_view ? object.parent : args[0]);
     default: break;
     }
     if (thunk.type == Interface::factory) {
@@ -1904,44 +1960,33 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         switch (thunk.slot) {
         case get_type: return D3DRTYPE_TEXTURE;
         case texture_get_level_count: return 1;
-        case texture_lock_rect: return lock_texture(object, args, memory);
-        case texture_unlock_rect: return unlock_texture(object, args, memory);
-        case texture_get_level_desc: {
-            if (args[1]) {
-                return invalid_call;
-            }
-            const auto& desc = object.description;
-            const std::array description{
-                desc.format, static_cast<std::uint32_t>(D3DRTYPE_SURFACE), std::uint32_t{0},
-                static_cast<std::uint32_t>(D3DPOOL_MANAGED), static_cast<std::uint32_t>(D3DMULTISAMPLE_NONE),
-                std::uint32_t{0}, desc.width, desc.height,
-            };
-            const auto result = output(memory, args[2], sizeof(description));
-            std::memcpy(result.data(), description.data(), sizeof(description));
-            return S_OK;
-        }
+        case texture_get_surface_level: return get_texture_level(object, args, memory);
+        case texture_lock_rect:
+            return args[1] ? invalid_call : lock_texture(object, args[0], args[2], args[3], args[4], memory);
+        case texture_unlock_rect: return args[1] ? invalid_call : unlock_texture(object, args[0], memory);
+        case texture_get_level_desc:
+            return args[1] ? invalid_call : write_surface_desc(object.description, true, args[2], memory);
         default: return invalid_call;
         }
     }
-    if (thunk.slot == get_type) {
-        return D3DRTYPE_SURFACE;
+    if (object.texture_level_view) {
+        switch (thunk.slot) {
+        case get_type: return D3DRTYPE_SURFACE;
+        case get_container: return query_interface(object.parent, reference_owner, args, memory);
+        case get_desc: return write_surface_desc(object.description, true, args[1], memory);
+        case lock_rect: return lock_texture(reference_owner, object.parent, args[1], args[2], args[3], memory);
+        case unlock_rect:
+            return is_locked(object.parent) ? unlock_texture(reference_owner, object.parent, memory) : S_OK;
+        default: return invalid_call;
+        }
     }
-    if (thunk.slot == lock_rect) {
-        return lock_backbuffer(object, args, memory);
+    switch (thunk.slot) {
+    case get_type: return D3DRTYPE_SURFACE;
+    case get_desc: return write_surface_desc(object.description, false, args[1], memory);
+    case lock_rect: return lock_backbuffer(object, args, memory);
+    case unlock_rect: return unlock_backbuffer(object, args[0], memory);
+    default: return invalid_call;
     }
-    if (thunk.slot == unlock_rect) {
-        return unlock_backbuffer(object, args[0], memory);
-    }
-    const auto& desc = object.description;
-    const std::array description{
-        desc.format, static_cast<std::uint32_t>(D3DRTYPE_SURFACE),
-        static_cast<std::uint32_t>(desc.depth_stencil ? D3DUSAGE_DEPTHSTENCIL : D3DUSAGE_RENDERTARGET),
-        static_cast<std::uint32_t>(D3DPOOL_DEFAULT), static_cast<std::uint32_t>(D3DMULTISAMPLE_NONE),
-        std::uint32_t{0}, desc.width, desc.height,
-    };
-    const auto result = output(memory, args[1], sizeof(description));
-    std::memcpy(result.data(), description.data(), sizeof(description));
-    return S_OK;
 }
 
 Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend)

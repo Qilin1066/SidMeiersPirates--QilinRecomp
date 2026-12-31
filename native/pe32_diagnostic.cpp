@@ -738,6 +738,14 @@ std::optional<std::uint32_t> checked_image_return(const Pe32Image& image, const 
     return continuation;
 }
 
+constexpr std::uint16_t d3d9_get_surface_level_slot = 18;
+
+Json d3d9_surface_level_inputs(const X86ThreadState& thread, const X86Memory& memory) {
+    const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
+    return {{"level", pirates::x86_abi::read32(stack, 8)},
+            {"output_present", pirates::x86_abi::read32(stack, 12) != 0}};
+}
+
 struct ThunkEntryTrace {
     DiagnosticCpu& cpu;
     const Win32Thunks& thunks;
@@ -836,7 +844,13 @@ private:
         return std::nullopt;
     }
 
-    static std::string_view optional_device_method(std::uint16_t slot) noexcept {
+    static std::string_view optional_method(std::string_view interface_name, std::uint16_t slot) noexcept {
+        if (interface_name == "IDirect3DTexture9" && slot == d3d9_get_surface_level_slot) {
+            return "GetSurfaceLevel";
+        }
+        if (interface_name != "IDirect3DDevice9") {
+            return {};
+        }
         // IDirect3DDevice9 guest vtable slots; the thunk keeps optional methods ordinal until dispatch.
         switch (slot) {
         case 23: return "CreateTexture";
@@ -949,8 +963,8 @@ private:
             return;
         }
         const auto* named = std::get_if<std::string_view>(&identity->symbol);
-        const auto symbol = named ? *named : identity->interface_name == "IDirect3DDevice9"
-            ? optional_device_method(std::get<std::uint16_t>(identity->symbol)) : std::string_view{};
+        const auto symbol = named ? *named
+            : optional_method(identity->interface_name, std::get<std::uint16_t>(identity->symbol));
         if (symbol.empty()) {
             return;
         }
@@ -963,6 +977,8 @@ private:
                     pending->inputs = factory_inputs(symbol, thread, memory);
                 } else if (identity->interface_name == "IDirect3DDevice9") {
                     pending->inputs = device_inputs(symbol, thread, memory);
+                } else if (identity->interface_name == "IDirect3DTexture9" && symbol == "GetSurfaceLevel") {
+                    pending->inputs = D3d9Inputs{"get_surface_level_inputs", d3d9_surface_level_inputs(thread, memory)};
                 }
             }
         } catch (...) {
@@ -3196,7 +3212,8 @@ int wmain(int argc, wchar_t** argv) {
                         Json event{{"event", "unsupported_d3d9_method"}, {"severity", "fatal"},
                                    {"module", method->module}, {"interface", method->interface_name},
                                    {"eip", hex32(current.eip)}};
-                        if (const auto* slot = std::get_if<std::uint16_t>(&method->symbol)) {
+                        const auto* slot = std::get_if<std::uint16_t>(&method->symbol);
+                        if (slot) {
                             event["slot"] = *slot;
                         } else {
                             event["symbol"] = std::get<std::string_view>(method->symbol);
@@ -3204,6 +3221,14 @@ int wmain(int argc, wchar_t** argv) {
                         if (options.strict) {
                             if (const auto continuation = checked_image_return(image, current, guest)) {
                                 event["guest_return"] = hex32(*continuation);
+                                if (method->interface_name == "IDirect3DTexture9" &&
+                                    slot && *slot == d3d9_get_surface_level_slot) {
+                                    try {
+                                        event["get_surface_level_inputs"] = d3d9_surface_level_inputs(current, guest);
+                                    } catch (const X86MemoryFault&) {
+                                        // Preserve the method blocker when the argument frame cannot be read.
+                                    }
+                                }
                             }
                             event.update(cpu.snapshot());
                         }

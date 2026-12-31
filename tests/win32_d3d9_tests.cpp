@@ -2833,6 +2833,78 @@ void verify_vertex_stream() {
     std::puts("PASS: guest D3D9 managed and default vertex streams, byte ranges, stride, ownership and UP reset");
 }
 
+void verify_texture_level_view() {
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
+    auto backend = std::make_shared<TextureProbeBackend>();
+    backend->offer_pair = true;
+    Fixture guest(desktop, backend);
+    const auto factory = guest.factory();
+    const auto device = guest.device(factory);
+    check(guest.method(device, 23, {2, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, guest.out, 0}) == S_OK,
+          "Texture level fixture could not create its managed texture");
+    const auto texture = guest.get(guest.out);
+    guest.put(guest.out, UINT32_MAX);
+    check(guest.method(texture, 18, {1, guest.out}) == invalid_call && !guest.get(guest.out) &&
+              guest.method(texture, 18, {0, 0}) == invalid_call &&
+              guest.method(texture, 18, {0, guest.read_only}) == bad_pointer &&
+              guest.method(texture, 18, {0, guest.out}) == S_OK,
+          "GetSurfaceLevel accepted an unsupported mip or inaccessible output");
+    const auto level = guest.get(guest.out);
+    check(level && level != texture && guest.method(texture, 18, {0, guest.out}) == S_OK &&
+              guest.get(guest.out) == level && guest.method(level, 2, {}) == 2 &&
+              guest.method(level, 3, {guest.out}) == S_OK && guest.get(guest.out) == device &&
+              guest.method(device, 2, {}) == 2 && guest.method(level, 10, {}) == D3DRTYPE_SURFACE,
+          "GetSurfaceLevel changed surface identity, shared reference count or owning device");
+    guest.guid(guest.scratch, IID_IUnknown);
+    check(guest.method(level, 0, {guest.scratch, guest.out}) == S_OK && guest.get(guest.out) == level &&
+              guest.method(level, 2, {}) == 2,
+          "Texture level QueryInterface lost distinct surface identity or the texture reference count");
+    guest.guid(guest.scratch, IID_IDirect3DTexture9);
+    check(guest.method(level, 11, {guest.scratch, guest.out}) == S_OK && guest.get(guest.out) == texture &&
+              guest.method(texture, 2, {}) == 2,
+          "GetContainer did not return and retain the original texture interface");
+    guest.guid(guest.scratch, IID_IDirect3DDevice9);
+    constexpr std::uint32_t desc_size = sizeof(D3DSURFACE_DESC);
+    check(guest.method(level, 11, {guest.scratch, guest.out}) == static_cast<std::uint32_t>(E_NOINTERFACE) &&
+              !guest.get(guest.out) && guest.method(level, 12, {guest.out}) == S_OK &&
+              guest.method(texture, 17, {0, guest.out + desc_size}) == S_OK,
+          "The mip level published the wrong container interface or failed to return its descriptor");
+    constexpr std::array<std::uint32_t, 8> expected{D3DFMT_A8R8G8B8, D3DRTYPE_SURFACE, 0, D3DPOOL_MANAGED, 0, 0, 2, 1};
+    for (std::uint32_t index = 0; index < expected.size(); ++index) {
+        check(guest.get(guest.out + 4 * index) == expected[index] &&
+                  guest.get(guest.out + desc_size + 4 * index) == expected[index],
+              "Surface GetDesc and texture GetLevelDesc disagree");
+    }
+
+    check(guest.method(texture, 2, {}) == 1 && guest.method(level, 13, {guest.out, 0, 0}) == S_OK &&
+              guest.get(guest.out) == 8 && guest.method(texture, 19, {0, guest.out, 0, 0}) == invalid_call,
+          "Releasing the texture invalidated a live level or allowed overlapping locks");
+    const auto bytes = guest.get(guest.out + 4);
+    constexpr std::array pixels{0x71440899u, 0xe5abc423u};
+    guest.put(bytes, pixels[0]);
+    guest.put(bytes + 4, pixels[1]);
+    backend->texture_upload_result = not_available;
+    check(guest.method(level, 14, {}) == not_available && guest.method(level, 13, {guest.out, 0, 0}) == invalid_call,
+          "A failed level upload lost the active texture lock");
+    backend->texture_upload_result = S_OK;
+    check(guest.method(texture, 20, {0}) == S_OK && guest.method(level, 14, {}) == S_OK &&
+              guest.method(texture, 19, {0, guest.out, 0, D3DLOCK_READONLY}) == S_OK &&
+              guest.method(level, 13, {guest.out, 0, 0}) == invalid_call &&
+              guest.get(guest.get(guest.out + 4)) == pixels[0] && guest.get(guest.get(guest.out + 4) + 4) == pixels[1] &&
+              guest.method(level, 14, {}) == S_OK && backend->texture_uploads == 2,
+          "Cross-view unlock, coherent managed bytes or read-only lock semantics changed");
+    check(guest.method(device, 65, {0, texture}) == S_OK && guest.method(level, 2, {}) == 0 &&
+              guest.method(level, 1, {}) == 0 && backend->live == 1 &&
+              guest.method(device, 64, {0, guest.out}) == S_OK && guest.get(guest.out) == texture &&
+              guest.method(texture, 18, {0, guest.out}) == S_OK && guest.get(guest.out) == level &&
+              guest.method(level, 2, {}) == 1 && guest.method(texture, 2, {}) == 0 &&
+              guest.method(device, 65, {0, 0}) == S_OK && !backend->live &&
+              guest.method(level, 12, {guest.out}) == invalid_call &&
+              guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0,
+          "Texture-only binding did not preserve the alias or retirement leaked it");
+    std::puts("PASS: managed texture mip-zero surface shares native COM count, storage, lock and upload");
+}
+
 void verify_dual_texture_stage() {
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
     constexpr std::uint32_t fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX2;
@@ -2982,6 +3054,7 @@ int main() {
         verify_explicit_alpha_depth_clear(D3DFMT_D24S8);
         verify_explicit_alpha_depth_clear(D3DFMT_D24X8);
         verify_stage0_texture();
+        verify_texture_level_view();
         verify_dual_texture_stage();
         verify_virtual_stage0_texture();
         verify_draw_primitive_up(D3DFMT_A8R8G8B8);
