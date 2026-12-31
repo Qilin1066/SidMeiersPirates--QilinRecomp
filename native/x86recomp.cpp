@@ -457,6 +457,15 @@ if(DEFINED X86RECOMP_ORIGIN_SDK AND EXISTS "${X86RECOMP_ORIGIN_BUILD}/CMakeCache
     file(REAL_PATH "${X86RECOMP_ORIGIN_SDK}" _origin_sdk)
     if(_sdk STREQUAL _origin_sdk)
         set(_sdk_headers "${X86RECOMP_ORIGIN_SOURCE}")
+        set(_refresh_inputs
+            "${X86RECOMP_ORIGIN_SOURCE}/x86_lift_runtime.hpp"
+            "${X86RECOMP_ORIGIN_SOURCE}/x86_call_abi.hpp"
+            "${X86RECOMP_ORIGIN_SOURCE}/x86_x87.hpp"
+            "${X86RECOMP_ORIGIN_SOURCE}/x86_recomp_runtime.hpp")
+        # Win32ThunkOptions crosses the boundary between the runtime and PE32 archives.
+        if(EXISTS "${X86RECOMP_ORIGIN_SOURCE}/win32_thunks.hpp")
+            list(APPEND _refresh_inputs "${X86RECOMP_ORIGIN_SOURCE}/win32_thunks.hpp")
+        endif()
         set(_refresh_stamp "${CMAKE_CURRENT_BINARY_DIR}/x86recomp-sdk-refresh.stamp")
         set(_refresh_script "${CMAKE_CURRENT_BINARY_DIR}/refresh-recomp-sdk.cmake")
         file(CONFIGURE OUTPUT "${_refresh_script}" CONTENT [=[
@@ -468,11 +477,7 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --build "${origin_build}"
             COMMAND "${CMAKE_COMMAND}" "-Dorigin_build:PATH=${X86RECOMP_ORIGIN_BUILD}"
                 "-Dorigin_config:STRING=)cmake" << config << R"cmake(" -P "${_refresh_script}"
             COMMAND "${CMAKE_COMMAND}" -E touch "${_refresh_stamp}"
-            DEPENDS "${_refresh_script}"
-                    "${X86RECOMP_ORIGIN_SOURCE}/x86_lift_runtime.hpp"
-                    "${X86RECOMP_ORIGIN_SOURCE}/x86_call_abi.hpp"
-                    "${X86RECOMP_ORIGIN_SOURCE}/x86_x87.hpp"
-                    "${X86RECOMP_ORIGIN_SOURCE}/x86_recomp_runtime.hpp"
+            DEPENDS "${_refresh_script}" ${_refresh_inputs}
             VERBATIM)
         add_custom_target(refresh_recomp_sdk DEPENDS "${_refresh_stamp}")
         add_dependencies(recompiled refresh_recomp_sdk)

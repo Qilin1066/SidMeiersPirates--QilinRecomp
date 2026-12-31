@@ -103,6 +103,39 @@ def verify_clean_emission(tool, target, manifest, root):
     print(f"PASS: {count} generated source and symbol files matched across clean output directories")
 
 
+def verify_thunk_header_refresh(root, sdk, generated, binary):
+    origin_source = root / "SDK origin source"
+    origin_build = root / "SDK origin build"
+    shutil.copytree(sdk / "include", origin_source)
+    header = origin_source / "win32_thunks.hpp"
+    header.write_text("// Original fixture for an internal SDK ABI header.\n", encoding="utf-8")
+    (origin_source / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.25)\n"
+        "project(FakeSdk LANGUAGES NONE)\n"
+        "add_custom_target(PiratesX86RecompSdk)\n",
+        encoding="utf-8",
+    )
+    (sdk / "origin.cmake").write_text(
+        f'set(X86RECOMP_ORIGIN_BUILD "{origin_build.as_posix()}")\n'
+        f'set(X86RECOMP_ORIGIN_SOURCE "{origin_source.as_posix()}")\n'
+        f'set(X86RECOMP_ORIGIN_SDK "{sdk.as_posix()}")\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["cmake", "-S", origin_source, "-B", origin_build], check=True, timeout=60)
+    subprocess.run(["cmake", "-S", generated, "-B", binary], check=True, timeout=60)
+    refresh = ["cmake", "--build", binary, "--config", "Release", "--target", "refresh_recomp_sdk"]
+    stamp = binary / "x86recomp-sdk-refresh.stamp"
+    subprocess.run(refresh, check=True, timeout=60)
+    before = stamp.stat().st_mtime_ns
+    subprocess.run(refresh, check=True, timeout=60)
+    assert stamp.stat().st_mtime_ns == before, "No-op generated build refreshed the SDK"
+    with header.open("a", encoding="utf-8") as out:
+        out.write("// Changed internal ABI header.\n")
+    subprocess.run(refresh, check=True, timeout=60)
+    assert stamp.stat().st_mtime_ns > before, "Internal ABI header did not refresh the SDK"
+    print("PASS: an in-tree thunk ABI header edit refreshed the generated SDK")
+
+
 def verify(tool, root):
     # Refreshing this copied SDK must never rebuild or overwrite the original SDK.
     portable = root / "tool"
@@ -205,6 +238,7 @@ def verify(tool, root):
     result = subprocess.run([*json_command, "--build-dir", invalid_output], capture_output=True, text=True, timeout=30)
     assert result.returncode and "overlapping" in result.stderr, result
     assert not invalid_output.exists()
+    verify_thunk_header_refresh(root, sdk, output / "generated", binary)
 
 
 def main():
