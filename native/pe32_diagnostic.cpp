@@ -62,6 +62,7 @@ struct Options {
     std::uint64_t instruction_limit = 1'000'000;
     bool strict{};
     bool vulkan_d3d9{};
+    bool trace_thunk_entry{};
     bool help{};
 };
 
@@ -79,6 +80,8 @@ Options parse_args(int argc, wchar_t** argv) {
             options.strict = true;
         } else if (argument == L"--vulkan-d3d9") {
             options.vulkan_d3d9 = true;
+        } else if (argument == L"--trace-thunk-entry") {
+            options.trace_thunk_entry = true;
         } else if (argument == L"--report") {
             options.report = next();
         } else if (argument == L"--stub-abi") {
@@ -119,6 +122,62 @@ std::string hex32(std::uint32_t value) { return std::format("0x{:08x}", value); 
 void print_trace(const Json& event) {
     std::cerr << event.dump(-1, ' ', true, Json::error_handler_t::replace) << '\n' << std::flush;
 }
+
+struct ThunkEntryTrace {
+    DiagnosticCpu& cpu;
+    const Win32Thunks& thunks;
+    std::span<const Pe32ImportThunk> imports;
+    std::span<const Pe32UnimplementedImport> unresolved;
+
+    static pirates::GuestStep step(void* context, X86ThreadState& thread, const X86Memory& memory) {
+        const auto& trace = *static_cast<ThunkEntryTrace*>(context);
+        const auto result = DiagnosticCpu::step(&trace.cpu, thread, memory);
+        if (result.kind == pirates::GuestStepKind::import_call) {
+            trace.emit(thread, memory);
+        }
+        return result;
+    }
+
+private:
+    void emit(const X86ThreadState& thread, const X86Memory& memory) const noexcept {
+        try {
+            Json event{{"event", "iat_call_enter"}, {"eip", hex32(thread.eip)}};
+            auto identity = thunks.describe(thread.eip);
+            if (!identity) {
+                const auto imported = std::ranges::find(imports, thread.eip, &Pe32ImportThunk::guest_address);
+                if (imported != imports.end()) {
+                    identity = pirates::Win32ThunkDescription{imported->module, imported->symbol};
+                } else {
+                    const auto missing = std::ranges::find(unresolved, thread.eip,
+                                                           &Pe32UnimplementedImport::guest_address);
+                    if (missing != unresolved.end()) {
+                        identity = pirates::Win32ThunkDescription{missing->module, std::string_view(missing->symbol)};
+                    }
+                }
+            }
+            if (identity) {
+                event["module"] = identity->module;
+                if (!identity->interface_name.empty()) {
+                    event["interface"] = identity->interface_name;
+                }
+                if (const auto* name = std::get_if<std::string_view>(&identity->symbol)) {
+                    event["symbol"] = *name;
+                } else {
+                    event[identity->interface_name.empty() ? "ordinal" : "slot"] =
+                        std::get<std::uint16_t>(identity->symbol);
+                }
+            }
+            try {
+                event["guest_return"] = hex32(pirates::x86_abi::read32(memory.read(thread.esp, sizeof(std::uint32_t))));
+            } catch (const X86MemoryFault&) {
+                // Leave invalid frames to the ordinary thunk dispatcher.
+            }
+            print_trace(event);
+        } catch (...) {
+            // The trace sink must not change guest dispatch.
+        }
+    }
+};
 
 std::vector<std::byte> read_target(const fs::path& path) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
@@ -1258,7 +1317,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
                          "                            [--data-dir DIR] [--max-instructions N]\n"
                          "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
-                         "                            [--vulkan-d3d9] TARGET\n";
+                         "                            [--vulkan-d3d9] [--trace-thunk-entry] TARGET\n";
             return options.help ? 0 : 2;
         }
         if (options.report.empty() || (fs::exists(options.report) &&
@@ -1361,6 +1420,10 @@ int wmain(int argc, wchar_t** argv) {
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), DiagnosticCpu::crt_heap_size),
                                     cpu.crt_heap_address());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
+        ThunkEntryTrace thunk_entry{cpu, *thunks, std::span(imports).first(callable_import_count),
+                                    image.unimplemented_imports()};
+        const auto executor = options.trace_thunk_entry ? ThunkEntryTrace::step : DiagnosticCpu::step;
+        void* context = options.trace_thunk_entry ? static_cast<void*>(&thunk_entry) : static_cast<void*>(&cpu);
         const auto result = GuestHarness(*thunks, std::cerr, GuestTraceOptions{
             .extra_symbols = diagnostic_imports,
             .unimplemented_imports = image.unimplemented_imports(),
@@ -1813,7 +1876,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return trace.missing_call(current, guest);
             },
-        }).run(thread, memory, DiagnosticCpu::step, &cpu);
+        }).run(thread, memory, executor, context);
         thunks.reset();
         write_report(options.report, trace.cpp_report());
         if (validation) {

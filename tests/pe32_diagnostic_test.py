@@ -2572,6 +2572,57 @@ def report_rows(path):
         r'StubHit\s*\{\s*"([^"]+)",\s*"([^"]+)",\s*(\d+)', path.read_text(encoding="utf-8"))]
 
 
+def test_thunk_entry_trace(exe, root):
+    target = root / "trace-message.exe"
+    report = root / "trace-message.hpp"
+
+    def write_fixture(*, queue_quit):
+        image = single_module_fixture(target, ("GetMessageA", "PostQuitMessage"), b"user32.dll")
+        code = bytearray(bytes.fromhex("83ec1c89e7"))  # Reserve a guest MSG at EDI.
+        relocations = []
+        returns = []
+
+        def call(index):
+            relocations.append(0x3000 | (len(code) + 2))
+            code.extend(b"\xff\x15" + struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4 * index))
+            returns.append(len(code))
+
+        if queue_quit:
+            code.extend(b"\x6a\x09")
+            call(1)
+        code.extend(bytes.fromhex("6a006a006a0057"))  # GetMessageA(MSG, NULL, 0, 0).
+        call(0)
+        code.extend(bytes.fromhex("83c41cc3"))
+        write_kernel_fixture(target, image, code, relocations)
+        return returns
+
+    returns = write_fixture(queue_quit=True)
+    result = invoke(exe, target, report, "--strict-stubs", "--trace-thunk-entry")
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+    posted, received, complete = map(json.loads, result.stderr.splitlines())
+    assert complete == {"event": "execution_complete", "guest_exit_code": 0}, complete
+
+    def check_entry(event, name, continuation):
+        assert set(event) == {"event", "eip", "module", "symbol", "guest_return"}, event
+        assert event["event"] == "iat_call_enter" and event["module"] == "user32.dll" and event["symbol"] == name, event
+        assert int(event["eip"], 16) != 0 and (int(event["guest_return"], 16) & 0xFFF) == continuation, event
+
+    check_entry(posted, "PostQuitMessage", returns[0])
+    check_entry(received, "GetMessageA", returns[1])
+
+    continuation, = write_fixture(queue_quit=False)
+    try:
+        subprocess.run([str(exe), "--strict-stubs", "--trace-thunk-entry", "--report", str(report), str(target)],
+                       cwd=root, capture_output=True, timeout=2, check=False)
+    except subprocess.TimeoutExpired as blocked:
+        assert blocked.stderr, "GetMessageA entry was not flushed before timeout"
+        entry, = map(json.loads, blocked.stderr.splitlines())
+        check_entry(entry, "GetMessageA", continuation)
+    else:
+        raise AssertionError("GetMessageA unexpectedly returned from an empty queue")
+    print("PASS: diagnostic thunk entries are flushed before dispatch, including a blocked GetMessageA")
+
+
 def test_vulkan_d3d9(exe):
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-d3d9-") as folder:
         root = Path(folder)
@@ -2666,6 +2717,8 @@ def main():
         assert stopped["severity"] == "fatal" and stopped["instructions_executed"] == stopped["instruction_limit"] == 3, stopped
         assert int(stopped["eip"], 16) - int(stopped["last_executed_eip"], 16) == 1, stopped
         print("PASS: diagnostic instruction cutoffs preserve ranked observations and distinguish budget, import and completion")
+
+        test_thunk_entry_trace(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)
