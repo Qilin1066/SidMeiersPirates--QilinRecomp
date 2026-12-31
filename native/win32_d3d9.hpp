@@ -66,7 +66,10 @@ public:
     virtual std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface&, Win32D3d9Surface&) { return {}; }
 };
 
-// A single guest dispatch thread owns one bridge and its dedicated writable x86 arena.
+// The bridge serializes dispatch to its dedicated writable x86 arena and backend.
+// The backend must be exclusive to the bridge during dispatch and must not reenter it.
+// Concurrent callers keep their object references live and use stacks and outputs disjoint
+// from each other and from the arena. The bridge and memory must outlive all calls.
 // An opted-in backend can provide implicit windowed attachments. The bridge
 // has no swapchain presentation, textures, or raster pipeline.
 class Win32D3d9 {

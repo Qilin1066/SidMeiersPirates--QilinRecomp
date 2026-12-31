@@ -106,7 +106,10 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 for (std::size_t index = 0; index < paired.size(); ++index) {
                     put(parameters + 4 * static_cast<std::uint32_t>(index), paired[index]);
                 }
-                require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                constexpr std::uint32_t multithreaded = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED;
+                static_assert(multithreaded == 0x24);
+                const std::uint32_t behavior = format == D3DFMT_X8R8G8B8 ? multithreaded : D3DCREATE_SOFTWARE_VERTEXPROCESSING;
+                require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, behavior,
                                                  parameters, device_out}) == S_OK, "Owned Vulkan auto-depth CreateDevice failed");
                 const auto paired_device = get(device_out);
                 require(call(method(paired_device, 38), {paired_device, 0, source_out}) == S_OK &&
@@ -125,7 +128,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     put(parameters + 4 * static_cast<std::uint32_t>(index), 0);
                 }
             }
-            std::puts("PASS: owned Vulkan CreateDevice published and released its windowed A8 and X8 implicit attachments");
+            std::puts("PASS: owned Vulkan CreateDevice published and released windowed A8 (0x20) and X8 (0x24) attachments");
         } else {
             std::puts("SKIP: owned D3D9 implicit attachment profile requires X8 desktop, BGRA8 and D24S8");
         }

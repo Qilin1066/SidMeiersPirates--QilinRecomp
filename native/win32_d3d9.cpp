@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 
@@ -234,6 +235,7 @@ private:
     const std::vector<Win32D3d9DisplayMode> display_modes_;
     const std::optional<Win32D3d9DisplayMode> current_display_mode_;
     std::unordered_map<std::uint32_t, Object> objects_;
+    std::mutex dispatch_mutex_;
 };
 
 std::span<std::byte> Win32D3d9::Impl::output(const X86Memory& memory, std::uint32_t address, std::size_t size) const {
@@ -349,9 +351,11 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     // a native window or substitute a format or dimensions into the request.
     const auto width = read32(presentation, 0);
     const auto height = read32(presentation, 4);
+    // Per-bridge dispatch serialization covers the multithreaded profile.
+    const auto behavior = args[4] & ~static_cast<std::uint32_t>(D3DCREATE_MULTITHREADED);
     constexpr auto max_dimension = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
     if (!width || !height || width > max_dimension || height > max_dimension || args[3] ||
-        args[4] != D3DCREATE_SOFTWARE_VERTEXPROCESSING || read32(presentation, 12) != 1 ||
+        behavior != D3DCREATE_SOFTWARE_VERTEXPROCESSING || read32(presentation, 12) != 1 ||
         read32(presentation, 24) != D3DSWAPEFFECT_DISCARD || read32(presentation, 28) ||
         read32(presentation, 44) || read32(presentation, 48) || read32(presentation, 52)) {
         return invalid_call;
@@ -473,6 +477,7 @@ std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene,
 }
 
 std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory& memory) {
+    const std::lock_guard lock(dispatch_mutex_);
     if (thunk.type == Interface::exports) {
         return (args[0] & 0x7fffffffu) == 32 ? publish({.type = Interface::factory}, memory) : 0;
     }

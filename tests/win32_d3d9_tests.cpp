@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,6 +24,8 @@ constexpr auto invalid_device = static_cast<std::uint32_t>(D3DERR_INVALIDDEVICE)
 constexpr auto not_available = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
 constexpr auto bad_pointer = static_cast<std::uint32_t>(E_POINTER);
 constexpr std::uint32_t adapter_identifier_size = 1100;
+constexpr std::uint32_t multithreaded_software = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED;
+static_assert(multithreaded_software == 0x24);
 
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -165,10 +169,11 @@ public:
         return get(out);
     }
 
-    std::uint32_t method(std::uint32_t object, std::uint32_t slot, std::initializer_list<std::uint32_t> tail) {
+    std::uint32_t method(std::uint32_t object, std::uint32_t slot, std::initializer_list<std::uint32_t> tail,
+                         std::uint32_t guest_stack = stack) {
         std::vector<std::uint32_t> args{object};
         args.insert(args.end(), tail.begin(), tail.end());
-        return invoke(entry(object, slot), args);
+        return invoke(entry(object, slot), args, guest_stack);
     }
 
     std::uint32_t entry(std::uint32_t object, std::uint32_t slot) const { return get(get(object) + slot * 4); }
@@ -187,24 +192,24 @@ public:
     Win32Thunks thunks;
 
 private:
-    std::uint32_t invoke(std::uint32_t thunk, std::span<const std::uint32_t> args) {
+    std::uint32_t invoke(std::uint32_t thunk, std::span<const std::uint32_t> args, std::uint32_t guest_stack = stack) {
         constexpr std::uint32_t continuation = 0x401000;
         constexpr std::uint32_t canary = 0x5a5aa5a5;
-        put(stack - 4, canary);
-        put(stack, continuation);
-        auto cursor = stack + 4;
+        put(guest_stack - 4, canary);
+        put(guest_stack, continuation);
+        auto cursor = guest_stack + 4;
         for (const auto argument : args) {
             put(cursor, argument);
             cursor += 4;
         }
         put(cursor, canary);
-        X86ThreadState state{0, stack, thunk, 0x4321};
+        X86ThreadState state{0, guest_stack, thunk, 0x4321};
         check(thunks.invoke(state, memory), "D3D9 thunk rejected a supported entry");
         check(state.eip == continuation && state.esp == cursor && state.last_error == 0x4321,
               "Incorrect x86 stdcall return, stack cleanup or LastError");
-        check(get(stack - 4) == canary && get(stack) == continuation && get(cursor) == canary,
+        check(get(guest_stack - 4) == canary && get(guest_stack) == continuation && get(cursor) == canary,
               "D3D9 thunk changed stack canaries or the return address");
-        cursor = stack + 4;
+        cursor = guest_stack + 4;
         for (const auto argument : args) {
             check(get(cursor) == argument, "D3D9 thunk overwrote a caller argument");
             cursor += 4;
@@ -905,10 +910,10 @@ void verify_implicit_attachment_pair() {
         guest.put(guest.parameters - 4, invalid_output);
         guest.put(guest.parameters + 56, invalid_output);
     };
-    const auto create = [&](Fixture& guest, std::uint32_t factory) {
+    const auto create = [&](Fixture& guest, std::uint32_t factory,
+                            std::uint32_t behavior = D3DCREATE_SOFTWARE_VERTEXPROCESSING) {
         guest.put(guest.out, invalid_output);
-        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
-                                          guest.parameters, guest.out});
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, behavior, guest.parameters, guest.out});
     };
     Fixture guest({}, current);
     configure(guest);
@@ -998,11 +1003,19 @@ void verify_implicit_attachment_pair() {
           D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, D3DFMT_X8R8G8B8}) == not_available,
           "The opted-in X8 profile lost its windowed, single-sample or implicit scope");
     opaque.put(opaque.parameters + 32, 0);
-    check(create(opaque, opaque_factory) == invalid_call && !opaque.get(opaque.out),
+    check(create(opaque, opaque_factory, multithreaded_software) == invalid_call && !opaque.get(opaque.out),
           "The X8 pair accepted a fullscreen device");
     opaque.put(opaque.parameters + 32, 1);
-    check(create(opaque, opaque_factory) == S_OK && opaque.backend->pair_clears == 1,
-          "Windowed X8/D24S8 pair did not clear before publishing the device");
+    constexpr std::array<std::uint32_t, 3> rejected_flags{
+        D3DCREATE_MULTITHREADED, D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
+        multithreaded_software | D3DCREATE_FPU_PRESERVE,
+    };
+    for (const auto rejected : rejected_flags) {
+        check(create(opaque, opaque_factory, rejected) == invalid_call && !opaque.get(opaque.out) &&
+              opaque.backend->creations == 0, "The multithreaded profile admitted unsupported CreateDevice flags");
+    }
+    check(create(opaque, opaque_factory, multithreaded_software) == S_OK && opaque.backend->pair_clears == 1,
+          "Windowed X8/D24S8 pair rejected multithreaded software vertex processing");
     const auto opaque_device = opaque.get(opaque.out);
     check(opaque.method(opaque_device, 18, {0, 0, D3DBACKBUFFER_TYPE_MONO, opaque.out}) == S_OK,
           "Windowed X8 backbuffer could not be retrieved");
@@ -1013,10 +1026,40 @@ void verify_implicit_attachment_pair() {
     check(opaque.method(opaque_device, 34, {a8, 0, opaque_color, 0, D3DTEXF_POINT}) == not_available &&
           opaque.method(opaque_device, 34, {opaque_color, 0, a8, 0, D3DTEXF_POINT}) == not_available &&
           opaque.backend->calls == 0, "Cross-format color transfer escaped the guest boundary");
+
+    constexpr std::uint32_t iterations = 128;
+    constexpr std::uint32_t worker_count = 4;
+    std::latch ready(worker_count);
+    std::array<std::future<void>, worker_count> workers;
+    std::promise<void> begin;
+    const auto start = begin.get_future().share();
+    for (std::uint32_t index = 0; index < workers.size(); ++index) {
+        workers[index] = std::async(std::launch::async, [&, index, start] {
+            const auto stack = opaque.stack + 0x40 * index;
+            const auto output = opaque.out + 4 * index;
+            ready.count_down();
+            start.get();
+            for (std::uint32_t iteration = 0; iteration < iterations; ++iteration) {
+                check(opaque.method(opaque_device, 18, {0, 0, D3DBACKBUFFER_TYPE_MONO, output}, stack) == S_OK &&
+                      opaque.get(output) == opaque_color, "Concurrent getter lost the shared implicit attachment");
+                check(opaque.method(opaque_color, 2, {}, stack) > 0, "Concurrent release lost the retained attachment");
+                check(opaque.method(opaque_device, 28, {4, 4, D3DFMT_A8R8G8B8, 0, 0, 0, output, 0}, stack) == S_OK,
+                      "Concurrent allocation failed");
+                check(opaque.method(opaque.get(output), 2, {}, stack) == 0, "Concurrent allocation could not retire");
+            }
+        });
+    }
+    ready.wait();
+    begin.set_value();
+    for (auto& worker : workers) {
+        worker.get();
+    }
+    check(opaque.backend->creations == 3 + workers.size() * iterations && opaque.backend->live == 3,
+          "Concurrent dispatch lost a backend allocation or leaked a surface");
     check(opaque.method(a8, 2, {}) == 0 && opaque.method(opaque_color, 2, {}) == 0 &&
           opaque.method(opaque_device, 2, {}) == 0 && opaque.method(opaque_factory, 2, {}) == 0 &&
           !opaque.backend->live, "The opaque implicit profile leaked its attachment pair");
-    std::puts("PASS: opaque windowed X8 attachment identity, scoped capability and transfer rejection");
+    std::puts("PASS: windowed X8 attachment identity, scoped capability, transfer rejection and 512 concurrent iterations");
 }
 
 void verify_arena_reuse() {
