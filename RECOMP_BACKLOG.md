@@ -61,7 +61,7 @@ Each ID matches the numbered engineering brief. [RECOMP_STATUS.md](RECOMP_STATUS
 
 | ID | Ticket | Verification criteria |
 | --- | --- | --- |
-| F31 | Translate D3D shader models 1–3 and fixed-function texture stages | Validate SPIR-V for vertex/pixel fixtures across supported model versions and fixed-function combinations. Compare reference pixels, exercise stage linkage, and report unsupported tokens with offsets. |
+| F31 | Translate D3D shader models 1–3 and fixed-function texture stages | Validate SPIR-V for vertex/pixel fixtures across supported model versions and fixed-function combinations. Compare reference pixels, exercise stage linkage, and report unsupported tokens with offsets. Check that the advertised texture stage and sampler counts match the draw backend. Verify that writes through a managed texture level surface affect subsequent sampled pixels. |
 | F32 | Cache pipelines by complete normalized state | Verify stable cache hit keys and that changing blend, depth/stencil, cull, bias, scissor, viewport, or sampler fields updates the appropriate key or dynamic state. Test create/reuse/evict behavior. |
 | F33 | Implement render targets, depth/stencil, blits, and conversions | Render synthetic color/depth targets and verify readback of nearest/linear StretchRect, clipping, format conversion, and depth/stencil results against expected pixels. |
 | F34 | Stage dynamic vertex/index buffers with synchronization | Stress wrap, growth, reuse, and multi-frame writes. Verify GPU readback exactly matches source vertices and indices and the validation layer reports no hazards. |
