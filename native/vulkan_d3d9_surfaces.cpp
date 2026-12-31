@@ -91,7 +91,7 @@ std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexc
         default: return std::nullopt;
         }
     }
-    if (desc.format == D3DFMT_A8R8G8B8 || (desc.format == D3DFMT_X8R8G8B8 && desc.implicit_color)) {
+    if (desc.format == D3DFMT_A8R8G8B8 || desc.format == D3DFMT_X8R8G8B8) {
         return vk::Format::eB8G8R8A8Unorm;
     }
     return std::nullopt;
@@ -244,6 +244,18 @@ VulkanD3d9TransferQueue::VulkanD3d9TransferQueue(const vk::raii::Device& device,
     : device_(device), queue_(device.getQueue(queue_family, 0)),
       pool_(device.createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eTransient,
                                       .queueFamilyIndex = queue_family})) {}
+
+std::uint32_t VulkanD3d9TransferQueue::initialize_opaque_color(const VulkanSurface& surface) {
+    return submit_surface_work(device_, queue_, *pool_, [&](const vk::raii::CommandBuffer& command) {
+        constexpr auto layout = Layout::eTransferDstOptimal;
+        const auto destination = surface_barrier(surface, layout, Stage::eClear, Access::eTransferWrite, false, true);
+        command.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &destination});
+        constexpr vk::ClearColorValue opaque_black{.float32 = std::array{0.0f, 0.0f, 0.0f, 1.0f}};
+        command.clearColorImage(surface.image(), layout, opaque_black, surface.range());
+        const auto idle = surface_barrier(surface, layout, Stage::eClear, Access::eTransferWrite, true, false);
+        command.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &idle});
+    });
+}
 
 std::uint32_t VulkanD3d9TransferQueue::submit(VulkanD3d9Blit blit, bool source_initialized,
                                              bool destination_initialized) {
@@ -419,12 +431,21 @@ VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical,
 
 std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32D3d9SurfaceDesc& description) {
     const auto surface_desc = surface_description(description);
-    if (!surface_desc) {
+    const bool standalone_x8 = !description.implicit_color && !description.depth_stencil &&
+                               description.format == D3DFMT_X8R8G8B8;
+    if (!surface_desc || (standalone_x8 && (!transfer_queue_ || description.lockable))) {
         return nullptr;
     }
     auto surface = std::make_unique<OwnedSurface>(store_, description);
     try {
         surface->id = store_->create(*surface_desc);
+        if (standalone_x8) {
+            // Both implicit and explicit X8 keep the BGRA backing opaque, including untouched regions of blits.
+            if (transfer_queue_->initialize_opaque_color(*store_->acquire(surface->id)) != S_OK) {
+                return nullptr;
+            }
+            surface->initialized = true;
+        }
     } catch (const vk::FormatNotSupportedError&) {
         return nullptr;
     } catch (const vk::OutOfDeviceMemoryError&) {
@@ -436,6 +457,9 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
 }
 
 bool VulkanD3d9Surfaces::supports_surface_format(std::uint32_t format, bool depth_stencil) const {
+    if (!depth_stencil && format == D3DFMT_X8R8G8B8 && !transfer_queue_) {
+        return false;
+    }
     const auto description = surface_description({1, 1, format, depth_stencil});
     return description && store_->supports(*description);
 }

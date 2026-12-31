@@ -192,6 +192,19 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 const auto expected = [&](std::uint32_t index) {
                     return format == D3DFMT_X8R8G8B8 ? pixel(index) | 0xff000000u : pixel(index);
                 };
+                std::uint32_t standalone{};
+                const auto stretch = [&](std::uint32_t from, std::uint32_t to) {
+                    return call(method(paired_device, 34), {paired_device, from, 0, to, 0, D3DTEXF_NONE});
+                };
+                if (format == D3DFMT_X8R8G8B8) {
+                    require(supports(D3DUSAGE_RENDERTARGET, format) &&
+                                call(method(paired_device, 28), {paired_device, 4, 4, format, 0, 0, 0, source_out, 0}) == S_OK,
+                            "Owned Vulkan did not support the standalone X8 render-target query and allocation");
+                    standalone = get(source_out);
+                    require(call(method(standalone, 12), {standalone, description_out}) == S_OK &&
+                                get(description_out) == format && stretch(standalone, paired_color) == S_OK,
+                            "Standalone X8 did not retain its format or copy opaque initialized pixels");
+                }
                 auto bits = lock(0);
                 for (std::uint32_t index = 0; index < 16; ++index) {
                     require(get(bits + 4 * index) == (format == D3DFMT_X8R8G8B8 ? 0xff000000u : 0u),
@@ -201,6 +214,16 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 require(call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) ==
                             static_cast<std::uint32_t>(D3DERR_INVALIDCALL), "Present read a locked backbuffer");
                 unlock();
+                if (standalone) {
+                    require(stretch(paired_color, standalone) == S_OK, "Could not write the standalone X8 target");
+                    bits = lock(0);
+                    for (std::uint32_t index = 0; index < 16; ++index) {
+                        put(bits + 4 * index, 0x11552211u);
+                    }
+                    unlock();
+                    require(stretch(standalone, paired_color) == S_OK && call(method(standalone, 2), {standalone}) == 0,
+                            "Could not restore the authored pixels from the standalone X8 target");
+                }
                 bits = lock(D3DLOCK_READONLY);
                 for (std::uint32_t index = 0; index < 16; ++index) {
                     require(get(bits + 4 * index) == expected(index), "Guest-to-Vulkan lock upload changed an exact pixel");
@@ -227,6 +250,9 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 require(upload.guest_format == format && upload.bgra.size() == sizeof(Pixels), "Uploaded frame lost its format");
                 for (std::uint32_t index = 0; index < 16; ++index) {
                     require(x86_abi::read32(upload.bgra, 4 * index) == expected(index), "Presented upload lost the exact BGRA payload");
+                }
+                if (standalone) {
+                    std::puts("PASS: standalone X8 Vulkan render target blits restored 16 exact opaque pixels");
                 }
 
                 put(parameters + 12, 2);
@@ -334,9 +360,11 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             "Guest CreateDevice failed");
     const auto guest_device = get(device_out);
     const auto create = method(guest_device, 28); // IDirect3DDevice9::CreateRenderTarget
-    require(call(create, {guest_device, 1, 1, D3DFMT_X8R8G8B8, 0, 0, 0, source_out, 0}) ==
-                static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out),
-            "D3D9 adapter did not report the unsupported surface format");
+    if (!owning_bridge_validation) {
+        require(call(create, {guest_device, 1, 1, D3DFMT_X8R8G8B8, 0, 0, 0, source_out, 0}) ==
+                    static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out),
+                "Injected Vulkan scheduler advertised standalone X8 initialization");
+    }
     require(call(create, {guest_device, 1, 1, D3DFMT_A8R8G8B8, 0, 0, 0, source_out, 0}) == S_OK &&
                 call(create, {guest_device, output_size.width, output_size.height, D3DFMT_A8R8G8B8,
                               0, 0, 0, destination_out, 0}) == S_OK,
@@ -566,32 +594,34 @@ void verify_implicit_color_alpha(const vk::raii::PhysicalDevice& physical, const
     constexpr auto width = output_size.width;
     constexpr auto height = output_size.height;
     require(backend.supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8) &&
-                !backend.supports_surface_format(D3DFMT_X8R8G8B8, false) &&
-                !backend.create_surface({width, height, D3DFMT_X8R8G8B8}),
-            "Vulkan X8 support escaped its implicit attachment role");
+                backend.supports_surface_format(D3DFMT_X8R8G8B8, false),
+            "Vulkan did not report its X8 attachment and standalone roles");
     const auto a8 = backend.create_surface({.width = width, .height = height, .format = D3DFMT_A8R8G8B8,
                                             .implicit_color = true});
     const auto x8 = backend.create_surface({.width = width, .height = height, .format = D3DFMT_X8R8G8B8,
                                             .implicit_color = true});
+    const auto standalone = backend.create_surface({width, height, D3DFMT_X8R8G8B8});
     const auto depth = backend.create_surface({width, height, D3DFMT_D24S8, true});
-    require(a8 && x8 && depth && backend.clear_attachment_pair(*a8, *depth) == S_OK &&
+    require(a8 && x8 && standalone && depth && backend.clear_attachment_pair(*a8, *depth) == S_OK &&
                 backend.clear_attachment_pair(*x8, *depth) == S_OK,
-            "Vulkan implicit A8/X8 pair initialization failed");
+            "Vulkan color initialization failed");
     constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
-    require(backend.stretch_rect(*a8, *x8, {}) == unavailable && backend.stretch_rect(*x8, *a8, {}) == unavailable,
+    require(backend.stretch_rect(*a8, *x8, {}) == unavailable && backend.stretch_rect(*x8, *a8, {}) == unavailable &&
+                backend.stretch_rect(*a8, *standalone, {}) == unavailable &&
+                backend.stretch_rect(*standalone, *a8, {}) == unavailable,
             "Vulkan backend treated A8 and X8 as interchangeable");
 
-    constexpr auto byte_count = 2 * sizeof(Pixels);
+    constexpr auto byte_count = 3 * sizeof(Pixels);
     const Readback readback(physical, device, byte_count);
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
     const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
     const auto& command = commands.front();
-    const std::array surfaces{backend.acquire_surface(*a8), backend.acquire_surface(*x8)};
+    const std::array surfaces{backend.acquire_surface(*a8), backend.acquire_surface(*x8), backend.acquire_surface(*standalone)};
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     for (std::size_t index = 0; index < surfaces.size(); ++index) {
         const auto& surface = surfaces[index];
         require(surface && surface->description().format == vk::Format::eB8G8R8A8Unorm,
-                "Guest implicit color did not use native BGRA8 storage");
+                "Guest color did not use native BGRA8 storage");
         image_barrier(command, *surface, Layout::eGeneral, Layout::eTransferSrcOptimal,
                       Stage::eAllCommands, Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
         const vk::BufferImageCopy region{.bufferOffset = index * sizeof(Pixels),
@@ -608,18 +638,18 @@ void verify_implicit_color_alpha(const vk::raii::PhysicalDevice& physical, const
     command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
     command.end();
     submit(device, family, command);
-    std::array<Pixels, 2> pixels{};
+    std::array<Pixels, 3> pixels{};
     std::memcpy(pixels.data(), readback.storage.mapMemory(0, byte_count), byte_count);
     readback.storage.unmapMemory();
     for (std::size_t index = 0; index < pixels.front().size(); ++index) {
-        require(pixels[0][index] == 0 && pixels[1][index] == 0xff000000u,
-                "Implicit A8/X8 raw BGRA alpha did not match transparent/opaque semantics");
+        require(pixels[0][index] == 0 && pixels[1][index] == 0xff000000u && pixels[2][index] == 0xff000000u,
+                "A8 and X8 raw BGRA alpha did not match the bridge's transparent/opaque semantics");
     }
-    std::puts("PASS: exact 16 transparent A8 and 16 opaque X8 raw Vulkan BGRA texels");
+    std::puts("PASS: exact 16 transparent A8 and 32 opaque X8 raw Vulkan BGRA texels");
 
     const auto paint_commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
     const auto& paint = paint_commands.front();
-    const auto& opaque = *surfaces.back();
+    const auto& opaque = *surfaces[1];
     paint.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     image_barrier(paint, opaque, Layout::eGeneral, Layout::eTransferDstOptimal,
                   Stage::eAllCommands, Access::eMemoryWrite, Stage::eClear, Access::eTransferWrite);

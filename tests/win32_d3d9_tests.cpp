@@ -879,6 +879,36 @@ void verify_factory_caps() {
     std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
 }
 
+void verify_standalone_x8_targets() {
+    constexpr auto format = D3DFMT_X8R8G8B8;
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, format};
+    Fixture guest({desktop}, desktop);
+    guest.backend->color_format = format;
+    const auto factory = guest.factory();
+    check(guest.method(factory, 10, {0, D3DDEVTYPE_HAL, format, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, format}) == S_OK &&
+              guest.method(factory, 10, {0, D3DDEVTYPE_HAL, format, D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE, format}) ==
+                  not_available && !guest.backend->creations,
+          "Standalone X8 query allocated resources or advertised a texture");
+    const auto device = guest.device(factory);
+    const auto a = guest.make_surface(device, format);
+    check(guest.backend->last_surface && !guest.backend->last_surface->description.implicit_color &&
+              guest.method(a, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == format,
+          "Standalone X8 lost its guest format or became an implicit backbuffer");
+    const auto b = guest.make_surface(device, format);
+    const auto alpha = guest.make_surface(device, D3DFMT_A8R8G8B8);
+    check(guest.method(device, 34, {a, 0, b, 0, D3DTEXF_NONE}) == S_OK &&
+              guest.method(device, 34, {a, 0, alpha, 0, D3DTEXF_NONE}) == not_available &&
+              guest.method(device, 34, {alpha, 0, b, 0, D3DTEXF_NONE}) == not_available && guest.backend->calls == 1,
+          "Standalone X8 transfers crossed an unadvertised format");
+    check(guest.method(device, 28, {4, 4, format, 0, 0, 1, guest.out, 0}) == invalid_call && !guest.get(guest.out) &&
+              guest.method(a, 13, {guest.scratch, 0, 0}) == invalid_call && guest.backend->creations == 3,
+          "Standalone X8 advertised lockability");
+    for (const auto object : {a, b, alpha, device, factory}) {
+        check(guest.method(object, 2, {}) == 0, "Standalone X8 retained a guest object");
+    }
+    std::puts("PASS: standalone X8 uses the checked surface-only capability and same-format transfer contract");
+}
+
 void verify_unbound_indices() {
     constexpr std::uint32_t set_slot = 104;
     constexpr std::uint32_t get_slot = 105;
@@ -1740,6 +1770,7 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
+        verify_standalone_x8_targets();
         verify_unbound_indices();
         verify_color_and_ownership();
         verify_implicit_attachment_pair();
