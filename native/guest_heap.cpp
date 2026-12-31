@@ -183,6 +183,15 @@ GuestHeapResult GuestHeap::reallocate(std::uint32_t address, std::uint32_t bytes
     return {GuestHeapStatus::ok, address_of(replacement)};
 }
 
+std::optional<std::uint32_t> GuestHeap::allocation_size(std::uint32_t address) {
+    const std::lock_guard lock(mutex_);
+    const auto block = find(address);
+    if (block == blocks_.end() || !guards_intact(block)) {
+        return std::nullopt;
+    }
+    return block->second.bytes;
+}
+
 GuestHeapStatus GuestHeap::free(std::uint32_t address) {
     const std::lock_guard lock(mutex_);
     const auto block = find(address);

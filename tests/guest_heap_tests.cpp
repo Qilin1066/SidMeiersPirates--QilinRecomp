@@ -34,6 +34,9 @@ void check_allocation_and_reuse() {
           "Could not allocate a payload and a zero-size block");
     check(first.address % 8 == 0 && zero.address % 8 == 0 && first.address != zero.address,
           "Guest addresses must be aligned and distinct even for a zero-size allocation");
+    check(heap.allocation_size(first.address) == 13u && heap.allocation_size(zero.address) == 0u &&
+              !heap.allocation_size(first.address + 1) && !heap.allocation_size(base - 1),
+          "Heap size query must report requested sizes for exact live allocation starts");
     const auto payload = std::span(arena).subspan(first.address - base, 13);
     check(std::ranges::all_of(payload, [](std::byte b) { return b == std::byte{}; }),
           "Zero-memory allocation leaked old arena contents");
@@ -43,7 +46,7 @@ void check_allocation_and_reuse() {
           heap.reallocate(base + 127, 4).status == GuestHeapStatus::invalid_pointer,
           "Heap accepted an interior, null or foreign address");
     check(heap.free(first.address) == GuestHeapStatus::ok &&
-          heap.free(first.address) == GuestHeapStatus::invalid_pointer,
+          heap.free(first.address) == GuestHeapStatus::invalid_pointer && !heap.allocation_size(first.address),
           "Heap failed to release a valid block or accepted a double free");
     const auto reused = heap.allocate(13, true);
     check(reused.status == GuestHeapStatus::ok && reused.address == first.address,
@@ -83,6 +86,8 @@ void check_resize_and_exhaustion() {
     check(shrunk.status == GuestHeapStatus::ok && shrunk.address == moved.address &&
           grown.status == GuestHeapStatus::ok && grown.address == moved.address,
           "A shrink or gap growth needlessly relocated a block");
+    check(heap.allocation_size(grown.address) == 12u && !heap.allocation_size(first.address),
+          "Heap size query did not track reallocation and retirement");
     check(std::ranges::all_of(replacement.first<4>(), [](std::byte b) { return b == std::byte{0x42}; }) &&
           std::ranges::all_of(replacement.subspan(4, 8), [](std::byte b) { return b == std::byte{}; }),
           "Growth after a shrink did not preserve live bytes and clear the expanded tail");
@@ -103,7 +108,8 @@ void check_guards_and_address_limit() {
     const auto original = leading;
     leading ^= std::byte{0x01};
     arena[second.address - base + 16] ^= std::byte{0x01};
-    check(heap.free(first.address) == GuestHeapStatus::corrupted_guard &&
+    check(!heap.allocation_size(first.address) && !heap.allocation_size(second.address) &&
+          heap.free(first.address) == GuestHeapStatus::corrupted_guard &&
           heap.reallocate(second.address, 4).status == GuestHeapStatus::corrupted_guard,
           "Guest heap failed to report a damaged leading or trailing guard");
     leading = original;

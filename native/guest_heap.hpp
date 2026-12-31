@@ -34,6 +34,7 @@ public:
     [[nodiscard]] GuestHeapResult allocate(std::uint32_t bytes, bool zero_memory = false);
     [[nodiscard]] GuestHeapResult reallocate(std::uint32_t address, std::uint32_t bytes,
                                              bool zero_memory = false, bool in_place_only = false);
+    [[nodiscard]] std::optional<std::uint32_t> allocation_size(std::uint32_t address);
     [[nodiscard]] GuestHeapStatus free(std::uint32_t address);
 
 private:

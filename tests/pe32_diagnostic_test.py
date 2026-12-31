@@ -532,6 +532,47 @@ def command_line_fixture(path, arguments):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def crt_msize_fixture(path, failure=None):
+    image = single_module_fixture(path, ("malloc", "free", "_msize"), b"MSVCR71.dll")
+    code = bytearray(bytes.fromhex("89e6"))  # Save entry ESP.
+    relocations = []
+
+    def call(slot, argument):
+        code.extend(argument + b"\xff\x15")
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + slot * 4))
+        code.extend(bytes.fromhex("83c404"))
+
+    def expect_equal():
+        code.extend(bytes.fromhex("74020f0b"))
+
+    cases = (13,) if failure else (0, 1, 7, 17, 40, 128)
+    for size in cases:
+        call(0, b"\x68" + struct.pack("<I", size))
+        code.extend(bytes.fromhex("85c075020f0b89c3"))  # Verify EAX, then keep the pointer in EBX.
+        if failure == "released":
+            call(1, b"\x53")
+        elif failure == "guard":
+            code.extend(bytes.fromhex("c6430d00"))
+        elif size:
+            code.extend(bytes.fromhex("c60392"))
+        argument = bytes.fromhex("8d430150") if failure == "interior" else b"\x53"
+        call(2, argument)
+        if failure:
+            code.extend(bytes.fromhex("0f0b"))
+            break
+        code.extend(b"\x3d" + struct.pack("<I", max(1, size)))
+        expect_equal()
+        if size:
+            code.extend(bytes.fromhex("803b92"))
+            expect_equal()
+        call(1, b"\x53")
+    code.extend(bytes.fromhex("39f4"))
+    expect_equal()
+    code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def crt_heap_fixture(path, failure=None, *, arena_mib=4):
     image = single_module_fixture(path, ("malloc", "free"), b"MSVCR71.dll")
     kernel_lookup, kernel_iat = 0x60, 0xB0
@@ -6390,6 +6431,18 @@ def test_diagnostic_crt(exe):
         result = invoke(exe, memmove_target, memmove_report, "--strict-stubs")
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: diagnostic CRT memmove overlapping ranges, invalid source and zero size")
+
+        size_target, size_report = root / "crt-msize.exe", root / "crt-msize-stubs.hpp"
+        crt_msize_fixture(size_target)
+        size_result = invoke(exe, size_target, size_report, "--strict-stubs")
+        assert size_result.returncode == 0 and report_rows(size_report) == [], size_result.stderr
+        for failure in ("released", "interior", "guard"):
+            crt_msize_fixture(size_target, failure)
+            size_result = invoke(exe, size_target, size_report, "--strict-stubs")
+            event, = map(json.loads, size_result.stderr.splitlines())
+            assert size_result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+            assert event["symbol"] == "_msize" and event["access"] == "read", event
+        print("PASS: diagnostic CRT _msize reports the native extent of live guarded allocations")
 
         for symbol in ("strchr", "strrchr"):
             search_target = root / f"crt-{symbol}.exe"

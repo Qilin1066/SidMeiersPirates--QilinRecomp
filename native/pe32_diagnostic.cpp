@@ -1723,6 +1723,7 @@ constexpr Pe32ImportThunk miles_enumerate_providers{"mss32.dll", std::string_vie
                                                   0xf1100630};
 constexpr Pe32ImportThunk miles_open_provider{"mss32.dll", std::string_view("_AIL_open_3D_provider@4"), 0xf1100640};
 constexpr Pe32ImportThunk miles_close_provider{"mss32.dll", std::string_view("_AIL_close_3D_provider@4"), 0xf1100650};
+constexpr Pe32ImportThunk crt_msize{"msvcr71.dll", std::string_view("_msize"), 0xf1100660};
 constexpr std::size_t crt_string_object_size = 28;
 constexpr std::uint32_t crt_string_buffer_offset = 4;
 constexpr std::uint32_t crt_string_size_offset = 20;
@@ -2772,6 +2773,7 @@ int wmain(int argc, wchar_t** argv) {
             get_command_line,
             crt_malloc,
             crt_free,
+            crt_msize,
             crt_memmove,
             crt_setlocale,
             crt_string_construct,
@@ -2989,6 +2991,17 @@ int wmain(int argc, wchar_t** argv) {
                 if (current.eip == crt_malloc.guest_address) {
                     pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
                         return crt_heap.allocate(args[0]).address;
+                    });
+                    return true;
+                }
+                if (current.eip == crt_msize.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
+                        const auto bytes = crt_heap.allocation_size(args[0]);
+                        if (!bytes) {
+                            throw X86MemoryFault("Diagnostic CRT _msize requires a live guarded allocation",
+                                                 {X86MemoryAccess::read, args[0], 1});
+                        }
+                        return std::max(1u, *bytes);
                     });
                     return true;
                 }
