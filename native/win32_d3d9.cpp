@@ -34,6 +34,8 @@ constexpr std::array slot_counts{
     sizeof(IDirect3DSurface9Vtbl) / sizeof(void*),
 };
 static_assert(slot_counts[1] == 17 && slot_counts[2] == 119 && slot_counts[3] == 17);
+constexpr auto dual_backbuffer_arena_overhead =
+    (slot_counts[1] + slot_counts[2] + 3 * slot_counts[3] + 5) * sizeof(std::uint32_t);
 static_assert(sizeof(D3DCAPS9) == 304 && offsetof(D3DCAPS9, DeviceType) == 0 && offsetof(D3DCAPS9, AdapterOrdinal) == 4);
 // The x64 SDK structure has trailing padding that is absent from the guest record.
 constexpr auto guest_adapter_identifier_size = offsetof(D3DADAPTER_IDENTIFIER9, WHQLLevel) + sizeof(DWORD);
@@ -218,15 +220,25 @@ class Win32D3d9::Impl {
 public:
     Impl(std::uint32_t address, std::uint32_t size, std::shared_ptr<Win32D3d9Backend> backend,
          Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
-         std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink)
+         std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink,
+         std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen)
         : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)),
           adapter_(std::move(adapter)), display_modes_(std::move(display_modes)), current_display_mode_(current_display_mode),
-          frame_sink_(std::move(frame_sink)) {
+          frame_sink_(std::move(frame_sink)), headless_fullscreen_(headless_fullscreen) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
             throw std::invalid_argument("D3D9 bridge requires a dedicated writable guest arena and a backend");
         }
         if (display_modes_.size() > std::numeric_limits<std::uint32_t>::max()) {
             throw std::invalid_argument("D3D9 display mode count exceeds the guest limit");
+        }
+        if (headless_fullscreen_) {
+            const auto& [mode, guest_window] = *headless_fullscreen_;
+            const auto bytes = Win32D3d9Frame::bgra_size(mode.width, mode.height);
+            if (!frame_sink_ || !guest_window || !bytes || !mode.refresh_rate || mode.format != D3DFMT_X8R8G8B8 ||
+                std::ranges::find(display_modes_, mode) == display_modes_.end() ||
+                *bytes * 2 + dual_backbuffer_arena_overhead > size) {
+                throw std::invalid_argument("Headless fullscreen needs an advertised X8 mode, guest window, frame sink and lock arena");
+            }
         }
     }
 
@@ -253,6 +265,7 @@ private:
     std::uint32_t capture_backbuffer(const Object& color, std::size_t size, Win32D3d9Frame& frame);
     std::uint32_t lock_backbuffer(const Object& color, Args args, const X86Memory& memory);
     std::uint32_t unlock_backbuffer(Object& color, std::uint32_t address, const X86Memory& memory);
+    [[nodiscard]] bool supports_headless_fullscreen() const;
 
     std::uint32_t arena_begin_;
     std::uint64_t arena_end_;
@@ -263,6 +276,7 @@ private:
     const std::vector<Win32D3d9DisplayMode> display_modes_;
     const std::optional<Win32D3d9DisplayMode> current_display_mode_;
     const Win32D3d9FrameSink frame_sink_;
+    const std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen_;
     std::unordered_map<std::uint32_t, Object> objects_;
     std::mutex dispatch_mutex_;
     std::recursive_mutex present_mutex_;
@@ -385,13 +399,17 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     write32(result, 0, 0);
     const auto presentation = memory.read(args[5], 56);
     const auto flags = read32(presentation, 44);
+    const bool windowed = read32(presentation, 32) != 0;
     constexpr auto lockable_flag = static_cast<std::uint32_t>(D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
     constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
-    if (args[1] != D3DADAPTER_DEFAULT || args[2] != D3DDEVTYPE_HAL || !read32(presentation, 32) ||
+    if (args[1] != D3DADAPTER_DEFAULT || args[2] != D3DDEVTYPE_HAL || (!windowed && !headless_fullscreen_) ||
         read32(presentation, 16) != D3DMULTISAMPLE_NONE || read32(presentation, 20)) {
         return invalid_call;
     }
     if (!read32(presentation, 36)) {
+        if (!windowed) {
+            return invalid_call;
+        }
         if (flags & lockable_flag) {
             return unavailable;
         }
@@ -399,26 +417,41 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
         return S_OK;
     }
 
-    // Explicit, headless windowed buffers only. This profile does not attach
-    // a native window or substitute a format or dimensions into the request.
     const auto width = read32(presentation, 0);
     const auto height = read32(presentation, 4);
     const auto backbuffers = read32(presentation, 12);
+    const auto color_format = read32(presentation, 8);
+    const auto depth_format = read32(presentation, 40);
+    const auto device_window = read32(presentation, 28);
+    const auto refresh = read32(presentation, 48);
+    const auto interval = read32(presentation, 52);
     // Per-bridge dispatch serialization covers the multithreaded profile.
     const auto behavior = args[4] & ~static_cast<std::uint32_t>(D3DCREATE_MULTITHREADED);
     constexpr auto max_dimension = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
-    if (!width || !height || width > max_dimension || height > max_dimension || args[3] ||
+    if (!width || !height || width > max_dimension || height > max_dimension ||
         behavior != D3DCREATE_SOFTWARE_VERTEXPROCESSING || (backbuffers != 1 && backbuffers != 2) ||
-        read32(presentation, 24) != D3DSWAPEFFECT_DISCARD || read32(presentation, 28) ||
-        (flags & ~lockable_flag) || read32(presentation, 48) || read32(presentation, 52)) {
+        read32(presentation, 24) != D3DSWAPEFFECT_DISCARD || (flags & ~lockable_flag)) {
         return invalid_call;
     }
-    const auto color_format = read32(presentation, 8);
-    const auto depth_format = read32(presentation, 40);
-    if ((color_format != D3DFMT_A8R8G8B8 && color_format != D3DFMT_X8R8G8B8) || depth_format != D3DFMT_D24S8 ||
-        !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
-        !backend_->supports_attachment_pair(color_format, depth_format)) {
-        return unavailable;
+    if (windowed) {
+        if (args[3] || device_window || refresh || interval) {
+            return invalid_call;
+        }
+        if ((color_format != D3DFMT_A8R8G8B8 && color_format != D3DFMT_X8R8G8B8) || depth_format != D3DFMT_D24S8 ||
+            !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
+            !backend_->supports_attachment_pair(color_format, depth_format)) {
+            return unavailable;
+        }
+    } else {
+        const auto& [mode, guest_window] = *headless_fullscreen_;
+        if (args[3] != guest_window || device_window != guest_window || backbuffers != 2 || flags != lockable_flag ||
+            interval != D3DPRESENT_INTERVAL_IMMEDIATE || width != mode.width || height != mode.height ||
+            (refresh && refresh != mode.refresh_rate)) {
+            return invalid_call;
+        }
+        if (color_format != mode.format || depth_format != D3DFMT_D24S8 || !supports_headless_fullscreen()) {
+            return unavailable;
+        }
     }
     const bool lockable = (flags & lockable_flag) != 0;
     const auto lock_size = lockable ? Win32D3d9Frame::bgra_size(width, height) : std::nullopt;
@@ -474,6 +507,11 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     }
     write32(result, 0, device);
     return S_OK;
+}
+
+bool Win32D3d9::Impl::supports_headless_fullscreen() const {
+    return headless_fullscreen_ && backend_->supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8) &&
+           backend_->supports_lockable_backbuffer(D3DFMT_X8R8G8B8);
 }
 
 std::uint32_t Win32D3d9::Impl::get_attachment(Object& device, std::size_t index, std::uint32_t destination,
@@ -748,8 +786,11 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
             switch (args[2]) {
             case D3DDEVTYPE_HAL:
-                // X8 is available only in the opted-in windowed implicit attachment profile.
-                if (!args[5] || !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
+                if (!args[5]) {
+                    return args[3] == D3DFMT_X8R8G8B8 && args[4] == D3DFMT_X8R8G8B8 && supports_headless_fullscreen()
+                        ? S_OK : unavailable;
+                }
+                if (!current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
                     args[3] != current_display_mode_->format) {
                     return unavailable;
                 }
@@ -783,8 +824,11 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             default:
                 return invalid_call;
             }
-            if (!current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
-                args[3] != current_display_mode_->format || resource != D3DRTYPE_SURFACE ||
+            const bool windowed_display = current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
+                                          args[3] == current_display_mode_->format;
+            const bool virtual_depth = usage == D3DUSAGE_DEPTHSTENCIL && format == D3DFMT_D24S8 &&
+                                       args[3] == D3DFMT_X8R8G8B8 && supports_headless_fullscreen();
+            if ((!windowed_display && !virtual_depth) || resource != D3DRTYPE_SURFACE ||
                 (usage != D3DUSAGE_RENDERTARGET && usage != D3DUSAGE_DEPTHSTENCIL)) {
                 return unavailable;
             }
@@ -811,10 +855,14 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 return invalid_call;
             }
             const bool depth_stencil = supports_format(format, true);
-            if (!args[4] || args[5] != D3DMULTISAMPLE_NONE || !supports_format(format, depth_stencil)) {
+            if (args[5] != D3DMULTISAMPLE_NONE || !supports_format(format, depth_stencil)) {
                 return unavailable;
             }
-            if (!backend_->supports_surface_format(format, depth_stencil) &&
+            if (!args[4]) {
+                if ((format != D3DFMT_X8R8G8B8 && format != D3DFMT_D24S8) || !supports_headless_fullscreen()) {
+                    return unavailable;
+                }
+            } else if (!backend_->supports_surface_format(format, depth_stencil) &&
                 !(format == D3DFMT_X8R8G8B8 && current_display_mode_ &&
                   current_display_mode_->format == D3DFMT_X8R8G8B8 &&
                   backend_->supports_attachment_pair(format, D3DFMT_D24S8))) {
@@ -832,6 +880,10 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             switch (args[2]) {
             case D3DDEVTYPE_HAL:
+                if (args[3] == D3DFMT_X8R8G8B8 && args[4] == D3DFMT_X8R8G8B8 && args[5] == D3DFMT_D24S8 &&
+                    supports_headless_fullscreen()) {
+                    return S_OK;
+                }
                 if (current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
                     args[3] == current_display_mode_->format &&
                     (args[4] == D3DFMT_A8R8G8B8 || args[4] == D3DFMT_X8R8G8B8) &&
@@ -861,6 +913,9 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 // This bridge exposes explicit surfaces and transfers without a raster pipeline.
                 write32(caps, offsetof(D3DCAPS9, DeviceType), D3DDEVTYPE_HAL);
                 write32(caps, offsetof(D3DCAPS9, AdapterOrdinal), D3DADAPTER_DEFAULT);
+                if (supports_headless_fullscreen()) {
+                    write32(caps, offsetof(D3DCAPS9, PresentationIntervals), D3DPRESENT_INTERVAL_IMMEDIATE);
+                }
                 return S_OK;
             case D3DDEVTYPE_REF:
             case D3DDEVTYPE_SW:
@@ -966,8 +1021,15 @@ Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std:
 Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
                      Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
                      std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink)
+    : Win32D3d9(arena_address, arena_size, std::move(backend), std::move(adapter), std::move(display_modes),
+                current_display_mode, std::move(frame_sink), std::nullopt) {}
+
+Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+                     Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
+                     std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink,
+                     std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen)
     : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend), std::move(adapter),
-                                  std::move(display_modes), current_display_mode, std::move(frame_sink))) {}
+                                  std::move(display_modes), current_display_mode, std::move(frame_sink), headless_fullscreen)) {}
 
 Win32D3d9::~Win32D3d9() = default;
 

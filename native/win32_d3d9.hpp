@@ -22,6 +22,13 @@ struct Win32D3d9DisplayMode {
     bool operator==(const Win32D3d9DisplayMode&) const = default;
 };
 
+// Explicit, immediate-only fullscreen emulation for an owned frame sink.
+// guest_window is an authorized guest token. The bridge creates no host window.
+struct Win32D3d9HeadlessFullscreen {
+    Win32D3d9DisplayMode mode;
+    std::uint32_t guest_window;
+};
+
 struct Win32D3d9Rect {
     std::int32_t left;
     std::int32_t top;
@@ -114,6 +121,10 @@ public:
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
               Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
               std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink);
+    Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+              Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
+              std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink,
+              std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen);
     ~Win32D3d9();
     Win32D3d9(const Win32D3d9&) = delete;
     Win32D3d9& operator=(const Win32D3d9&) = delete;

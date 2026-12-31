@@ -183,9 +183,9 @@ public:
     }
 
     Fixture(std::vector<Win32D3d9DisplayMode> modes, Win32D3d9DisplayMode current, std::uint32_t arena_capacity = 4096,
-            Win32D3d9FrameSink frame_sink = {})
+            Win32D3d9FrameSink frame_sink = {}, std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen = {})
         : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend, Win32D3d9AdapterIdentity{},
-                                              std::move(modes), current, std::move(frame_sink))),
+                                              std::move(modes), current, std::move(frame_sink), headless_fullscreen)),
           thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
         put(parameters + 32, 1);
     }
@@ -1346,6 +1346,91 @@ void verify_two_backbuffers() {
     std::puts("PASS: stable two-buffer COM wrappers, exclusive lock spans, transactional three-image discard queue");
 }
 
+void verify_headless_fullscreen() {
+    constexpr Win32D3d9DisplayMode mode{4, 3, 60, D3DFMT_X8R8G8B8};
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 75, D3DFMT_X8R8G8B8};
+    constexpr Win32D3d9HeadlessFullscreen profile{mode, 0x10073};
+    const auto sink = [](Win32D3d9Frame) { return true; };
+    const auto rejects_profile = [&](std::vector<Win32D3d9DisplayMode> modes, std::uint32_t capacity,
+                                     Win32D3d9FrameSink frame_sink, Win32D3d9HeadlessFullscreen config) {
+        try {
+            Fixture unusable(std::move(modes), desktop, capacity, std::move(frame_sink), config);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    check(rejects_profile({desktop}, 4096, sink, profile) && rejects_profile({mode}, 4096, {}, profile) &&
+              rejects_profile({mode}, 4096, sink, {mode, 0}) && rejects_profile({mode}, 860, sink, profile),
+          "Headless fullscreen accepted an unadvertised mode, missing sink or window, or undersized arena");
+    std::vector<Win32D3d9Frame> received;
+    Fixture guest({desktop, mode}, desktop, 4096, [&](Win32D3d9Frame frame) {
+        received.push_back(std::move(frame));
+        return true;
+    }, profile);
+    const auto factory = guest.factory();
+    const auto check_type = [&](std::uint32_t color) {
+        return guest.method(factory, 9, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, color, 0});
+    };
+    const auto caps = [&] {
+        check(guest.method(factory, 14, {0, D3DDEVTYPE_HAL, guest.identifier}) == S_OK, "Fullscreen caps failed");
+        return guest.get(guest.identifier + offsetof(D3DCAPS9, PresentationIntervals));
+    };
+    check(check_type(D3DFMT_X8R8G8B8) == not_available && caps() == 0,
+          "Headless opt-in claimed unavailable backend capabilities");
+    guest.backend->offer_pair = true;
+    guest.backend->offer_opaque_pair = true;
+    guest.backend->offer_lock = true;
+    check(check_type(D3DFMT_X8R8G8B8) == S_OK && check_type(D3DFMT_A8R8G8B8) == not_available &&
+              caps() == D3DPRESENT_INTERVAL_IMMEDIATE,
+          "Headless capability query did not limit itself to the immediate X8 tuple");
+    guest.put(guest.scratch, 0xcccccccc);
+    check(guest.method(factory, 11, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, 2, guest.scratch}) == not_available &&
+              guest.get(guest.scratch) == 0xcccccccc &&
+              guest.method(factory, 11, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, 0, guest.scratch}) == S_OK &&
+              guest.get(guest.scratch) == 1 &&
+              guest.method(factory, 12, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8, D3DFMT_D24S8}) == S_OK &&
+              guest.method(factory, 10, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE,
+                                         D3DFMT_X8R8G8B8}) == not_available,
+          "Headless fullscreen claimed MSAA or a standalone X8 render target");
+
+    const std::array<std::uint32_t, 14> params{
+        mode.width, mode.height, mode.format, 2, 0, 0, D3DSWAPEFFECT_DISCARD, profile.guest_window, 0, 1, D3DFMT_D24S8,
+        D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_IMMEDIATE,
+    };
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + index * 4, params[index]);
+    }
+    const auto create = [&](std::uint32_t focus) {
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, focus, multithreaded_software, guest.parameters, guest.out});
+    };
+    check(create(0) == invalid_call && !guest.get(guest.out), "Headless CreateDevice used an unapproved focus window");
+    static constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 7> rejected{{
+        {0, 5}, {12, 1}, {28, profile.guest_window + 1}, {36, 0}, {44, 0}, {48, 61}, {52, D3DPRESENT_INTERVAL_ONE},
+    }};
+    for (const auto& [offset, value] : rejected) {
+        guest.put(guest.parameters + offset, value);
+        check(create(profile.guest_window) == invalid_call && !guest.get(guest.out) && !guest.backend->creations,
+              "Headless CreateDevice accepted an unsupported mode, window, timing or resource parameter");
+        guest.put(guest.parameters + offset, params[offset / 4]);
+    }
+    const auto verify_device = [&] {
+        check(create(profile.guest_window) == S_OK && guest.get(guest.out), "Valid headless fullscreen creation failed");
+        const auto device = guest.get(guest.out);
+        check(guest.method(device, 17, {0, 0, 0, 0}) == S_OK && guest.method(device, 2, {}) == 0 && !guest.backend->live,
+              "Headless fullscreen did not deliver an owned frame and release its backing images");
+    };
+    verify_device();
+    guest.put(guest.parameters + 48, mode.refresh_rate);
+    verify_device();
+    check(guest.method(factory, 8, {0, guest.scratch}) == S_OK && guest.get(guest.scratch) == desktop.width &&
+              guest.get(guest.scratch + 4) == desktop.height && guest.get(guest.scratch + 8) == desktop.refresh_rate &&
+              guest.get(guest.scratch + 12) == desktop.format && received.size() == 2 &&
+              received.front().guest_format == mode.format && guest.method(factory, 2, {}) == 0,
+          "Virtual fullscreen mode changed the host adapter snapshot or frame metadata");
+    std::puts("PASS: exact opt-in headless fullscreen mode, immediate-only capabilities, checked requests and teardown");
+}
+
 void verify_arena_reuse() {
     Fixture guest(624);
     auto factory = guest.factory();
@@ -1383,6 +1468,7 @@ int main() {
         verify_implicit_attachment_pair();
         verify_backbuffer_locks();
         verify_two_backbuffers();
+        verify_headless_fullscreen();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();

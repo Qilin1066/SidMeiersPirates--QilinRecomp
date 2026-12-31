@@ -80,5 +80,8 @@ private:
 [[nodiscard]] std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(
     std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<VulkanValidationLog> validation,
     Win32D3d9FrameSink frame_sink);
+[[nodiscard]] std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(
+    std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<VulkanValidationLog> validation,
+    Win32D3d9FrameSink frame_sink, std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen);
 
 } // namespace pirates::smoke

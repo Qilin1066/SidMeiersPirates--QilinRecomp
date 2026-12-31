@@ -598,6 +598,13 @@ std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, 
 std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, std::uint32_t arena_size,
                                                   std::shared_ptr<VulkanValidationLog> validation,
                                                   Win32D3d9FrameSink frame_sink) {
+    return make_vulkan_d3d9_bridge(arena_address, arena_size, std::move(validation), std::move(frame_sink), std::nullopt);
+}
+
+std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, std::uint32_t arena_size,
+                                                  std::shared_ptr<VulkanValidationLog> validation,
+                                                  Win32D3d9FrameSink frame_sink,
+                                                  std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen) {
     auto owner = std::make_shared<HeadlessD3d9Device>(std::move(validation));
     const auto properties = owner->physical.getProperties();
     const auto name_end = std::ranges::find(properties.deviceName, '\0');
@@ -610,7 +617,7 @@ std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, 
     auto* surfaces = &*owner->surfaces;
     std::shared_ptr<Win32D3d9Backend> backend(std::move(owner), surfaces);
     return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend), std::move(adapter),
-                                      std::move(display.modes), display.current, std::move(frame_sink));
+                                      std::move(display.modes), display.current, std::move(frame_sink), headless_fullscreen);
 }
 
 } // namespace pirates::smoke
