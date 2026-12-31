@@ -81,6 +81,7 @@ if(BUILD_TESTING)
         set_target_properties(PiratesLegacyShaderGpu PROPERTIES CXX_EXTENSIONS OFF)
         pirates_strict_warnings(PiratesLegacyShaderGpu)
         add_test(NAME pirates-legacy-shader-gpu COMMAND PiratesLegacyShaderGpu)
-        set_tests_properties(pirates-legacy-shader-gpu PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 30)
+        # The validated pipeline and readback matrix can take over a minute under concurrent compilation.
+        set_tests_properties(pirates-legacy-shader-gpu PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 120)
     endif()
 endif()

@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-31
 
+- F37 / H43. The exact 14dedc6 legacy shader GPU executable completed all 83 reported checks in 86.516 seconds, exit 0, under Khronos core and synchronization validation. The same workload hit the 30-second CTest limit twice. The aggregate test now has a 120-second limit. Git diff stat reports 1 file changed, 2 insertions(+), 1 deletion(-). Log is windows-msvc-acab02e/legacy-shader-gpu-14dedc6-direct.log.
+
 - H43 / F37. An isolated retry of the two 14dedc6 timeouts passed PE32 startup in 75.60 seconds and reached the 30-second legacy shader GPU limit again. The combined retry took 107.39 seconds. Git diff stat has no source changes for this retry. Log is windows-msvc-acab02e/ctest-14dedc6-isolated-timeouts.log.
 
 - H43 / F35 / F37 / G41. Exact 14dedc6 rebuilt all Windows x64 Release targets and packaged archives. The full CTest run recorded 71 passes, one signed FSR hardware skip and two aggregate timeouts in 405.53 seconds. PE32 startup reached its 120-second limit, and the legacy shader GPU test reached its 30-second limit. Both swapchain recovery matrices, Win32 media, the linked guest diagnostics and the dedicated Vulkan validation case passed. The exact linked desktop replay exited 0 in 180.047 seconds with Khronos core and synchronization validation, including live resize and deterministic frame replay. No access violation or validation diagnostic was reported. The four packaged archives and nine protected files matched. Git diff stat has no source changes for these runs. Logs are windows-msvc-acab02e/{ctest-14dedc6,replay-14dedc6,sdk-14dedc6-post-replay-hashes,protected-14dedc6}.log.
