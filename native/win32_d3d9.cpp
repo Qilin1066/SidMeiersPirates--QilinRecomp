@@ -190,6 +190,7 @@ struct Object {
     bool inside_scene{};
     bool implicit_surface{};
     bool refresh_paced{};
+    std::uint32_t fullscreen_window{};
     std::array<std::uint32_t, 3> attachments{}; // Color 0, depth/stencil, color 1.
     Win32D3d9SurfaceDesc description{};
     std::unique_ptr<Win32D3d9Surface> surface{};
@@ -230,7 +231,7 @@ public:
          std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen)
         : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)),
           adapter_(std::move(adapter)), display_modes_(std::move(display_modes)), current_display_mode_(current_display_mode),
-          frame_sink_(std::move(frame_sink)), headless_fullscreen_(headless_fullscreen) {
+          frame_sink_(std::move(frame_sink)), headless_fullscreen_(std::move(headless_fullscreen)) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
             throw std::invalid_argument("D3D9 bridge requires a dedicated writable guest arena and a backend");
         }
@@ -238,9 +239,10 @@ public:
             throw std::invalid_argument("D3D9 display mode count exceeds the guest limit");
         }
         if (headless_fullscreen_) {
-            const auto& [mode, guest_window, scheduler] = *headless_fullscreen_;
+            const auto& [mode, guest_window, scheduler, guest_window_is_live] = *headless_fullscreen_;
             const auto bytes = Win32D3d9Frame::bgra_size(mode.width, mode.height);
-            if (!frame_sink_ || !guest_window || !bytes || !mode.refresh_rate || mode.format != D3DFMT_X8R8G8B8 ||
+            if (!frame_sink_ || (static_cast<bool>(guest_window) == static_cast<bool>(guest_window_is_live)) ||
+                !bytes || !mode.refresh_rate || mode.format != D3DFMT_X8R8G8B8 ||
                 std::ranges::find(display_modes_, mode) == display_modes_.end() ||
                 *bytes * 2 + dual_backbuffer_arena_overhead > size) {
                 throw std::invalid_argument("Headless fullscreen needs an advertised X8 mode, guest window, frame sink and lock arena");
@@ -283,6 +285,7 @@ private:
     std::uint32_t lock_backbuffer(const Object& color, Args args, const X86Memory& memory);
     std::uint32_t unlock_backbuffer(Object& color, std::uint32_t address, const X86Memory& memory);
     [[nodiscard]] bool supports_headless_fullscreen() const;
+    [[nodiscard]] bool accepts_fullscreen_window(std::uint32_t guest_window) const noexcept;
 
     std::uint32_t arena_begin_;
     std::uint64_t arena_end_;
@@ -463,11 +466,11 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
             return unavailable;
         }
     } else {
-        const auto& [mode, guest_window, scheduler] = *headless_fullscreen_;
-        if (args[3] != guest_window || device_window != guest_window || backbuffers != 2 || flags != lockable_flag ||
-            (interval != D3DPRESENT_INTERVAL_IMMEDIATE && !(refresh_paced && scheduler)) ||
+        const auto& mode = headless_fullscreen_->mode;
+        if (!device_window || args[3] != device_window || backbuffers != 2 || flags != lockable_flag ||
+            (interval != D3DPRESENT_INTERVAL_IMMEDIATE && !(refresh_paced && headless_fullscreen_->scheduler)) ||
             width != mode.width || height != mode.height ||
-            (refresh && refresh != mode.refresh_rate)) {
+            (refresh && refresh != mode.refresh_rate) || !accepts_fullscreen_window(device_window)) {
             return invalid_call;
         }
         if (color_format != mode.format || depth_format != D3DFMT_D24S8 || !supports_headless_fullscreen()) {
@@ -509,6 +512,7 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     }
     const auto device = publish({.type = Interface::device, .parent = args[0],
                                  .refresh_paced = refresh_paced,
+                                 .fullscreen_window = windowed ? 0u : device_window,
                                  .discard_spare = std::move(discard_spare)}, memory);
     try {
         for (std::size_t index = 0; index < attachment_count; ++index) {
@@ -534,6 +538,17 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
 bool Win32D3d9::Impl::supports_headless_fullscreen() const {
     return headless_fullscreen_ && backend_->supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8) &&
            backend_->supports_lockable_backbuffer(D3DFMT_X8R8G8B8);
+}
+
+bool Win32D3d9::Impl::accepts_fullscreen_window(std::uint32_t guest_window) const noexcept {
+    try {
+        if (headless_fullscreen_->guest_window_is_live) {
+            return headless_fullscreen_->guest_window_is_live(guest_window);
+        }
+        return guest_window == headless_fullscreen_->guest_window;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::uint32_t Win32D3d9::Impl::get_attachment(Object& device, std::size_t index, std::uint32_t destination,
@@ -1007,7 +1022,8 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
         case present_frame: {
             if (!work || object.inside_scene || !object.attachments[0] || is_locked(object.attachments[0]) ||
-                is_locked(object.attachments[2]) || args[1] || args[2] || args[3] || args[4]) {
+                is_locked(object.attachments[2]) || args[1] || args[2] || args[3] || args[4] ||
+                (object.fullscreen_window && !accepts_fullscreen_window(object.fullscreen_window))) {
                 return invalid_call;
             }
             const auto& attachment = objects_.at(object.attachments[0]);
@@ -1087,7 +1103,8 @@ Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std:
                      std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink,
                      std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen)
     : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend), std::move(adapter),
-                                  std::move(display_modes), current_display_mode, std::move(frame_sink), headless_fullscreen)) {}
+                                  std::move(display_modes), current_display_mode, std::move(frame_sink),
+                                  std::move(headless_fullscreen))) {}
 
 Win32D3d9::~Win32D3d9() = default;
 

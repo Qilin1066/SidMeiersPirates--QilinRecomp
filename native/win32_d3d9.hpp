@@ -36,11 +36,14 @@ public:
 
 // Explicit fullscreen emulation for an owned frame sink. A scheduler enables
 // interval ONE on the virtual display clock.
-// guest_window is an authorized guest token. The bridge creates no host window.
+// Choose one authorized fixed guest window or a live window validator. The
+// validator runs under the bridge dispatch mutex before allocation or capture.
+// It must return promptly without reentering the bridge. No host window is created.
 struct Win32D3d9HeadlessFullscreen {
     Win32D3d9DisplayMode mode;
-    std::uint32_t guest_window;
+    std::uint32_t guest_window{};
     std::shared_ptr<Win32D3d9RefreshScheduler> scheduler{};
+    std::function<bool(std::uint32_t)> guest_window_is_live{};
 };
 
 struct Win32D3d9Rect {

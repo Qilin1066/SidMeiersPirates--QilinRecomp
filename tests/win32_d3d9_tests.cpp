@@ -1386,6 +1386,9 @@ void verify_headless_fullscreen() {
     check(rejects_profile({desktop}, 4096, sink, profile) && rejects_profile({mode}, 4096, {}, profile) &&
               rejects_profile({mode}, 4096, sink, {mode, 0}) && rejects_profile({mode}, 860, sink, profile),
           "Headless fullscreen accepted an unadvertised mode, missing sink or window, or undersized arena");
+    check(rejects_profile({mode}, 4096, sink,
+                          {mode, guest_window, {}, [](std::uint32_t) { return true; }}),
+          "Headless fullscreen allowed competing fixed and dynamic window policies");
     auto exhausted_scheduler = std::make_shared<ProbeRefreshScheduler>();
     exhausted_scheduler->time = std::chrono::nanoseconds::max();
     check(rejects_profile({mode}, 4096, sink, {mode, guest_window, exhausted_scheduler}),
@@ -1456,6 +1459,77 @@ void verify_headless_fullscreen() {
               received.front().guest_format == mode.format && guest.method(factory, 2, {}) == 0,
           "Virtual fullscreen mode changed the host adapter snapshot or frame metadata");
     std::puts("PASS: exact opt-in headless fullscreen mode, immediate-only capabilities, checked requests and teardown");
+}
+
+void verify_live_fullscreen_window() {
+    constexpr Win32D3d9DisplayMode mode{4, 3, 60, D3DFMT_X8R8G8B8};
+    constexpr std::uint32_t window = 0x10234;
+    constexpr std::uint32_t replacement = 0x10345;
+    constexpr auto period = std::chrono::nanoseconds{16'666'667};
+    auto scheduler = std::make_shared<ProbeRefreshScheduler>();
+    std::uint32_t live_window{};
+    bool validator_failed{};
+    std::vector<std::uint32_t> checked;
+    std::vector<std::uint32_t> delivered;
+    Fixture guest({mode}, mode, 4096, [&](Win32D3d9Frame frame) {
+        delivered.push_back(x86_abi::read32(frame.bgra));
+        return true;
+    }, Win32D3d9HeadlessFullscreen{.mode = mode, .scheduler = scheduler,
+        .guest_window_is_live = [&](std::uint32_t token) {
+            checked.push_back(token);
+            if (validator_failed) {
+                throw std::runtime_error("Authored validator failure");
+            }
+            return token == live_window;
+        }});
+    guest.backend->offer_pair = true;
+    guest.backend->offer_opaque_pair = true;
+    guest.backend->offer_lock = true;
+    const auto factory = guest.factory();
+    constexpr std::array<std::uint32_t, 14> params{
+        mode.width, mode.height, mode.format, 2, 0, 0, D3DSWAPEFFECT_DISCARD, window, 0, 1, D3DFMT_D24S8,
+        D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_ONE,
+    };
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + index * 4, params[index]);
+    }
+    const auto create = [&](std::uint32_t focus) {
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, focus, multithreaded_software, guest.parameters, guest.out});
+    };
+    check(create(0) == invalid_call && create(replacement) == invalid_call && checked.empty(),
+          "Zero or mismatched fullscreen HWNDs reached the validator");
+    check(create(window) == invalid_call && !guest.get(guest.out) && !guest.backend->creations,
+          "An arbitrary matching HWND allocated attachments");
+    live_window = window;
+    validator_failed = true;
+    check(create(window) == invalid_call && !guest.get(guest.out) && !guest.backend->creations,
+          "A throwing HWND validator allocated attachments");
+    validator_failed = false;
+    check(create(window) == S_OK && guest.get(guest.out), "A newly registered guest HWND was rejected");
+    const auto device = guest.get(guest.out);
+    const auto present = [&] { return guest.method(device, 17, {0, 0, 0, 0}); };
+    check(guest.method(device, 18, {0, 0, 0, guest.out}) == S_OK, "Could not obtain a live-window backbuffer");
+    const auto color = guest.get(guest.out);
+    check(guest.method(color, 13, {guest.scratch, 0, 0}) == S_OK, "Could not lock the current backbuffer");
+    constexpr std::uint32_t pixel = 0xff112233;
+    guest.put(guest.get(guest.scratch + 4), pixel);
+    check(guest.method(color, 14, {}) == S_OK && guest.method(color, 2, {}) == 0,
+          "Could not upload the test window frame");
+    const auto captures = guest.backend->frame_captures;
+    live_window = replacement;
+    check(present() == invalid_call, "An unrelated live HWND authorized the device's revoked window");
+    live_window = window;
+    validator_failed = true;
+    check(present() == invalid_call && guest.backend->frame_captures == captures && delivered.empty() &&
+              scheduler->waits.empty(),
+          "A revoked or throwing validator allowed capture, pacing or delivery");
+    validator_failed = false;
+    check(present() == S_OK && delivered == std::vector{pixel} && scheduler->waits == std::vector{period} &&
+              checked == std::vector(6u, window),
+          "Retry after validator rejection lost the original HWND, backbuffer or refresh deadline");
+    check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !guest.backend->live,
+          "Live fullscreen device teardown leaked attachments");
+    std::puts("PASS: dynamic fullscreen HWND registration, revocation and failed validation preserve delivery and cadence");
 }
 
 void verify_virtual_refresh() {
@@ -1601,6 +1675,7 @@ int main() {
         verify_backbuffer_locks();
         verify_two_backbuffers();
         verify_headless_fullscreen();
+        verify_live_fullscreen_window();
         verify_virtual_refresh();
         verify_depth_and_errors();
         verify_arena_exhaustion();
