@@ -403,7 +403,7 @@ void verify_dpi_resize(PresentationWindow& window, VulkanValidationLog& validati
 
 } // namespace
 
-void run_swapchain_recovery_diagnostic() {
+void run_swapchain_recovery_diagnostic(WsiRecoveryMode mode) {
     using Result = WsiResultInjection;
     struct Case {
         Result result;
@@ -421,6 +421,7 @@ void run_swapchain_recovery_diagnostic() {
         Case{Result::present_suboptimal, "present SUBOPTIMAL", true, true, true},
     };
     constexpr PresentationFrame frame{};
+    const bool verify_window_events = mode != WsiRecoveryMode::core_wsi;
     VulkanValidationLog validation;
     {
         PresentationWindow window;
@@ -483,17 +484,24 @@ void run_swapchain_recovery_diagnostic() {
             std::fflush(stdout);
         };
         for (const bool allow_present_fences : {true, false}) {
+            const auto case_mode = allow_present_fences ? WsiRecoveryMode::present_fences_allowed
+                                                        : WsiRecoveryMode::core_wsi;
+            if (mode != WsiRecoveryMode::all && mode != case_mode) {
+                continue;
+            }
             for (const auto slots : {2u, 3u}) {
                 for (const auto& scenario : cases) {
                     verify(slots, scenario, allow_present_fences);
                 }
             }
         }
-        std::puts("Starting Win32 DPI resize recovery");
-        std::fflush(stdout);
-        verify_dpi_resize(window, validation);
+        if (verify_window_events) {
+            std::puts("Starting Win32 DPI resize recovery");
+            std::fflush(stdout);
+            verify_dpi_resize(window, validation);
+        }
     }
-    {
+    if (verify_window_events) {
         std::puts("Starting Win32 HWND input forwarding checks");
         std::fflush(stdout);
         std::deque<HostWindowMessage> events;
@@ -549,7 +557,12 @@ void run_swapchain_recovery_diagnostic() {
         std::fflush(stdout);
     }
     validation.require_clean();
-    std::puts("PASS: all injected Vulkan swapchain results recovered with two and three frame slots");
+    if (mode == WsiRecoveryMode::all) {
+        std::puts("PASS: all injected Vulkan swapchain results recovered with two and three frame slots");
+    } else {
+        std::printf("PASS: injected Vulkan swapchain results recovered with two and three frame slots (%s)\n",
+                    mode == WsiRecoveryMode::core_wsi ? "core WSI" : "present fences allowed");
+    }
 }
 
 class Win32Presenter::Impl {

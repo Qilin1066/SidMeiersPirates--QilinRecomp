@@ -43,6 +43,9 @@ struct PresenterStats {
     std::string device_name;
 };
 
+enum class WsiRecoveryMode { all, present_fences_allowed, core_wsi };
+void run_swapchain_recovery_diagnostic(WsiRecoveryMode mode);
+
 class Win32Presenter {
 public:
     explicit Win32Presenter(PresentationOptions options);

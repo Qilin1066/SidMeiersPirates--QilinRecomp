@@ -114,7 +114,6 @@ namespace pirates::smoke {
 
 void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize,
                       std::optional<PresentationExtent> initial_client);
-void run_swapchain_recovery_diagnostic();
 
 } // namespace pirates::smoke
 #endif
@@ -225,7 +224,7 @@ int main(int argc, char* argv[]) {
         "       PiratesVulkanSmoke --present [--frames N] [--fps N]\n"
         "                          [--width PIXELS --height PIXELS]\n"
         "                          [--frames-in-flight 2|3] [--histogram] [--exercise-resize]\n"
-        "       PiratesVulkanSmoke --exercise-wsi-recovery\n"
+        "       PiratesVulkanSmoke --exercise-wsi-recovery [--present-fences|--core-wsi]\n"
 #endif
         "Replay state can be decimal or hexadecimal with a 0x prefix.\n"
         "Set PIRATES_VULKAN_VALIDATION=1 to enable Vulkan validation.\n";
@@ -236,8 +235,17 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 #ifdef _WIN32
-        if (matches(option, "--exercise-wsi-recovery") && argc == 2) {
-            pirates::smoke::run_swapchain_recovery_diagnostic();
+        if (matches(option, "--exercise-wsi-recovery")) {
+            using Mode = pirates::smoke::WsiRecoveryMode;
+            auto mode = Mode::all;
+            if (argc == 3 && matches(argv[2], "--present-fences")) {
+                mode = Mode::present_fences_allowed;
+            } else if (argc == 3 && matches(argv[2], "--core-wsi")) {
+                mode = Mode::core_wsi;
+            } else if (argc != 2) {
+                throw std::invalid_argument("Select at most one WSI recovery mode");
+            }
+            pirates::smoke::run_swapchain_recovery_diagnostic(mode);
             return 0;
         }
 #endif
