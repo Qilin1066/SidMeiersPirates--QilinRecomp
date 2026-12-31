@@ -33,6 +33,7 @@ public:
     [[nodiscard]] X86ThreadState initial_state() const noexcept;
     [[nodiscard]] std::uint32_t media_address() const noexcept;
     [[nodiscard]] std::uint32_t graphics_address() const noexcept;
+    [[nodiscard]] std::uint32_t com_address() const noexcept;
     [[nodiscard]] std::uint32_t exit_code() const noexcept;
     [[nodiscard]] std::optional<ExecutionStop> execution_stop() const noexcept;
     [[nodiscard]] std::uint32_t guest_ecx() const;
@@ -51,6 +52,7 @@ public:
     static constexpr std::uint32_t crt_heap_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t crt_arguments_size = 64 * 1024;
     static constexpr std::uint32_t graphics_size = 256 * 1024;
+    static constexpr std::uint32_t com_size = 4 * 1024;
     [[nodiscard]] std::uint32_t heap_address() const noexcept { return media_address() + media_size; }
     [[nodiscard]] std::uint32_t crt_heap_address() const noexcept { return heap_address() + heap_size; }
 

@@ -122,6 +122,7 @@ public:
     using FileViewUnmapper = std::function<bool(std::uint32_t)>;
     [[nodiscard]] static std::span<const Pe32ImportThunk> file_mapping_imports() noexcept;
     void configure_file_mappings(ReadOnlyFileMapper map, FileViewUnmapper unmap);
+    [[nodiscard]] bool com_initialized() const;
     // Attach once before dispatch, with a dedicated, writable guest mapping that outlives the table.
     // Bind Win32ProcessHeap::imports() only when the caller supplies this arena.
     void configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena);

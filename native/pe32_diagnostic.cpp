@@ -8,6 +8,7 @@
 #include "x86_abi.hpp"
 
 #include <windows.h>
+#include <dxdiag.h>
 #include <winver.h>
 
 #include <nlohmann/json.hpp>
@@ -129,6 +130,253 @@ void print_trace(const Json& event) {
     std::cerr << event.dump(-1, ' ', true, Json::error_handler_t::replace) << '\n' << std::flush;
 }
 
+// The local compatibility objects never delegate COM activation or DxDiag work to the host.
+class DiagnosticDxDiag {
+    enum class Interface : std::uint32_t { provider, container };
+
+    struct Method {
+        std::string_view name;
+        std::size_t arity;
+    };
+
+    struct Thunk {
+        Interface type;
+        std::uint32_t slot;
+        const Method* method;
+    };
+
+    struct Object {
+        Interface type{};
+        std::uint32_t references{};
+        bool initialized{};
+    };
+
+    static constexpr GUID provider_class{0xa65b8071, 0x3bfe, 0x4213, {0x9a, 0x5b, 0x49, 0x1d, 0xa4, 0x46, 0x1c, 0xa7}};
+    static constexpr GUID provider_iid{0x9c6b4cb0, 0x23f8, 0x49cc, {0xa3, 0xed, 0x45, 0xa5, 0x50, 0x00, 0xa6, 0xd2}};
+    static constexpr GUID container_iid{0x7d0f462f, 0x4064, 0x4862, {0xbc, 0x7f, 0x93, 0x3e, 0x50, 0x58, 0xc1, 0x0f}};
+    static constexpr std::array provider_methods{Method{"QueryInterface", 3}, Method{"AddRef", 1}, Method{"Release", 1},
+                                                 Method{"Initialize", 2}, Method{"GetRootContainer", 2}};
+    static constexpr std::array container_methods{
+        Method{"QueryInterface", 3}, Method{"AddRef", 1}, Method{"Release", 1},
+        Method{"GetNumberOfChildContainers", 2}, Method{"EnumChildContainerNames", 4}, Method{"GetChildContainer", 3},
+        Method{"GetNumberOfProps", 2}, Method{"EnumPropNames", 4}, Method{"GetProp", 3},
+    };
+    static constexpr std::uint32_t thunk_base = 0xf1100400;
+    static constexpr std::uint32_t interface_stride = 0x100;
+    static constexpr std::uint32_t thunk_stride = 16;
+    static constexpr std::uint32_t container_vtable_offset = 32;
+    static constexpr std::uint32_t object_offset = 128;
+    static constexpr std::uint32_t object_size = sizeof(std::uint32_t);
+    static constexpr std::uint32_t max_objects = 128;
+    static_assert(object_offset + max_objects * object_size <= DiagnosticCpu::com_size);
+
+public:
+    DiagnosticDxDiag(std::uint32_t base, const X86Memory& memory) : base_(base) {
+        write_vtable(Interface::provider, provider_methods, memory);
+        write_vtable(Interface::container, container_methods, memory);
+    }
+
+    static bool requests_provider(const X86ThreadState& thread, const X86Memory& memory) {
+        try {
+            const auto frame = memory.read(thread.esp, 2 * sizeof(std::uint32_t));
+            return read_guid(memory, pirates::x86_abi::read32(frame, 4)) == provider_class;
+        } catch (const X86MemoryFault&) {
+            return false;
+        }
+    }
+
+    void create(X86ThreadState& thread, const X86Memory& memory, bool com_initialized) {
+        pirates::x86_abi::stdcall(thread, memory, 5, [&](auto args) -> std::uint32_t {
+            if (!args[4]) {
+                return static_cast<std::uint32_t>(E_INVALIDARG);
+            }
+            const auto output = output_pointer(memory, args[4]);
+            pirates::x86_abi::write32(output, 0, 0);
+            if (!com_initialized) {
+                return static_cast<std::uint32_t>(CO_E_NOTINITIALIZED);
+            }
+            if (args[2] != CLSCTX_INPROC_SERVER) {
+                return static_cast<std::uint32_t>(REGDB_E_CLASSNOTREG);
+            }
+            if (args[1]) {
+                return static_cast<std::uint32_t>(CLASS_E_NOAGGREGATION);
+            }
+            if (!args[3]) {
+                return static_cast<std::uint32_t>(E_POINTER);
+            }
+            const auto iid = read_guid(memory, args[3]);
+            if (iid != IID_IUnknown && iid != provider_iid) {
+                return static_cast<std::uint32_t>(E_NOINTERFACE);
+            }
+            return publish(Interface::provider, output, memory);
+        });
+    }
+
+    static std::optional<pirates::Win32ThunkDescription> describe(std::uint32_t address) noexcept {
+        if (const auto thunk = decode(address)) {
+            return pirates::Win32ThunkDescription{"dxdiagn.dll", thunk->method->name, interface_name(thunk->type)};
+        }
+        return std::nullopt;
+    }
+
+    // Nullopt delegates unrelated tokens to the ordinary diagnostic dispatcher.
+    std::optional<bool> invoke(X86ThreadState& thread, const X86Memory& memory) {
+        const auto thunk = decode(thread.eip);
+        if (!thunk) {
+            return std::nullopt;
+        }
+        auto result = thread;
+        bool unsupported = false;
+        pirates::x86_abi::stdcall(result, memory, thunk->method->arity, [&](auto args) -> std::uint32_t {
+            auto* object = find_object(args[0], thunk->type);
+            if (!object) {
+                return static_cast<std::uint32_t>(E_INVALIDARG);
+            }
+            if (thunk->slot == 0) {
+                return query_interface(*object, args, memory);
+            }
+            if (thunk->slot == 1) {
+                return add_ref(*object);
+            }
+            if (thunk->slot == 2) {
+                if (--object->references == 0) {
+                    pirates::x86_abi::write32(memory.write(args[0], 4), 0, 0);
+                }
+                return object->references;
+            }
+            if (thunk->type == Interface::container) {
+                unsupported = true;
+                return static_cast<std::uint32_t>(E_NOTIMPL);
+            }
+            if (thunk->slot == 3) {
+                if (!args[1]) {
+                    return static_cast<std::uint32_t>(E_POINTER);
+                }
+                const auto params = memory.read(args[1], 16);
+                if (pirates::x86_abi::read32(params) != params.size() ||
+                    pirates::x86_abi::read32(params, 4) != DXDIAG_DX9_SDK_VERSION) {
+                    return static_cast<std::uint32_t>(E_INVALIDARG);
+                }
+                // No host WHQL work and no access through the reserved pointer.
+                object->initialized = true;
+                return S_OK;
+            }
+            if (!object->initialized) {
+                return static_cast<std::uint32_t>(CO_E_NOTINITIALIZED);
+            }
+            if (!args[1]) {
+                return static_cast<std::uint32_t>(E_POINTER);
+            }
+            return publish(Interface::container, output_pointer(memory, args[1]), memory);
+        });
+        if (unsupported) {
+            print_trace(Json{{"event", "unsupported_dxdiag_method"}, {"severity", "fatal"}, {"module", "dxdiagn.dll"},
+                             {"interface", interface_name(thunk->type)}, {"symbol", thunk->method->name},
+                             {"eip", hex32(thread.eip)}, {"guest_return", hex32(result.eip)}});
+            return false;
+        }
+        thread = result;
+        return true;
+    }
+
+private:
+    static GUID read_guid(const X86Memory& memory, std::uint32_t address) {
+        GUID value{};
+        const auto bytes = memory.read(address, sizeof(value));
+        std::memcpy(&value, bytes.data(), sizeof(value));
+        return value;
+    }
+
+    static std::string_view interface_name(Interface type) noexcept {
+        return type == Interface::provider ? "IDxDiagProvider" : "IDxDiagContainer";
+    }
+
+    static std::optional<Thunk> decode(std::uint32_t address) noexcept {
+        if (address < thunk_base || (address - thunk_base) % thunk_stride) {
+            return std::nullopt;
+        }
+        const auto interface_index = (address - thunk_base) / interface_stride;
+        const auto slot = (address - thunk_base) % interface_stride / thunk_stride;
+        if (interface_index == 0 && slot < provider_methods.size()) {
+            return Thunk{Interface::provider, slot, &provider_methods[slot]};
+        }
+        if (interface_index == 1 && slot < container_methods.size()) {
+            return Thunk{Interface::container, slot, &container_methods[slot]};
+        }
+        return std::nullopt;
+    }
+
+    std::uint32_t vtable(Interface type) const noexcept {
+        return base_ + (type == Interface::provider ? 0u : container_vtable_offset);
+    }
+
+    void write_vtable(Interface type, std::span<const Method> methods, const X86Memory& memory) const {
+        const auto output = memory.write(vtable(type), methods.size() * object_size);
+        const auto first = thunk_base + interface_stride * static_cast<std::uint32_t>(type);
+        for (std::uint32_t slot = 0; slot < methods.size(); ++slot) {
+            pirates::x86_abi::write32(output, slot * object_size, first + slot * thunk_stride);
+        }
+    }
+
+    std::span<std::byte> output_pointer(const X86Memory& memory, std::uint32_t address) const {
+        if (address < base_ + DiagnosticCpu::com_size && std::uint64_t{address} + 4 > base_) {
+            throw X86MemoryFault("DxDiag output overlaps its guest object arena", {X86MemoryAccess::write, address, 4});
+        }
+        return memory.write(address, 4);
+    }
+
+    Object* find_object(std::uint32_t address, Interface type) noexcept {
+        const auto first = base_ + object_offset;
+        if (address < first || (address - first) % object_size) {
+            return nullptr;
+        }
+        const auto index = (address - first) / object_size;
+        if (index >= objects_.size() || !objects_[index].references || objects_[index].type != type) {
+            return nullptr;
+        }
+        return &objects_[index];
+    }
+
+    std::uint32_t publish(Interface type, std::span<std::byte> output, const X86Memory& memory) {
+        const auto free = std::ranges::find(objects_, 0u, &Object::references);
+        if (free == objects_.end()) {
+            pirates::x86_abi::write32(output, 0, 0);
+            return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+        }
+        const auto guest = base_ + object_offset + static_cast<std::uint32_t>(free - objects_.begin()) * object_size;
+        pirates::x86_abi::write32(memory.write(guest, 4), 0, vtable(type));
+        *free = Object{.type = type, .references = 1};
+        pirates::x86_abi::write32(output, 0, guest);
+        return S_OK;
+    }
+
+    static std::uint32_t add_ref(Object& object) noexcept {
+        if (object.references != UINT32_MAX) {
+            ++object.references;
+        }
+        return object.references;
+    }
+
+    std::uint32_t query_interface(Object& object, std::span<const std::uint32_t> args, const X86Memory& memory) {
+        if (!args[2]) {
+            return static_cast<std::uint32_t>(E_POINTER);
+        }
+        const auto output = output_pointer(memory, args[2]);
+        const auto requested = read_guid(memory, args[1]);
+        const auto& own = object.type == Interface::provider ? provider_iid : container_iid;
+        if (requested != IID_IUnknown && requested != own) {
+            pirates::x86_abi::write32(output, 0, 0);
+            return static_cast<std::uint32_t>(E_NOINTERFACE);
+        }
+        add_ref(object);
+        pirates::x86_abi::write32(output, 0, args[0]);
+        return S_OK;
+    }
+
+    const std::uint32_t base_;
+    std::array<Object, max_objects> objects_{};
+};
+
 struct ThunkEntryTrace {
     DiagnosticCpu& cpu;
     const Win32Thunks& thunks;
@@ -225,6 +473,9 @@ private:
         try {
             Json event{{"event", "iat_call_enter"}, {"eip", hex32(thread.eip)}};
             auto identity = thunks.describe(thread.eip);
+            if (!identity) {
+                identity = DiagnosticDxDiag::describe(thread.eip);
+            }
             if (!identity) {
                 const auto imported = std::ranges::find(imports, thread.eip, &Pe32ImportThunk::guest_address);
                 if (imported != imports.end()) {
@@ -1572,6 +1823,11 @@ int wmain(int argc, wchar_t** argv) {
         DiagnosticModules modules(std::span(imports).first(callable_import_count), options.vulkan_d3d9);
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
+        DiagnosticDxDiag dxdiag(cpu.com_address(), memory);
+        const auto unresolved = image.unimplemented_imports();
+        const auto create_com_instance = std::ranges::find_if(unresolved, [](const auto& entry) {
+            return entry.symbol == "CoCreateInstance" && normalized_module(entry.module) == "ole32.dll";
+        });
         const auto main_arguments = prepare_main_arguments(options, target, cpu.crt_arguments_address(), memory);
         pirates::x86_abi::write32(memory.write(pirates::diagnostic_crt_data_exports, 4), 0,
                                  main_arguments.command_line);
@@ -1608,6 +1864,14 @@ int wmain(int argc, wchar_t** argv) {
             .extra_symbols = diagnostic_imports,
             .unimplemented_imports = image.unimplemented_imports(),
             .handle_unimplemented_import = [&](X86ThreadState& current, const X86Memory& guest) {
+                if (create_com_instance != unresolved.end() && current.eip == create_com_instance->guest_address &&
+                    DiagnosticDxDiag::requests_provider(current, guest)) {
+                    dxdiag.create(current, guest, thunks->com_initialized());
+                    return true;
+                }
+                if (const auto handled = dxdiag.invoke(current, guest)) {
+                    return *handled;
+                }
                 if (current.eip == set_crt_app_type.guest_address) {
                     // This void cdecl setter records guest startup mode without changing the host CRT.
                     const auto saved_eax = current.eax;

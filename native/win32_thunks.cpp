@@ -789,6 +789,11 @@ public:
 
     Win32Trace* trace() const noexcept { return trace_; }
 
+    bool com_initialized() {
+        const std::lock_guard lock(mutex_);
+        return com_initializations() != 0;
+    }
+
     void configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena) {
         if (heap_) {
             throw std::logic_error("The guest process heap has already been configured");
@@ -908,6 +913,11 @@ public:
 
 private:
     static constexpr std::size_t message_limit = 10000;
+
+    std::uint32_t& com_initializations() noexcept {
+        return active_guest_thread && active_guest_thread->owner == this ?
+            active_guest_thread->com_initializations : main_com_initializations_;
+    }
 
     struct QueuedMessage {
         std::thread::id owner;
@@ -2445,8 +2455,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::CoUninitialize: {
         const std::lock_guard lock(mutex_);
         // Track apartment setup for the active guest thread without initializing native COM.
-        auto& count = active_guest_thread && active_guest_thread->owner == this ?
-            active_guest_thread->com_initializations : main_com_initializations_;
+        auto& count = com_initializations();
         if (api == Api::CoUninitialize) {
             if (count) {
                 --count;
@@ -2611,6 +2620,8 @@ std::span<const Pe32ImportThunk> Win32Thunks::file_mapping_imports() noexcept {
 void Win32Thunks::configure_file_mappings(ReadOnlyFileMapper map, FileViewUnmapper unmap) {
     impl_->configure_file_mappings(std::move(map), std::move(unmap));
 }
+
+bool Win32Thunks::com_initialized() const { return impl_->com_initialized(); }
 
 void Win32Thunks::configure_process_heap(std::uint32_t guest_base, std::span<std::byte> arena) {
     impl_->configure_process_heap(guest_base, arena);

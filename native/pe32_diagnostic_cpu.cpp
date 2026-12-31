@@ -101,6 +101,7 @@ public:
     X86ThreadState initial_state() const noexcept { return initial_; }
     std::uint32_t media_address() const noexcept { return media_address_; }
     std::uint32_t graphics_address() const noexcept { return graphics_address_; }
+    std::uint32_t com_address() const noexcept { return stack_base_ + 0x180000; }
     std::uint32_t exit_code() const noexcept { return exit_code_; }
     std::optional<ExecutionStop> execution_stop() const noexcept { return execution_stop_; }
     std::uint32_t guest_ecx() const { return reg(UC_X86_REG_ECX); }
@@ -324,6 +325,7 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image, bool vulkan_d3
     map(crt_data_address(), page_size, rw);
     map(diagnostic_crt_data_exports, page_size, rw);
     map(crt_arguments_address(), crt_arguments_size, rw);
+    map(com_address(), com_size, rw);
     map(media_address_, media_size, rw);
     map(media_address_ + media_size, heap_size, rw);
     map(media_address_ + media_size + heap_size, crt_heap_size, rw);
@@ -808,6 +810,7 @@ bool DiagnosticCpu::unmap_file_view(std::uint32_t address) { return impl_->unmap
 X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->initial_state(); }
 std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
 std::uint32_t DiagnosticCpu::graphics_address() const noexcept { return impl_->graphics_address(); }
+std::uint32_t DiagnosticCpu::com_address() const noexcept { return impl_->com_address(); }
 std::uint32_t DiagnosticCpu::exit_code() const noexcept { return impl_->exit_code(); }
 
 std::optional<DiagnosticCpu::ExecutionStop> DiagnosticCpu::execution_stop() const noexcept {

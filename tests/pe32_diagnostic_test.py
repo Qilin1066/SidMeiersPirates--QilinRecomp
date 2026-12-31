@@ -2934,6 +2934,233 @@ def test_com_creation_metadata(exe, root):
     print("PASS: diagnostic COM creation GUIDs, context, aggregation and safe missing-import metadata")
 
 
+def dxdiag_fixture(path, mode, *, unsupported_slot=None):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    names = {
+        0xB0: b"ole32.dll\0",
+        0xD0: b"\0\0CoInitialize\0",
+        0xE8: b"\0\0CoUninitialize\0",
+        0x100: b"\0\0CoCreateInstance\0",
+        0x120: b"\0\0GetLastError\0",
+        0x140: b"\0\0CloseHandle\0",
+    }
+    for offset, name in names.items():
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(name)] = name
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, *(IDATA_RVA + value for value in (0xD0, 0xE8, 0x100)), 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0x120, IDATA_RVA + 0x140, 0)
+    class_id, provider_id, unknown_id, container_id, params, child_name = (
+        IDATA_RVA + offset for offset in (0x160, 0x170, 0x180, 0x190, 0x1A0, 0x1B0)
+    )
+    for rva, value in (
+        (class_id, "71805ba6fe3b13429a5b491da4461ca7"),
+        (provider_id, "b04c6b9cf823cc49a3ed45a55000a6d2"),
+        (unknown_id, "0000000000000000c000000000000046"),
+        (container_id, "2f460f7d64406248bc7f933e5058c10f"),
+        (params, "100000006f0000000000000000000100"),
+    ):
+        offset = IDATA_RAW + rva - IDATA_RVA
+        image[offset:offset + 16] = bytes.fromhex(value)
+    name = "DxDiag_SystemInfo\0".encode("utf-16le")
+    offset = IDATA_RAW + child_name - IDATA_RVA
+    image[offset:offset + len(name)] = name
+
+    # Hold interface pointers and out slots in a guest stack frame independent of stdcall cleanup.
+    code = bytearray(bytes.fromhex("89e583ec4089e3"))  # mov ebp,esp / sub esp,64 / mov ebx,esp
+    relocations = []
+    provider, first_root, second_root, query, local_params = 0, 4, 8, 12, 32
+    marker = REGISTER_MARKER
+    unsupported_return = None
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def push(value):
+        assert 0 <= value <= 127
+        code.extend(bytes((0x6A, value)))
+
+    def local(offset):
+        code.extend(bytes.fromhex("8d43") + bytes((offset, 0x50)))  # lea eax,[ebx+offset] / push eax
+
+    def set_local(offset, value):
+        code.extend(bytes.fromhex("c743") + struct.pack("<BI", offset, value))
+
+    def call(slot):
+        address(bytes.fromhex("ff15"), slot)
+
+    def method(receiver, slot):
+        code.extend(bytes.fromhex("8b43") + bytes((receiver,)))
+        code.extend(bytes.fromhex("8b1050ff52") + bytes((slot * 4,)))  # this via its guest vtable
+
+    def expect(comparison, *, equal=True):
+        code.extend(comparison + bytes((0x74 if equal else 0x75, 2, 0x0F, 0x0B)))
+
+    def expect_eax(value):
+        expect(bytes((0x83, 0xF8, value)) if value <= 127 else b"\x3d" + struct.pack("<I", value))
+
+    def expect_local(offset, value, *, equal=True):
+        expect(bytes.fromhex("817b") + struct.pack("<BI", offset, value), equal=equal)
+
+    def activate(iid, result, *, context=1, outer=0, null_output=False):
+        set_local(provider, marker)
+        if null_output:
+            push(0)
+        else:
+            local(provider)
+        address(b"\x68", iid)
+        push(context)
+        push(outer)
+        address(b"\x68", class_id)
+        call(FIXTURE_IAT + 8)
+        expect_eax(result)
+        expect_local(provider, marker if null_output else 0, equal=bool(result))
+
+    def initialize():
+        address(b"\x68", params)
+        method(provider, 3)
+        expect_eax(0)
+
+    def get_root(destination):
+        local(destination)
+        method(provider, 4)
+        expect_eax(0)
+        expect_local(destination, 0, equal=False)
+
+    def query_interface(receiver, iid, result):
+        set_local(query, marker)
+        local(query)
+        address(b"\x68", iid)
+        method(receiver, 0)
+        expect_eax(result)
+        if result == 0:
+            code.extend(bytes.fromhex("8b43") + bytes((receiver,)))
+            expect(bytes.fromhex("3943") + bytes((query,)))
+        else:
+            expect_local(query, 0)
+
+    push(0)
+    call(KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError=6.
+    if mode == "activation":
+        activate(provider_id, 0x800401F0)
+    push(0)
+    call(FIXTURE_IAT)
+    expect_eax(0)
+    if mode == "activation":
+        activate(provider_id, 0x80040154, context=0)
+        activate(provider_id, 0x80040154, context=4)
+        activate(provider_id, 0x80040110, outer=1)
+        activate(container_id, 0x80004002)
+        activate(provider_id, 0x80070057, null_output=True)
+        activate(unknown_id, 0)
+        method(provider, 2)
+        expect_eax(0)
+    else:
+        activate(provider_id, 0)
+        if mode == "provider":
+            set_local(first_root, marker)
+            local(first_root)
+            method(provider, 4)
+            expect_eax(0x800401F0)
+            expect_local(first_root, marker)
+            push(0)
+            method(provider, 3)
+            expect_eax(0x80004003)
+            for size, version in ((15, 111), (16, 110)):
+                set_local(local_params, size)
+                set_local(local_params + 4, version)
+                set_local(local_params + 8, 0)
+                set_local(local_params + 12, 0)
+                local(local_params)
+                method(provider, 3)
+                expect_eax(0x80070057)
+            initialize()
+            initialize()  # Native accepts repeated initialization and a non-null reserved pointer.
+            push(0)
+            method(provider, 4)
+            expect_eax(0x80004003)
+            method(provider, 2)
+            expect_eax(0)
+        elif mode == "provider-interface":
+            query_interface(provider, provider_id, 0)
+            query_interface(provider, unknown_id, 0)
+            query_interface(provider, container_id, 0x80004002)
+            for references in (2, 1, 0):
+                method(provider, 2)
+                expect_eax(references)
+        else:
+            initialize()
+            get_root(first_root)
+            if mode == "lifetime":
+                get_root(second_root)
+                code.extend(bytes.fromhex("8b4304"))
+                expect(bytes.fromhex("394308"), equal=False)
+                method(provider, 2)
+                expect_eax(0)
+                code.extend(bytes.fromhex("8b4300"))
+                expect(bytes.fromhex("833800"))  # Retired provider vptr was cleared.
+                query_interface(first_root, unknown_id, 0)
+                query_interface(first_root, container_id, 0)
+                query_interface(first_root, provider_id, 0x80004002)
+                for references in (2, 1, 0):
+                    method(first_root, 2)
+                    expect_eax(references)
+                method(second_root, 1)
+                expect_eax(2)
+                method(second_root, 2)
+                expect_eax(1)
+                code.extend(bytes.fromhex("8b43088b108b7208"))  # Cache the live Release token.
+                method(second_root, 2)
+                expect_eax(0)
+                code.extend(bytes.fromhex("8b4308"))
+                expect(bytes.fromhex("833800"))  # Retired root vptr was cleared.
+                code.extend(bytes.fromhex("50ffd6"))  # A cached Release on retired this is safe.
+                expect_eax(0x80070057)
+            else:
+                assert mode == "unsupported" and unsupported_slot in range(3, 9)
+                if unsupported_slot in (4, 7):
+                    push(16)
+                local(local_params)
+                if unsupported_slot in (4, 7):
+                    push(0)
+                elif unsupported_slot in (5, 8):
+                    address(b"\x68", child_name)
+                method(first_root, unsupported_slot)
+                unsupported_return = IMAGE_BASE + TEXT_RVA + len(code)
+                code.extend(bytes.fromhex("0f0b"))  # No successful continuation for unsupported queries.
+    call(FIXTURE_IAT + 4)
+    call(KERNEL_IAT)
+    expect_eax(6)
+    expect(bytes.fromhex("39dc"))  # All COM calls left stdcall stack balance.
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW, len(code)
+    write_kernel_fixture(path, image, code, relocations)
+    return unsupported_return
+
+
+def test_dxdiag(exe, root):
+    target = root / "dxdiag.exe"
+    report = root / "dxdiag-stubs.hpp"
+    for mode in ("activation", "provider", "provider-interface", "lifetime"):
+        dxdiag_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
+    for slot, symbol in enumerate(("GetNumberOfChildContainers", "EnumChildContainerNames", "GetChildContainer",
+                                   "GetNumberOfProps", "EnumPropNames", "GetProp"), start=3):
+        continuation = dxdiag_fixture(target, "unsupported", unsupported_slot=slot)
+        for options in (("--strict-stubs",), ()):
+            result = invoke(exe, target, report, *options)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(report) == [], (symbol, event)
+            assert event["event"] == "unsupported_dxdiag_method" and event["severity"] == "fatal", event
+            assert (event["module"], event["interface"], event["symbol"]) == ("dxdiagn.dll", "IDxDiagContainer", symbol), event
+            assert int(event["guest_return"], 16) == continuation, event
+    print("PASS: diagnostic DxDiag COM activation, provider methods, independent guest lifetimes and typed container stops")
+
+
 def test_thunk_entry_trace(exe, root):
     target = root / "trace-message.exe"
     report = root / "trace-message.hpp"
@@ -3216,6 +3443,7 @@ def main():
 
         test_thunk_entry_trace(exe, root)
         test_com_creation_metadata(exe, root)
+        test_dxdiag(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)
