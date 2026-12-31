@@ -805,7 +805,7 @@ std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X8
         return invalid_call;
     }
     if (virtual_fullscreen) {
-        if (textured_fvf || !headless_fullscreen_ || !secondary || !device.discard_spare ||
+        if (!headless_fullscreen_ || !secondary || !device.discard_spare ||
             !accepts_fullscreen_window(device.fullscreen_window)) {
             return invalid_call;
         }

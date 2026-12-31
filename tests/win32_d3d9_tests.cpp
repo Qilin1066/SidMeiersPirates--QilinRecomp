@@ -1366,6 +1366,140 @@ void verify_stage0_texture() {
     std::puts("PASS: managed stage-0 A8 upload, independent color and alpha combiners, diffuse fallback and COM retention");
 }
 
+void verify_virtual_stage0_texture() {
+    constexpr Win32D3d9DisplayMode mode{4, 4, 60, D3DFMT_X8R8G8B8};
+    constexpr std::uint32_t window = 0x10256;
+    constexpr std::uint32_t vertices = Fixture::scratch + 1;
+    constexpr std::uint32_t stride = 28;
+    constexpr auto sink_stack = Fixture::stack + 0x100;
+    auto backend = std::make_shared<TextureProbeBackend>();
+    backend->offer_pair = true;
+    backend->offer_opaque_pair = true;
+    backend->offer_lock = true;
+    std::uint32_t live_window = window;
+    Fixture* guest_context = nullptr;
+    std::uint32_t device{};
+    bool accept_frame{};
+    std::vector<std::uint32_t> delivered;
+    std::vector<std::uint32_t> pending_draw_status;
+    Fixture guest({mode}, mode, 4096, [&](Win32D3d9Frame frame) {
+        check(frame.width == mode.width && frame.height == mode.height && frame.guest_format == mode.format,
+              "Virtual texture fixture received a malformed implicit frame");
+        delivered.push_back(x86_abi::read32(frame.bgra));
+        check(guest_context->method(device, 41, {}, sink_stack) == S_OK, "Present callback could not begin its scene");
+        pending_draw_status.push_back(
+            guest_context->method(device, 83, {D3DPT_TRIANGLELIST, 1, vertices, stride}, sink_stack));
+        check(guest_context->method(device, 42, {}, sink_stack) == S_OK, "Present callback could not end its scene");
+        return accept_frame;
+    }, Win32D3d9HeadlessFullscreen{.mode = mode,
+        .guest_window_is_live = [&](std::uint32_t token) { return token == live_window; }}, backend);
+    guest_context = &guest;
+
+    constexpr std::array<std::uint32_t, 14> params{
+        mode.width, mode.height, mode.format, 2, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, window, 0, 1,
+        D3DFMT_D24S8, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_IMMEDIATE,
+    };
+    for (std::uint32_t i = 0; i < params.size(); ++i) {
+        guest.put(guest.parameters + 4 * i, params[i]);
+    }
+    const auto factory = guest.factory();
+    check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, window, multithreaded_software, guest.parameters, guest.out}) == S_OK,
+          "Virtual texture fixture could not create the opt-in lockable pair");
+    device = guest.get(guest.out);
+    const auto buffer_at = [&](std::uint32_t slot) {
+        check(guest.method(device, 18, {0, slot, D3DBACKBUFFER_TYPE_MONO, guest.out}) == S_OK,
+              "Virtual texture fixture could not get a backbuffer");
+        return guest.get(guest.out);
+    };
+    const std::array buffers{buffer_at(0), buffer_at(1)};
+    constexpr std::array<std::uint32_t, 2> colors{0xff1197a6u, 0xffa62451u};
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        check(guest.method(buffers[i], 13, {guest.out, 0, 0}) == S_OK,
+              "Virtual texture fixture could not seed a distinct discard backing");
+        guest.put(guest.get(guest.out + 4), colors[i]);
+        check(guest.method(buffers[i], 14, {}) == S_OK, "Virtual texture fixture could not upload the seeded backing");
+    }
+    check(guest.method(device, 23, {2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, guest.out, 0}) == S_OK,
+          "Virtual texture fixture could not create its managed texture");
+    const auto texture = guest.get(guest.out);
+    check(guest.method(texture, 19, {0, guest.out, 0, 0}) == S_OK, "Could not lock the authored virtual texture");
+    guest.put(guest.get(guest.out + 4), 0xff418ad3u);
+    check(guest.method(texture, 20, {0}) == S_OK && guest.method(device, 65, {0, texture}) == S_OK &&
+              guest.method(texture, 2, {}) == 0,
+          "Virtual texture fixture could not upload, bind and drop the last public texture reference");
+
+    check(guest.method(device, 89, {D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1}) == S_OK &&
+              guest.method(device, 67, {0, D3DTSS_COLOROP, D3DTOP_SELECTARG1}) == S_OK &&
+              guest.method(device, 67, {0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1}) == S_OK &&
+              guest.method(device, 67, {0, D3DTSS_COLORARG1, D3DTA_TEXTURE}) == S_OK &&
+              guest.method(device, 67, {0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE}) == S_OK &&
+              guest.method(device, 69, {0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}) == S_OK &&
+              guest.method(device, 69, {0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}) == S_OK,
+          "Could not configure the proven virtual texture stage");
+    constexpr std::array points{std::array{0.5f, 0.5f, 0.0f, 0.0f},
+                                std::array{3.5f, 0.5f, 1.0f, 0.0f},
+                                std::array{0.5f, 3.5f, 0.0f, 1.0f}};
+    for (std::uint32_t i = 0; i < points.size(); ++i) {
+        const auto vertex = vertices + i * stride;
+        guest.put(vertex, std::bit_cast<std::uint32_t>(points[i][0]));
+        guest.put(vertex + 4, std::bit_cast<std::uint32_t>(points[i][1]));
+        guest.put(vertex + 8, std::bit_cast<std::uint32_t>(0.5f));
+        guest.put(vertex + 12, std::bit_cast<std::uint32_t>(1.0f));
+        guest.put(vertex + 16, 0xff765432u);
+        guest.put(vertex + 20, std::bit_cast<std::uint32_t>(points[i][2]));
+        guest.put(vertex + 24, std::bit_cast<std::uint32_t>(points[i][3]));
+    }
+    const auto draw = [&](std::uint32_t expected) {
+        check(guest.method(device, 41, {}) == S_OK &&
+                  guest.method(device, 83, {D3DPT_TRIANGLELIST, 1, vertices, stride}) == expected &&
+                  guest.method(device, 42, {}) == S_OK,
+              "Virtual textured draw returned the wrong HRESULT");
+    };
+    const auto verify_texture = [&] {
+        check(guest.method(device, 64, {0, guest.out}) == S_OK && guest.get(guest.out) == texture,
+              "Virtual fullscreen texture binding lost its original guest identity");
+    };
+    const auto present = [&] { return guest.method(device, 17, {0, 0, 0, 0}); };
+
+    verify_texture();
+    check(guest.method(texture, 19, {0, guest.out, 0, D3DLOCK_READONLY}) == S_OK,
+          "Could not read-lock the selected virtual texture");
+    draw(invalid_call);
+    check(guest.method(texture, 20, {0}) == S_OK && guest.method(texture, 2, {}) == 0,
+          "Could not unlock and release the temporary public texture ref");
+    check(guest.method(buffers[0], 13, {guest.out, 0, D3DLOCK_READONLY}) == S_OK,
+          "Could not lock the active virtual render target");
+    draw(invalid_call);
+    check(!backend->texture_draws && guest.method(buffers[0], 14, {}) == S_OK,
+          "A locked texture or active color backing reached the texture backend");
+    draw(S_OK);
+    check(backend->texture_draws == 1 && backend->sampled, "Virtual fullscreen did not sample the held texture");
+
+    check(present() == static_cast<std::uint32_t>(D3DERR_DEVICELOST) &&
+              delivered == std::vector{colors[0]} && pending_draw_status == std::vector{invalid_call},
+          "Rejected virtual Present rotated or allowed a concurrent textured draw");
+    verify_texture();
+    check(guest.method(texture, 2, {}) == 0 && guest.method(buffers[0], 13, {guest.out, 0, D3DLOCK_READONLY}) == S_OK &&
+              guest.get(guest.get(guest.out + 4)) == colors[0] && guest.method(buffers[0], 14, {}) == S_OK,
+          "Failed delivery did not preserve the active backing and zero-public texture state");
+    accept_frame = true;
+    check(present() == S_OK && present() == S_OK && delivered == std::vector{colors[0], colors[0], colors[1]} &&
+              pending_draw_status == std::vector(3u, invalid_call) && backend->texture_draws == 1 &&
+              buffer_at(0) == buffers[0] && buffer_at(1) == buffers[1] &&
+              guest.method(buffers[0], 2, {}) == 1 && guest.method(buffers[1], 2, {}) == 1,
+          "Accepted virtual Present lost backing order, pending-draw rejection or COM identities");
+    verify_texture();
+    check(guest.method(texture, 2, {}) == 0, "Texture public reference did not retire after its getter");
+    draw(S_OK);
+    live_window = 0;
+    draw(invalid_call);
+    check(backend->texture_draws == 2 && present() == invalid_call &&
+              guest.method(buffers[0], 2, {}) == 0 && guest.method(buffers[1], 2, {}) == 0 &&
+              guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !backend->live,
+          "Revoked virtual window reached texture dispatch or retained a bound resource");
+    std::puts("PASS: virtual fullscreen stage-0 texture retention, lock guards, pending draw and Present rollback");
+}
+
 void verify_draw_primitive_up(std::uint32_t color_format) {
     Fixture without_draw;
     const auto basic_factory = without_draw.factory();
@@ -2538,6 +2672,7 @@ int main() {
         verify_explicit_alpha_depth_clear(D3DFMT_D24S8);
         verify_explicit_alpha_depth_clear(D3DFMT_D24X8);
         verify_stage0_texture();
+        verify_virtual_stage0_texture();
         verify_draw_primitive_up(D3DFMT_A8R8G8B8);
         verify_draw_primitive_up(D3DFMT_X8R8G8B8);
         verify_standalone_copy_targets(D3DFMT_R5G6B5);

@@ -957,6 +957,188 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     return queued;
 }
 
+void verify_virtual_texture(const std::shared_ptr<VulkanValidationLog>& validation) {
+    constexpr std::uint32_t side = 8;
+    constexpr std::uint32_t base = 0x00700000;
+    constexpr std::uint32_t parameters = base + 0x100;
+    constexpr std::uint32_t out = base + 0x180;
+    constexpr std::uint32_t vertex_data = base + 0x400;
+    constexpr std::uint32_t window = 0x3468;
+    constexpr std::uint32_t return_address = 0x00401234;
+    constexpr std::uint32_t arena_offset = 0x1000;
+    constexpr std::uint32_t arena_size = 0x7000;
+    constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    constexpr std::array original{0x24f1b307u, 0x689a28dcu, 0xa411cd62u, 0xe7b6295bu};
+    constexpr std::array replacement{0x2f9d63e1u, 0x4d6e1f39u, 0x8b17c6a4u, 0xf8348d21u};
+    constexpr std::array backgrounds{0x13579bdfu, 0x169246c1u};
+
+    std::array<std::byte, arena_offset + arena_size> bytes{};
+    const std::array<X86MemoryRegion, 1> regions{{{base, bytes}}};
+    const X86Memory memory(regions);
+    const auto scheduler = std::make_shared<VulkanRefreshProbe>();
+    std::vector<Win32D3d9Frame> frames;
+    const auto bridge = make_vulkan_d3d9_headless_fullscreen(base + arena_offset, arena_size, validation,
+        Win32D3d9HeadlessFullscreen{{side, side, 60, D3DFMT_X8R8G8B8}, window, scheduler},
+        [&](Win32D3d9Frame frame) { frames.push_back(std::move(frame)); return true; });
+    Win32Thunks thunks(std::filesystem::current_path(), {}, {}, {.d3d9 = bridge});
+    const auto put = [&](std::uint32_t address, std::uint32_t value) {
+        x86_abi::write32(memory.write(address, 4), 0, value);
+    };
+    const auto get = [&](std::uint32_t address) { return x86_abi::read32(memory.read(address, 4)); };
+    const auto call = [&](std::uint32_t entry, std::span<const std::uint32_t> args) {
+        put(base, return_address);
+        auto next = base + 4;
+        for (const auto value : args) {
+            put(next, value);
+            next += 4;
+        }
+        X86ThreadState cpu{.esp = base, .eip = entry};
+        require(thunks.invoke(cpu, memory) && cpu.eip == return_address && cpu.esp == next,
+                "Virtual texture guest stdcall did not finish");
+        return cpu.eax;
+    };
+    const auto method = [&](std::uint32_t object, std::uint32_t slot, std::initializer_list<std::uint32_t> args) {
+        std::array<std::uint32_t, 10> stack{object};
+        require(args.size() < stack.size(), "Virtual texture fixture stack is too small");
+        std::ranges::copy(args, stack.begin() + 1);
+        return call(get(get(object) + slot * 4), std::span(stack).first(args.size() + 1));
+    };
+    const auto factory = call(Win32D3d9::imports().front().guest_address, std::array{32u});
+    require(factory, "Virtual texture Direct3DCreate9 failed");
+    if (method(factory, 10, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE, D3DFMT_A8R8G8B8}) != S_OK) {
+        require(method(factory, 2, {}) == 0, "Virtual texture capability probe retained its factory");
+        std::puts("SKIP: virtual texture draw requires Vulkan BGRA8 sampling and D24S8");
+        return;
+    }
+    constexpr std::array<std::uint32_t, 14> setup{
+        side, side, D3DFMT_X8R8G8B8, 2, 0, 0, D3DSWAPEFFECT_DISCARD, window, 0, 1,
+        D3DFMT_D24S8, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 60, D3DPRESENT_INTERVAL_ONE,
+    };
+    auto address = parameters;
+    for (const auto value : setup) {
+        put(address, value);
+        address += 4;
+    }
+    require(method(factory, 16, {0, D3DDEVTYPE_HAL, window,
+                                D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED, parameters, out}) == S_OK,
+            "Could not create the virtual textured two-buffer X8 device");
+    const auto device = get(out);
+    const auto get_buffer = [&](std::uint32_t index) {
+        require(method(device, 18, {0, index, D3DBACKBUFFER_TYPE_MONO, out}) == S_OK,
+                "Could not fetch a virtual texture backbuffer wrapper");
+        return get(out);
+    };
+    const std::array buffers{get_buffer(0), get_buffer(1)};
+    for (std::size_t index = 0; index < buffers.size(); ++index) {
+        const auto buffer = buffers[index];
+        require(method(buffer, 13, {out, 0, 0}) == S_OK && get(out) == side * 4,
+                "Could not paint an independent virtual fullscreen backing");
+        const auto pixels = get(out + 4);
+        for (std::uint32_t pixel = 0; pixel < side * side; ++pixel) {
+            put(pixels + 4 * pixel, backgrounds[index]);
+        }
+        require(method(buffer, 14, {}) == S_OK, "Could not upload a virtual fullscreen backing");
+    }
+    require(method(device, 23, {2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, out, 0}) == S_OK,
+            "Could not create the virtual device's managed texture");
+    const auto texture = get(out);
+    const auto upload = [&](const std::array<std::uint32_t, 4>& texels) {
+        require(method(texture, 19, {0, out, 0, 0}) == S_OK && get(out) >= 8,
+                "Could not lock the virtual device's managed texture");
+        const auto pitch = get(out);
+        const auto pixels = get(out + 4);
+        for (std::uint32_t texel = 0; texel < texels.size(); ++texel) {
+            put(pixels + pitch * (texel / 2) + 4 * (texel % 2), texels[texel]);
+        }
+        require(method(texture, 20, {0}) == S_OK, "Could not upload the virtual device's managed texture");
+    };
+    upload(original);
+    for (const auto [state, value] : std::array<std::pair<std::uint32_t, std::uint32_t>, 4>{
+        {{D3DTSS_COLOROP, D3DTOP_SELECTARG1}, {D3DTSS_COLORARG1, D3DTA_TEXTURE},
+         {D3DTSS_ALPHAOP, D3DTOP_SELECTARG1}, {D3DTSS_ALPHAARG1, D3DTA_TEXTURE}}}) {
+        require(method(device, 67, {0, state, value}) == S_OK, "Could not set the virtual texture combiner");
+    }
+    for (const auto [state, value] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{
+        {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE},
+         {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}}}) {
+        require(method(device, 69, {0, state, value}) == S_OK, "Could not set the virtual point sampler");
+    }
+    require(method(device, 65, {0, texture}) == S_OK &&
+                method(device, 89, {D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1}) == S_OK,
+            "Could not bind the virtual texture and FVF");
+    address = vertex_data;
+    for (const auto corner : {0u, 1u, 2u, 2u, 1u, 3u}) {
+        const auto u = static_cast<float>(corner % 2);
+        const auto v = static_cast<float>(corner / 2);
+        for (const auto word : std::array{
+                std::bit_cast<std::uint32_t>(0.5f + 6.0f * u), std::bit_cast<std::uint32_t>(0.5f + 6.0f * v),
+                std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(1.0f), 0xff000000u,
+                std::bit_cast<std::uint32_t>(u), std::bit_cast<std::uint32_t>(v)}) {
+            put(address, word);
+            address += 4;
+        }
+    }
+    const auto draw = [&](std::uint32_t expected) {
+        require(method(device, 41, {}) == S_OK &&
+                    method(device, 83, {D3DPT_TRIANGLELIST, 2, vertex_data, 28}) == expected &&
+                    method(device, 42, {}) == S_OK, "Virtual textured draw returned the wrong HRESULT");
+    };
+    require(method(buffers[0], 13, {out, 0, D3DLOCK_READONLY}) == S_OK,
+            "Could not hold the active virtual texture backbuffer lock");
+    draw(invalid);
+    require(method(buffers[0], 14, {}) == S_OK, "Could not release the active virtual texture backbuffer lock");
+    require(method(texture, 19, {0, out, 0, D3DLOCK_READONLY}) == S_OK,
+            "Could not hold the already-uploaded virtual texture lock");
+    draw(invalid);
+    require(method(texture, 20, {0}) == S_OK && frames.empty() && scheduler->waits.empty(),
+            "Rejected virtual textured draw advanced frame delivery or pacing");
+
+    const auto expected_pixel = [&](std::size_t turn, std::size_t index) {
+        const auto x = index % side;
+        const auto y = index / side;
+        const bool inside = x >= 1 && x < 7 && y >= 1 && y < 7;
+        const auto texel = (y >= 4 ? 2u : 0u) + (x >= 4 ? 1u : 0u);
+        const auto sampled = turn == 0 ? original[texel] : replacement[texel];
+        return (inside ? sampled : backgrounds[turn]) | 0xff000000u;
+    };
+    for (std::size_t turn = 0; turn < 2; ++turn) {
+        if (turn == 1) {
+            upload(replacement);
+        }
+        draw(S_OK);
+        require(method(device, 17, {0, 0, 0, 0}) == S_OK && frames.size() == turn + 1 &&
+                    get_buffer(0) == buffers[0] && get_buffer(1) == buffers[1] &&
+                    method(buffers[0], 2, {}) == 1 && method(buffers[1], 2, {}) == 1,
+                "Virtual texture Present changed a stable COM wrapper or frame total");
+        const auto& frame = frames.back();
+        require(frame.width == side && frame.height == side && frame.guest_format == D3DFMT_X8R8G8B8 &&
+                    frame.bgra.size() == side * side * 4, "Virtual texture frame lost its shape");
+        for (std::size_t pixel = 0; pixel < side * side; ++pixel) {
+            require(x86_abi::read32(frame.bgra, 4 * pixel) == expected_pixel(turn, pixel),
+                    "Virtual textured Present lost sampled color, guard pixels or opaque alpha");
+        }
+    }
+    for (std::size_t index = 0; index < buffers.size(); ++index) {
+        require(method(buffers[index], 13, {out, 0, D3DLOCK_READONLY}) == S_OK && get(out) == side * 4,
+                "Could not inspect the third backing and retained first frame");
+        const auto pixels = get(out + 4);
+        for (std::uint32_t pixel = 0; pixel < side * side; ++pixel) {
+            const auto expected = index == 0 ? 0xff000000u : expected_pixel(0, pixel);
+            require(get(pixels + 4 * pixel) == expected,
+                    "Virtual texture rotation did not expose the initialized third backing and retained first frame");
+        }
+        require(method(buffers[index], 14, {}) == S_OK, "Could not unlock an inspected virtual backing");
+    }
+    using Nanoseconds = std::chrono::nanoseconds;
+    constexpr Nanoseconds period{16'666'667};
+    require(scheduler->waits == std::vector<Nanoseconds>{period, period * 2} &&
+                method(device, 65, {0, 0}) == S_OK && method(texture, 2, {}) == 0 &&
+                method(buffers[0], 2, {}) == 0 && method(buffers[1], 2, {}) == 0 &&
+                method(device, 2, {}) == 0 && method(factory, 2, {}) == 0,
+            "Virtual texture pacing or final COM retirement failed");
+    std::puts("PASS: two virtual textured X8 frames preserved opaque BGRA, guards and three backing images");
+}
+
 void image_barrier(const vk::raii::CommandBuffer& command, const VulkanSurface& surface, Layout before, Layout after,
                    vk::PipelineStageFlags2 source, vk::AccessFlags2 source_access,
                    vk::PipelineStageFlags2 destination, vk::AccessFlags2 destination_access) {
@@ -1005,6 +1187,7 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
     static_cast<void>(guest_blits(physical, device, validation));
     static_cast<void>(guest_blits(physical, device, validation, family));
     static_cast<void>(guest_blits(physical, device, validation, family, true));
+    verify_virtual_texture(validation);
     auto blit = *guest_blits(physical, device);
     // The bridge and backend have been destroyed; only scheduled work owns the images.
     const Readback readback(physical, device, sizeof(Pixels));
