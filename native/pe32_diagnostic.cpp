@@ -422,6 +422,11 @@ public:
         return native_character_has_type(character, C1_DIGIT) ? crt_digit_flag : 0u;
     }
 
+    std::uint32_t space_mask(unsigned char character) const {
+        constexpr std::uint32_t crt_space_flag = 8;
+        return is_space(character) ? crt_space_flag : 0u;
+    }
+
 private:
     using Categories = std::array<bool, 5>;
     static_assert(LC_ALL == 0 && LC_COLLATE == 1 && LC_CTYPE == 2 && LC_MONETARY == 3 &&
@@ -720,6 +725,7 @@ constexpr Pe32ImportThunk crt_tolower{"msvcr71.dll", std::string_view("tolower")
 constexpr Pe32ImportThunk crt_delete_scalar{"msvcr71.dll", std::string_view("??3@YAXPAX@Z"), 0xf1100280};
 constexpr Pe32ImportThunk crt_strlwr{"msvcr71.dll", std::string_view("_strlwr"), 0xf1100290};
 constexpr Pe32ImportThunk crt_strupr{"msvcr71.dll", std::string_view("_strupr"), 0xf11002a0};
+constexpr Pe32ImportThunk crt_isspace{"msvcr71.dll", std::string_view("isspace"), 0xf11002b0};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1461,6 +1467,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_delete_scalar,
             crt_strlwr,
             crt_strupr,
+            crt_isspace,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -1717,9 +1724,10 @@ int wmain(int argc, wchar_t** argv) {
                     current = result;
                     return true;
                 }
-                if (current.eip == crt_isdigit.guest_address || current.eip == crt_tolower.guest_address) {
-                    const bool lowercasing = current.eip == crt_tolower.guest_address;
-                    const auto& thunk = lowercasing ? crt_tolower : crt_isdigit;
+                const bool lowercasing = current.eip == crt_tolower.guest_address;
+                const bool spacing = current.eip == crt_isspace.guest_address;
+                if (lowercasing || spacing || current.eip == crt_isdigit.guest_address) {
+                    const auto& thunk = lowercasing ? crt_tolower : spacing ? crt_isspace : crt_isdigit;
                     auto result = current;
                     bool unsupported = false;
                     pirates::x86_abi::cdecl_call(result, guest, 1, [&](auto args) {
@@ -1729,7 +1737,11 @@ int wmain(int argc, wchar_t** argv) {
                             if (lowercasing) {
                                 return locale.lowercase_int(value);
                             }
-                            return value == UINT32_MAX ? 0u : locale.digit_mask(static_cast<unsigned char>(value));
+                            if (value == UINT32_MAX) {
+                                return 0u;
+                            }
+                            const auto character = static_cast<unsigned char>(value);
+                            return spacing ? locale.space_mask(character) : locale.digit_mask(character);
                         }
                         unsupported = true;
                         Json event{{"event", "unsupported_ctype_argument"},

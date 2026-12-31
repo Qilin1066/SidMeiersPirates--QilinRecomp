@@ -1291,10 +1291,10 @@ def atoi_fixture(path, *, invalid=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def isdigit_fixture(path, *, outside_domain=None):
+def ctype_fixture(path, symbol, *, outside_domain=None):
     atoi_fixture(path, invalid=0)
     image = bytearray(path.read_bytes())
-    for offset, value in ((0xD0, b"\0\0isdigit\0"), (0x140, b"\0"), (0x144, b"C\0")):
+    for offset, value in ((0xD0, b"\0\0" + symbol.encode("ascii") + b"\0"), (0x140, b"\0"), (0x144, b"C\0")):
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
     code = bytearray(bytes.fromhex("89e56a00"))
     relocations = []
@@ -1329,13 +1329,18 @@ def isdigit_fixture(path, *, outside_domain=None):
     else:
         code.extend(bytes.fromhex("31db"))
         loop = len(code)
-        code.append(0x53)  # Exhaustively call isdigit for all 256 unsigned bytes in the C locale.
+        code.append(0x53)  # Classify all 256 unsigned bytes in the C locale.
         call(FIXTURE_IAT)
-        code.extend(bytes.fromhex("83c40489da83ea3083fa090f96c20fb6d2c1e202"))
-        expect(bytes.fromhex("39d0"))  # Native returns exactly the _DIGIT mask, 4.
+        code.extend(bytes.fromhex("83c404"))
+        if symbol == "isdigit":
+            code.extend(bytes.fromhex("89da83ea3083fa090f96c20fb6d2c1e202"))  # 4 * ('0' <= character <= '9')
+        else:
+            # 8 * (9 <= character <= 13 or character == 32)
+            code.extend(bytes.fromhex("89da83ea0983fa040f96c283fb200f94c108ca0fb6d2c1e203"))
+        expect(bytes.fromhex("39d0"))
         code.extend(bytes.fromhex("4381fb0001000075"))
         code.extend(struct.pack("<b", loop - len(code) - 1))
-        for character in (-1, -128, -2):
+        for character in (-1, -128, -96, -2):
             classify(character, 0)
 
         kernel = ctypes.windll.kernel32
@@ -1344,11 +1349,18 @@ def isdigit_fixture(path, *, outside_domain=None):
                 kernel.GetLocaleInfoW(kernel.GetUserDefaultLCID(), 0x1004, locale_code_page,
                                       len(locale_code_page)) and locale_code_page.value == "1252"):
             select_locale(0x140)
-            for character, result in ((-1, 0), (-78, 4), (0x2F, 0), (0x30, 4), (0x39, 4), (0x3A, 0),
-                                      (0xA0, 0), (0xB2, 4), (0xB3, 4), (0xB9, 4), (0xFF, 0)):
+            if symbol == "isdigit":
+                cases = ((-1, 0), (-78, 4), (0x2F, 0), (0x30, 4), (0x39, 4), (0x3A, 0),
+                         (0xA0, 0), (0xB2, 4), (0xB3, 4), (0xB9, 4), (0xFF, 0))
+                ansi_only = 0xB2
+            else:
+                cases = ((-1, 0), (-96, 8), (8, 0), (9, 8), (13, 8), (14, 0), (32, 8), (0x3B, 0),
+                         (0x85, 0), (0xA0, 8), (0xFF, 0))
+                ansi_only = 0xA0
+            for character, result in cases:
                 classify(character, result)
             select_locale(0x144)
-            classify(0xB2, 0)
+            classify(ansi_only, 0)
     call(KERNEL_IAT)
     expect(bytes.fromhex("83f806"))
     code.extend(bytes.fromhex("39ec74020f0b31c0c3"))  # Verify cdecl cleanup and return.
@@ -3028,26 +3040,27 @@ def main():
             assert event["guest_address"] == f"0x{address:08x}" and event["access"] == "read_string", event
         print("PASS: diagnostic CRT atoi decimal prefix, modulo overflow, LC_CTYPE, LastError and guest bounds")
 
-        isdigit_target = root / "isdigit.exe"
-        isdigit_report = root / "isdigit-stubs.hpp"
-        isdigit_fixture(isdigit_target)
-        result = invoke(exe, isdigit_target, isdigit_report, "--strict-stubs")
-        assert result.returncode == 0 and report_rows(isdigit_report) == [], result.stderr
-        for character in (-129, 256, 0x130):
-            isdigit_fixture(isdigit_target, outside_domain=character)
-            for strict in (True, False):
-                result = invoke(exe, isdigit_target, isdigit_report, *(("--strict-stubs",) if strict else ()))
-                events = list(map(json.loads, result.stderr.splitlines()))
-                expected = ["unsupported_ctype_argument"] if strict else ["unsupported_ctype_argument", "execution_complete"]
-                assert result.returncode == int(strict) and report_rows(isdigit_report) == [], (character, events)
-                assert [event["event"] for event in events] == expected, (character, events)
-                event = events[0]
-                assert event["module"] == "msvcr71.dll" and event["symbol"] == "isdigit", event
-                assert event["argument"] == f"0x{character & 0xffffffff:08x}", event
-                assert event["severity"] == ("fatal" if strict else "warning"), event
-                if strict:
-                    assert struct.unpack_from("<i", bytes.fromhex(event["stack"]["bytes"]), 4) == (character,), event
-        print("PASS: diagnostic CRT isdigit classification masks, LC_CTYPE, integer boundaries and cdecl stack")
+        for symbol in ("isdigit", "isspace"):
+            ctype_target = root / f"{symbol}.exe"
+            ctype_report = root / f"{symbol}-stubs.hpp"
+            ctype_fixture(ctype_target, symbol)
+            result = invoke(exe, ctype_target, ctype_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(ctype_report) == [], result.stderr
+            for character in (-129, 256, 0x130):
+                ctype_fixture(ctype_target, symbol, outside_domain=character)
+                for strict in (True, False):
+                    result = invoke(exe, ctype_target, ctype_report, *(("--strict-stubs",) if strict else ()))
+                    events = list(map(json.loads, result.stderr.splitlines()))
+                    expected = ["unsupported_ctype_argument"] if strict else ["unsupported_ctype_argument", "execution_complete"]
+                    assert result.returncode == int(strict) and report_rows(ctype_report) == [], (symbol, character, events)
+                    assert [event["event"] for event in events] == expected, (symbol, character, events)
+                    event = events[0]
+                    assert event["module"] == "msvcr71.dll" and event["symbol"] == symbol, event
+                    assert event["argument"] == f"0x{character & 0xffffffff:08x}", event
+                    assert event["severity"] == ("fatal" if strict else "warning"), event
+                    if strict:
+                        assert struct.unpack_from("<i", bytes.fromhex(event["stack"]["bytes"]), 4) == (character,), event
+            print(f"PASS: diagnostic CRT {symbol} classification masks, LC_CTYPE, integer boundaries and cdecl stack")
 
         tolower_target = root / "tolower.exe"
         tolower_report = root / "tolower-stubs.hpp"
