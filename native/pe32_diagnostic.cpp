@@ -1719,6 +1719,10 @@ constexpr Pe32ImportThunk miles_shutdown{"mss32.dll", std::string_view("_AIL_shu
 constexpr Pe32ImportThunk miles_open_driver{"mss32.dll", std::string_view("_AIL_open_digital_driver@16"), 0xf1100600};
 constexpr Pe32ImportThunk miles_close_driver{"mss32.dll", std::string_view("_AIL_close_digital_driver@4"), 0xf1100610};
 constexpr Pe32ImportThunk miles_driver_config{"mss32.dll", std::string_view("_AIL_digital_configuration@16"), 0xf1100620};
+constexpr Pe32ImportThunk miles_enumerate_providers{"mss32.dll", std::string_view("_AIL_enumerate_3D_providers@12"),
+                                                  0xf1100630};
+constexpr Pe32ImportThunk miles_open_provider{"mss32.dll", std::string_view("_AIL_open_3D_provider@4"), 0xf1100640};
+constexpr Pe32ImportThunk miles_close_provider{"mss32.dll", std::string_view("_AIL_close_3D_provider@4"), 0xf1100650};
 constexpr std::size_t crt_string_object_size = 28;
 constexpr std::uint32_t crt_string_buffer_offset = 4;
 constexpr std::uint32_t crt_string_size_offset = 20;
@@ -1749,7 +1753,8 @@ public:
         }
         close_media_driver();
         begin(thread, memory, Operation::shutdown,
-              {&output_pool_, &sample_pool_, &mix_pool_, &driver_, &timer_pool_, &service_pool_, &shared_driver_cache_});
+              {&provider_, &output_pool_, &sample_pool_, &mix_pool_, &driver_, &timer_pool_, &service_pool_,
+               &shared_driver_cache_});
     }
 
     void open_driver(X86ThreadState& thread, const X86Memory& memory) {
@@ -1781,7 +1786,7 @@ public:
             return;
         }
         close_media_driver();
-        begin(thread, memory, Operation::close, {&output_pool_, &sample_pool_, &mix_pool_, &driver_});
+        begin(thread, memory, Operation::close, {&provider_, &output_pool_, &sample_pool_, &mix_pool_, &driver_});
     }
 
     void driver_config(X86ThreadState& thread, const X86Memory& memory) const {
@@ -1808,17 +1813,67 @@ public:
         });
     }
 
+    void enumerate_providers(X86ThreadState& thread, const X86Memory& memory) const {
+        pirates::x86_abi::stdcall(thread, memory, 3, [&](auto args) {
+            const auto cursor = memory.write(args[0], sizeof(std::uint32_t));
+            const auto found = !pirates::x86_abi::read32(cursor) &&
+                media_.miles_digital_driver_format(driver_.address).has_value();
+            const auto provider = memory.write(args[1], sizeof(std::uint32_t));
+            const auto name = found ? memory.write(args[2], sizeof(std::uint32_t)) : std::span<std::byte>{};
+            const auto name_address = found ? media_.miles_fast_2d_provider_name(memory) : 0u;
+            const auto next = found ? fast_2d_provider : 0u;
+            pirates::x86_abi::write32(cursor, 0, next);
+            pirates::x86_abi::write32(provider, 0, next);
+            if (found) {
+                pirates::x86_abi::write32(name, 0, name_address);
+            }
+            return found ? 1u : 0u;
+        });
+    }
+
+    void open_provider(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        auto rejected = thread;
+        bool supported = false;
+        pirates::x86_abi::stdcall(rejected, memory, 1, [&](auto args) {
+            supported = args[0] == fast_2d_provider && media_.miles_digital_driver_format(driver_.address).has_value();
+            return supported ? 2u : 4u;
+        });
+        if (!supported || provider_.address) {
+            thread = rejected;
+            return;
+        }
+        begin(thread, memory, Operation::open_provider, {&provider_});
+    }
+
+    void close_provider(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        auto closed = thread;
+        bool supported = false;
+        pirates::x86_abi::stdcall(closed, memory, 1, [&](auto args) {
+            supported = args[0] == fast_2d_provider;
+            return 1u;
+        });
+        if (!supported || !provider_.address) {
+            thread = closed;
+            return;
+        }
+        media_.set_miles_fast_2d_provider(driver_.address, 0);
+        begin(thread, memory, Operation::close_provider, {&provider_});
+    }
+
 private:
-    enum class Operation { none, startup, shutdown, open, close };
+    enum class Operation { none, startup, shutdown, open, close, open_provider, close_provider };
     struct Pool {
         std::uint32_t bytes;
         std::uint32_t address{};
     };
-    using Sequence = std::array<Pool*, 7>;
+    using Sequence = std::array<Pool*, 8>;
     static constexpr std::uint32_t rate = 22050;
     static constexpr std::uint16_t bits = 16;
     static constexpr std::uint16_t channels = 2;
     static constexpr std::uint32_t primary_ring_bytes = 32768;
+    static constexpr std::uint32_t fast_2d_provider = 21;
 
     void require_idle() const {
         if (operation_ != Operation::none) {
@@ -1844,7 +1899,8 @@ private:
     }
 
     void invoke_next(X86ThreadState& thread, const X86Memory& memory) {
-        const bool allocate = operation_ == Operation::startup || operation_ == Operation::open;
+        const bool allocate = operation_ == Operation::startup || operation_ == Operation::open ||
+            operation_ == Operation::open_provider;
         while (next_pool_ < sequence_.size()) {
             auto* pool = sequence_[next_pool_++];
             if (!pool || allocate == (pool->address != 0)) {
@@ -1869,18 +1925,21 @@ private:
     void record_allocation(Pool& pool, std::uint32_t address, const X86Memory& memory) {
         const pirates::X86FaultAccess access{X86MemoryAccess::write, address, pool.bytes};
         if (!address) {
-            throw X86MemoryFault(operation_ == Operation::startup ? "Miles startup allocator returned null"
-                                                                  : "Miles driver allocator returned null", access);
+            const auto detail = operation_ == Operation::startup ? "Miles startup allocator returned null" :
+                operation_ == Operation::open_provider ? "Miles provider allocator returned null" :
+                "Miles driver allocator returned null";
+            throw X86MemoryFault(detail, access);
         }
         static_cast<void>(memory.write(address, pool.bytes));
         const Sequence existing{&timer_pool_, &service_pool_, &driver_, &sample_pool_,
-                                &mix_pool_, &output_pool_, &shared_driver_cache_};
+                                &mix_pool_, &output_pool_, &shared_driver_cache_, &provider_};
         for (const auto* current : existing) {
             if (current->address && std::uint64_t{current->address} + current->bytes > address &&
                 std::uint64_t{address} + pool.bytes > current->address) {
-                throw X86MemoryFault(operation_ == Operation::startup ? "Miles startup allocator returned overlapping pools"
-                                                                      : "Miles driver allocator returned overlapping pools",
-                                     access);
+                const auto detail = operation_ == Operation::startup ? "Miles startup allocator returned overlapping pools" :
+                    operation_ == Operation::open_provider ? "Miles provider allocator returned overlapping pools" :
+                    "Miles driver allocator returned overlapping pools";
+                throw X86MemoryFault(detail, access);
             }
         }
         pool.address = address;
@@ -1903,6 +1962,13 @@ private:
         case Operation::close:
             complete(thread, memory, 1, 0);
             return;
+        case Operation::open_provider:
+            media_.set_miles_fast_2d_provider(driver_.address, provider_.address);
+            complete(thread, memory, 1, 0);
+            return;
+        case Operation::close_provider:
+            complete(thread, memory, 1, 1);
+            return;
         case Operation::none:
             throw std::logic_error("Missing Miles memory operation");
         }
@@ -1918,6 +1984,7 @@ private:
     Pool mix_pool_{58640};
     Pool output_pool_{43520};
     Pool shared_driver_cache_{448};
+    Pool provider_{252};
     Sequence sequence_{};
     std::size_t next_pool_{};
     Operation operation_{Operation::none};
@@ -2748,6 +2815,9 @@ int wmain(int argc, wchar_t** argv) {
             miles_open_driver,
             miles_close_driver,
             miles_driver_config,
+            miles_enumerate_providers,
+            miles_open_provider,
+            miles_close_provider,
             variant_init,
             variant_clear,
             sys_string_len,
@@ -3021,6 +3091,18 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == miles_driver_config.guest_address) {
                     miles.driver_config(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_enumerate_providers.guest_address) {
+                    miles.enumerate_providers(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_open_provider.guest_address) {
+                    miles.open_provider(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_close_provider.guest_address) {
+                    miles.close_provider(current, guest);
                     return true;
                 }
                 if (current.eip == variant_init.guest_address) {

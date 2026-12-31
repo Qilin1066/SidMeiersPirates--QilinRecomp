@@ -55,6 +55,8 @@ public:
     void open_miles_digital_driver(std::uint32_t handle, PcmFormat format, std::uint32_t ring_bytes);
     [[nodiscard]] bool close_miles_digital_driver(std::uint32_t handle);
     [[nodiscard]] std::optional<PcmFormat> miles_digital_driver_format(std::uint32_t handle) const;
+    [[nodiscard]] std::uint32_t miles_fast_2d_provider_name(const X86Memory& memory);
+    void set_miles_fast_2d_provider(std::uint32_t driver, std::uint32_t allocation);
     void on_message(const X86WindowMessage& message);
     // Publish completed waveform header flags at a guest-memory synchronization point.
     void service(const X86Memory& memory);

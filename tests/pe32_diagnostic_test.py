@@ -3220,6 +3220,178 @@ def test_miles_digital_driver(exe, root):
     print("PASS: Miles digital open/reopen, optional PCM configuration, ordered close and shutdown callbacks")
 
 
+def miles_provider_fixture(path, mode):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+    cursor = 0xE8
+
+    def data(offset, value):
+        assert IDATA_RAW + offset + len(value) <= RELOC_RAW
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        return IDATA_RVA + offset
+
+    for index, (module, module_offset, lookup, iat, names) in enumerate((
+        (b"mss32.dll", 0xC0, 0x50, 0x80, (
+            b"_AIL_mem_use_malloc@4", b"_AIL_mem_use_free@4", b"_AIL_startup@0", b"_AIL_shutdown@0",
+            b"_AIL_open_digital_driver@16", b"_AIL_close_digital_driver@4", b"_AIL_enumerate_3D_providers@12",
+            b"_AIL_open_3D_provider@4", b"_AIL_close_3D_provider@4",
+        )),
+        (b"msvcr71.dll", 0xCC, 0xD8, 0xB0, (b"malloc", b"free")),
+    )):
+        struct.pack_into("<5I", image, IDATA_RAW + index * 20, IDATA_RVA + lookup, 0, 0,
+                         data(module_offset, module + b"\0"), IDATA_RVA + iat)
+        for entry, name in enumerate(names):
+            symbol = b"\0\0" + name + b"\0"
+            name_rva = data(cursor, symbol)
+            cursor += len(symbol)
+            for table in (lookup, iat):
+                struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, name_rva)
+
+    sizes = [37888, 19200, 884, 1440, 58640, 43520, 448]
+    driver_releases = [5, 3, 4, 2, 0, 1, 6]
+    if mode == "ownership":
+        sizes += [252, 252]
+        releases = [7, 8, *driver_releases]
+    else:
+        releases = driver_releases
+    sizes_rva = RELOC_RVA + 0x100
+    frees_rva = sizes_rva + 4 * len(sizes)
+    provider_name = b"Miles Fast 2D Positional Audio\0"
+    name_rva = frees_rva + len(releases)
+
+    # EBX points to the counters, allocator return values and two independent enumeration records.
+    code = bytearray(bytes.fromhex("89e583ec6089e389e7b918000000b8a5a5a5a5fcf3ab31c0890389430489434089434c"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        address(b"\xff\x15", slot)
+
+    def expect(comparison, condition=0x74):
+        code.extend(comparison + bytes((condition, 2, 0x0F, 0x0B)))
+
+    def expect_byte_value(offset, value):
+        expect(bytes((0x83, 0x7B, offset, value)))
+
+    def set_callback(slot):
+        code.append(0x68)
+        relocation = len(code)
+        relocations.append(0x3000 | relocation)
+        code.extend(bytes(4))
+        call(FIXTURE_IAT + slot)
+        return relocation
+
+    def enumerate_at(offset, result, invalid_field=None):
+        for field in (8, 4, 0):
+            if field == invalid_field:
+                code.extend(b"\x68\0\0\x01\0")
+            else:
+                code.extend(bytes((0x8D, 0x43, offset + field, 0x50)))
+        call(FIXTURE_IAT + 24)
+        expect(bytes((0x83, 0xF8, result)))
+        expect(bytes.fromhex("39dc"))
+
+    def provider_call(slot, identifier, result):
+        code.extend(bytes((0x6A, identifier)))
+        call(FIXTURE_IAT + slot)
+        expect(bytes((0x83, 0xF8, result)))
+
+    alloc_callback = set_callback(0)
+    free_callback = set_callback(4)
+    call(FIXTURE_IAT + 8)
+    expect(bytes.fromhex("83f801"))
+    code.extend(bytes.fromhex("6a006a026a106822560000"))
+    call(FIXTURE_IAT + 16)
+    expect(bytes.fromhex("3b4310"))
+    expect_byte_value(0, 7)
+    if mode == "enumerate":
+        enumerate_at(0x40, 1)
+        expect_byte_value(0x40, 21)
+        expect_byte_value(0x44, 21)
+        code.extend(bytes.fromhex("8b734889f2"))  # ESI owns the stable name pointer for later comparisons.
+        address(b"\xbf", name_rva)
+        code.extend(b"\xb9" + struct.pack("<I", len(provider_name)))
+        code.extend(bytes.fromhex("8a023a0774020f0b4247e2f4"))
+        enumerate_at(0x4C, 1)
+        expect_byte_value(0x4C, 21)
+        expect_byte_value(0x50, 21)
+        expect(bytes.fromhex("397354"))
+        enumerate_at(0x40, 0, invalid_field=8)  # The end path must not access the unused name output.
+        expect_byte_value(0x40, 0)
+        expect_byte_value(0x44, 0)
+        expect(bytes.fromhex("397348"))
+        expect_byte_value(0x4C, 21)
+        enumerate_at(0x40, 1)
+        expect_byte_value(0x40, 21)
+        expect_byte_value(0x44, 21)
+        expect(bytes.fromhex("397348"))
+    elif mode == "ownership":
+        provider_call(28, 0, 4)
+        provider_call(32, 21, 1)
+        provider_call(28, 21, 0)
+        expect_byte_value(0, 8)
+        provider_call(28, 21, 2)
+        expect_byte_value(0, 8)
+        provider_call(32, 0, 1)
+        expect_byte_value(4, 0)
+        provider_call(32, 21, 1)
+        provider_call(32, 21, 1)
+        expect_byte_value(4, 1)
+        provider_call(28, 21, 0)
+        expect_byte_value(0, 9)
+    else:
+        enumerate_at(0x40, 1, invalid_field={"bad-cursor": 0, "bad-provider": 4, "bad-name": 8}[mode])
+
+    call(FIXTURE_IAT + 12)
+    expect(bytes.fromhex("83f801"))
+    expect_byte_value(4, len(releases))
+    expect(bytes.fromhex("39dc"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+
+    struct.pack_into("<I", code, alloc_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes((0x8B, 0x0B, 0x83, 0xF9, len(sizes))), condition=0x72)
+    address(b"\xba", sizes_rva)
+    expect(bytes.fromhex("8b048a39442404"))
+    code.extend(bytes.fromhex("51ff742408"))
+    call(IDATA_RVA + 0xB0)
+    code.extend(bytes.fromhex("83c4045989448b08ff03c20400"))
+
+    struct.pack_into("<I", code, free_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes((0x8B, 0x4B, 0x04, 0x83, 0xF9, len(releases))), condition=0x72)
+    address(b"\xba", frees_rva)
+    expect(bytes.fromhex("0fb60c0a8b448b0839442404"))
+    code.append(0x50)
+    call(IDATA_RVA + 0xB4)
+    code.extend(bytes.fromhex("83c404ff4304c20400"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    constants = struct.pack(f"<{len(sizes)}I", *sizes) + bytes(releases) + provider_name
+    image[RELOC_RAW + 0x100:RELOC_RAW + 0x100 + len(constants)] = constants
+    path.write_bytes(image)
+
+
+def test_miles_provider(exe, root):
+    target, report = root / "miles-provider.exe", root / "miles-provider-stubs.hpp"
+    for mode in ("enumerate", "ownership"):
+        miles_provider_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
+    for mode in ("bad-cursor", "bad-provider", "bad-name"):
+        miles_provider_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert (event["event"], event["access"], event["size"], event["guest_address"]) == (
+            "invalid_guest_memory", "write", 4, "0x00010000"), event
+    print("PASS: Miles Fast 2D provider enumeration, stable name, checked outputs and owned open/close callbacks")
+
+
 def legacy_string_import_fixture(path, length):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -6394,6 +6566,7 @@ def test_diagnostic_crt(exe):
         print("PASS: diagnostic CRT qsort complete records, guest comparators with nested imports, cdecl and bounds")
         test_miles_lifecycle(exe, root)
         test_miles_digital_driver(exe, root)
+        test_miles_provider(exe, root)
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"

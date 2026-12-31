@@ -277,6 +277,13 @@ struct WaveDevice {
     bool paused{};
 };
 
+struct MilesDigitalDriver {
+    MilesDigitalDriver(PcmFormat format, std::uint32_t bytes) : pcm(format, bytes) {}
+
+    PcmRing pcm;
+    std::uint32_t fast_2d_provider{};
+};
+
 struct BufferedInputEvent {
     std::uint32_t offset;
     std::uint32_t value;
@@ -675,9 +682,30 @@ public:
     std::optional<PcmFormat> miles_digital_driver_format(std::uint32_t handle) {
         const std::lock_guard lock(mutex_);
         if (const auto driver = miles_drivers_.find(handle); driver != miles_drivers_.end()) {
-            return driver->second.format;
+            return driver->second.pcm.format;
         }
         return std::nullopt;
+    }
+
+    std::uint32_t miles_fast_2d_provider_name(const X86Memory& memory) {
+        constexpr char name[] = "Miles Fast 2D Positional Audio";
+        const std::lock_guard lock(mutex_);
+        if (!miles_provider_name_.address) {
+            const auto allocation = arena_.take(sizeof(name), &memory);
+            const auto bytes = memory.write(allocation.address, sizeof(name));
+            std::memcpy(bytes.data(), name, sizeof(name));
+            miles_provider_name_ = allocation;
+        }
+        return miles_provider_name_.address;
+    }
+
+    void set_miles_fast_2d_provider(std::uint32_t handle, std::uint32_t allocation) {
+        const std::lock_guard lock(mutex_);
+        const auto driver = miles_drivers_.find(handle);
+        if (driver == miles_drivers_.end() || bool(driver->second.fast_2d_provider) == bool(allocation)) {
+            throw std::logic_error("Invalid Miles Fast 2D provider state transition");
+        }
+        driver->second.fast_2d_provider = allocation;
     }
 
     void message(const X86WindowMessage& message) {
@@ -762,7 +790,8 @@ private:
     Arena::Block redist_directory_{};
     std::uint32_t miles_malloc_ = miles_default_malloc;
     std::uint32_t miles_free_ = miles_default_free;
-    std::unordered_map<std::uint32_t, PcmRing> miles_drivers_;
+    std::unordered_map<std::uint32_t, MilesDigitalDriver> miles_drivers_;
+    Arena::Block miles_provider_name_{};
     bool headless_;
     std::function<std::optional<Win32GamepadState>()> poll_gamepad_;
     XInputGamepad physical_gamepad_;
@@ -1555,7 +1584,7 @@ void Win32Media::Impl::replace_audio_endpoint(std::uint64_t generation) noexcept
         for (auto& [handle, wave] : waves_) {
             for (auto& job : wave.jobs) { job.pcm.discard_unretired(); }
         }
-        for (auto& [handle, pcm] : miles_drivers_) { pcm.discard_unretired(); }
+        for (auto& [handle, driver] : miles_drivers_) { driver.pcm.discard_unretired(); }
         submitted_frames_ = 0;
     }
     endpoint_generation_ = generation;
@@ -1573,7 +1602,7 @@ void Win32Media::Impl::retire_audio(std::uint32_t padding, std::uint64_t generat
         if (object.buffer) { object.buffer->pcm.retire(played); }
     }
     for (auto& [handle, wave] : waves_) { retire_wave(wave, played); }
-    for (auto& [handle, pcm] : miles_drivers_) { pcm.retire(played); }
+    for (auto& [handle, driver] : miles_drivers_) { driver.pcm.retire(played); }
 }
 
 template<class Submit>
@@ -1599,7 +1628,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         for (auto& [address, object] : objects_) {
             if (object.buffer) { mix(object.buffer->pcm, 0); }
         }
-        for (auto& [handle, pcm] : miles_drivers_) { mix(pcm, 0); }
+        for (auto& [handle, driver] : miles_drivers_) { mix(driver.pcm, 0); }
         for (auto& [handle, wave] : waves_) {
             if (wave.paused) { continue; }
             std::size_t offset = 0;
@@ -1626,7 +1655,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         for (auto& [address, object] : objects_) {
             if (object.buffer) { object.buffer->pcm.retire(submitted_frames_); }
         }
-        for (auto& [handle, pcm] : miles_drivers_) { pcm.retire(submitted_frames_); }
+        for (auto& [handle, driver] : miles_drivers_) { driver.pcm.retire(submitted_frames_); }
     }
 }
 
@@ -1645,6 +1674,14 @@ bool Win32Media::close_miles_digital_driver(std::uint32_t handle) { return impl_
 
 std::optional<PcmFormat> Win32Media::miles_digital_driver_format(std::uint32_t handle) const {
     return impl_->miles_digital_driver_format(handle);
+}
+
+std::uint32_t Win32Media::miles_fast_2d_provider_name(const X86Memory& memory) {
+    return impl_->miles_fast_2d_provider_name(memory);
+}
+
+void Win32Media::set_miles_fast_2d_provider(std::uint32_t driver, std::uint32_t allocation) {
+    impl_->set_miles_fast_2d_provider(driver, allocation);
 }
 
 std::optional<Win32ThunkDescription> Win32Media::describe(std::uint32_t address) noexcept {
