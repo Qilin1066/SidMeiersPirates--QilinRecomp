@@ -462,10 +462,12 @@ if(DEFINED X86RECOMP_ORIGIN_SDK AND EXISTS "${X86RECOMP_ORIGIN_BUILD}/CMakeCache
             "${X86RECOMP_ORIGIN_SOURCE}/x86_call_abi.hpp"
             "${X86RECOMP_ORIGIN_SOURCE}/x86_x87.hpp"
             "${X86RECOMP_ORIGIN_SOURCE}/x86_recomp_runtime.hpp")
-        # Win32ThunkOptions crosses the boundary between the runtime and PE32 archives.
-        if(EXISTS "${X86RECOMP_ORIGIN_SOURCE}/win32_thunks.hpp")
-            list(APPEND _refresh_inputs "${X86RECOMP_ORIGIN_SOURCE}/win32_thunks.hpp")
-        endif()
+        # These headers define types shared by the runtime, PE32, and Vulkan archives.
+        foreach(_abi_header IN ITEMS win32_thunks.hpp win32_d3d9.hpp)
+            if(EXISTS "${X86RECOMP_ORIGIN_SOURCE}/${_abi_header}")
+                list(APPEND _refresh_inputs "${X86RECOMP_ORIGIN_SOURCE}/${_abi_header}")
+            endif()
+        endforeach()
         set(_refresh_stamp "${CMAKE_CURRENT_BINARY_DIR}/x86recomp-sdk-refresh.stamp")
         set(_refresh_script "${CMAKE_CURRENT_BINARY_DIR}/refresh-recomp-sdk.cmake")
         file(CONFIGURE OUTPUT "${_refresh_script}" CONTENT [=[
