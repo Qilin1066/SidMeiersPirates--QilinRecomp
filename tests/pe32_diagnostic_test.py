@@ -346,8 +346,9 @@ def initializer_fixture(path, failure=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def exit_callbacks_fixture(path):
-    image = single_module_fixture(path, ("_onexit", "_cexit"), b"MSVCR71.dll")
+def exit_callbacks_fixture(path, mode="cexit"):
+    imports = ("_onexit", "_cexit", "exit", "FixtureStop")
+    image = single_module_fixture(path, imports, b"MSVCR71.dll")
     code = bytearray(bytes.fromhex("89e583ec0489e6c745fc00000000"))  # reserve and zero the callback counter
     relocations = []
     fixups = []
@@ -369,18 +370,37 @@ def exit_callbacks_fixture(path):
     def append_digit(digit):
         code.extend(bytes.fromhex("6b45fc0a83c0") + bytes((digit,)) + bytes.fromhex("8945fc"))
 
-    register("a")
-    register("a")
-    register("b")
-    call(1)
-    code.extend(bytes.fromhex("39f474020f0b817dfc0709000074020f0b"))  # same esp, counter=2311
-    call(1)
-    code.extend(bytes.fromhex("817dfc0709000074020f0b"))  # second drain leaves counter unchanged
-    register("a")
-    call(1)
-    code.extend(bytes.fromhex("817dfc0709000074020f0b89ec31c0c3"))  # registration succeeds after the one drain
+    if mode == "cexit":
+        register("a")
+        register("a")
+        register("b")
+        call(1)
+        code.extend(bytes.fromhex("39f474020f0b817dfc0709000074020f0b"))  # same esp, counter=2311
+        call(1)
+        code.extend(bytes.fromhex("817dfc0709000074020f0b"))  # second drain leaves counter unchanged
+        register("a")
+        call(1)
+        code.extend(bytes.fromhex("817dfc0709000074020f0b89ec31c0c3"))  # registration succeeds after the one drain
+    else:
+        if mode != "empty":
+            register("a")
+            register("b")
+        if mode == "drained":
+            call(1)
+            code.extend(bytes.fromhex("817dfce700000074020f0b"))  # counter=231
+            register("unexpected")
+        status = {"empty": 0, "drained": -9}.get(mode, 100)
+        code.extend(b"\x68" + struct.pack("<i", status))
+        call(2)
+        code.extend(b"\x0f\x0b")  # exit must never resume the cdecl caller
     callbacks["a"] = TEXT_RVA + len(code)
     append_digit(1)
+    if mode in ("live", "fault"):
+        code.extend(bytes.fromhex("817dfce700000074020f0b"))  # nested C ran before final A
+        code.extend(bytes.fromhex("8d46f439c474020f0b"))  # cdecl argument and both return slots remain stacked
+        code.extend(bytes.fromhex("c746fc11000000"))  # altering the original argument must not change the exit status
+    if mode == "fault":
+        call(3)
     code.append(0xC3)
     callbacks["b"] = TEXT_RVA + len(code)
     append_digit(2)
@@ -389,6 +409,8 @@ def exit_callbacks_fixture(path):
     callbacks["c"] = TEXT_RVA + len(code)
     append_digit(3)
     code.append(0xC3)
+    callbacks["unexpected"] = TEXT_RVA + len(code)
+    code.extend(b"\x0f\x0b")
     for offset, label in fixups:
         relocations.append(0x3000 | offset)
         struct.pack_into("<I", code, offset, IMAGE_BASE + callbacks[label])
@@ -4720,6 +4742,20 @@ def test_diagnostic_crt(exe):
         result = invoke(exe, exit_target, initializer_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(initializer_report) == [], result.stderr
         print("PASS: CRT exit callbacks preserve duplicate and nested registrations and run in reverse order")
+
+        for mode, status in (("live", 100), ("empty", 0), ("drained", 0xFFFFFFF7)):
+            exit_callbacks_fixture(exit_target, mode)
+            result = invoke(exe, exit_target, initializer_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 0 and report_rows(initializer_report) == [], (mode, event)
+            assert event == {"event": "execution_complete", "guest_exit_code": status}, (mode, event)
+        exit_callbacks_fixture(exit_target, "fault")
+        result = invoke(exe, exit_target, initializer_report, "--strict-stubs")
+        fault, = import_records(result)
+        assert result.returncode == 1 and fault["symbol"] == "FixtureStop", result.stderr
+        assert len(fault["crt_exit_callbacks"]) == 1, fault
+        assert all(event["event"] != "execution_complete" for event in map(json.loads, result.stderr.splitlines()))
+        print("PASS: CRT exit drains guest callbacks once, preserves the full exit code and propagates callback failures")
 
         args_target = root / "crt arguments.exe"
         args_report = root / "arguments-stubs.hpp"

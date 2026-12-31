@@ -1407,6 +1407,7 @@ constexpr std::string_view crt_string_destructor_name =
     "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ";
 constexpr Pe32ImportThunk crt_string_destruct{"msvcp71.dll", crt_string_destructor_name, 0xf1100340};
 constexpr Pe32ImportThunk send_input{"user32.dll", std::string_view("SendInput"), 0xf1100350};
+constexpr Pe32ImportThunk crt_exit{"msvcr71.dll", std::string_view("exit"), 0xf1100360};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2181,6 +2182,7 @@ int wmain(int argc, wchar_t** argv) {
             run_crt_initializers,
             register_crt_exit,
             run_crt_exit,
+            crt_exit,
             get_crt_main_arguments,
             crt_memset,
             get_command_line,
@@ -2323,8 +2325,8 @@ int wmain(int argc, wchar_t** argv) {
                     });
                     return true;
                 }
-                if (current.eip == run_crt_exit.guest_address) {
-                    cpu.begin_exit_callbacks(current, guest);
+                if (current.eip == run_crt_exit.guest_address || current.eip == crt_exit.guest_address) {
+                    cpu.begin_exit_callbacks(current, guest, current.eip == crt_exit.guest_address);
                     return true;
                 }
                 if (current.eip == get_crt_main_arguments.guest_address) {

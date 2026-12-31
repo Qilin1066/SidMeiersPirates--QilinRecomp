@@ -111,7 +111,7 @@ public:
     X87Return push_x87_return(double value);
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     std::uint32_t register_exit_callback(std::uint32_t target);
-    void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory);
+    void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory, bool terminate);
     void begin_qsort(X86ThreadState& thread, const X86Memory& memory);
     Json snapshot() const;
     GuestStep step(X86ThreadState& thread, const X86Memory& memory);
@@ -173,11 +173,13 @@ private:
         std::uint32_t entry_eax;
         std::uint32_t active_target{};
         bool exit_callbacks{};
+        std::optional<std::uint32_t> exit_status{};
         std::optional<SortState> sort{};
     };
     std::vector<CallbackFrame> callback_frames_;
     std::vector<std::uint32_t> exit_callbacks_;
     bool exit_callbacks_drained_{};
+    bool crt_exit_completed_{};
 };
 
 DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
@@ -523,19 +525,26 @@ std::uint32_t DiagnosticCpu::Impl::register_exit_callback(std::uint32_t target) 
     return target;
 }
 
-void DiagnosticCpu::Impl::begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory) {
+void DiagnosticCpu::Impl::begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory, bool terminate) {
     if (callback_frames_.size() == max_callback_depth ||
         std::ranges::any_of(callback_frames_, &CallbackFrame::exit_callbacks)) {
         throw std::runtime_error("Unsupported recursive diagnostic CRT exit callback traversal");
     }
-    const auto return_address = read32(memory.read(thread.esp, 4));
+    const auto call = memory.read(thread.esp, terminate ? 8 : 4);
+    const auto return_address = read32(call);
+    const auto exit_status = terminate ? std::optional{read32(call, 4)} : std::nullopt;
     if (exit_callbacks_drained_) {
-        thread.esp += 4;
-        thread.eip = return_address;
+        if (exit_status) {
+            exit_code_ = *exit_status;
+            crt_exit_completed_ = true;
+        } else {
+            thread.esp += 4;
+            thread.eip = return_address;
+        }
         return;
     }
     callback_frames_.push_back({.return_address = return_address, .entry_esp = thread.esp, .entry_eax = thread.eax,
-                                .exit_callbacks = true});
+                                .exit_callbacks = true, .exit_status = exit_status});
     advance_callbacks(thread, memory);
 }
 
@@ -668,13 +677,21 @@ void DiagnosticCpu::Impl::advance_qsort(CallbackFrame& frame, X86ThreadState& th
 
 void DiagnosticCpu::Impl::finish_callback(X86ThreadState& thread) {
     const auto& frame = callback_frames_.back();
-    thread.esp = frame.entry_esp + 4;
-    thread.eip = frame.return_address;
-    thread.eax = frame.entry_eax;
+    if (frame.exit_status) {
+        exit_code_ = *frame.exit_status;
+        crt_exit_completed_ = true;
+    } else {
+        thread.esp = frame.entry_esp + 4;
+        thread.eip = frame.return_address;
+        thread.eax = frame.entry_eax;
+    }
     callback_frames_.pop_back();
 }
 
 GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& memory) {
+    if (crt_exit_completed_) {
+        return {GuestStepKind::halt};
+    }
     const auto return_from_entry = [&] {
         if (!callback_frames_.empty()) {
             throw std::runtime_error("Guest entry returned with pending diagnostic CRT callbacks");
@@ -835,8 +852,8 @@ std::uint32_t DiagnosticCpu::register_exit_callback(std::uint32_t target) {
     return impl_->register_exit_callback(target);
 }
 
-void DiagnosticCpu::begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory) {
-    impl_->begin_exit_callbacks(thread, memory);
+void DiagnosticCpu::begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory, bool terminate) {
+    impl_->begin_exit_callbacks(thread, memory, terminate);
 }
 
 void DiagnosticCpu::begin_qsort(X86ThreadState& thread, const X86Memory& memory) {
