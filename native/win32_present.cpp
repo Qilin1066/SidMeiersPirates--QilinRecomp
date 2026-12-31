@@ -2,6 +2,7 @@
 #include "win32_d3d9.hpp"
 #include "vulkan_histogram.hpp"
 #include "vulkan_wsi.hpp"
+#include "vulkan_wsi_progress.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -341,12 +342,6 @@ void record_bgra_frame(const vk::raii::CommandBuffer& command, vk::Image image, 
     command.end();
 }
 
-void wait_fence(const vk::raii::Device& device, vk::Fence fence) {
-    if (device.waitForFences(fence, VK_TRUE, fence_timeout_ns) != vk::Result::eSuccess) {
-        throw std::runtime_error("Timed out draining a Vulkan swapchain fence");
-    }
-}
-
 } // namespace
 
 static bool consume_injection(std::optional<WsiResultInjection>* pending, WsiResultInjection requested) noexcept {
@@ -367,8 +362,11 @@ public:
     std::string_view device_name() const noexcept { return adapter_.graphics.properties.deviceName.data(); }
     bool uses_present_fences() const noexcept { return adapter_.present_fences; }
     std::size_t retired_chain_count() const noexcept { return retired_.size(); }
+    std::string diagnostics(std::optional<std::size_t> slot = {}, std::optional<std::size_t> image = {}) const;
 
 private:
+    void wait_fence(vk::Fence fence, std::string_view stage,
+                    std::optional<std::size_t> slot, std::optional<std::size_t> image) const;
     void drain();
     void retire_proven_chains(Slot& slot);
     bool rebuild(vk::Extent2D window, std::uint64_t revision);
@@ -388,10 +386,12 @@ private:
     std::optional<Swapchain> swapchain_;
     std::deque<RetiredSwapchain> retired_;
     std::uint64_t revision_{};
+    std::uint64_t requested_revision_{};
     std::uint64_t recreations_{};
     std::uint64_t frame_sequence_{};
     std::uint32_t slot_mask_{};
     std::uint32_t next_slot_{};
+    detail::WsiProgress progress_;
     bool stale_ = true;
 };
 
@@ -441,19 +441,57 @@ void WindowSwapchain::Impl::retire_proven_chains(Slot& slot) {
     }
 }
 
+std::string WindowSwapchain::Impl::diagnostics(std::optional<std::size_t> slot,
+                                               std::optional<std::size_t> image) const {
+    std::uint32_t submitted = 0;
+    for (std::size_t index = 0; index < slots_.size(); ++index) {
+        if (slots_[index].submitted) { submitted |= 1u << index; }
+    }
+    return progress_.describe({
+        .generation = recreations_,
+        .active_revision = revision_,
+        .requested_revision = requested_revision_,
+        .submitted_frames = frame_sequence_,
+        .next_slot = next_slot_,
+        .slots = slots_.size(),
+        .used_slots = slot_mask_,
+        .submitted_slots = submitted,
+        .retired_chains = retired_.size(),
+        .present_fences = adapter_.present_fences,
+        .stale = stale_,
+        .slot = slot,
+        .image = image,
+    });
+}
+
+void WindowSwapchain::Impl::wait_fence(vk::Fence fence, std::string_view stage,
+                                       std::optional<std::size_t> slot, std::optional<std::size_t> image) const {
+    vk::Result result;
+    try {
+        result = device_.waitForFences(fence, VK_TRUE, fence_timeout_ns);
+    } catch (const vk::SystemError& error) {
+        throw std::runtime_error(std::format("{} failed: {}; {}", stage, error.what(), diagnostics(slot, image)));
+    }
+    if (result != vk::Result::eSuccess) {
+        throw std::runtime_error(std::format("{} failed: {}; {}", stage, vk::to_string(result), diagnostics(slot, image)));
+    }
+}
+
 void WindowSwapchain::Impl::drain() {
     if (!swapchain_ && retired_.empty()) {
         return;
     }
     if (adapter_.present_fences) {
-        for (const auto& slot : slots_) {
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            const auto& slot = slots_[index];
             if (slot.submitted) {
-                wait_fence(device_, *slot.finished);
+                wait_fence(*slot.finished, "Vulkan render-slot fence drain", index, {});
             }
         }
-        for (const auto& image : swapchain_->images) {
+        for (std::size_t index = 0; index < swapchain_->images.size(); ++index) {
+            const auto& image = swapchain_->images[index];
             if (image.pending) {
-                wait_fence(device_, *image.present_done);
+                wait_fence(*image.present_done, "Vulkan present-image fence drain", {}, index);
             }
         }
     } else {
@@ -510,6 +548,8 @@ bool WindowSwapchain::Impl::rebuild(vk::Extent2D window, std::uint64_t revision)
         return true;
     } catch (const vk::OutOfDateKHRError&) {
         return false;
+    } catch (const vk::SystemError& error) {
+        throw std::runtime_error(std::format("Vulkan swapchain rebuild failed: {}; {}", error.what(), diagnostics()));
     }
 }
 
@@ -517,7 +557,9 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
                                           const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
                                           const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection,
                                           const Win32D3d9Frame* bgra) {
+    requested_revision_ = revision;
     if ((!swapchain_ || stale_ || revision != revision_) && !rebuild(window, revision)) {
+        ++progress_.rebuild_retries;
         return {false, recreations_, slot_mask_, std::nullopt};
     }
     if (bgra) {
@@ -529,7 +571,15 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     }
     const auto submission_slot = next_slot_;
     auto& slot = slots_[submission_slot];
-    if (slot.finished.getStatus() == vk::Result::eNotReady) {
+    vk::Result fence_status;
+    try {
+        fence_status = slot.finished.getStatus();
+    } catch (const vk::SystemError& error) {
+        throw std::runtime_error(std::format("Vulkan render-slot fence query failed: {}; {}",
+                                             error.what(), diagnostics(submission_slot)));
+    }
+    if (fence_status == vk::Result::eNotReady) {
+        ++progress_.slot_busy;
         return {false, recreations_, slot_mask_, std::nullopt};
     }
     if (slot.retire_before) {
@@ -560,17 +610,19 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
             acquire = vk::Result::eSuboptimalKHR;
         }
     }
-    if (acquire == vk::Result::eNotReady || acquire == vk::Result::eTimeout || acquire == vk::Result::eErrorOutOfDateKHR) {
-        stale_ = acquire == vk::Result::eErrorOutOfDateKHR;
+    const auto disposition = progress_.acquire(static_cast<VkResult>(acquire));
+    if (disposition == detail::WsiAcquire::retry || disposition == detail::WsiAcquire::rebuild) {
+        stale_ = disposition == detail::WsiAcquire::rebuild;
         return {false, recreations_, slot_mask_, std::nullopt};
     }
-    if (acquire != vk::Result::eSuccess && acquire != vk::Result::eSuboptimalKHR) {
-        throw std::runtime_error("Could not acquire a Vulkan image: " + vk::to_string(acquire));
+    if (disposition == detail::WsiAcquire::failed) {
+        throw std::runtime_error(std::format("Could not acquire a Vulkan image: {}; {}",
+                                             vk::to_string(acquire), diagnostics(submission_slot)));
     }
 
     auto& image = swapchain_->images.at(index);
     if (image.pending) {
-        wait_fence(device_, *image.present_done);
+        wait_fence(*image.present_done, "Vulkan reacquired-image present fence", submission_slot, index);
         device_.resetFences(*image.present_done);
         image.pending = false;
     }
@@ -634,11 +686,13 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
         }
     }
     const bool presented = status == vk::Result::eSuccess || status == vk::Result::eSuboptimalKHR;
+    progress_.present(static_cast<VkResult>(status));
     const bool rejected = status == vk::Result::eErrorOutOfDateKHR || status == vk::Result::eErrorSurfaceLostKHR ||
                           status == vk::Result::eErrorFullScreenExclusiveModeLostEXT;
     image.pending = adapter_.present_fences && (presented || rejected);
     if (!presented && status != vk::Result::eErrorOutOfDateKHR) {
-        throw std::runtime_error("Could not present a Vulkan image: " + vk::to_string(status));
+        throw std::runtime_error(std::format("Could not present a Vulkan image: {}; {}",
+                                             vk::to_string(status), diagnostics(submission_slot, index)));
     }
     stale_ = acquire == vk::Result::eSuboptimalKHR || status != vk::Result::eSuccess;
     return {presented, recreations_, slot_mask_, submission_slot};
@@ -659,6 +713,7 @@ FrameOutcome WindowSwapchain::render(std::uint32_t width, std::uint32_t height, 
 
 std::string_view WindowSwapchain::device_name() const noexcept { return impl_->device_name(); }
 bool WindowSwapchain::uses_present_fences() const noexcept { return impl_->uses_present_fences(); }
+std::string WindowSwapchain::diagnostics() const { return impl_->diagnostics(); }
 std::size_t WindowSwapchain::retired_chain_count() const noexcept { return impl_->retired_chain_count(); }
 
 } // namespace pirates::smoke

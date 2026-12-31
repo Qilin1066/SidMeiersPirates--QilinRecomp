@@ -449,7 +449,8 @@ void run_swapchain_recovery_diagnostic(WsiRecoveryMode mode) {
                         return outcome;
                     }
                     if (Clock::now() >= deadline) {
-                        throw std::runtime_error(std::string("Timed out exercising ") + scenario.name);
+                        throw std::runtime_error(std::string("Timed out exercising ") + scenario.name + "; " +
+                                                 renderer.diagnostics());
                     }
                     std::this_thread::sleep_for(2ms);
                 }
@@ -493,7 +494,8 @@ void run_swapchain_recovery_diagnostic(WsiRecoveryMode mode) {
                 const auto deadline = Clock::now() + 5s;
                 while (renderer.retired_chain_count() != 0) {
                     if (Clock::now() >= deadline) {
-                        throw std::runtime_error("Core WSI did not retire old chains after replacement reacquisition");
+                        throw std::runtime_error("Core WSI did not retire old chains after replacement reacquisition; " +
+                                                 renderer.diagnostics());
                     }
                     draw();
                 }

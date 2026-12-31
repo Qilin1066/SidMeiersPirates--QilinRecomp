@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace pirates { struct Win32D3d9Frame; }
@@ -48,6 +49,7 @@ public:
     [[nodiscard]] std::string_view device_name() const noexcept;
     [[nodiscard]] bool uses_present_fences() const noexcept;
     [[nodiscard]] std::size_t retired_chain_count() const noexcept;
+    [[nodiscard]] std::string diagnostics() const;
 
 private:
     class Impl;

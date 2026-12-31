@@ -1,5 +1,6 @@
 #include "vulkan_portability.hpp"
 #include "vulkan_wsi.hpp"
+#include "vulkan_wsi_progress.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -40,6 +41,32 @@ bool rejects_surface(pirates::smoke::NativeWindow window, std::string_view reaso
     return false;
 }
 
+bool reports_swapchain_progress() {
+    using namespace pirates::smoke::detail;
+    WsiProgress progress;
+    if (progress.acquire(VK_SUCCESS) != WsiAcquire::ready ||
+        progress.acquire(VK_NOT_READY) != WsiAcquire::retry ||
+        progress.acquire(VK_TIMEOUT) != WsiAcquire::retry ||
+        progress.acquire(VK_TIMEOUT) != WsiAcquire::retry ||
+        progress.acquire(VK_ERROR_OUT_OF_DATE_KHR) != WsiAcquire::rebuild ||
+        progress.acquire(VK_SUBOPTIMAL_KHR) != WsiAcquire::ready ||
+        progress.acquire(VK_ERROR_DEVICE_LOST) != WsiAcquire::failed) {
+        return false;
+    }
+    progress.rebuild_retries = 2;
+    progress.slot_busy = 3;
+    progress.present(VK_SUCCESS);
+    progress.present(VK_ERROR_OUT_OF_DATE_KHR);
+    progress.present(VK_SUBOPTIMAL_KHR);
+    progress.present(VK_SUBOPTIMAL_KHR);
+    const WsiFrameContext frame{3, 7, 8, 12, 2, 3, 0x7, 0x3, 1, false, true, 1, std::nullopt};
+    const auto row = progress.describe(frame);
+    return row == "WSI generation=3 active_revision=7 requested_revision=8 submitted_frames=12 next_slot=2 slots=3 "
+                  "used_slots=0x7 submitted_slots=0x3 retired_chains=1 present_fences=false stale=true slot=1 image=none "
+                  "rebuild_retries=2 slot_busy=3 acquire_not_ready=1 acquire_timeout=2 acquire_out_of_date=1 "
+                  "acquire_suboptimal=1 present_out_of_date=1 present_suboptimal=2";
+}
+
 } // namespace
 
 int main() {
@@ -47,6 +74,10 @@ int main() {
 
     if (!portability_extensions_are_selected()) {
         std::fputs("Unexpected Vulkan portability extension selection\n", stderr);
+        return 1;
+    }
+    if (!reports_swapchain_progress()) {
+        std::fputs("Unexpected Vulkan swapchain recovery context\n", stderr);
         return 1;
     }
 
