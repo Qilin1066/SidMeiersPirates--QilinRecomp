@@ -160,6 +160,10 @@ if(BUILD_TESTING)
     set_tests_properties(pirates-wasapi-recovery PROPERTIES TIMEOUT 30)
 
     if(WIN32)
+        add_test(NAME pirates-cursor-confinement-witness COMMAND Python3::Interpreter -B -OO
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tools/watch_cursor_confinement.py" --self-test)
+        set_tests_properties(pirates-cursor-confinement-witness PROPERTIES TIMEOUT 15)
+
         option(PIRATES_ENABLE_WASAPI_HARDWARE_TEST "Run the silent WASAPI default endpoint probe through CTest" OFF)
         if(PIRATES_ENABLE_WASAPI_HARDWARE_TEST)
             add_executable(PiratesWasapiHardwareProbe ../tests/wasapi_hardware_probe.cpp
