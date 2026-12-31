@@ -498,9 +498,14 @@ void reset_viewport(Object& device, const Win32D3d9SurfaceDesc& target) noexcept
 std::uint32_t set_draw_state(Win32D3d9DrawState& state, std::uint32_t selector, std::uint32_t value) noexcept {
     switch (selector) {
     case D3DRS_ZENABLE: return value == D3DZB_TRUE ? S_OK : invalid_call;
-    case D3DRS_ZWRITEENABLE: return value == 1 ? S_OK : invalid_call;
+    case D3DRS_ZWRITEENABLE:
+        if (value > 1) {
+            return invalid_call;
+        }
+        state.depth_write = value != 0;
+        return S_OK;
     case D3DRS_ZFUNC:
-        if (value == D3DCMP_LESS || value == D3DCMP_LESSEQUAL) {
+        if (value == D3DCMP_LESS || value == D3DCMP_LESSEQUAL || value == D3DCMP_ALWAYS) {
             state.depth_compare = value;
             return S_OK;
         }

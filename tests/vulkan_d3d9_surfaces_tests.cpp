@@ -694,10 +694,14 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 std::uint32_t color;
                 bool reverse;
                 bool accepted;
+                std::uint32_t depth_compare{};
+                bool depth_write{true};
+                std::optional<Rect> expected_box{};
             };
             constexpr Rect seed{1, 1, 5, 7};
             constexpr Rect near_box{3, 2, 7, 6};
             constexpr Rect full{0, 0, side, side};
+            constexpr Rect left{0, 0, side / 2, side};
             constexpr Rect clip{2, 1, 6, 6};
             constexpr Rect overhang{3, 0, 7, 5};
             constexpr std::size_t viewport_seed = 8;
@@ -717,6 +721,12 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 UpDraw{full, 0.9f, rejected_color, false, false},
                 UpDraw{overhang, 0.08f, near_color, false, true},
                 UpDraw{full, 0.05f, near_color, false, true},
+                // The full z=.05 draw supplies a known depth for both halves.
+                UpDraw{left, 0.25f, seed_color, false, true, D3DCMP_ALWAYS, true},
+                UpDraw{full, 0.75f, rejected_color, false, true, D3DCMP_ALWAYS, false},
+                UpDraw{full, 0.1f, seed_color, false, true, D3DCMP_LESS, true, left},
+                UpDraw{left, 0.02f, near_color, false, true, D3DCMP_LESS, false},
+                UpDraw{left, 0.06f, seed_color, false, true, D3DCMP_LESS, true},
             };
             const std::array<std::uint32_t, 14> up_parameters{
                 side, side, color_format, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
@@ -810,7 +820,12 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 } else if (index == viewport_restore) {
                     set_viewport(full, 0.0f, 1.0f);
                 }
-                const auto& [box, z, color, reverse, accepted] = draws[index];
+                const auto& [box, z, color, reverse, accepted, depth_compare, depth_write, expected_box] = draws[index];
+                if (depth_compare) {
+                    require(call(method(up_device, 57), {up_device, D3DRS_ZFUNC, depth_compare}) == S_OK &&
+                                call(method(up_device, 57), {up_device, D3DRS_ZWRITEENABLE, depth_write ? 1u : 0u}) == S_OK,
+                            "Guest depth comparison could not be combined with an independent write state");
+                }
                 const std::array points{
                     std::pair{box.left, box.top}, std::pair{box.right, box.top},
                     std::pair{box.left, box.bottom}, std::pair{box.right, box.bottom},
@@ -832,10 +847,11 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                             call(method(up_device, 17), {up_device, 0, 0, 0, 0}) == S_OK &&
                             frames.size() == first_frame + index + 1, "UP draw did not present one guest frame");
                 if (accepted) {
-                    const auto visible = index >= viewport_clip && index < viewport_restore
+                    const auto clipped = index >= viewport_clip && index < viewport_restore
                         ? Rect{std::max(box.left, clip.left), std::max(box.top, clip.top),
                                std::min(box.right, clip.right), std::min(box.bottom, clip.bottom)}
                         : box;
+                    const auto visible = expected_box.value_or(clipped);
                     for (auto y = visible.top; y < visible.bottom; ++y) {
                         for (auto x = visible.left; x < visible.right; ++x) {
                             expected[y * side + x] = color | alpha_mask;
@@ -854,6 +870,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             std::printf("PASS: five guest XYZRHW %s frames ignored nonidentity world, view and projection matrices\n",
                         alpha_mask ? "X8" : "A8");
             std::printf("PASS: guest XYZRHW %s viewport clipped 20 and 12 pixels, preserved raw depth and restored full coverage\n",
+                        alpha_mask ? "X8" : "A8");
+            std::printf("PASS: guest XYZRHW %s matched independent depth writes under ALWAYS and LESS\n",
                         alpha_mask ? "X8" : "A8");
         }
         if (call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE,

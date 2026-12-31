@@ -749,9 +749,14 @@ public:
             }
             converted.push_back({position, {channel(16), channel(8), channel(0), channel(24)}, uv});
         }
+        auto depth_compare = vk::CompareOp::eLessOrEqual;
+        if (state.depth_compare == D3DCMP_LESS) {
+            depth_compare = vk::CompareOp::eLess;
+        } else if (state.depth_compare == D3DCMP_ALWAYS) {
+            depth_compare = vk::CompareOp::eAlways;
+        }
         GraphicsPipelineState pipeline_state{
-            .depth_test = true, .depth_write = true,
-            .depth_compare = state.depth_compare == D3DCMP_LESS ? vk::CompareOp::eLess : vk::CompareOp::eLessOrEqual,
+            .depth_test = true, .depth_write = state.depth_write, .depth_compare = depth_compare,
             .cull = state.cull == D3DCULL_NONE ? vk::CullModeFlags{} : vk::CullModeFlagBits::eBack,
             .front_face = vk::FrontFace::eClockwise,
         };
@@ -1333,8 +1338,8 @@ std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surf
     }
     constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     if (vertices.empty() || vertices.size() % 3 || vertices.size() > 3u * 4096u ||
-        !state.depth_test || !state.depth_write ||
-        (state.depth_compare != D3DCMP_LESS && state.depth_compare != D3DCMP_LESSEQUAL) ||
+        !state.depth_test || (state.depth_compare != D3DCMP_LESS && state.depth_compare != D3DCMP_LESSEQUAL &&
+                              state.depth_compare != D3DCMP_ALWAYS) ||
         (state.cull != D3DCULL_NONE && state.cull != D3DCULL_CCW)) {
         return invalid;
     }

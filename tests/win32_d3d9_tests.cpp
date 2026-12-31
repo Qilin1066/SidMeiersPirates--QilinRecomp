@@ -1708,8 +1708,8 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     guest.put(data + 2 * stride + 8, 0x7fc00000u);
     check(draw() == invalid_call && !backend->draws, "DrawPrimitiveUP submitted before checking every guest vertex");
     guest.put(data + 2 * stride + 8, std::bit_cast<std::uint32_t>(expected.back().z));
-    check(state(D3DRS_ZENABLE, D3DZB_FALSE) == invalid_call && state(D3DRS_ZWRITEENABLE, 0) == invalid_call &&
-              state(D3DRS_ZFUNC, D3DCMP_ALWAYS) == invalid_call && state(D3DRS_CULLMODE, D3DCULL_CW) == invalid_call &&
+    check(state(D3DRS_ZENABLE, D3DZB_FALSE) == invalid_call && state(D3DRS_ZWRITEENABLE, 2) == invalid_call &&
+              state(D3DRS_ZFUNC, D3DCMP_NEVER) == invalid_call && state(D3DRS_CULLMODE, D3DCULL_CW) == invalid_call &&
               state(D3DRS_ALPHABLENDENABLE, 1) == invalid_call && draw() == S_OK && backend->draws == 1 &&
               backend->draw_state.depth_test && backend->draw_state.depth_write &&
               backend->draw_state.depth_compare == D3DCMP_LESSEQUAL && backend->draw_state.cull == D3DCULL_CCW &&
@@ -1730,11 +1730,17 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
               draw() == backend->draw_result && backend->draws == 2 &&
               backend->draw_state.depth_compare == D3DCMP_LESS && backend->draw_state.cull == D3DCULL_NONE &&
               !backend->draw_state.viewport_clip &&
-              guest.method(device, 42, {}) == S_OK && draw() == invalid_call && backend->draws == 2,
+              state(D3DRS_ZWRITEENABLE, 0) == S_OK && state(D3DRS_ZFUNC, D3DCMP_ALWAYS) == S_OK &&
+              draw() == backend->draw_result && backend->draws == 3 && backend->draw_state.depth_test &&
+              !backend->draw_state.depth_write && backend->draw_state.depth_compare == D3DCMP_ALWAYS &&
+              state(D3DRS_ZWRITEENABLE, 1) == S_OK && draw() == backend->draw_result && backend->draws == 4 &&
+              backend->draw_state.depth_write && backend->draw_state.depth_compare == D3DCMP_ALWAYS &&
+              guest.method(device, 42, {}) == S_OK && draw() == invalid_call && backend->draws == 4,
           "DrawPrimitiveUP did not forward its exact render state or backend HRESULT");
     check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !backend->live,
           "DrawPrimitiveUP retained the device or its attachments");
     if (color_format == D3DFMT_X8R8G8B8) {
+        const auto draws_before_rotation = backend->draws;
         constexpr std::uint32_t window = 0x10073;
         constexpr Win32D3d9DisplayMode mode{4, 4, 60, D3DFMT_X8R8G8B8};
         bool window_live = true;
@@ -1761,7 +1767,7 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
         };
         const auto dual_windowed = create_rotating(0);
         draw_rotating(dual_windowed, invalid_call);
-        check(backend->draws == 2 && rotation.method(dual_windowed, 2, {}) == 0,
+        check(backend->draws == draws_before_rotation && rotation.method(dual_windowed, 2, {}) == 0,
               "X8 UP support extended to an unverified windowed two-buffer profile");
         rotation.put(Fixture::parameters + 28, window);
         rotation.put(Fixture::parameters + 32, 0);
@@ -1774,14 +1780,15 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
         check(rotation.method(active, 13, {Fixture::out, 0, D3DLOCK_READONLY}) == S_OK,
               "Could not lock the active virtual fullscreen buffer");
         draw_rotating(full, invalid_call);
-        check(backend->draws == 2 && rotation.method(active, 14, {}) == S_OK,
+        check(backend->draws == draws_before_rotation && rotation.method(active, 14, {}) == S_OK,
               "Virtual fullscreen submitted a draw while its active buffer was locked");
         backend->draw_result = S_OK;
         draw_rotating(full, S_OK);
-        check(backend->draws == 3, "Live virtual fullscreen did not dispatch the bounded draw");
+        check(backend->draws == draws_before_rotation + 1, "Live virtual fullscreen did not dispatch the bounded draw");
         window_live = false;
         draw_rotating(full, invalid_call);
-        check(backend->draws == 3 && rotation.method(active, 2, {}) == 0 && rotation.method(full, 2, {}) == 0 &&
+        check(backend->draws == draws_before_rotation + 1 && rotation.method(active, 2, {}) == 0 &&
+                  rotation.method(full, 2, {}) == 0 &&
                   rotation.method(rotation_factory, 2, {}) == 0 && !backend->live,
               "Revoked virtual fullscreen dispatched a draw or retained surfaces");
     }
