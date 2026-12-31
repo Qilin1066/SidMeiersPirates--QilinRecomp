@@ -429,6 +429,124 @@ constexpr std::uint32_t up_texture_fragment_spirv[]{
     0x00010038,
 };
 
+// Two-stage VS forwards position, diffuse, and one UV pair per sampled image.
+// Two-stage FS samples set 0 bindings 0 and 1 at LOD zero. Stage 0 independently
+// selects the first texel or multiplies it with diffuse for RGB and alpha.
+// Stage 1 independently keeps current (0), selects its texel (1), or multiplies
+// its texel with stage 0's result (2). Push constants select these four operations.
+// Inputs are native/shaders/d3d9_two_stage.vert and native/shaders/d3d9_two_stage.frag.
+// Compile each with glslangValidator -V --target-env vulkan1.0 -Os -g0.
+constexpr std::uint32_t up_dual_texture_vertex_spirv[]{
+    0x07230203, 0x00010000, 0x0008000b, 0x00000021, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x000d000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000011, 0x00000015,
+    0x00000016, 0x0000001a, 0x0000001c, 0x0000001e, 0x0000001f, 0x00030047, 0x0000000b, 0x00000002,
+    0x00050048, 0x0000000b, 0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000000b, 0x00000001,
+    0x0000000b, 0x00000001, 0x00050048, 0x0000000b, 0x00000002, 0x0000000b, 0x00000003, 0x00050048,
+    0x0000000b, 0x00000003, 0x0000000b, 0x00000004, 0x00040047, 0x00000011, 0x0000001e, 0x00000000,
+    0x00040047, 0x00000015, 0x0000001e, 0x00000000, 0x00040047, 0x00000016, 0x0000001e, 0x00000001,
+    0x00040047, 0x0000001a, 0x0000001e, 0x00000001, 0x00040047, 0x0000001c, 0x0000001e, 0x00000002,
+    0x00040047, 0x0000001e, 0x0000001e, 0x00000002, 0x00040047, 0x0000001f, 0x0000001e, 0x00000003,
+    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
+    0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040015, 0x00000008, 0x00000020, 0x00000000,
+    0x0004002b, 0x00000008, 0x00000009, 0x00000001, 0x0004001c, 0x0000000a, 0x00000006, 0x00000009,
+    0x0006001e, 0x0000000b, 0x00000007, 0x00000006, 0x0000000a, 0x0000000a, 0x00040020, 0x0000000c,
+    0x00000003, 0x0000000b, 0x0004003b, 0x0000000c, 0x0000000d, 0x00000003, 0x00040015, 0x0000000e,
+    0x00000020, 0x00000001, 0x0004002b, 0x0000000e, 0x0000000f, 0x00000000, 0x00040020, 0x00000010,
+    0x00000001, 0x00000007, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x00040020, 0x00000013,
+    0x00000003, 0x00000007, 0x0004003b, 0x00000013, 0x00000015, 0x00000003, 0x0004003b, 0x00000010,
+    0x00000016, 0x00000001, 0x00040017, 0x00000018, 0x00000006, 0x00000002, 0x00040020, 0x00000019,
+    0x00000003, 0x00000018, 0x0004003b, 0x00000019, 0x0000001a, 0x00000003, 0x00040020, 0x0000001b,
+    0x00000001, 0x00000018, 0x0004003b, 0x0000001b, 0x0000001c, 0x00000001, 0x0004003b, 0x00000019,
+    0x0000001e, 0x00000003, 0x0004003b, 0x0000001b, 0x0000001f, 0x00000001, 0x00050036, 0x00000002,
+    0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x00000007, 0x00000012,
+    0x00000011, 0x00050041, 0x00000013, 0x00000014, 0x0000000d, 0x0000000f, 0x0003003e, 0x00000014,
+    0x00000012, 0x0004003d, 0x00000007, 0x00000017, 0x00000016, 0x0003003e, 0x00000015, 0x00000017,
+    0x0004003d, 0x00000018, 0x0000001d, 0x0000001c, 0x0003003e, 0x0000001a, 0x0000001d, 0x0004003d,
+    0x00000018, 0x00000020, 0x0000001f, 0x0003003e, 0x0000001e, 0x00000020, 0x000100fd, 0x00010038,
+};
+
+constexpr std::uint32_t up_dual_texture_fragment_spirv[]{
+    0x07230203, 0x00010000, 0x0008000b, 0x00000090, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0009000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000011, 0x0000002d, 0x0000004c,
+    0x00000050, 0x00030010, 0x00000004, 0x00000007, 0x00040047, 0x0000000d, 0x00000021, 0x00000000,
+    0x00040047, 0x0000000d, 0x00000022, 0x00000000, 0x00040047, 0x00000011, 0x0000001e, 0x00000001,
+    0x00030047, 0x00000017, 0x00000002, 0x00050048, 0x00000017, 0x00000000, 0x00000023, 0x00000000,
+    0x00050048, 0x00000017, 0x00000001, 0x00000023, 0x00000004, 0x00050048, 0x00000017, 0x00000002,
+    0x00000023, 0x00000008, 0x00050048, 0x00000017, 0x00000003, 0x00000023, 0x0000000c, 0x00040047,
+    0x0000002d, 0x0000001e, 0x00000000, 0x00040047, 0x0000004a, 0x00000021, 0x00000001, 0x00040047,
+    0x0000004a, 0x00000022, 0x00000000, 0x00040047, 0x0000004c, 0x0000001e, 0x00000002, 0x00040047,
+    0x00000050, 0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+    0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00090019,
+    0x0000000a, 0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000,
+    0x0003001b, 0x0000000b, 0x0000000a, 0x00040020, 0x0000000c, 0x00000000, 0x0000000b, 0x0004003b,
+    0x0000000c, 0x0000000d, 0x00000000, 0x00040017, 0x0000000f, 0x00000006, 0x00000002, 0x00040020,
+    0x00000010, 0x00000001, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x0004002b,
+    0x00000006, 0x00000013, 0x00000000, 0x00040015, 0x00000016, 0x00000020, 0x00000000, 0x0006001e,
+    0x00000017, 0x00000016, 0x00000016, 0x00000016, 0x00000016, 0x00040020, 0x00000018, 0x00000009,
+    0x00000017, 0x0004003b, 0x00000018, 0x00000019, 0x00000009, 0x00040015, 0x0000001a, 0x00000020,
+    0x00000001, 0x0004002b, 0x0000001a, 0x0000001b, 0x00000000, 0x00040020, 0x0000001c, 0x00000009,
+    0x00000016, 0x0004002b, 0x00000016, 0x0000001f, 0x00000000, 0x00020014, 0x00000020, 0x00040017,
+    0x00000022, 0x00000006, 0x00000003, 0x00040020, 0x0000002c, 0x00000001, 0x00000007, 0x0004003b,
+    0x0000002c, 0x0000002d, 0x00000001, 0x0004002b, 0x0000001a, 0x00000032, 0x00000001, 0x0004002b,
+    0x00000016, 0x0000003a, 0x00000003, 0x00040020, 0x00000040, 0x00000001, 0x00000006, 0x0004003b,
+    0x0000000c, 0x0000004a, 0x00000000, 0x0004003b, 0x00000010, 0x0000004c, 0x00000001, 0x00040020,
+    0x0000004f, 0x00000003, 0x00000007, 0x0004003b, 0x0000004f, 0x00000050, 0x00000003, 0x0004002b,
+    0x0000001a, 0x00000051, 0x00000002, 0x0004002b, 0x00000016, 0x0000005d, 0x00000001, 0x0004002b,
+    0x0000001a, 0x0000006c, 0x00000003, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+    0x000200f8, 0x00000005, 0x0004003d, 0x0000000b, 0x0000000e, 0x0000000d, 0x0004003d, 0x0000000f,
+    0x00000012, 0x00000011, 0x00070058, 0x00000007, 0x00000014, 0x0000000e, 0x00000012, 0x00000002,
+    0x00000013, 0x00050041, 0x0000001c, 0x0000001d, 0x00000019, 0x0000001b, 0x0004003d, 0x00000016,
+    0x0000001e, 0x0000001d, 0x000500aa, 0x00000020, 0x00000021, 0x0000001e, 0x0000001f, 0x000300f7,
+    0x00000026, 0x00000000, 0x000400fa, 0x00000021, 0x00000025, 0x00000029, 0x000200f8, 0x00000025,
+    0x0008004f, 0x00000022, 0x00000028, 0x00000014, 0x00000014, 0x00000000, 0x00000001, 0x00000002,
+    0x000200f9, 0x00000026, 0x000200f8, 0x00000029, 0x0008004f, 0x00000022, 0x0000002b, 0x00000014,
+    0x00000014, 0x00000000, 0x00000001, 0x00000002, 0x0004003d, 0x00000007, 0x0000002e, 0x0000002d,
+    0x0008004f, 0x00000022, 0x0000002f, 0x0000002e, 0x0000002e, 0x00000000, 0x00000001, 0x00000002,
+    0x00050085, 0x00000022, 0x00000030, 0x0000002b, 0x0000002f, 0x000200f9, 0x00000026, 0x000200f8,
+    0x00000026, 0x000700f5, 0x00000022, 0x0000008a, 0x00000028, 0x00000025, 0x00000030, 0x00000029,
+    0x00050041, 0x0000001c, 0x00000033, 0x00000019, 0x00000032, 0x0004003d, 0x00000016, 0x00000034,
+    0x00000033, 0x000500aa, 0x00000020, 0x00000035, 0x00000034, 0x0000001f, 0x000300f7, 0x00000039,
+    0x00000000, 0x000400fa, 0x00000035, 0x00000038, 0x0000003d, 0x000200f8, 0x00000038, 0x00050051,
+    0x00000006, 0x0000003c, 0x00000014, 0x00000003, 0x000200f9, 0x00000039, 0x000200f8, 0x0000003d,
+    0x00050051, 0x00000006, 0x0000003f, 0x00000014, 0x00000003, 0x00050041, 0x00000040, 0x00000041,
+    0x0000002d, 0x0000003a, 0x0004003d, 0x00000006, 0x00000042, 0x00000041, 0x00050085, 0x00000006,
+    0x00000043, 0x0000003f, 0x00000042, 0x000200f9, 0x00000039, 0x000200f8, 0x00000039, 0x000700f5,
+    0x00000006, 0x0000008b, 0x0000003c, 0x00000038, 0x00000043, 0x0000003d, 0x00050051, 0x00000006,
+    0x00000045, 0x0000008a, 0x00000000, 0x00050051, 0x00000006, 0x00000046, 0x0000008a, 0x00000001,
+    0x00050051, 0x00000006, 0x00000047, 0x0000008a, 0x00000002, 0x00070050, 0x00000007, 0x00000048,
+    0x00000045, 0x00000046, 0x00000047, 0x0000008b, 0x0004003d, 0x0000000b, 0x0000004b, 0x0000004a,
+    0x0004003d, 0x0000000f, 0x0000004d, 0x0000004c, 0x00070058, 0x00000007, 0x0000004e, 0x0000004b,
+    0x0000004d, 0x00000002, 0x00000013, 0x00050041, 0x0000001c, 0x00000052, 0x00000019, 0x00000051,
+    0x0004003d, 0x00000016, 0x00000053, 0x00000052, 0x000500aa, 0x00000020, 0x00000054, 0x00000053,
+    0x0000001f, 0x000300f7, 0x00000057, 0x00000000, 0x000400fa, 0x00000054, 0x00000056, 0x0000005a,
+    0x000200f8, 0x00000056, 0x0008004f, 0x00000022, 0x00000059, 0x00000048, 0x00000048, 0x00000000,
+    0x00000001, 0x00000002, 0x000200f9, 0x00000057, 0x000200f8, 0x0000005a, 0x000500aa, 0x00000020,
+    0x0000005e, 0x00000053, 0x0000005d, 0x000300f7, 0x00000061, 0x00000000, 0x000400fa, 0x0000005e,
+    0x00000060, 0x00000064, 0x000200f8, 0x00000060, 0x0008004f, 0x00000022, 0x00000063, 0x0000004e,
+    0x0000004e, 0x00000000, 0x00000001, 0x00000002, 0x000200f9, 0x00000061, 0x000200f8, 0x00000064,
+    0x0008004f, 0x00000022, 0x00000066, 0x0000004e, 0x0000004e, 0x00000000, 0x00000001, 0x00000002,
+    0x0008004f, 0x00000022, 0x00000068, 0x00000048, 0x00000048, 0x00000000, 0x00000001, 0x00000002,
+    0x00050085, 0x00000022, 0x00000069, 0x00000066, 0x00000068, 0x000200f9, 0x00000061, 0x000200f8,
+    0x00000061, 0x000700f5, 0x00000022, 0x0000008c, 0x00000063, 0x00000060, 0x00000069, 0x00000064,
+    0x000200f9, 0x00000057, 0x000200f8, 0x00000057, 0x000700f5, 0x00000022, 0x0000008d, 0x00000059,
+    0x00000056, 0x0000008c, 0x00000061, 0x00050041, 0x0000001c, 0x0000006d, 0x00000019, 0x0000006c,
+    0x0004003d, 0x00000016, 0x0000006e, 0x0000006d, 0x000500aa, 0x00000020, 0x0000006f, 0x0000006e,
+    0x0000001f, 0x000300f7, 0x00000072, 0x00000000, 0x000400fa, 0x0000006f, 0x00000071, 0x00000075,
+    0x000200f8, 0x00000071, 0x000200f9, 0x00000072, 0x000200f8, 0x00000075, 0x000500aa, 0x00000020,
+    0x00000078, 0x0000006e, 0x0000005d, 0x000300f7, 0x0000007b, 0x00000000, 0x000400fa, 0x00000078,
+    0x0000007a, 0x0000007e, 0x000200f8, 0x0000007a, 0x00050051, 0x00000006, 0x0000007d, 0x0000004e,
+    0x00000003, 0x000200f9, 0x0000007b, 0x000200f8, 0x0000007e, 0x00050051, 0x00000006, 0x00000080,
+    0x0000004e, 0x00000003, 0x00050085, 0x00000006, 0x00000083, 0x00000080, 0x0000008b, 0x000200f9,
+    0x0000007b, 0x000200f8, 0x0000007b, 0x000700f5, 0x00000006, 0x0000008e, 0x0000007d, 0x0000007a,
+    0x00000083, 0x0000007e, 0x000200f9, 0x00000072, 0x000200f8, 0x00000072, 0x000700f5, 0x00000006,
+    0x0000008f, 0x0000008b, 0x00000071, 0x0000008e, 0x0000007b, 0x00050051, 0x00000006, 0x00000086,
+    0x0000008d, 0x00000000, 0x00050051, 0x00000006, 0x00000087, 0x0000008d, 0x00000001, 0x00050051,
+    0x00000006, 0x00000088, 0x0000008d, 0x00000002, 0x00070050, 0x00000007, 0x00000089, 0x00000086,
+    0x00000087, 0x00000088, 0x0000008f, 0x0003003e, 0x00000050, 0x00000089, 0x000100fd, 0x00010038,
+};
+
 constexpr auto up_color_format = vk::Format::eB8G8R8A8Unorm;
 constexpr auto up_depth_format = vk::Format::eD24UnormS8Uint;
 constexpr auto up_color_layout = Layout::eColorAttachmentOptimal;
@@ -444,7 +562,7 @@ VulkanSurfaceDesc texture_description(std::uint32_t width, std::uint32_t height)
 struct UpVertex {
     std::array<float, 4> position;
     std::array<float, 4> diffuse;
-    std::array<float, 2> uv;
+    std::array<std::array<float, 2>, 2> uv;
 };
 
 vk::raii::RenderPass create_up_pass(const vk::raii::Device& device) {
@@ -467,7 +585,7 @@ vk::raii::RenderPass create_up_pass(const vk::raii::Device& device) {
 }
 
 GraphicsPipelineCache create_up_pipeline_cache(const vk::raii::Device& device, vk::PipelineLayout layout,
-                                               vk::RenderPass pass, bool textured = false) {
+                                               vk::RenderPass pass, std::uint32_t texture_count = 0) {
     constexpr std::array bindings{vk::VertexInputBindingDescription{.stride = sizeof(UpVertex)}};
     constexpr std::array attributes{
         vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32A32Sfloat,
@@ -476,66 +594,93 @@ GraphicsPipelineCache create_up_pipeline_cache(const vk::raii::Device& device, v
             .offset = offsetof(UpVertex, diffuse)},
         vk::VertexInputAttributeDescription{.location = 2, .format = vk::Format::eR32G32Sfloat,
             .offset = offsetof(UpVertex, uv)},
+        vk::VertexInputAttributeDescription{.location = 3, .format = vk::Format::eR32G32Sfloat,
+            .offset = offsetof(UpVertex, uv) + sizeof(std::array<float, 2>)},
     };
-    const auto vertex = textured ? std::span<const std::uint32_t>{up_texture_vertex_spirv} : std::span<const std::uint32_t>{up_vertex_spirv};
-    const auto fragment = textured ? std::span<const std::uint32_t>{up_texture_fragment_spirv} : std::span<const std::uint32_t>{up_fragment_spirv};
-    return GraphicsPipelineCache(device, create_shader_module(device, vertex), create_shader_module(device, fragment),
+    const std::array<std::span<const std::uint32_t>, 3> vertex_shaders{
+        up_vertex_spirv, up_texture_vertex_spirv, up_dual_texture_vertex_spirv,
+    };
+    const std::array<std::span<const std::uint32_t>, 3> fragment_shaders{
+        up_fragment_spirv, up_texture_fragment_spirv, up_dual_texture_fragment_spirv,
+    };
+    return GraphicsPipelineCache(device, create_shader_module(device, vertex_shaders[texture_count]),
+        create_shader_module(device, fragment_shaders[texture_count]),
         GraphicsPipelineFamily{.layout = layout, .render_pass = pass, .bindings = bindings,
-            .attributes = std::span(attributes).first(textured ? attributes.size() : 2)}, 8);
+            .attributes = std::span(attributes).first(2 + texture_count)}, 8);
 }
 
-vk::raii::DescriptorSetLayout create_up_texture_set_layout(const vk::raii::Device& device) {
-    constexpr vk::DescriptorSetLayoutBinding binding{.descriptorType = vk::DescriptorType::eCombinedImageSampler,
+vk::raii::DescriptorSetLayout create_up_texture_set_layout(const vk::raii::Device& device, std::uint32_t texture_count) {
+    constexpr vk::DescriptorSetLayoutBinding sampler{.descriptorType = vk::DescriptorType::eCombinedImageSampler,
         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment};
-    return device.createDescriptorSetLayout({.bindingCount = 1, .pBindings = &binding});
+    auto bindings = std::array{sampler, sampler};
+    bindings[1].binding = 1;
+    return device.createDescriptorSetLayout({.bindingCount = texture_count, .pBindings = bindings.data()});
 }
 
-vk::raii::PipelineLayout create_up_texture_layout(const vk::raii::Device& device, vk::DescriptorSetLayout set_layout) {
-    constexpr vk::PushConstantRange combine{.stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0,
-                                            .size = 2 * sizeof(std::uint32_t)};
+vk::raii::PipelineLayout create_up_texture_layout(const vk::raii::Device& device, vk::DescriptorSetLayout set_layout,
+                                                std::uint32_t texture_count) {
+    const vk::PushConstantRange combine{.stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0,
+                                        .size = texture_count * 2u * static_cast<std::uint32_t>(sizeof(std::uint32_t))};
     return device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &set_layout,
                                         .pushConstantRangeCount = 1, .pPushConstantRanges = &combine});
 }
 
-vk::raii::DescriptorPool create_up_texture_pool(const vk::raii::Device& device) {
-    constexpr vk::DescriptorPoolSize size{.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = 1};
+vk::raii::DescriptorPool create_up_texture_pool(const vk::raii::Device& device, std::uint32_t texture_count) {
+    const vk::DescriptorPoolSize size{.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = texture_count};
     return device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size});
 }
 
 class UpTexturePipeline {
 public:
-    UpTexturePipeline(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::RenderPass pass)
-        : device_(device), samplers_(physical, device), sampler_(samplers_.acquire({
+    UpTexturePipeline(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::RenderPass pass,
+                      std::uint32_t texture_count)
+        : device_(device), texture_count_(texture_count), samplers_(physical, device), sampler_(samplers_.acquire({
               .address_u = vk::SamplerAddressMode::eClampToEdge,
               .address_v = vk::SamplerAddressMode::eClampToEdge,
               .address_w = vk::SamplerAddressMode::eClampToEdge, .max_lod = 0.0f,
           })),
-          set_layout_(create_up_texture_set_layout(device)),
-          layout_(create_up_texture_layout(device, *set_layout_)),
-          pool_(create_up_texture_pool(device)),
+          set_layout_(create_up_texture_set_layout(device, texture_count)),
+          layout_(create_up_texture_layout(device, *set_layout_, texture_count)),
+          pool_(create_up_texture_pool(device, texture_count)),
           sets_(device.allocateDescriptorSets({.descriptorPool = *pool_, .descriptorSetCount = 1,
                                                 .pSetLayouts = &*set_layout_})),
-          pipelines_(create_up_pipeline_cache(device, *layout_, pass, true)) {}
+          pipelines_(create_up_pipeline_cache(device, *layout_, pass, texture_count)) {}
 
     [[nodiscard]] auto pipeline(const GraphicsPipelineState& state) { return pipelines_.acquire(state); }
 
-    void bind_texture(const VulkanSurface& texture) const {
-        const vk::DescriptorImageInfo info{.sampler = **sampler_, .imageView = texture.view(),
-                                           .imageLayout = up_texture_layout};
-        device_.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet = *sets_.front(), .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &info}, {});
+    void bind_textures(const std::array<const VulkanSurface*, 2>& textures) const {
+        std::array<vk::DescriptorImageInfo, 2> images{};
+        std::array<vk::WriteDescriptorSet, 2> writes{};
+        for (std::uint32_t index = 0; index < texture_count_; ++index) {
+            images[index] = {.sampler = **sampler_, .imageView = textures[index]->view(), .imageLayout = up_texture_layout};
+            writes[index] = {.dstSet = *sets_.front(), .dstBinding = index, .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &images[index]};
+        }
+        device_.updateDescriptorSets(std::span(writes).first(texture_count_), {});
     }
 
-    void bind_draw(const vk::raii::CommandBuffer& command, const Win32D3d9TextureCombiner& combiner) const {
+    void bind_draw(const vk::raii::CommandBuffer& command,
+                   const std::array<Win32D3d9TextureCombiner, 2>& combiners) const {
         command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout_, 0, *sets_.front(), {});
-        constexpr auto modulate = Win32D3d9TextureOp::modulate_texture_diffuse;
-        const std::array<std::uint32_t, 2> combine_flags{combiner.color == modulate, combiner.alpha == modulate};
-        command.pushConstants<std::uint32_t>(*layout_, vk::ShaderStageFlagBits::eFragment, 0, combine_flags);
+        using Op = Win32D3d9TextureOp;
+        const auto stage1 = [](Op op) -> std::uint32_t {
+            if (op == Op::keep_current) {
+                return 0;
+            }
+            return op == Op::select_texture ? 1 : 2;
+        };
+        const std::array<std::uint32_t, 4> combine_flags{
+            combiners[0].color == Op::modulate_texture_diffuse, combiners[0].alpha == Op::modulate_texture_diffuse,
+            stage1(combiners[1].color), stage1(combiners[1].alpha),
+        };
+        command.pushConstants<std::uint32_t>(*layout_, vk::ShaderStageFlagBits::eFragment, 0,
+                                             std::span(combine_flags).first(texture_count_ * 2u));
     }
 
 private:
     const vk::raii::Device& device_;
+    std::uint32_t texture_count_;
     SamplerCache samplers_;
     SamplerCache::Lease sampler_;
     vk::raii::DescriptorSetLayout set_layout_;
@@ -556,10 +701,12 @@ public:
           staging_(physical, device, queue, family, 2, sizeof(UpVertex) * 6) {}
 
     template<class Vertex>
-    std::uint32_t draw(const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
+    std::uint32_t draw(const VulkanSurface& color, const VulkanSurface& depth,
+        const std::array<const VulkanSurface*, 2>& textures,
         std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color,
-        const Win32D3d9TextureCombiner& combiner) {
+        const std::array<Win32D3d9TextureCombiner, 2>& combiners) {
         constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+        const std::uint32_t texture_count = textures[1] ? 2u : textures[0] ? 1u : 0u;
         const auto extent = color.description().extent;
         const float width = static_cast<float>(extent.width);
         const float height = static_cast<float>(extent.height);
@@ -576,14 +723,17 @@ public:
             const auto channel = [&](unsigned shift) {
                 return static_cast<float>((input.diffuse >> shift) & 255u) / 255.0f;
             };
-            std::array<float, 2> uv{};
+            std::array<std::array<float, 2>, 2> uv{};
             if constexpr (std::is_same_v<Vertex, Win32D3d9XyzrhwDiffuseTextureVertex>) {
-                if (texture) {
-                    if (!(std::abs(input.u) <= win32_d3d9_stage0_texture_uv_bound &&
-                          std::abs(input.v) <= win32_d3d9_stage0_texture_uv_bound)) {
-                        return invalid;
-                    }
-                    uv = {input.u, input.v};
+                uv[0] = {input.u, input.v};
+            } else if constexpr (std::is_same_v<Vertex, Win32D3d9XyzrhwDiffuseDualTextureVertex>) {
+                uv[0] = {input.u0, input.v0};
+                uv[1] = {input.u1, input.v1};
+            }
+            for (const auto& coordinate : std::span(uv).first(texture_count)) {
+                if (!(std::abs(coordinate[0]) <= win32_d3d9_stage0_texture_uv_bound &&
+                      std::abs(coordinate[1]) <= win32_d3d9_stage0_texture_uv_bound)) {
+                    return invalid;
                 }
             }
             converted.push_back({position, {channel(16), channel(8), channel(0), channel(24)}, uv});
@@ -598,13 +748,16 @@ public:
             // X8 surfaces are initialized and uploaded with alpha 255. Retain that byte when rasterizing.
             pipeline_state.blend.colorWriteMask &= ~vk::ColorComponentFlagBits::eA;
         }
-        if (texture) {
-            if (!textured_) {
-                textured_.emplace(physical_, device_, *pass_);
+        UpTexturePipeline* texture_pipeline{};
+        if (texture_count) {
+            auto& textured = textured_[texture_count - 1];
+            if (!textured) {
+                textured.emplace(physical_, device_, *pass_, texture_count);
             }
-            textured_->bind_texture(*texture);
+            texture_pipeline = &*textured;
+            texture_pipeline->bind_textures(textures);
         }
-        const auto pipeline = texture ? textured_->pipeline(pipeline_state) : pipelines_.acquire(pipeline_state);
+        const auto pipeline = texture_pipeline ? texture_pipeline->pipeline(pipeline_state) : pipelines_.acquire(pipeline_state);
         const std::array views{color.view(), depth.view()};
         const auto framebuffer = device_.createFramebuffer({.renderPass = *pass_, .attachmentCount = 2,
             .pAttachments = views.data(), .width = extent.width, .height = extent.height, .layers = 1});
@@ -617,25 +770,30 @@ public:
             const auto geometry = staging_.upload(bytes);
             const auto& command = staging_.command();
             const auto transition = [&](bool entering) {
-                const std::array barriers{
+                std::array<vk::ImageMemoryBarrier2, 4> barriers{
                     surface_barrier(color, up_color_layout, Stage::eColorAttachmentOutput,
                         Access::eColorAttachmentRead | Access::eColorAttachmentWrite, true, entering),
                     surface_barrier(depth, up_depth_layout, Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
                         Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite, true, entering),
                 };
-                command.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers.data()});
-                if (texture) {
-                    const auto sampled = surface_barrier(*texture, up_texture_layout, Stage::eFragmentShader,
-                                                         Access::eShaderSampledRead, true, entering);
-                    command.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &sampled});
+                std::uint32_t count = 2;
+                if (textures[0]) {
+                    barriers[count++] = surface_barrier(*textures[0], up_texture_layout, Stage::eFragmentShader,
+                                                        Access::eShaderSampledRead, true, entering);
                 }
+                // Both stage bindings may reference the same image. Transition it once.
+                if (textures[1] && textures[1] != textures[0]) {
+                    barriers[count++] = surface_barrier(*textures[1], up_texture_layout, Stage::eFragmentShader,
+                                                        Access::eShaderSampledRead, true, entering);
+                }
+                command.pipelineBarrier2({.imageMemoryBarrierCount = count, .pImageMemoryBarriers = barriers.data()});
             };
             transition(true);
             command.beginRenderPass({.renderPass = *pass_, .framebuffer = *framebuffer, .renderArea = {.extent = extent}},
                                     vk::SubpassContents::eInline);
             command.bindPipeline(vk::PipelineBindPoint::eGraphics, **pipeline);
-            if (texture) {
-                textured_->bind_draw(command, combiner);
+            if (texture_pipeline) {
+                texture_pipeline->bind_draw(command, combiners);
             }
             command.setViewport(0, vk::Viewport{.width = width, .height = height, .maxDepth = 1.0f});
             command.setScissor(0, vk::Rect2D{.extent = extent});
@@ -677,7 +835,7 @@ private:
     vk::raii::RenderPass pass_;
     vk::raii::PipelineLayout layout_;
     GraphicsPipelineCache pipelines_;
-    std::optional<UpTexturePipeline> textured_;
+    std::array<std::optional<UpTexturePipeline>, 2> textured_;
     DynamicGeometryStaging staging_;
 };
 
@@ -690,13 +848,13 @@ VulkanD3d9TransferQueue::~VulkanD3d9TransferQueue() = default;
 
 template<class Vertex>
 std::uint32_t VulkanD3d9TransferQueue::draw_primitive_up(const vk::raii::PhysicalDevice& physical,
-    const VulkanSurface& color, const VulkanSurface& depth, const VulkanSurface* texture,
+    const VulkanSurface& color, const VulkanSurface& depth, const std::array<const VulkanSurface*, 2>& textures,
     std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color,
-    const Win32D3d9TextureCombiner& combiner) {
+    const std::array<Win32D3d9TextureCombiner, 2>& combiners) {
     if (!draw_queue_) {
         draw_queue_ = std::make_unique<DrawQueue>(physical, device_, queue_, queue_family_);
     }
-    return draw_queue_->draw(color, depth, texture, vertices, state, opaque_color, combiner);
+    return draw_queue_->draw(color, depth, textures, vertices, state, opaque_color, combiners);
 }
 
 std::uint32_t VulkanD3d9TransferQueue::initialize_opaque_color(const VulkanSurface& surface) {
@@ -1131,19 +1289,33 @@ std::uint32_t VulkanD3d9Surfaces::upload_texture(Win32D3d9Surface& texture,
 
 std::uint32_t VulkanD3d9Surfaces::draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
     std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) {
-    return draw_up(color, depth, nullptr, vertices, state, {});
+    return draw_up(color, depth, {}, vertices, state, {});
 }
 
 std::uint32_t VulkanD3d9Surfaces::draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
     const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
     const Win32D3d9DrawState& state, const Win32D3d9TextureCombiner& combiner) {
-    return draw_up(color, depth, stage0, vertices, state, combiner);
+    return draw_up(color, depth, {stage0, nullptr}, vertices, state, {combiner, {}});
+}
+
+bool VulkanD3d9Surfaces::supports_dual_texture() const {
+    return supports_stage0_texture();
+}
+
+std::uint32_t VulkanD3d9Surfaces::draw_primitive_up_dual_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+    const std::array<const Win32D3d9Surface*, 2>& textures,
+    std::span<const Win32D3d9XyzrhwDiffuseDualTextureVertex> vertices, const Win32D3d9DrawState& state,
+    const std::array<Win32D3d9TextureCombiner, 2>& combiners) {
+    if (!textures[0] || !textures[1]) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    return draw_up(color, depth, textures, vertices, state, combiners);
 }
 
 template<class Vertex>
 std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
-    const Win32D3d9Surface* stage0, std::span<const Vertex> vertices, const Win32D3d9DrawState& state,
-    const Win32D3d9TextureCombiner& combiner) try {
+    const std::array<const Win32D3d9Surface*, 2>& textures, std::span<const Vertex> vertices,
+    const Win32D3d9DrawState& state, const std::array<Win32D3d9TextureCombiner, 2>& combiners) try {
     if (!transfer_queue_) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
@@ -1171,22 +1343,30 @@ std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surf
         !(depth_desc.usage & Usage::eDepthStencilAttachment)) {
         return invalid;
     }
-    VulkanSurfaceLease texture_lease;
-    if (stage0) {
-        const auto valid = [](Win32D3d9TextureOp op) {
-            return op == Win32D3d9TextureOp::select_texture || op == Win32D3d9TextureOp::modulate_texture_diffuse;
+    std::array<VulkanSurfaceLease, 2> texture_leases;
+    for (std::size_t index = 0; index < textures.size(); ++index) {
+        if (!textures[index]) {
+            continue;
+        }
+        const auto valid = [index](Win32D3d9TextureOp op) {
+            using Op = Win32D3d9TextureOp;
+            return op == Op::select_texture || (index == 0 ? op == Op::modulate_texture_diffuse
+                                                          : op == Op::modulate_texture_current || op == Op::keep_current);
         };
-        if (!valid(combiner.color) || !valid(combiner.alpha)) {
+        if (!valid(combiners[index].color) || !valid(combiners[index].alpha)) {
             return invalid;
         }
-        const auto* owned = dynamic_cast<const OwnedSurface*>(stage0);
+        const auto* owned = dynamic_cast<const OwnedSurface*>(textures[index]);
         if (!owned || owned->store != store_ || !owned->texture || !owned->initialized) {
             return invalid;
         }
-        texture_lease = store_->acquire(owned->id);
+        texture_leases[index] = store_->acquire(owned->id);
+        if (!texture_leases[index]) {
+            return invalid;
+        }
     }
-    return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease, texture_lease.get(),
-                                             vertices, state, opaque_color, combiner);
+    return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease,
+        {texture_leases[0].get(), texture_leases[1].get()}, vertices, state, opaque_color, combiners);
 } catch (const vk::DeviceLostError&) {
     return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
 } catch (const vk::OutOfDeviceMemoryError&) {

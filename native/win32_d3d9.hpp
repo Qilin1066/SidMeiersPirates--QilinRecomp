@@ -2,6 +2,7 @@
 
 #include "win32_thunks.hpp"
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -157,7 +158,9 @@ struct Win32D3d9XyzrhwDiffuseTextureVertex {
 inline constexpr std::uint32_t win32_d3d9_stage0_texture_max_extent = 2048;
 inline constexpr float win32_d3d9_stage0_texture_uv_bound = 65536.0f;
 
-enum class Win32D3d9TextureOp : std::uint8_t { select_texture, modulate_texture_diffuse };
+enum class Win32D3d9TextureOp : std::uint8_t {
+    select_texture, modulate_texture_diffuse, modulate_texture_current, keep_current,
+};
 
 struct Win32D3d9TextureCombiner {
     Win32D3d9TextureOp color{Win32D3d9TextureOp::select_texture};
@@ -176,6 +179,30 @@ public:
     virtual std::uint32_t draw_primitive_up_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
         const Win32D3d9Surface* stage0, std::span<const Win32D3d9XyzrhwDiffuseTextureVertex> vertices,
         const Win32D3d9DrawState& state, const Win32D3d9TextureCombiner& combiner) = 0;
+};
+
+struct Win32D3d9XyzrhwDiffuseDualTextureVertex {
+    float x;
+    float y;
+    float z;
+    float rhw;
+    std::uint32_t diffuse;
+    float u0;
+    float v0;
+    float u1;
+    float v1;
+};
+
+// Optional extension of the point/clamp profile for two sampled texture stages.
+// The bridge resolves each stage's coordinate index before sending the vertices.
+class Win32D3d9DualTextureBackend {
+public:
+    virtual ~Win32D3d9DualTextureBackend() = default;
+    [[nodiscard]] virtual bool supports_dual_texture() const = 0;
+    virtual std::uint32_t draw_primitive_up_dual_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        const std::array<const Win32D3d9Surface*, 2>& textures,
+        std::span<const Win32D3d9XyzrhwDiffuseDualTextureVertex> vertices, const Win32D3d9DrawState& state,
+        const std::array<Win32D3d9TextureCombiner, 2>& combiners) = 0;
 };
 
 // Optional support for full clears of standalone A8 and selected depth attachments.

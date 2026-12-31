@@ -204,7 +204,7 @@ struct DrawProbeBackend : ProbeBackend, Win32D3d9DrawBackend {
     std::vector<Win32D3d9XyzrhwDiffuseVertex> last_vertices;
 };
 
-struct TextureProbeBackend final : DrawProbeBackend, Win32D3d9TextureBackend {
+struct TextureProbeBackend : DrawProbeBackend, Win32D3d9TextureBackend {
     [[nodiscard]] bool supports_stage0_texture() const override { return enabled; }
 
     std::unique_ptr<Win32D3d9Surface> create_texture(std::uint32_t width, std::uint32_t height) override {
@@ -252,6 +252,35 @@ struct TextureProbeBackend final : DrawProbeBackend, Win32D3d9TextureBackend {
     std::array<float, 4> last_uv{};
     Win32D3d9TextureCombiner selected_combiner{};
     ProbeSurface* last_texture{};
+};
+
+struct DualTextureProbeBackend final : TextureProbeBackend, Win32D3d9DualTextureBackend {
+    [[nodiscard]] bool supports_dual_texture() const override { return dual_enabled; }
+
+    std::uint32_t draw_primitive_up_dual_texture(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        const std::array<const Win32D3d9Surface*, 2>& textures,
+        std::span<const Win32D3d9XyzrhwDiffuseDualTextureVertex> vertices, const Win32D3d9DrawState& state,
+        const std::array<Win32D3d9TextureCombiner, 2>& combiners) override {
+        check(static_cast<const ProbeSurface&>(color).description.implicit_color &&
+                  static_cast<const ProbeSurface&>(depth).description.format == D3DFMT_D24S8 &&
+                  textures[0] && textures[1] && vertices.size() == 3,
+              "Dual draw selected the wrong implicit attachments, textures or primitive count");
+        for (std::size_t slot = 0; slot < textures.size(); ++slot) {
+            const auto& texture = static_cast<const ProbeSurface&>(*textures[slot]);
+            std::memcpy(&sampled_pixels[slot], texture.pixels.data(), sizeof(std::uint32_t));
+        }
+        ++dual_draws;
+        last_dual_vertices.assign(vertices.begin(), vertices.end());
+        selected_combiners = combiners;
+        draw_state = state;
+        return draw_result;
+    }
+
+    bool dual_enabled{true};
+    std::size_t dual_draws{};
+    std::array<std::uint32_t, 2> sampled_pixels{};
+    std::vector<Win32D3d9XyzrhwDiffuseDualTextureVertex> last_dual_vertices;
+    std::array<Win32D3d9TextureCombiner, 2> selected_combiners{};
 };
 
 struct ExplicitClearProbeBackend final : ProbeBackend, Win32D3d9ExplicitClearBackend {
@@ -2804,6 +2833,117 @@ void verify_vertex_stream() {
     std::puts("PASS: guest D3D9 managed and default vertex streams, byte ranges, stride, ownership and UP reset");
 }
 
+void verify_dual_texture_stage() {
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
+    constexpr std::uint32_t fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX2;
+    for (const auto& [opaque_pair, dual] : {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+        auto backend = std::make_shared<DualTextureProbeBackend>();
+        backend->offer_pair = true;
+        backend->offer_opaque_pair = opaque_pair;
+        backend->dual_enabled = dual;
+        Fixture guest(desktop, backend);
+        const auto factory = guest.factory();
+        const auto device = guest.device(factory);
+        const auto stages = opaque_pair && dual ? 2u : 1u;
+        const auto caps_match = [&] {
+            return guest.get(guest.identifier + offsetof(D3DCAPS9, MaxTextureBlendStages)) == stages &&
+                   guest.get(guest.identifier + offsetof(D3DCAPS9, MaxSimultaneousTextures)) == stages;
+        };
+        check(guest.method(factory, 14, {0, D3DDEVTYPE_HAL, guest.identifier}) == S_OK && caps_match() &&
+                  guest.method(device, 7, {guest.identifier}) == S_OK && caps_match() &&
+                  guest.method(device, 89, {fvf}) == (stages == 2 ? S_OK : invalid_call) &&
+                  guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0,
+              "Two-stage feature gates or capability counts changed");
+    }
+
+    auto backend = std::make_shared<DualTextureProbeBackend>();
+    backend->offer_pair = true;
+    backend->offer_opaque_pair = true;
+    Fixture guest(desktop, backend);
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 4, D3DFMT_A8R8G8B8, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+    };
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + index * 4, params[index]);
+    }
+    const auto factory = guest.factory();
+    check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, multithreaded_software, guest.parameters, guest.out}) == S_OK,
+          "Two-stage texture fixture could not create implicit attachments");
+    const auto device = guest.get(guest.out);
+    const auto make_texture = [&](std::uint32_t pixel) {
+        check(guest.method(device, 23, {1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, guest.out, 0}) == S_OK,
+              "Two-stage managed texture creation failed");
+        const auto texture = guest.get(guest.out);
+        check(guest.method(texture, 19, {0, guest.out, 0, 0}) == S_OK, "Two-stage texture lock failed");
+        guest.put(guest.get(guest.out + 4), pixel);
+        check(guest.method(texture, 20, {0}) == S_OK, "Two-stage texture upload failed");
+        return texture;
+    };
+    constexpr std::array texels{0x31579bdfu, 0xcdef1024u};
+    const auto second = make_texture(texels[1]);
+    const auto first = make_texture(texels[0]);
+    const auto state = [&](std::uint32_t stage, std::uint32_t selector, std::uint32_t value) {
+        return guest.method(device, 67, {stage, selector, value});
+    };
+    for (std::uint32_t index = 0; index < 2; ++index) {
+        check(guest.method(device, 65, {index, index ? second : first}) == S_OK &&
+                  guest.method(device, 69, {index, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}) == S_OK &&
+                  guest.method(device, 69, {index, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}) == S_OK &&
+                  state(index, D3DTSS_COLORARG1, D3DTA_TEXTURE) == S_OK &&
+                  state(index, D3DTSS_COLORARG2, D3DTA_CURRENT) == S_OK &&
+                  state(index, D3DTSS_ALPHAARG1, D3DTA_TEXTURE) == S_OK &&
+                  state(index, D3DTSS_ALPHAARG2, D3DTA_CURRENT) == S_OK &&
+                  state(index, D3DTSS_COLOROP, index ? D3DTOP_MODULATE : D3DTOP_SELECTARG1) == S_OK &&
+                  state(index, D3DTSS_ALPHAOP, index ? D3DTOP_SELECTARG1 : D3DTOP_MODULATE) == S_OK,
+              "Two-stage sampler or combiner setup failed");
+    }
+    check(state(2, D3DTSS_COLOROP, D3DTOP_DISABLE) == S_OK && state(2, D3DTSS_COLOROP, D3DTOP_MODULATE) == invalid_call &&
+              state(1, D3DTSS_COLORARG2, D3DTA_DIFFUSE) == invalid_call &&
+              state(1, D3DTSS_TEXCOORDINDEX, 2) == invalid_call &&
+              guest.method(device, 89, {fvf}) == S_OK && guest.method(device, 41, {}) == S_OK,
+          "Unsupported second-stage state or third stage was accepted");
+    constexpr auto stride = 36u;
+    for (std::uint32_t vertex = 0; vertex < 3; ++vertex) {
+        const auto address = guest.scratch + stride * vertex;
+        const std::array scalars{
+            vertex == 1 ? 3.0f : 0.0f, vertex == 2 ? 3.0f : 0.0f, 0.5f, 1.0f,
+            std::bit_cast<float>(0x7e2468acu), 0.25f, 0.5f, 0.75f, 1.0f,
+        };
+        for (std::uint32_t index = 0; index < scalars.size(); ++index) {
+            guest.put(address + index * 4, std::bit_cast<std::uint32_t>(scalars[index]));
+        }
+    }
+    const auto draw = [&] {
+        return guest.method(device, 83, {D3DPT_TRIANGLELIST, 1, guest.scratch, stride});
+    };
+    check(guest.method(second, 19, {0, guest.out, 0, D3DLOCK_READONLY}) == S_OK && draw() == invalid_call &&
+              backend->dual_draws == 0 && guest.method(second, 20, {0}) == S_OK && draw() == S_OK &&
+              backend->sampled_pixels == texels && backend->last_dual_vertices[0].u0 == 0.25f &&
+              backend->last_dual_vertices[0].v0 == 0.5f && backend->last_dual_vertices[0].u1 == 0.75f &&
+              backend->last_dual_vertices[0].v1 == 1.0f &&
+              backend->selected_combiners[0].color == Win32D3d9TextureOp::select_texture &&
+              backend->selected_combiners[0].alpha == Win32D3d9TextureOp::modulate_texture_diffuse &&
+              backend->selected_combiners[1].color == Win32D3d9TextureOp::modulate_texture_current &&
+              backend->selected_combiners[1].alpha == Win32D3d9TextureOp::select_texture,
+          "Dual draw ignored a lock, distinct coordinates, texture order, or independent color/alpha state");
+    check(state(1, D3DTSS_TEXCOORDINDEX, 0) == S_OK && guest.method(device, 65, {1, first}) == S_OK &&
+              guest.method(first, 2, {}) == 0 && guest.method(second, 2, {}) == 0 &&
+              guest.method(device, 64, {1, guest.out}) == S_OK && guest.get(guest.out) == first &&
+              guest.method(first, 2, {}) == 0 && draw() == S_OK &&
+              backend->sampled_pixels == std::array{texels[0], texels[0]} &&
+              backend->last_dual_vertices[0].u1 == backend->last_dual_vertices[0].u0 &&
+              backend->last_dual_vertices[0].v1 == backend->last_dual_vertices[0].v0,
+          "Stage aliasing or TEXCOORDINDEX zero changed resource ownership or sampled coordinates");
+    check(guest.method(device, 65, {1, 0}) == S_OK && draw() == invalid_call &&
+              guest.method(device, 64, {0, guest.out}) == S_OK && guest.get(guest.out) == first &&
+              guest.method(first, 2, {}) == 0 && state(1, D3DTSS_COLOROP, D3DTOP_DISABLE) == S_OK &&
+              draw() == S_OK && backend->dual_draws == 2 && backend->texture_draws == 1 && backend->sampled &&
+              guest.method(device, 42, {}) == S_OK && guest.method(device, 2, {}) == 0 &&
+              guest.method(factory, 2, {}) == 0 && !backend->live,
+          "Disabling the second stage lost stage zero or leaked the shared texture");
+    std::puts("PASS: guest D3D9 dual texture caps, independent color/alpha, TEXCOORDINDEX and alias-safe binding");
+}
+
 void verify_arena_reuse() {
     Fixture guest(624);
     auto factory = guest.factory();
@@ -2842,6 +2982,7 @@ int main() {
         verify_explicit_alpha_depth_clear(D3DFMT_D24S8);
         verify_explicit_alpha_depth_clear(D3DFMT_D24X8);
         verify_stage0_texture();
+        verify_dual_texture_stage();
         verify_virtual_stage0_texture();
         verify_draw_primitive_up(D3DFMT_A8R8G8B8);
         verify_draw_primitive_up(D3DFMT_X8R8G8B8);

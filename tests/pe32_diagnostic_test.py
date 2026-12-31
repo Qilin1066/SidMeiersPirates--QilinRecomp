@@ -5045,7 +5045,9 @@ def test_vulkan_d3d9(exe):
             assert texture_query["result_eax"] in ("0x00000000", "0x8876086a"), texture_query
             texture_supported = texture_query["result_eax"] == "0x00000000"
             extent = 2048 if texture_supported else 0
-            stage_count = int(texture_supported)
+            # The Vulkan production backend pairs this sampled format with dual-stage support
+            # in both the ordinary and the virtual fullscreen device profiles.
+            stage_count = 2 if texture_supported else 0
             caps = [event for event in events if event.get("symbol") == "GetDeviceCaps"]
             expected = [("IDirect3D9", "0x00000000", (0, 1, True)),
                         ("IDirect3D9", "0x8876086c", (7, 1, True)),

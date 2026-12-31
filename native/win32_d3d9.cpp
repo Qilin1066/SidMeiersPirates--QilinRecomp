@@ -108,6 +108,15 @@ constexpr std::uint32_t xyzrhw_diffuse_fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
 constexpr std::uint32_t xyzrhw_diffuse_stride = 20;
 constexpr std::uint32_t xyzrhw_diffuse_tex1_fvf = xyzrhw_diffuse_fvf | D3DFVF_TEX1;
 constexpr std::uint32_t xyzrhw_diffuse_tex1_stride = 28;
+constexpr std::uint32_t xyzrhw_diffuse_tex2_fvf = xyzrhw_diffuse_fvf | D3DFVF_TEX2;
+constexpr std::uint32_t xyzrhw_diffuse_tex2_stride = 36;
+constexpr std::uint32_t vertex_size_for_fvf(std::uint32_t fvf) noexcept {
+    switch (fvf) {
+    case xyzrhw_diffuse_tex2_fvf: return xyzrhw_diffuse_tex2_stride;
+    case xyzrhw_diffuse_tex1_fvf: return xyzrhw_diffuse_tex1_stride;
+    default: return xyzrhw_diffuse_stride;
+    }
+}
 constexpr std::size_t max_managed_texture_bytes = 128u * 1024u * 1024u;
 constexpr std::size_t max_vertex_buffer_bytes = 64u * 1024u * 1024u;
 constexpr std::uint32_t max_draw_triangles = 4096;
@@ -303,6 +312,13 @@ Win32D3d9TextureBackend* optional_texture_backend(Win32D3d9Backend* backend) {
     return textures && textures->supports_stage0_texture() ? textures : nullptr;
 }
 
+Win32D3d9DualTextureBackend* optional_dual_texture_backend(Win32D3d9Backend* backend) {
+    auto* textures = dynamic_cast<Win32D3d9DualTextureBackend*>(backend);
+    return textures && backend->supports_attachment_pair(D3DFMT_A8R8G8B8, D3DFMT_D24S8) &&
+           backend->supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8) && textures->supports_dual_texture()
+        ? textures : nullptr;
+}
+
 std::optional<Win32D3d9Rect> read_rect(const X86Memory& memory, std::uint32_t address) {
     if (!address) {
         return std::nullopt;
@@ -324,32 +340,34 @@ bool inside(const Win32D3d9Rect& rect, const Win32D3d9Rect& full) noexcept {
 struct StageOperation {
     std::uint32_t operation{};
     bool texture_arg1{};
-    bool diffuse_arg2{};
+    bool configured_arg2{};
 
-    [[nodiscard]] std::optional<Win32D3d9TextureOp> selected() const noexcept {
+    [[nodiscard]] std::optional<Win32D3d9TextureOp> selected(bool has_previous) const noexcept {
         if (texture_arg1 && operation == D3DTOP_SELECTARG1) {
             return Win32D3d9TextureOp::select_texture;
         }
-        if (texture_arg1 && diffuse_arg2 && operation == D3DTOP_MODULATE) {
-            return Win32D3d9TextureOp::modulate_texture_diffuse;
+        if (texture_arg1 && configured_arg2 && operation == D3DTOP_MODULATE) {
+            return has_previous ? Win32D3d9TextureOp::modulate_texture_current
+                                : Win32D3d9TextureOp::modulate_texture_diffuse;
         }
         return std::nullopt;
     }
 };
 
-struct Stage0 {
+struct TextureStage {
     std::uint32_t texture{};
     StageOperation color{};
     StageOperation alpha{};
     std::uint32_t address_u{D3DTADDRESS_WRAP};
     std::uint32_t address_v{D3DTADDRESS_WRAP};
+    std::uint32_t coordinate{};
 
     [[nodiscard]] bool disabled() const noexcept {
         return color.operation == D3DTOP_DISABLE && alpha.operation == D3DTOP_DISABLE;
     }
-    [[nodiscard]] std::optional<Win32D3d9TextureCombiner> point_combiner() const noexcept {
-        const auto color_op = color.selected();
-        const auto alpha_op = alpha.selected();
+    [[nodiscard]] std::optional<Win32D3d9TextureCombiner> point_combiner(bool has_previous) const noexcept {
+        const auto color_op = color.selected(has_previous);
+        const auto alpha_op = alpha.selected(has_previous);
         if (!color_op || !alpha_op || address_u != D3DTADDRESS_CLAMP || address_v != D3DTADDRESS_CLAMP) {
             return std::nullopt;
         }
@@ -357,7 +375,8 @@ struct Stage0 {
     }
 };
 
-std::uint32_t set_stage0_op(Stage0& state, std::uint32_t selector, std::uint32_t value) noexcept {
+std::uint32_t set_stage_op(TextureStage& state, std::uint32_t selector, std::uint32_t value,
+                           bool has_previous, bool dual_texture) noexcept {
     switch (selector) {
     case D3DTSS_COLOROP:
     case D3DTSS_ALPHAOP:
@@ -375,17 +394,23 @@ std::uint32_t set_stage0_op(Stage0& state, std::uint32_t selector, std::uint32_t
         return S_OK;
     case D3DTSS_COLORARG2:
     case D3DTSS_ALPHAARG2:
-        if (value != D3DTA_DIFFUSE) {
+        if ((!dual_texture || value != D3DTA_CURRENT) && (has_previous || value != D3DTA_DIFFUSE)) {
             return invalid_call;
         }
-        (selector == D3DTSS_COLORARG2 ? state.color : state.alpha).diffuse_arg2 = true;
+        (selector == D3DTSS_COLORARG2 ? state.color : state.alpha).configured_arg2 = true;
+        return S_OK;
+    case D3DTSS_TEXCOORDINDEX:
+        if (!dual_texture || value > static_cast<std::uint32_t>(has_previous)) {
+            return invalid_call;
+        }
+        state.coordinate = value;
         return S_OK;
     default:
         return invalid_call;
     }
 }
 
-std::uint32_t set_stage0_sampler(Stage0& state, std::uint32_t selector, std::uint32_t value) noexcept {
+std::uint32_t set_stage_sampler(TextureStage& state, std::uint32_t selector, std::uint32_t value) noexcept {
     if (selector == D3DSAMP_MINFILTER || selector == D3DSAMP_MAGFILTER) {
         return value == D3DTEXF_POINT ? S_OK : invalid_call;
     }
@@ -412,7 +437,9 @@ struct Object {
     std::uint32_t fullscreen_window{};
     std::uint32_t fvf{};
     bool texture_uploaded{};
-    Stage0 stage0{};
+    std::array<TextureStage, 2> texture_stages{
+        TextureStage{}, TextureStage{.color = {D3DTOP_DISABLE}, .alpha = {D3DTOP_DISABLE}, .coordinate = 1},
+    };
     struct StreamSource {
         std::uint32_t buffer{};
         std::uint32_t offset{};
@@ -496,6 +523,7 @@ public:
           draw_backend_(optional_draw_backend(backend_.get())),
           explicit_clear_backend_(optional_explicit_clear_backend(backend_.get())),
           texture_backend_(optional_texture_backend(backend_.get())),
+          dual_texture_backend_(draw_backend_ && texture_backend_ ? optional_dual_texture_backend(backend_.get()) : nullptr),
           adapter_(std::move(adapter)), display_modes_(std::move(display_modes)), current_display_mode_(current_display_mode),
           frame_sink_(std::move(frame_sink)), headless_fullscreen_(std::move(headless_fullscreen)) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
@@ -529,6 +557,9 @@ public:
     [[nodiscard]] bool has_draw_backend() const noexcept { return draw_backend_ != nullptr; }
     [[nodiscard]] bool has_explicit_clear_backend() const noexcept { return explicit_clear_backend_ != nullptr; }
     [[nodiscard]] bool has_texture_backend() const noexcept { return texture_backend_ != nullptr; }
+    [[nodiscard]] std::uint32_t texture_stage_count() const noexcept {
+        return dual_texture_backend_ ? 2u : static_cast<std::uint32_t>(has_texture_backend());
+    }
 
 private:
     std::span<std::byte> output(const X86Memory& memory, std::uint32_t address, std::size_t size) const;
@@ -552,6 +583,7 @@ private:
     std::uint32_t clear_explicit_pair(const Object& device, Args args);
     std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
     std::uint32_t create_texture(Args args, const X86Memory& memory);
+    [[nodiscard]] bool supports_fvf(std::uint32_t fvf) const noexcept;
     std::uint32_t set_texture(Object& device, Args args);
     std::uint32_t lock_texture(const Object& texture, Args args, const X86Memory& memory);
     std::uint32_t unlock_texture(Object& texture, Args args, const X86Memory& memory);
@@ -584,6 +616,7 @@ private:
     Win32D3d9DrawBackend* const draw_backend_;
     Win32D3d9ExplicitClearBackend* const explicit_clear_backend_;
     Win32D3d9TextureBackend* const texture_backend_;
+    Win32D3d9DualTextureBackend* const dual_texture_backend_;
     Win32D3d9AdapterIdentity adapter_;
     const std::vector<Win32D3d9DisplayMode> display_modes_;
     const std::optional<Win32D3d9DisplayMode> current_display_mode_;
@@ -662,7 +695,9 @@ std::uint32_t Win32D3d9::Impl::release(std::uint32_t address) noexcept {
             release(parent);
             return 0;
         }
-        unbind_attachment(std::exchange(object.stage0.texture, 0u));
+        for (auto& stage : object.texture_stages) {
+            unbind_attachment(std::exchange(stage.texture, 0u));
+        }
         unbind_attachment(std::exchange(object.stream0.buffer, 0u));
         for (auto& current : object.current) {
             unbind_attachment(std::exchange(current, 0u));
@@ -853,8 +888,8 @@ std::uint32_t Win32D3d9::Impl::draw_triangles(const Object& device, std::uint32_
                                             std::size_t stride, VertexBytes vertex_bytes) {
     const auto [render_target, depth_target, secondary] = device.attachments;
     const bool virtual_fullscreen = device.fullscreen_window != 0;
-    const bool textured_fvf = device.fvf == xyzrhw_diffuse_tex1_fvf;
-    const auto vertex_size = textured_fvf ? xyzrhw_diffuse_tex1_stride : xyzrhw_diffuse_stride;
+    const bool textured_fvf = device.fvf == xyzrhw_diffuse_tex1_fvf || device.fvf == xyzrhw_diffuse_tex2_fvf;
+    const auto vertex_size = vertex_size_for_fvf(device.fvf);
     if (!draw_backend_ || !device.inside_scene || !device.fvf ||
         !render_target || !depth_target || is_locked(render_target) || presenting_device_ == address ||
         device.current[0] != render_target || device.current[1] != depth_target ||
@@ -878,25 +913,32 @@ std::uint32_t Win32D3d9::Impl::draw_triangles(const Object& device, std::uint32_
         return invalid_call;
     }
 
-    const Win32D3d9Surface* texture = nullptr;
-    Win32D3d9TextureCombiner combiner;
+    const auto& [first, second] = device.texture_stages;
+    const bool dual = second.color.operation != D3DTOP_DISABLE;
+    if (dual && (!dual_texture_backend_ || device.fvf != xyzrhw_diffuse_tex2_fvf || first.disabled())) {
+        return invalid_call;
+    }
+    std::array<const Win32D3d9Surface*, 2> textures{};
+    std::array<Win32D3d9TextureCombiner, 2> combiners{};
+    const auto active_stages = first.disabled() ? 0u : (dual ? 2u : 1u);
     if (textured_fvf) {
         if (!texture_backend_) {
             return invalid_call;
         }
-        if (!device.stage0.disabled()) {
-            const auto selected = device.stage0.point_combiner();
-            if (!selected || !device.stage0.texture || is_locked(device.stage0.texture)) {
+        for (std::size_t index = 0; index < active_stages; ++index) {
+            const auto& stage = device.texture_stages[index];
+            const auto selected = stage.point_combiner(index != 0);
+            if (!selected || !stage.texture || is_locked(stage.texture)) {
                 return invalid_call;
             }
-            const auto& bound = objects_.at(device.stage0.texture);
+            const auto& bound = objects_.at(stage.texture);
             if (!bound.texture_uploaded) {
                 return invalid_call;
             }
-            texture = bound.surface.get();
-            combiner = *selected;
+            textures[index] = bound.surface.get();
+            combiners[index] = *selected;
         }
-    } else if (device.stage0.texture && !device.stage0.disabled()) {
+    } else if (first.texture && !first.disabled()) {
         return invalid_call;
     }
 
@@ -909,7 +951,8 @@ std::uint32_t Win32D3d9::Impl::draw_triangles(const Object& device, std::uint32_
     const auto right = static_cast<float>(color.description.width) - 0.5f;
     const auto bottom = static_cast<float>(color.description.height) - 0.5f;
     const auto decode_and_draw = [&]<typename Vertex>() -> std::uint32_t {
-        constexpr bool with_uv = std::is_same_v<Vertex, Win32D3d9XyzrhwDiffuseTextureVertex>;
+        constexpr bool with_two_uvs = std::is_same_v<Vertex, Win32D3d9XyzrhwDiffuseDualTextureVertex>;
+        constexpr bool with_uv = with_two_uvs || std::is_same_v<Vertex, Win32D3d9XyzrhwDiffuseTextureVertex>;
         std::vector<Vertex> vertices;
         vertices.reserve(count);
         for (std::size_t index = 0; index < count; ++index) {
@@ -931,24 +974,40 @@ std::uint32_t Win32D3d9::Impl::draw_triangles(const Object& device, std::uint32_
                 if (!(u >= -limit && u <= limit && v >= -limit && v <= limit)) {
                     return invalid_call;
                 }
-                vertices.push_back({decoded.x, decoded.y, decoded.z, decoded.rhw, decoded.diffuse, u, v});
+                if constexpr (with_two_uvs) {
+                    const auto offset = 20 + 8 * second.coordinate;
+                    const auto u1 = component(offset);
+                    const auto v1 = component(offset + 4);
+                    if (!(u1 >= -limit && u1 <= limit && v1 >= -limit && v1 <= limit)) {
+                        return invalid_call;
+                    }
+                    vertices.push_back({decoded.x, decoded.y, decoded.z, decoded.rhw, decoded.diffuse, u, v, u1, v1});
+                } else {
+                    vertices.push_back({decoded.x, decoded.y, decoded.z, decoded.rhw, decoded.diffuse, u, v});
+                }
             } else {
                 vertices.push_back(decoded);
             }
         }
-        if constexpr (with_uv) {
-            return texture_backend_->draw_primitive_up_texture(*color.surface, *depth.surface, texture, vertices,
-                                                               device.draw_state, combiner);
+        if constexpr (with_two_uvs) {
+            return dual_texture_backend_->draw_primitive_up_dual_texture(*color.surface, *depth.surface, textures,
+                                                                       vertices, device.draw_state, combiners);
+        } else if constexpr (with_uv) {
+            return texture_backend_->draw_primitive_up_texture(*color.surface, *depth.surface, textures[0], vertices,
+                                                               device.draw_state, combiners[0]);
         } else {
             return draw_backend_->draw_primitive_up(*color.surface, *depth.surface, vertices, device.draw_state);
         }
     };
+    if (dual) {
+        return decode_and_draw.template operator()<Win32D3d9XyzrhwDiffuseDualTextureVertex>();
+    }
     return textured_fvf ? decode_and_draw.template operator()<Win32D3d9XyzrhwDiffuseTextureVertex>()
                         : decode_and_draw.template operator()<Win32D3d9XyzrhwDiffuseVertex>();
 }
 
 std::uint32_t Win32D3d9::Impl::draw_up(Object& device, Args args, const X86Memory& memory) {
-    const auto stride = device.fvf == xyzrhw_diffuse_tex1_fvf ? xyzrhw_diffuse_tex1_stride : xyzrhw_diffuse_stride;
+    const auto stride = vertex_size_for_fvf(device.fvf);
     if (args[1] != D3DPT_TRIANGLELIST || args[2] == 0 || args[2] > max_draw_triangles || !args[3] || args[4] != stride) {
         return invalid_call;
     }
@@ -993,8 +1052,8 @@ std::uint32_t Win32D3d9::Impl::write_device_caps(std::uint32_t type, std::uint32
         if (has_texture_backend() && has_draw_backend()) {
             write32(caps, offsetof(D3DCAPS9, MaxTextureWidth), win32_d3d9_stage0_texture_max_extent);
             write32(caps, offsetof(D3DCAPS9, MaxTextureHeight), win32_d3d9_stage0_texture_max_extent);
-            write32(caps, offsetof(D3DCAPS9, MaxTextureBlendStages), 1);
-            write32(caps, offsetof(D3DCAPS9, MaxSimultaneousTextures), 1);
+            write32(caps, offsetof(D3DCAPS9, MaxTextureBlendStages), texture_stage_count());
+            write32(caps, offsetof(D3DCAPS9, MaxSimultaneousTextures), texture_stage_count());
             write32(caps, offsetof(D3DCAPS9, TextureCaps), D3DPTEXTURECAPS_ALPHA);
             write32(caps, offsetof(D3DCAPS9, TextureFilterCaps), D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT);
             write32(caps, offsetof(D3DCAPS9, TextureAddressCaps), D3DPTADDRESSCAPS_CLAMP);
@@ -1159,8 +1218,13 @@ std::uint32_t Win32D3d9::Impl::create_texture(Args args, const X86Memory& memory
     return S_OK;
 }
 
+bool Win32D3d9::Impl::supports_fvf(std::uint32_t fvf) const noexcept {
+    return fvf == xyzrhw_diffuse_fvf || (texture_backend_ && fvf == xyzrhw_diffuse_tex1_fvf) ||
+           (dual_texture_backend_ && fvf == xyzrhw_diffuse_tex2_fvf);
+}
+
 std::uint32_t Win32D3d9::Impl::set_texture(Object& device, Args args) {
-    if (args[1]) {
+    if (args[1] >= texture_stage_count()) {
         return invalid_call;
     }
     if (args[2]) {
@@ -1171,8 +1235,10 @@ std::uint32_t Win32D3d9::Impl::set_texture(Object& device, Args args) {
         }
         entry->second.bound_standalone = true;
     }
-    const auto previous = std::exchange(device.stage0.texture, args[2]);
-    if (previous != args[2]) {
+    const auto previous = std::exchange(device.texture_stages[args[1]].texture, args[2]);
+    if (previous && std::ranges::none_of(device.texture_stages, [previous](const TextureStage& stage) {
+        return stage.texture == previous;
+    })) {
         unbind_attachment(previous);
     }
     return S_OK;
@@ -1224,7 +1290,7 @@ std::uint32_t Win32D3d9::Impl::make_vertex_buffer(Args args, const X86Memory& me
     const auto fvf = args[3];
     const auto pool = args[4];
     if (!size || (usage && usage != D3DUSAGE_WRITEONLY) || (pool != D3DPOOL_MANAGED && pool != D3DPOOL_DEFAULT) ||
-        (fvf && fvf != xyzrhw_diffuse_fvf && (!has_texture_backend() || fvf != xyzrhw_diffuse_tex1_fvf)) || args[6]) {
+        (fvf && !supports_fvf(fvf)) || args[6]) {
         return invalid_call;
     }
     if (size > max_vertex_buffer_bytes - vertex_buffer_bytes_) {
@@ -1729,11 +1795,21 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         case get_stream_source: return get_stream(object, args, memory);
         case set_texture_slot: return set_texture(object, args);
         case get_texture_slot:
-            return args[1] == 0 ? get_attachment(object, object.stage0.texture, args[2], memory, S_OK) : invalid_call;
+            return args[1] < texture_stage_count()
+                ? get_attachment(object, object.texture_stages[args[1]].texture, args[2], memory, S_OK)
+                : invalid_call;
         case set_texture_stage_state_slot:
-            return args[1] == 0 ? set_stage0_op(object.stage0, args[2], args[3]) : invalid_call;
+            if (args[1] < texture_stage_count()) {
+                return set_stage_op(object.texture_stages[args[1]], args[2], args[3], args[1] == 1,
+                                    dual_texture_backend_ != nullptr);
+            }
+            // Accept an explicit terminator after the last supported stage.
+            return dual_texture_backend_ && args[1] == 2 && args[3] == D3DTOP_DISABLE &&
+                           (args[2] == D3DTSS_COLOROP || args[2] == D3DTSS_ALPHAOP)
+                ? S_OK : invalid_call;
         case set_sampler_state_slot:
-            return args[1] == 0 ? set_stage0_sampler(object.stage0, args[2], args[3]) : invalid_call;
+            return args[1] < texture_stage_count()
+                ? set_stage_sampler(object.texture_stages[args[1]], args[2], args[3]) : invalid_call;
         case create_target: return create_surface(args[0], false, args, memory);
         case create_depth: return create_surface(args[0], true, args, memory);
         case get_back_buffer: {
@@ -1763,8 +1839,7 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             write32(output(memory, args[1], sizeof(std::uint32_t)), 0, 0);
             return S_OK;
         case set_fvf:
-            if (args[1] != xyzrhw_diffuse_fvf &&
-                (!has_texture_backend() || args[1] != xyzrhw_diffuse_tex1_fvf)) {
+            if (!supports_fvf(args[1])) {
                 return invalid_call;
             }
             object.fvf = args[1];
