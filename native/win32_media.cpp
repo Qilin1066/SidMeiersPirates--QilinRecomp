@@ -987,12 +987,20 @@ std::uint32_t Win32Media::Impl::wave(std::uint32_t slot, Args args, const X86Mem
 }
 
 void Win32Media::Impl::refresh_headers(WaveDevice& wave, const X86Memory& memory) {
+    struct Completion {
+        WaveHeader& header;
+        std::span<std::byte> bytes;
+    };
+    // A guest write fault must leave every completion pending for the next refresh.
+    std::vector<Completion> completed;
     for (auto& [address, header] : wave.headers) {
         if (header.state == WaveState::done) {
-            const auto bytes = memory.write(address, 32);
-            write32(bytes, 16, (read32(bytes, 16) | WHDR_DONE | WHDR_PREPARED) & ~WHDR_INQUEUE);
-            header.state = WaveState::prepared;
+            completed.push_back({header, memory.write(address, 32)});
         }
+    }
+    for (const auto& [header, bytes] : completed) {
+        write32(bytes, 16, (read32(bytes, 16) | WHDR_DONE | WHDR_PREPARED) & ~WHDR_INQUEUE);
+        header.state = WaveState::prepared;
     }
 }
 

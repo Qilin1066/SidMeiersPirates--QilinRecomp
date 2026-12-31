@@ -550,6 +550,50 @@ void wave_close_fault_preserves_headers() {
     }
 }
 
+void wave_completion_fault_preserves_headers() {
+    constexpr auto writable = Fixture::data + 0x120;
+    constexpr auto read_only = Fixture::separate_header;
+    constexpr auto audio = Fixture::data + 0x1a0;
+    constexpr auto position = Fixture::data + 0x1c0;
+    for (const auto headers : {std::array{read_only, writable}, std::array{writable, read_only}}) {
+        Fixture guest;
+        guest.put(format, 0x00020001);
+        guest.put(format + 4, 48000);
+        guest.put(format + 8, 192000);
+        guest.put(format + 12, 0x00100004);
+        check(guest.call("waveOutOpen", {out, 0, format, 0, 0, 0}) == MMSYSERR_NOERROR,
+              "Could not open waveform for completion fault test");
+        const auto wave = guest.get(out);
+        for (const auto header : headers) {
+            guest.put(header, audio);
+            guest.put(header + 4, 4);
+            check(guest.call("waveOutPrepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+                  guest.call("waveOutWrite", {wave, header, 32}) == MMSYSERR_NOERROR,
+                  "Could not queue waveform completion test header");
+        }
+        std::array<std::int16_t, 4> frames{};
+        guest.media->render_headless(frames);
+        guest.put(position, TIME_BYTES);
+        guest.put(position + 4, 0xffffffff);
+        guest.set_separate_header_writable(false);
+        check(guest.call("waveOutGetPosition", {wave, position, 12}) == MMSYSERR_INVALPARAM,
+              "Position accepted a read-only completed header");
+        for (const auto header : headers) {
+            check(guest.get(header + 16) == (WHDR_PREPARED | WHDR_INQUEUE),
+                  "Failed position query partially published waveform completion");
+        }
+        check(guest.get(position + 4) == 0xffffffff, "Failed position query modified its output");
+        guest.set_separate_header_writable(true);
+        check(guest.call("waveOutGetPosition", {wave, position, 12}) == MMSYSERR_NOERROR &&
+              guest.get(position + 4) == 8, "Position retry lost retired waveform bytes");
+        for (const auto header : headers) {
+            check(guest.get(header + 16) == (WHDR_PREPARED | WHDR_DONE),
+                  "Position retry did not publish both waveform completions");
+        }
+        check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Could not close the completed waveform");
+    }
+}
+
 void wave_position_units(Fixture& guest) {
     // Use stereo PCM at 32 kHz so both byte alignment and conversion from the 48 kHz render clock matter.
     guest.put(format, 0x00020001);
@@ -1888,6 +1932,7 @@ int main(int argc, char* argv[]) {
         wave_playback(waveform);
         wave_reset_fault_preserves_queue();
         wave_close_fault_preserves_headers();
+        wave_completion_fault_preserves_headers();
         Fixture rejected;
         rejected_audio_packets(rejected);
         Fixture replacement;
