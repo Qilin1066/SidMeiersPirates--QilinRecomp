@@ -36,6 +36,7 @@ struct Win32D3d9SurfaceDesc {
     std::uint32_t format;
     bool depth_stencil{};
     bool discardable{};
+    bool implicit_color{};
 };
 
 enum class Win32D3d9Filter { none, point, linear };

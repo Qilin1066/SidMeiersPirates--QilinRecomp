@@ -359,13 +359,14 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     const auto color_format = read32(presentation, 8);
     const auto depth_format = read32(presentation, 40);
     constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
-    if (color_format != D3DFMT_A8R8G8B8 || depth_format != D3DFMT_D24S8 ||
+    if ((color_format != D3DFMT_A8R8G8B8 && color_format != D3DFMT_X8R8G8B8) || depth_format != D3DFMT_D24S8 ||
         !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
         !backend_->supports_attachment_pair(color_format, depth_format)) {
         return unavailable;
     }
     constexpr std::size_t attachment_count = 2;
-    const std::array descriptions{Win32D3d9SurfaceDesc{width, height, color_format},
+    const std::array descriptions{Win32D3d9SurfaceDesc{.width = width, .height = height, .format = color_format,
+                                                      .implicit_color = true},
                                   Win32D3d9SurfaceDesc{width, height, depth_format, true}};
     std::array<std::unique_ptr<Win32D3d9Surface>, attachment_count> surfaces;
     for (std::size_t index = 0; index < attachment_count; ++index) {
@@ -446,6 +447,9 @@ std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene,
     const auto& dst = destination->second.description;
     if (src.depth_stencil != dst.depth_stencil) {
         return invalid_call;
+    }
+    if (src.format != dst.format && (src.format == D3DFMT_X8R8G8B8 || dst.format == D3DFMT_X8R8G8B8)) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
     const auto source_rect = read_rect(memory, args[2]);
     const auto destination_rect = read_rect(memory, args[4]);
@@ -541,12 +545,14 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
             switch (args[2]) {
             case D3DDEVTYPE_HAL:
-                // The windowed surface bridge exposes explicit BGRA8 color targets on the reported desktop.
-                if (args[5] && current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
-                    args[3] == current_display_mode_->format && args[4] == D3DFMT_A8R8G8B8) {
-                    return S_OK;
+                // X8 is available only in the opted-in windowed implicit attachment profile.
+                if (!args[5] || !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
+                    args[3] != current_display_mode_->format) {
+                    return unavailable;
                 }
-                return unavailable;
+                return args[4] == D3DFMT_A8R8G8B8 ||
+                       (args[4] == D3DFMT_X8R8G8B8 && backend_->supports_attachment_pair(args[4], D3DFMT_D24S8))
+                    ? S_OK : unavailable;
             case D3DDEVTYPE_REF:
             case D3DDEVTYPE_SW:
             case D3DDEVTYPE_NULLREF:
@@ -602,8 +608,13 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 return invalid_call;
             }
             const bool depth_stencil = supports_format(format, true);
-            if (!args[4] || args[5] != D3DMULTISAMPLE_NONE ||
-                !supports_format(format, depth_stencil) || !backend_->supports_surface_format(format, depth_stencil)) {
+            if (!args[4] || args[5] != D3DMULTISAMPLE_NONE || !supports_format(format, depth_stencil)) {
+                return unavailable;
+            }
+            if (!backend_->supports_surface_format(format, depth_stencil) &&
+                !(format == D3DFMT_X8R8G8B8 && current_display_mode_ &&
+                  current_display_mode_->format == D3DFMT_X8R8G8B8 &&
+                  backend_->supports_attachment_pair(format, D3DFMT_D24S8))) {
                 return unavailable;
             }
             if (args[6]) {
@@ -619,7 +630,8 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             switch (args[2]) {
             case D3DDEVTYPE_HAL:
                 if (current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
-                    args[3] == current_display_mode_->format && args[4] == D3DFMT_A8R8G8B8 &&
+                    args[3] == current_display_mode_->format &&
+                    (args[4] == D3DFMT_A8R8G8B8 || args[4] == D3DFMT_X8R8G8B8) &&
                     args[5] == D3DFMT_D24S8 && backend_->supports_attachment_pair(args[4], args[5])) {
                     return S_OK;
                 }

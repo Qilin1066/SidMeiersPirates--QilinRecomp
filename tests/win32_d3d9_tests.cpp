@@ -45,7 +45,8 @@ struct ProbeBackend final : Win32D3d9Backend {
     }
 
     bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override {
-        return offer_pair && color == D3DFMT_A8R8G8B8 && depth == D3DFMT_D24S8;
+        return offer_pair && (color == D3DFMT_A8R8G8B8 || (offer_opaque_pair && color == D3DFMT_X8R8G8B8)) &&
+               depth == D3DFMT_D24S8;
     }
 
     std::unique_ptr<Win32D3d9Surface> create_surface(const Win32D3d9SurfaceDesc& description) override {
@@ -62,7 +63,7 @@ struct ProbeBackend final : Win32D3d9Backend {
         ++pair_clears;
         const auto& a = static_cast<ProbeSurface&>(color).description;
         const auto& b = static_cast<ProbeSurface&>(depth).description;
-        check(!a.depth_stencil && b.depth_stencil && supports_attachment_pair(a.format, b.format) &&
+        check(a.implicit_color && !a.depth_stencil && b.depth_stencil && supports_attachment_pair(a.format, b.format) &&
               a.width == b.width && a.height == b.height, "Clear did not receive the matching implicit surfaces");
         return pair_result;
     }
@@ -98,6 +99,7 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t creations{};
     std::size_t pair_clears{};
     bool offer_pair{};
+    bool offer_opaque_pair{};
     bool fail_depth{};
     std::uint32_t pair_result{};
     mutable std::size_t format_queries{};
@@ -976,6 +978,45 @@ void verify_implicit_attachment_pair() {
     check(low_arena.method(explicit_color, 2, {}) == 0 && low_arena.method(explicit_device, 2, {}) == 0 &&
           low_arena.method(low_factory, 2, {}) == 0, "Arena rollback did not restore explicit surface and device slots");
     std::puts("PASS: windowed implicit attachment publication, stable retrieval, release and rollback");
+
+    Fixture opaque({}, current);
+    configure(opaque);
+    opaque.put(opaque.parameters + 8, D3DFMT_X8R8G8B8);
+    const auto opaque_factory = opaque.factory();
+    opaque.backend->offer_pair = true;
+    const auto check_type = [&](std::uint32_t windowed) {
+        return opaque.method(opaque_factory, 9, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8, windowed});
+    };
+    check(check_type(1) == not_available && create(opaque, opaque_factory) == not_available &&
+          !opaque.get(opaque.out) && opaque.backend->creations == 0,
+          "The alpha-bearing pair alone advertised X8 support");
+    opaque.backend->offer_opaque_pair = true;
+    check(check_type(1) == S_OK && check_type(0) == not_available &&
+          opaque.method(opaque_factory, 12, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8, D3DFMT_D24S8}) == S_OK &&
+          opaque.method(opaque_factory, 11, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 1, D3DMULTISAMPLE_NONE, opaque.out}) == S_OK &&
+          opaque.get(opaque.out) == 1 && opaque.method(opaque_factory, 10, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+          D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, D3DFMT_X8R8G8B8}) == not_available,
+          "The opted-in X8 profile lost its windowed, single-sample or implicit scope");
+    opaque.put(opaque.parameters + 32, 0);
+    check(create(opaque, opaque_factory) == invalid_call && !opaque.get(opaque.out),
+          "The X8 pair accepted a fullscreen device");
+    opaque.put(opaque.parameters + 32, 1);
+    check(create(opaque, opaque_factory) == S_OK && opaque.backend->pair_clears == 1,
+          "Windowed X8/D24S8 pair did not clear before publishing the device");
+    const auto opaque_device = opaque.get(opaque.out);
+    check(opaque.method(opaque_device, 18, {0, 0, D3DBACKBUFFER_TYPE_MONO, opaque.out}) == S_OK,
+          "Windowed X8 backbuffer could not be retrieved");
+    const auto opaque_color = opaque.get(opaque.out);
+    check(opaque.method(opaque_color, 12, {opaque.scratch}) == S_OK && opaque.get(opaque.scratch) == D3DFMT_X8R8G8B8,
+          "Opaque backbuffer exposed A8 or lost its D3D9 format");
+    const auto a8 = opaque.make_surface(opaque_device, D3DFMT_A8R8G8B8);
+    check(opaque.method(opaque_device, 34, {a8, 0, opaque_color, 0, D3DTEXF_POINT}) == not_available &&
+          opaque.method(opaque_device, 34, {opaque_color, 0, a8, 0, D3DTEXF_POINT}) == not_available &&
+          opaque.backend->calls == 0, "Cross-format color transfer escaped the guest boundary");
+    check(opaque.method(a8, 2, {}) == 0 && opaque.method(opaque_color, 2, {}) == 0 &&
+          opaque.method(opaque_device, 2, {}) == 0 && opaque.method(opaque_factory, 2, {}) == 0 &&
+          !opaque.backend->live, "The opaque implicit profile leaked its attachment pair");
+    std::puts("PASS: opaque windowed X8 attachment identity, scoped capability and transfer rejection");
 }
 
 void verify_arena_reuse() {

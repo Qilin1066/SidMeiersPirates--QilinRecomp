@@ -54,6 +54,8 @@ public:
     [[nodiscard]] bool supports_surface_format(std::uint32_t format, bool depth_stencil) const override;
     [[nodiscard]] bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override;
     std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface& color, Win32D3d9Surface& depth) override;
+    // Acquire an image created by this backend. Keep its device alive through the lease.
+    [[nodiscard]] VulkanSurfaceLease acquire_surface(const Win32D3d9Surface& surface) const;
 
 private:
     std::shared_ptr<VulkanSurfaceStore> store_;

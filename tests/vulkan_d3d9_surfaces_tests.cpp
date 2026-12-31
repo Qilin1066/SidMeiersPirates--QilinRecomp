@@ -41,6 +41,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     constexpr std::uint32_t destination_out = device_out + 8;
     constexpr std::uint32_t rectangle = base + 0x190;
     constexpr std::uint32_t alias_source = rectangle + 16;
+    constexpr std::uint32_t description_out = base + 0x200;
     constexpr std::uint32_t return_address = 0x00401234;
     constexpr std::uint32_t arena_offset = 0x1000;
     constexpr std::uint32_t arena_size = 0x7000;
@@ -95,31 +96,36 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                                              format}) == S_OK;
         };
         if (supports(D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8) && supports(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D24S8)) {
-            require(call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8,
-                                             D3DFMT_D24S8}) == S_OK, "Owned bridge did not expose the tested pair");
-            constexpr std::array<std::uint32_t, 14> paired{
-                4, 4, D3DFMT_A8R8G8B8, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
-            };
-            for (std::size_t index = 0; index < paired.size(); ++index) {
-                put(parameters + 4 * static_cast<std::uint32_t>(index), paired[index]);
+            constexpr std::array<std::uint32_t, 2> color_formats{D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8};
+            for (const auto format : color_formats) {
+                require(call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, format,
+                                                 D3DFMT_D24S8}) == S_OK, "Owned bridge did not expose the tested pair");
+                const std::array<std::uint32_t, 14> paired{
+                    4, 4, format, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+                };
+                for (std::size_t index = 0; index < paired.size(); ++index) {
+                    put(parameters + 4 * static_cast<std::uint32_t>(index), paired[index]);
+                }
+                require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                                 parameters, device_out}) == S_OK, "Owned Vulkan auto-depth CreateDevice failed");
+                const auto paired_device = get(device_out);
+                require(call(method(paired_device, 38), {paired_device, 0, source_out}) == S_OK &&
+                            call(method(paired_device, 40), {paired_device, destination_out}) == S_OK,
+                        "Owned windowed device did not expose its cleared pair");
+                const auto paired_color = get(source_out);
+                const auto paired_depth = get(destination_out);
+                require(paired_color != 0 && call(method(paired_color, 12), {paired_color, description_out}) == S_OK &&
+                            get(description_out) == format, "Owned Vulkan surface lost its guest color format");
+                require(paired_color != 0 && paired_depth != 0 && paired_color != paired_depth &&
+                            call(method(paired_device, 2), {paired_device}) == 2 &&
+                            call(method(paired_color, 2), {paired_color}) == 0 &&
+                            call(method(paired_depth, 2), {paired_depth}) == 0,
+                        "Owned implicit surfaces did not release their device pins");
+                for (std::size_t index = 0; index < paired.size(); ++index) {
+                    put(parameters + 4 * static_cast<std::uint32_t>(index), 0);
+                }
             }
-            require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
-                                             parameters, device_out}) == S_OK, "Owned Vulkan auto-depth CreateDevice failed");
-            const auto paired_device = get(device_out);
-            require(call(method(paired_device, 38), {paired_device, 0, source_out}) == S_OK &&
-                        call(method(paired_device, 40), {paired_device, destination_out}) == S_OK,
-                    "Owned windowed device did not expose its cleared pair");
-            const auto paired_color = get(source_out);
-            const auto paired_depth = get(destination_out);
-            require(paired_color != 0 && paired_depth != 0 && paired_color != paired_depth &&
-                        call(method(paired_device, 2), {paired_device}) == 2 &&
-                        call(method(paired_color, 2), {paired_color}) == 0 &&
-                        call(method(paired_depth, 2), {paired_depth}) == 0,
-                    "Owned implicit surfaces did not release their device pins");
-            for (std::size_t index = 0; index < paired.size(); ++index) {
-                put(parameters + 4 * static_cast<std::uint32_t>(index), 0);
-            }
-            std::puts("PASS: owned Vulkan CreateDevice published and released its windowed implicit attachments");
+            std::puts("PASS: owned Vulkan CreateDevice published and released its windowed A8 and X8 implicit attachments");
         } else {
             std::puts("SKIP: owned D3D9 implicit attachment profile requires X8 desktop, BGRA8 and D24S8");
         }
@@ -349,6 +355,68 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
     std::puts("PASS: exact 16 BGRA, D24 and S8 texels from first-use and repeated paired attachment clears");
 }
 
+void verify_implicit_color_alpha(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                                 std::uint32_t family) {
+    VulkanD3d9Surfaces backend(physical, device, family);
+    if (!backend.supports_attachment_pair(D3DFMT_A8R8G8B8, D3DFMT_D24S8)) {
+        std::puts("SKIP: implicit color alpha readback requires BGRA8 and D24S8");
+        return;
+    }
+    constexpr auto width = output_size.width;
+    constexpr auto height = output_size.height;
+    require(backend.supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8) &&
+                !backend.supports_surface_format(D3DFMT_X8R8G8B8, false) &&
+                !backend.create_surface({width, height, D3DFMT_X8R8G8B8}),
+            "Vulkan X8 support escaped its implicit attachment role");
+    const auto a8 = backend.create_surface({.width = width, .height = height, .format = D3DFMT_A8R8G8B8,
+                                            .implicit_color = true});
+    const auto x8 = backend.create_surface({.width = width, .height = height, .format = D3DFMT_X8R8G8B8,
+                                            .implicit_color = true});
+    const auto depth = backend.create_surface({width, height, D3DFMT_D24S8, true});
+    require(a8 && x8 && depth && backend.clear_attachment_pair(*a8, *depth) == S_OK &&
+                backend.clear_attachment_pair(*x8, *depth) == S_OK,
+            "Vulkan implicit A8/X8 pair initialization failed");
+    constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    require(backend.stretch_rect(*a8, *x8, {}) == unavailable && backend.stretch_rect(*x8, *a8, {}) == unavailable,
+            "Vulkan backend treated A8 and X8 as interchangeable");
+
+    constexpr auto byte_count = 2 * sizeof(Pixels);
+    const Readback readback(physical, device, byte_count);
+    const auto pool = device.createCommandPool({.queueFamilyIndex = family});
+    const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
+    const auto& command = commands.front();
+    const std::array surfaces{backend.acquire_surface(*a8), backend.acquire_surface(*x8)};
+    command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    for (std::size_t index = 0; index < surfaces.size(); ++index) {
+        const auto& surface = surfaces[index];
+        require(surface && surface->description().format == vk::Format::eB8G8R8A8Unorm,
+                "Guest implicit color did not use native BGRA8 storage");
+        image_barrier(command, *surface, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                      Stage::eAllCommands, Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
+        const vk::BufferImageCopy region{.bufferOffset = index * sizeof(Pixels),
+            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+            .imageExtent = {width, height, 1}};
+        command.copyImageToBuffer(surface->image(), Layout::eTransferSrcOptimal, *readback.buffer, region);
+        image_barrier(command, *surface, Layout::eTransferSrcOptimal, Layout::eGeneral,
+                      Stage::eCopy, Access::eTransferRead, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+    }
+    constexpr vk::MemoryBarrier2 host{
+        .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+        .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
+    };
+    command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+    command.end();
+    submit(device, family, command);
+    std::array<Pixels, 2> pixels{};
+    std::memcpy(pixels.data(), readback.storage.mapMemory(0, byte_count), byte_count);
+    readback.storage.unmapMemory();
+    for (std::size_t index = 0; index < pixels.front().size(); ++index) {
+        require(pixels[0][index] == 0 && pixels[1][index] == 0xff000000u,
+                "Implicit A8/X8 raw BGRA alpha did not match transparent/opaque semantics");
+    }
+    std::puts("PASS: exact 16 transparent A8 and 16 opaque X8 raw Vulkan BGRA texels");
+}
+
 void run(const std::shared_ptr<VulkanValidationLog>& validation) {
     const VulkanLoader loader;
     const auto instance = loader.create_instance({}, nullptr, validation.get());
@@ -363,6 +431,7 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
             const auto device = create_device(physical, adapter->queue_family);
             verify_gpu(physical, device, adapter->queue_family, validation);
             verify_paired_clear(physical, device, adapter->queue_family);
+            verify_implicit_color_alpha(physical, device, adapter->queue_family);
             return;
         }
     }

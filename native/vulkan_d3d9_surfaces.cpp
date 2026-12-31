@@ -64,7 +64,8 @@ DisplaySnapshot primary_display_snapshot() {
 
 class OwnedSurface final : public Win32D3d9Surface {
 public:
-    explicit OwnedSurface(std::shared_ptr<VulkanSurfaceStore> store) : store(std::move(store)) {}
+    OwnedSurface(std::shared_ptr<VulkanSurfaceStore> store, std::uint32_t guest_format)
+        : store(std::move(store)), guest_format(guest_format) {}
 
     ~OwnedSurface() override {
         if (id != VulkanSurfaceId{}) {
@@ -74,6 +75,7 @@ public:
 
     std::shared_ptr<VulkanSurfaceStore> store;
     VulkanSurfaceId id{};
+    const std::uint32_t guest_format;
     bool initialized{};
 };
 
@@ -85,7 +87,7 @@ std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexc
         default: return std::nullopt;
         }
     }
-    if (desc.format == D3DFMT_A8R8G8B8) {
+    if (desc.format == D3DFMT_A8R8G8B8 || (desc.format == D3DFMT_X8R8G8B8 && desc.implicit_color)) {
         return vk::Format::eB8G8R8A8Unorm;
     }
     return std::nullopt;
@@ -319,7 +321,7 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
     if (!surface_desc) {
         return nullptr;
     }
-    auto surface = std::make_unique<OwnedSurface>(store_);
+    auto surface = std::make_unique<OwnedSurface>(store_, description.format);
     try {
         surface->id = store_->create(*surface_desc);
     } catch (const vk::FormatNotSupportedError&) {
@@ -338,8 +340,13 @@ bool VulkanD3d9Surfaces::supports_surface_format(std::uint32_t format, bool dept
 }
 
 bool VulkanD3d9Surfaces::supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const {
-    return transfer_queue_ && color == D3DFMT_A8R8G8B8 && depth == D3DFMT_D24S8 &&
-           supports_surface_format(color, false) && supports_surface_format(depth, true);
+    return transfer_queue_ && (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) && depth == D3DFMT_D24S8 &&
+           supports_surface_format(D3DFMT_A8R8G8B8, false) && supports_surface_format(depth, true);
+}
+
+VulkanSurfaceLease VulkanD3d9Surfaces::acquire_surface(const Win32D3d9Surface& surface) const {
+    const auto* owned = dynamic_cast<const OwnedSurface*>(&surface);
+    return owned && owned->store == store_ ? store_->acquire(owned->id) : nullptr;
 }
 
 std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9Surface& color,
@@ -347,16 +354,19 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9
     if (!transfer_queue_) {
         return std::nullopt;
     }
-    auto* color_surface = dynamic_cast<OwnedSurface*>(&color);
-    auto* depth_surface = dynamic_cast<OwnedSurface*>(&depth);
-    if (!color_surface || !depth_surface || color_surface->store != store_ || depth_surface->store != store_) {
+    auto color_lease = acquire_surface(color);
+    auto depth_lease = acquire_surface(depth);
+    if (!color_lease || !depth_lease) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
-    const auto result = transfer_queue_->clear_attachments(store_->acquire(color_surface->id),
-        store_->acquire(depth_surface->id), color_surface->initialized, depth_surface->initialized);
+    auto& color_surface = static_cast<OwnedSurface&>(color);
+    auto& depth_surface = static_cast<OwnedSurface&>(depth);
+    const auto alpha = color_surface.guest_format == D3DFMT_X8R8G8B8 ? 1.0f : 0.0f;
+    const auto result = transfer_queue_->clear_attachments(std::move(color_lease), std::move(depth_lease),
+        color_surface.initialized, depth_surface.initialized, {.float32 = std::array{0.0f, 0.0f, 0.0f, alpha}});
     if (result == S_OK) {
-        color_surface->initialized = true;
-        depth_surface->initialized = true;
+        color_surface.initialized = true;
+        depth_surface.initialized = true;
     }
     return result;
 } catch (const vk::OutOfDeviceMemoryError&) {
@@ -371,6 +381,10 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
     auto* to = dynamic_cast<OwnedSurface*>(&destination);
     if (!from || !to || from->store != store_ || to->store != store_) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    if (from->guest_format != to->guest_format &&
+        (from->guest_format == D3DFMT_X8R8G8B8 || to->guest_format == D3DFMT_X8R8G8B8)) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
 
     try {
