@@ -193,7 +193,10 @@ private:
 };
 
 void print_trace(const Json& event) {
-    std::cerr << event.dump(-1, ' ', true, Json::error_handler_t::replace) << '\n' << std::flush;
+    auto line = event.dump(-1, ' ', true, Json::error_handler_t::replace);
+    line.push_back('\n');
+    // stderr flushes after each output operation. Emit the complete record in one write.
+    std::cerr.write(line.data(), static_cast<std::streamsize>(line.size()));
 }
 
 // The local compatibility objects never delegate COM activation or DxDiag work to the host.

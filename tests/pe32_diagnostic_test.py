@@ -4465,6 +4465,8 @@ def d3d9_create_device_fixture(path, mode):
             device_call(45, (2, None), 0)
             expect(bytes.fromhex("813f0000803f"))
             device_call(57, (7, 2), 0x8876086C)
+            device_call(57, (14, 0), 0)  # D3DRS_ZWRITEENABLE = FALSE.
+            device_call(57, (23, 8), 0)  # D3DRS_ZFUNC = D3DCMP_ALWAYS.
             code.extend(bytes.fromhex("83c440"))
         else:
             viewport = (2, 1, 4, 5, 0x3E800000, 0x3F400000)
@@ -5123,18 +5125,20 @@ def test_vulkan_d3d9_state(exe):
         events = list(map(json.loads, result.stderr.splitlines()))
         assert result.returncode == 0 and report_rows(report) == [], events
         capability, = [event for event in events if event.get("symbol") == "CheckDeviceFormat"]
-        expected_state_calls = {
-            "SetTransform": ("0x00000000", "set_transform_inputs", {"state": 2, "matrix_present": True}),
-            "GetTransform": ("0x00000000", "get_transform_inputs", {"state": 2, "matrix_present": True}),
-            "SetRenderState": ("0x8876086c", "set_render_state_inputs", {"state": 7, "value": 2}),
-        }
-        state_calls = [event for event in events if event.get("symbol") in expected_state_calls]
+        expected_state_calls = (
+            ("SetTransform", "0x00000000", "set_transform_inputs", {"state": 2, "matrix_present": True}),
+            ("GetTransform", "0x00000000", "get_transform_inputs", {"state": 2, "matrix_present": True}),
+            ("SetRenderState", "0x8876086c", "set_render_state_inputs", {"state": 7, "value": 2}),
+            ("SetRenderState", "0x00000000", "set_render_state_inputs", {"state": 14, "value": 0}),
+            ("SetRenderState", "0x00000000", "set_render_state_inputs", {"state": 23, "value": 8}),
+        )
+        methods = {expected[0] for expected in expected_state_calls}
+        state_calls = [event for event in events if event.get("symbol") in methods]
         if capability["result_eax"] == "0x00000000":
-            assert [event["symbol"] for event in state_calls] == list(expected_state_calls), events
-            for event in state_calls:
-                eax, field, inputs = expected_state_calls[event["symbol"]]
+            assert len(state_calls) == len(expected_state_calls), events
+            for event, (symbol, eax, field, inputs) in zip(state_calls, expected_state_calls):
                 assert event == {"event": "d3d9_call_return", "module": "d3d9.dll", "interface": "IDirect3DDevice9",
-                                 "symbol": event["symbol"], "eip": event["eip"], "guest_return": event["guest_return"],
+                                 "symbol": symbol, "eip": event["eip"], "guest_return": event["guest_return"],
                                  "result_eax": eax, field: inputs}, event
             print("PASS: checked transform and render-state selectors without exposing matrix contents")
         else:
