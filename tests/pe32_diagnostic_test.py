@@ -2637,10 +2637,25 @@ def d3d9_create_device_fixture(path, mode):
     expect(bytes.fromhex("85c0"), equal=False)
     code.extend(bytes.fromhex("89c38d7e38"))  # EBX holds the factory and EDI points to the returned device pointer.
     returns = []
-    for windowed in (1, 0):
-        code.extend(bytes.fromhex("c74620") + struct.pack("<I", windowed))
-        code.extend(bytes.fromhex("57566a006a006a016a00538b13ff5240"))  # IDirect3D9::CreateDevice slot 16.
+
+    def parameter(offset, value):
+        code.extend(bytes((0xC7, 0x46, offset)) + struct.pack("<I", value))
+
+    def create_device(*, invalid_parameters=False):
+        code.extend(bytes.fromhex("576a01" if invalid_parameters else "5756"))  # Output and parameters.
+        code.extend(bytes.fromhex("6a206a006a016a00538b13ff5240"))  # Other inputs and IDirect3D9 slot 16.
         returns.append(TEXT_RVA + len(code))
+
+    parameter(0, 709)
+    parameter(4, 363)
+    parameter(40, 75)  # D3DFMT_D24S8.
+    for windowed in (1, 0):
+        parameter(8, 21 if windowed else 22)  # A8R8G8B8 or X8R8G8B8.
+        parameter(16, 0 if windowed else 2)
+        parameter(20, 0 if windowed else 3)
+        parameter(32, windowed)
+        parameter(36, 0 if windowed else 1)
+        create_device()
         expected = 0 if windowed else 0x8876086C
         expect(b"\x3d" + struct.pack("<I", expected))
         expect(bytes.fromhex("833f00"), equal=not windowed)
@@ -2657,6 +2672,9 @@ def d3d9_create_device_fixture(path, mode):
         code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
         code.extend(bytes.fromhex("ff6210"))
     else:
+        create_device(invalid_parameters=True)
+        expect(bytes.fromhex("3d03400080"))  # E_POINTER without a trace of the invalid record.
+        expect(bytes.fromhex("833f00"))
         code.extend(bytes.fromhex("8b463c8b1050ff5208"))  # Release the device reference and its factory retention.
         expect(bytes.fromhex("85c0"))
         code.extend(bytes.fromhex("8b1353ff5208"))  # Release the remaining factory reference.
@@ -2702,12 +2720,25 @@ def test_vulkan_d3d9(exe):
             events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
             returned = [event for event in events if event["event"] == "d3d9_call_return"]
             assert [event["symbol"] for event in returned] == (
-                ["Direct3DCreate9", "CreateDevice", "CreateDevice"] + ([] if failed else ["Release", "Release"])
+                ["Direct3DCreate9", "CreateDevice", "CreateDevice"] +
+                ([] if failed else ["CreateDevice", "Release", "Release"])
             ), events
-            for event, offset, eax in zip(returned[1:3], returns, ("0x00000000", "0x8876086c")):
+            for index, (event, offset, eax) in enumerate(zip(returned[1:], returns,
+                                                            ("0x00000000", "0x8876086c", "0x80004003"))):
                 assert event["module"] == "d3d9.dll" and event["interface"] == "IDirect3D9", event
                 assert (int(event["guest_return"], 16) & 0xFFF) == offset - TEXT_RVA, event
                 assert event["result_eax"] == eax, event
+                if index < 2:
+                    windowed = index == 0
+                    assert event["create_device_inputs"] == {
+                        "adapter": 0, "device_type": 1, "behavior_flags": 32,
+                        "back_buffer_width": 709, "back_buffer_height": 363,
+                        "back_buffer_format": 21 if windowed else 22,
+                        "multisample_type": 0 if windowed else 2, "multisample_quality": 0 if windowed else 3,
+                        "windowed": windowed, "auto_depth_stencil": not windowed, "auto_depth_stencil_format": 75,
+                    }, event
+                else:
+                    assert "create_device_inputs" not in event, event
                 if failed:
                     entry = events[events.index(event) - 1]
                     assert entry["event"] == "iat_call_enter" and entry["symbol"] == "CreateDevice", events
@@ -2727,6 +2758,7 @@ def test_vulkan_d3d9(exe):
                     "event": "execution_complete", "guest_exit_code": 0,
                 }, events
         print("PASS: exact CreateDevice HRESULTs and no trace for an unsupported slot or non-executable return")
+        print("PASS: exact scalar CreateDevice inputs, with fields omitted for an unreadable presentation record")
         return 0
 
 

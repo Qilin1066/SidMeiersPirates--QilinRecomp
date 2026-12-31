@@ -140,6 +140,7 @@ struct ThunkEntryTrace {
         std::string_view interface_name;
         std::uint32_t thunk;
         std::uint32_t continuation;
+        std::optional<Json> create_device_inputs{};
     };
     std::optional<D3d9Return> pending{};
 
@@ -161,6 +162,18 @@ struct ThunkEntryTrace {
     }
 
 private:
+    static Json create_device_inputs(const X86ThreadState& thread, const X86Memory& memory) {
+        using pirates::x86_abi::read32;
+        const auto stack = memory.read(thread.esp, 8 * sizeof(std::uint32_t)); // Return address, this, six arguments.
+        const auto presentation = memory.read(read32(stack, 24), 56);     // Wire size of x86 D3DPRESENT_PARAMETERS.
+        return {{"adapter", read32(stack, 8)}, {"device_type", read32(stack, 12)},
+                {"behavior_flags", read32(stack, 20)}, {"back_buffer_width", read32(presentation, 0)},
+                {"back_buffer_height", read32(presentation, 4)}, {"back_buffer_format", read32(presentation, 8)},
+                {"multisample_type", read32(presentation, 16)}, {"multisample_quality", read32(presentation, 20)},
+                {"windowed", read32(presentation, 32) != 0}, {"auto_depth_stencil", read32(presentation, 36) != 0},
+                {"auto_depth_stencil_format", read32(presentation, 40)}};
+    }
+
     void remember_d3d9_call(const X86ThreadState& thread, const X86Memory& memory) noexcept {
         const auto identity = thunks.describe(thread.eip);
         if (!identity || identity->module != "d3d9.dll") {
@@ -180,6 +193,9 @@ private:
             if (VirtualQuery(image.data() + (continuation - image.base()), &page, sizeof(page)) &&
                 page.State == MEM_COMMIT && (page.Protect & executable) && !(page.Protect & PAGE_GUARD)) {
                 pending = D3d9Return{*symbol, identity->interface_name, thread.eip, continuation};
+                if (*symbol == "CreateDevice" && identity->interface_name == "IDirect3D9") {
+                    pending->create_device_inputs = create_device_inputs(thread, memory);
+                }
             }
         } catch (...) {
             // The dispatcher handles malformed guest frames independently of tracing.
@@ -192,6 +208,9 @@ private:
                        {"eip", hex32(call.thunk)}, {"guest_return", hex32(call.continuation)}, {"result_eax", hex32(eax)}};
             if (!call.interface_name.empty()) {
                 event["interface"] = call.interface_name;
+            }
+            if (call.create_device_inputs) {
+                event["create_device_inputs"] = *call.create_device_inputs;
             }
             print_trace(event);
         } catch (...) {
