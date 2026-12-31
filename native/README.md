@@ -115,6 +115,22 @@ The Win32 tests require a desktop session and a Vulkan 1.3 GPU with dynamic rend
 
 Each frame slot has an image-acquire semaphore and a submission fence. A render-ready semaphore belongs to each swapchain image and is reused after the image is reacquired and the submission waits on the new acquire semaphore. The presenter uses `VK_EXT_swapchain_maintenance1` presentation fences when available. The baseline path waits for queue idle during swapchain recreation and shutdown. [Khronos swapchain synchronization guide](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html).
 
+#### Cursor confinement lab check
+
+Use a linked presenter that supports `--host-cursor-clip` and a guest program that calls `ClipCursor`. The isolated D25 checkpoint listed in [the engineering status](../RECOMP_STATUS.md) provides this option. Run the presenter with `--vulkan --host-cursor-clip` and start the watcher with the linked program's process ID. Arrange the lab session so the presenter has foreground focus when the watcher begins sampling.
+
+```powershell
+python -B tools/watch_cursor_confinement.py --pid $presenterProcessId --seconds 60 --require-negative --require-dpi-change
+python -B tools/watch_cursor_confinement.py --self-test
+```
+
+1. Record `foreground_lock` with a proper clip inside the signed client and virtual desktop bounds.
+2. Physically Alt-Tab to an application that leaves the cursor unconfined, then back to the presenter. Record `background_release` and `foreground_relock`. A different background clip is logged separately because Windows exposes the rectangle without an owner.
+3. For the two optional checks, use a monitor arrangement that provides a negative screen coordinate and a second monitor with different DPI. Move the presenter between the monitors during the watch and record signed bounds and DPI while the clip is active.
+4. Keep the watcher log and record the physical action separately. Exit 0 requires all requested evidence. Exit 77 means the required sequence or monitor evidence was incomplete. Exit 1 indicates a query failure, a changed presenter identity, or a foreground return without a relock after an observed release.
+
+The watcher queries the existing presenter window and desktop. Its DPI awareness change applies only to the watcher's thread. The self-test uses synthetic snapshots and runs without a desktop or a GPU.
+
 `--histogram` draws the most recent 120 accepted host presentation intervals in 16 buckets. Each regular bucket spans 4 ms, and the final bucket includes 60 ms and up.
 
 Export the synthetic replay frame on Windows or Linux by passing a decimal or hexadecimal 32-bit state and a PPM output path.
