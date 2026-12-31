@@ -84,7 +84,7 @@ enum class Api : std::uint32_t {
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
     RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
     CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi, GetCursor, SetCursor,
-    InterlockedDecrement
+    InterlockedDecrement, GetUserDefaultLangId
 };
 
 struct Definition {
@@ -184,10 +184,11 @@ constexpr std::array definitions{
     Definition{"user32.dll", "GetCursor", 0, 0},
     Definition{"user32.dll", "SetCursor", 1, 0},
     Definition{"kernel32.dll", "InterlockedDecrement", 1, 0},
+    Definition{"kernel32.dll", "GetUserDefaultLangID", 0, 0},
 };
 constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
 constexpr auto end_mapping_api = static_cast<std::size_t>(Api::UnmapFileView) + 1;
-static_assert(definitions.size() == static_cast<std::size_t>(Api::InterlockedDecrement) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::GetUserDefaultLangId) + 1);
 
 bool is_mapping_api(std::size_t index) noexcept {
     return index >= first_mapping_api && index < end_mapping_api;
@@ -2417,6 +2418,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return guest_process_id;
     case Api::GetCurrentThreadId:
         return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
+    case Api::GetUserDefaultLangId:
+        return static_cast<std::uint32_t>(::GetUserDefaultLangID());
     case Api::TlsAlloc:
     case Api::TlsGetValue:
     case Api::TlsSetValue:

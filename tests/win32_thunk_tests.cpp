@@ -1554,6 +1554,29 @@ void interlocked_decrement_calls(Win32Thunks& runtime) {
     std::puts("PASS: Win32 InterlockedDecrement wrap, exact bounds and 4096 atomic decrements");
 }
 
+void user_language_calls(Win32Thunks& runtime) {
+    constexpr std::string_view api = "GetUserDefaultLangID";
+    constexpr auto guard = 0x7e53a1b9u;
+    constexpr auto last_error = ERROR_BUSY;
+    const auto imports = Win32Thunks::imports();
+    const auto entry = std::ranges::find(imports, pirates::Pe32ImportSymbol{api}, &pirates::Pe32ImportThunk::symbol);
+    check(entry != imports.end() && entry != imports.begin() && entry->module == "kernel32.dll" &&
+          (entry - 1)->symbol == pirates::Pe32ImportSymbol{std::string_view{"InterlockedDecrement"}} &&
+          entry->guest_address == (entry - 1)->guest_address + 16, "User language import changed existing thunk addresses");
+
+    Guest guest;
+    guest.put(Guest::stack - 4, guard);
+    guest.put(Guest::stack + 4, guard);
+    guest.put(Guest::data, guard);
+    guest.cpu.eax = 0xffff0000u;
+    guest.cpu.last_error = last_error;
+    const auto native = static_cast<std::uint32_t>(::GetUserDefaultLangID());
+    check(guest.call(runtime, api, {}) == native && guest.cpu.last_error == last_error &&
+          guest.get(Guest::stack - 4) == guard && guest.get(Guest::stack + 4) == guard && guest.get(Guest::data) == guard,
+          "GetUserDefaultLangID did not return the native LANGID as an unsigned EAX or preserve guest state");
+    std::printf("PASS: native user default LANGID 0x%04x with guest LastError and stack preserved\n", native);
+}
+
 void critical_calls(Win32Thunks& runtime) {
     constexpr auto address = Guest::data;
     Guest guest;
@@ -3237,6 +3260,7 @@ int main(int argc, char** argv) {
         dynamic_tls_calls(data.path);
         guest_thread_calls(data.path);
         interlocked_decrement_calls(runtime);
+        user_language_calls(runtime);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         session_notification_calls(data.path);
