@@ -36,6 +36,15 @@ std::optional<GraphicsAdapter> find_graphics_queue(const vk::raii::PhysicalDevic
 vk::raii::Device create_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
                                std::span<const char* const> extensions = {});
 
+struct Maintenance5Device {
+    vk::raii::Device device;
+    bool maintenance5_enabled;
+};
+
+// The returned flag describes the features actually enabled on the logical device.
+[[nodiscard]] Maintenance5Device create_device_with_optional_maintenance5(const vk::raii::PhysicalDevice& physical,
+                                                                          std::uint32_t family);
+
 // SPIR-V must have passed validation for the selected Vulkan environment.
 vk::raii::ShaderModule create_shader_module(const vk::raii::Device& device,
                                            std::span<const std::uint32_t> validated_spirv,

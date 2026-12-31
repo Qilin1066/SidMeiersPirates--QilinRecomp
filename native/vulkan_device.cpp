@@ -3,6 +3,7 @@
 #include "vulkan_portability.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <format>
@@ -94,16 +95,20 @@ std::optional<GraphicsAdapter> find_graphics_queue(const vk::raii::PhysicalDevic
     return std::nullopt;
 }
 
-vk::raii::Device create_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
-                               std::span<const char* const> extensions) {
+namespace {
+
+vk::raii::Device create_logical_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
+                                      std::span<const char* const> extensions,
+                                      std::span<const vk::ExtensionProperties> advertised,
+                                      void* additional_features = nullptr) {
     constexpr float priority = 1.0f;
     const vk::DeviceQueueCreateInfo queue_info{
         .queueFamilyIndex = family,
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
-    const vk::PhysicalDeviceVulkan13Features features{.synchronization2 = VK_TRUE};
-    const auto enabled = detail::device_extensions(extensions, physical.enumerateDeviceExtensionProperties());
+    const vk::PhysicalDeviceVulkan13Features features{.pNext = additional_features, .synchronization2 = VK_TRUE};
+    const auto enabled = detail::device_extensions(extensions, advertised);
     return physical.createDevice(vk::DeviceCreateInfo{
         .pNext = &features,
         .queueCreateInfoCount = 1,
@@ -111,6 +116,29 @@ vk::raii::Device create_device(const vk::raii::PhysicalDevice& physical, std::ui
         .enabledExtensionCount = static_cast<std::uint32_t>(enabled.size()),
         .ppEnabledExtensionNames = enabled.data(),
     });
+}
+
+} // namespace
+
+vk::raii::Device create_device(const vk::raii::PhysicalDevice& physical, std::uint32_t family,
+                               std::span<const char* const> extensions) {
+    return create_logical_device(physical, family, extensions, physical.enumerateDeviceExtensionProperties());
+}
+
+Maintenance5Device create_device_with_optional_maintenance5(const vk::raii::PhysicalDevice& physical,
+                                                            std::uint32_t family) {
+    const auto advertised = physical.enumerateDeviceExtensionProperties();
+    const auto has_extension = std::ranges::any_of(advertised, [](const auto& extension) {
+        return std::string_view(extension.extensionName.data()) == VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
+    });
+    if (has_extension &&
+        physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceMaintenance5FeaturesKHR>()
+            .get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5) {
+        constexpr std::array extensions{VK_KHR_MAINTENANCE_5_EXTENSION_NAME};
+        vk::PhysicalDeviceMaintenance5FeaturesKHR features{.maintenance5 = VK_TRUE};
+        return {create_logical_device(physical, family, extensions, advertised, &features), true};
+    }
+    return {create_logical_device(physical, family, {}, advertised), false};
 }
 
 VulkanLoader::VulkanLoader() {
