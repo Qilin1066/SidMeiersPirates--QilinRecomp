@@ -119,6 +119,29 @@ void check_guards_and_address_limit() {
     throw std::runtime_error("Guest heap accepted an arena that wraps the guest address space");
 }
 
+void check_address_order_after_resize_and_coalescing() {
+    constexpr std::uint32_t base = 0x60003;
+    std::array<std::byte, 160> arena{};
+    GuestHeap heap(arena, base);
+    const auto first = heap.allocate(25);
+    const auto second = heap.allocate(8);
+    const auto third = heap.allocate(1);
+    check(first.address == base + 13 && second.address == base + 61 && third.address == base + 85,
+          "Alignment padding changed first-fit guest addresses");
+    check(heap.reallocate(first.address, 1, false, true).address == first.address,
+          "In-place shrink could not make a usable aligned gap");
+    const auto room = heap.allocate(0);
+    check(room.address == base + 37 && heap.free(room.address) == GuestHeapStatus::ok &&
+              heap.reallocate(first.address, 25, false, true).address == first.address,
+          "First-fit lost the freed space or could not reclaim it during growth");
+    const auto fourth = heap.allocate(1);
+    check(fourth.address == base + 109 && heap.free(second.address) == GuestHeapStatus::ok &&
+              heap.free(third.address) == GuestHeapStatus::ok,
+          "Heap reused an unusable padding sliver or could not coalesce neighbors");
+    const auto coalesced = heap.allocate(30);
+    check(coalesced.address == second.address, "Coalescing omitted alignment padding or changed address order");
+}
+
 void check_concurrent_allocations() {
     constexpr std::uint32_t base = 0x50000;
     std::array<std::byte, 512> arena{};
@@ -157,6 +180,7 @@ int main() {
         check_allocation_and_reuse();
         check_resize_and_exhaustion();
         check_guards_and_address_limit();
+        check_address_order_after_resize_and_coalescing();
         check_concurrent_allocations();
         std::cout << "Guest heap alignment, reuse, resize, guards and concurrent ownership passed\n";
         return 0;

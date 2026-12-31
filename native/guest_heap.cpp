@@ -4,7 +4,6 @@
 #include <cstring>
 #include <iterator>
 #include <new>
-#include <optional>
 #include <stdexcept>
 
 namespace pirates {
@@ -18,8 +17,8 @@ constexpr std::byte back_guard{0x5a};
 constexpr std::byte released{0xdd};
 constexpr std::byte uninitialized{0xcd};
 
-std::size_t physical_size(std::uint32_t bytes) {
-    return std::max<std::uint32_t>(bytes, 1);
+std::size_t physical_size(std::size_t bytes) {
+    return std::max<std::size_t>(bytes, 1);
 }
 
 } // namespace
@@ -31,26 +30,51 @@ GuestHeap::GuestHeap(std::span<std::byte> arena, std::uint32_t guest_base)
     }
 }
 
+std::optional<std::size_t> GuestHeap::fit(std::size_t begin, std::size_t limit, std::size_t payload_bytes) const noexcept {
+    const auto after_guard = static_cast<std::uint64_t>(guest_base_) + begin + guard_bytes;
+    const auto payload = ((after_guard + alignment - 1) & ~(alignment - 1)) - guest_base_;
+    if (payload <= limit && std::uint64_t{payload_bytes} + guard_bytes <= limit - payload) {
+        return static_cast<std::size_t>(payload);
+    }
+    return std::nullopt;
+}
+
+void GuestHeap::resize_gap(std::size_t old_begin, std::size_t begin, std::size_t limit) {
+    const auto gap = std::ranges::lower_bound(free_ranges_, old_begin, {}, &FreeRange::begin);
+    if (gap != free_ranges_.end() && gap->begin == old_begin) {
+        if (fit(begin, limit, 1)) {
+            *gap = {begin, limit};
+        } else {
+            free_ranges_.erase(gap);
+        }
+    } else if (fit(begin, limit, 1)) {
+        free_ranges_.insert(gap, {begin, limit});
+    }
+}
+
 GuestHeap::Blocks::iterator GuestHeap::reserve(std::uint32_t bytes) {
-    const auto needed = static_cast<std::uint64_t>(physical_size(bytes)) + guard_bytes;
-    const auto fit = [&](std::size_t begin, std::size_t limit) -> std::optional<std::size_t> {
-        const auto after_guard = static_cast<std::uint64_t>(guest_base_) + begin + guard_bytes;
-        const auto payload = ((after_guard + alignment - 1) & ~(alignment - 1)) - guest_base_;
-        if (payload <= limit && needed <= limit - payload) {
-            return static_cast<std::size_t>(payload);
-        }
-        return std::nullopt;
-    };
-    std::size_t begin = 0;
+    const auto size = physical_size(bytes);
     try {
-        for (auto block = blocks_.begin(); block != blocks_.end(); ++block) {
-            if (const auto offset = fit(begin, block->first - guard_bytes)) {
-                return blocks_.emplace_hint(block, *offset, Block{bytes});
+        if (blocks_.empty() && free_ranges_.empty()) {
+            if (!fit(0, arena_.size(), size)) {
+                return blocks_.end();
             }
-            begin = block->first + physical_size(block->second.bytes) + guard_bytes;
+            free_ranges_.reserve(2);
+            free_ranges_.push_back({0, arena_.size()});
         }
-        if (const auto offset = fit(begin, arena_.size())) {
-            return blocks_.emplace_hint(blocks_.end(), *offset, Block{bytes});
+        for (std::size_t index = 0; index < free_ranges_.size(); ++index) {
+            const auto gap = free_ranges_[index];
+            if (const auto offset = fit(gap.begin, gap.limit, size)) {
+                const auto capacity = blocks_.size() + 2; // One gap per future block, plus one.
+                if (free_ranges_.capacity() < capacity) {
+                    const auto doubled = std::min(free_ranges_.capacity() * 2, free_ranges_.max_size());
+                    free_ranges_.reserve(std::max(capacity, doubled));
+                }
+                const auto block = blocks_.emplace(*offset, Block{bytes}).first;
+                // First-fit only leaves alignment padding before the front guard.
+                resize_gap(gap.begin, *offset + size + guard_bytes, gap.limit);
+                return block;
+            }
         }
     } catch (const std::bad_alloc&) {
         return blocks_.end();
@@ -81,8 +105,18 @@ void GuestHeap::write_guards(Blocks::const_iterator block) {
 }
 
 void GuestHeap::release(Blocks::iterator block) {
-    std::ranges::fill(arena_.subspan(block->first - guard_bytes, physical_size(block->second.bytes) + 2 * guard_bytes),
-                      released);
+    const auto next = std::next(block);
+    const auto limit = next == blocks_.end() ? arena_.size() : next->first - guard_bytes;
+    std::size_t begin = 0;
+    if (block != blocks_.begin()) {
+        const auto previous = std::prev(block);
+        begin = previous->first + physical_size(previous->second.bytes) + guard_bytes;
+    }
+    const auto size = physical_size(block->second.bytes);
+    std::ranges::fill(arena_.subspan(block->first - guard_bytes, size + 2 * guard_bytes), released);
+    const auto first = std::ranges::lower_bound(free_ranges_, begin, {}, &FreeRange::begin);
+    const auto last = std::ranges::lower_bound(first, free_ranges_.end(), limit, {}, &FreeRange::begin);
+    free_ranges_.insert(free_ranges_.erase(first, last), {begin, limit});
     blocks_.erase(block);
 }
 
@@ -116,6 +150,11 @@ GuestHeapResult GuestHeap::reallocate(std::uint32_t address, std::uint32_t bytes
     if (static_cast<std::uint64_t>(physical_size(bytes)) + guard_bytes <= limit - old->first) {
         const auto old_size = physical_size(old->second.bytes);
         const auto new_size = physical_size(bytes);
+        const auto old_end = old->first + old_size + guard_bytes;
+        const auto new_end = old->first + new_size + guard_bytes;
+        if (old_end != new_end) {
+            resize_gap(old_end, new_end, limit);
+        }
         if (new_size < old_size) {
             std::ranges::fill(arena_.subspan(old->first + new_size, old_size - new_size + guard_bytes), released);
         }

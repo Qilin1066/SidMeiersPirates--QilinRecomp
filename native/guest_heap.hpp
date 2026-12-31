@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <vector>
 
 namespace pirates {
 
@@ -41,8 +43,15 @@ private:
     };
 
     using Blocks = std::map<std::size_t, Block>;
+    struct FreeRange {
+        std::size_t begin;
+        std::size_t limit;
+    };
 
     Blocks::iterator reserve(std::uint32_t bytes);
+    [[nodiscard]] std::optional<std::size_t> fit(std::size_t begin, std::size_t limit,
+                                                 std::size_t payload_bytes) const noexcept;
+    void resize_gap(std::size_t old_begin, std::size_t begin, std::size_t limit);
     Blocks::iterator find(std::uint32_t address);
     bool guards_intact(Blocks::iterator block);
     void write_guards(Blocks::const_iterator block);
@@ -53,6 +62,9 @@ private:
     std::uint32_t guest_base_;
     std::mutex mutex_;
     Blocks blocks_;
+    // Only gaps that can fit an aligned payload and both guards enter this index.
+    // Allocation reserves capacity for every possible gap at the new live block count.
+    std::vector<FreeRange> free_ranges_;
 };
 
 } // namespace pirates
