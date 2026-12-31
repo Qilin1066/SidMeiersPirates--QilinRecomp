@@ -18,8 +18,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <set>
 #include <system_error>
 #include <vector>
@@ -102,6 +104,7 @@ public:
     std::uint32_t crt_data_address() const noexcept { return teb_address_ + 3 * page_size; }
     std::uint32_t crt_arguments_address() const noexcept { return crt_data_address() + page_size; }
     std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
+    X87Return push_x87_return(double value);
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     std::uint32_t register_exit_callback(std::uint32_t target);
     void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory);
@@ -338,7 +341,10 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image, bool vulkan_d3
     reg(UC_X86_REG_SS, 16);
     reg(UC_X86_REG_FS, 24);
     reg(UC_X86_REG_EFLAGS, 0x202);
-    reg(UC_X86_REG_FPCW, x86::X87State{}.control);
+    constexpr x86::X87State x87_reset{};
+    reg(UC_X86_REG_FPCW, x87_reset.control);
+    reg(UC_X86_REG_FPSW, x87_reset.status);
+    reg(UC_X86_REG_FPTAG, x87_reset.tag);
     reg(UC_X86_REG_MXCSR, x86::SseState{}.mxcsr);
 
     initial_.esp = stack_base_ + static_cast<std::uint32_t>(frame);
@@ -428,6 +434,49 @@ std::uint32_t DiagnosticCpu::Impl::control_fp(std::uint32_t value, std::uint32_t
         return crt_all_exceptions_masked | (precision == x87_precision_53 ? crt_precision_53 : 0);
     }
     throw std::runtime_error("Unsupported diagnostic _controlfp mask or precision");
+}
+
+DiagnosticCpu::X87Return DiagnosticCpu::Impl::push_x87_return(double value) {
+    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559 &&
+                  std::endian::native == std::endian::little);
+    constexpr std::uint16_t exception_mask = 0x003f;
+    constexpr std::uint16_t condition_c1 = 0x0200;
+    constexpr std::uint16_t top_mask = 0x3800;
+    constexpr unsigned top_shift = 11;
+    std::uint16_t status{}, tag{}, control{};
+    constexpr std::array<int, 3> read_ids{UC_X86_REG_FPSW, UC_X86_REG_FPTAG, UC_X86_REG_FPCW};
+    std::array<void*, 3> read_values{&status, &tag, &control};
+    checked(uc_reg_read_batch(engine_.get(), read_ids.data(), read_values.data(), 3), "Read guest x87 return state");
+    if ((status & exception_mask & ~control) != 0) {
+        return X87Return::pending_exception;
+    }
+    const auto slot = (((status & top_mask) >> top_shift) + 7u) & 7u;
+    const auto slot_tag = 3u << (2u * slot);
+    if ((tag & slot_tag) != slot_tag) {
+        return X87Return::stack_full;
+    }
+
+    constexpr auto fraction_mask = (std::uint64_t{1} << 52) - 1;
+    const auto bits = std::bit_cast<std::uint64_t>(value);
+    const auto fraction = bits & fraction_mask;
+    const auto exponent = (bits >> 52) & 0x7ff;
+    if (exponent == 0x7ff || (!exponent && fraction)) {
+        throw std::invalid_argument("Expected a finite normal or zero x87 return value");
+    }
+    const auto mantissa = exponent ? ((fraction | (std::uint64_t{1} << 52)) << 11) : 0;
+    const auto sign = (bits >> 48) & 0x8000;
+    const auto sign_and_exponent = static_cast<std::uint16_t>(sign | (exponent ? exponent + (16383 - 1023) : 0));
+    alignas(std::uint64_t) std::array<std::byte, 10> extended{};
+    std::memcpy(extended.data(), &mantissa, sizeof(mantissa));
+    std::memcpy(extended.data() + sizeof(mantissa), &sign_and_exponent, sizeof(sign_and_exponent));
+
+    // FP registers are physical; the tag write only changes whether a slot is empty.
+    status = static_cast<std::uint16_t>((status & ~(top_mask | condition_c1)) | (slot << top_shift));
+    tag = static_cast<std::uint16_t>(tag & ~slot_tag);
+    const std::array<int, 3> write_ids{UC_X86_REG_FP0 + static_cast<int>(slot), UC_X86_REG_FPTAG, UC_X86_REG_FPSW};
+    const std::array<void*, 3> write_values{extended.data(), &tag, &status};
+    checked(uc_reg_write_batch(engine_.get(), write_ids.data(), write_values.data(), 3), "Push guest x87 return value");
+    return X87Return::pushed;
 }
 
 void DiagnosticCpu::Impl::begin_initializers(X86ThreadState& thread, const X86Memory& memory) {
@@ -666,6 +715,8 @@ Json DiagnosticCpu::snapshot() const { return impl_->snapshot(); }
 std::uint32_t DiagnosticCpu::control_fp(std::uint32_t value, std::uint32_t mask) {
     return impl_->control_fp(value, mask);
 }
+
+DiagnosticCpu::X87Return DiagnosticCpu::push_x87_return(double value) { return impl_->push_x87_return(value); }
 
 void DiagnosticCpu::begin_initializers(X86ThreadState& thread, const X86Memory& memory) {
     impl_->begin_initializers(thread, memory);

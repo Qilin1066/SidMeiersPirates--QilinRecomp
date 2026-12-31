@@ -14,6 +14,8 @@ inline constexpr std::uint32_t diagnostic_crt_data_exports = 0xf1400000;
 
 class DiagnosticCpu {
 public:
+    enum class X87Return { pushed, stack_full, pending_exception };
+
     struct ExecutionStop {
         enum class Reason { instruction_budget, slice_timeout };
         Reason reason;
@@ -37,6 +39,7 @@ public:
     [[nodiscard]] std::uint32_t crt_data_address() const noexcept;
     [[nodiscard]] std::uint32_t crt_arguments_address() const noexcept;
     [[nodiscard]] std::uint32_t control_fp(std::uint32_t value, std::uint32_t mask);
+    [[nodiscard]] X87Return push_x87_return(double value);
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     [[nodiscard]] std::uint32_t register_exit_callback(std::uint32_t target);
     void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory);

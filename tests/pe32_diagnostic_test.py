@@ -1291,6 +1291,145 @@ def atoi_fixture(path, *, invalid=None):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def atof_fixture(path, mode):
+    atoi_fixture(path, invalid=0)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW + 0xD0:IDATA_RAW + 0xD7] = b"\0\0atof\0"
+    code = bytearray(bytes.fromhex("89e583ec20"))  # mov ebp,esp / sub esp,32
+    relocations = []
+    cursor = 0x140
+
+    def push_text(text):
+        nonlocal cursor
+        code.append(0x68)
+        if isinstance(text, int):
+            code.extend(struct.pack("<I", text))
+            return
+        value = text + b"\0"
+        assert IDATA_RAW + cursor + len(value) <= RELOC_RAW
+        image[IDATA_RAW + cursor:IDATA_RAW + cursor + len(value)] = value
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + cursor))
+        cursor += len(value)
+
+    def call(slot):
+        code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + slot))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))  # je next / ud2
+
+    def expect_word(offset, value):
+        expect(bytes.fromhex("66817c24") + struct.pack("<BH", offset, value))
+
+    def expect_dword(offset, value):
+        expect(bytes.fromhex("817c24") + struct.pack("<BI", offset, value))
+
+    def parse(text, *, check_call=False):
+        push_text(text)
+        if check_call:
+            code.extend(b"\xb8" + struct.pack("<I", REGISTER_MARKER))
+        call(FIXTURE_IAT)
+        code.extend(bytes.fromhex("83c404"))
+        if check_call:
+            expect(b"\x3d" + struct.pack("<I", REGISTER_MARKER))
+            expect(bytes.fromhex("8d54242039ea"))  # lea edx,[esp+32] / cmp edx,ebp
+
+    def expect_value(text, value):
+        parse(text)
+        code.extend(bytes.fromhex("dd1c24"))  # fstp qword [esp]
+        expect_dword(0, value & 0xFFFFFFFF)
+        expect_dword(4, value >> 32)
+
+    def set_native_locale(category):
+        push_text(b"")
+        code.extend(bytes((0x6A, category)))
+        call(FIXTURE_IAT + 4)
+        code.extend(bytes.fromhex("83c40885c075020f0b"))  # caller cleanup / assert non-null
+
+    if mode == "ordinary":
+        code.extend(bytes.fromhex("6a00"))
+        call(KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError to 6.
+        for text, value in (
+            (b" \r\n\v\f\t+0042.125tail", 0x4045100000000000),
+            (b"-123.45xyz", 0xC05EDCCCCCCCCCCD),
+            (b"-.125", 0xBFC0000000000000),
+            (b"-1.25E-3rest", 0xBF547AE147AE147B),
+            (b"1.25d+3rest", 0x4093880000000000),
+            (b"4.5e-x", 0x4012000000000000),
+            (b"-0.0e+6", 0x8000000000000000),
+            (b"-0x1.8p4", 0x8000000000000000),
+            (b"-.", 0),
+            (b"nan(145)", 0),
+            (b"1.7976931348623157e308", 0x7FEFFFFFFFFFFFFF),
+        ):
+            expect_value(text, value)
+        call(KERNEL_IAT)
+        expect(b"\x3d" + struct.pack("<I", 6))
+    elif mode == "locale":
+        kernel = ctypes.windll.kernel32
+        locale_id = kernel.GetUserDefaultLCID()
+        decimal = ctypes.create_unicode_buffer(8)
+        code_page = ctypes.create_unicode_buffer(16)
+        expect_value(b"1,5", 0x3FF0000000000000)
+        expect_value(b"1.5", 0x3FF8000000000000)
+        if kernel.GetLocaleInfoW(locale_id, 0x0E, decimal, len(decimal)) and decimal.value in (".", ","):
+            set_native_locale(4)  # LC_NUMERIC.
+            separator = decimal.value.encode("ascii")
+            expect_value(b"1" + separator + b"5tail", 0x3FF8000000000000)
+            expect_value(b"1" + (b"," if separator == b"." else b".") + b"5tail", 0x3FF0000000000000)
+            expect_value(b"\xa0" + b"1" + separator + b"5", 0)
+            if kernel.GetACP() == 1252 and (
+                kernel.GetLocaleInfoW(locale_id, 0x1004, code_page, len(code_page)) and code_page.value == "1252"
+            ):
+                set_native_locale(2)  # LC_CTYPE independently enables NBSP.
+                expect_value(b"\xa0" + b"1" + separator + b"5", 0x3FF8000000000000)
+    elif mode == "x87-state":
+        code.extend(bytes.fromhex("dbe366c704247f07d92c24"))  # fninit / alternate rounding mode / fldcw
+        code.extend(bytes.fromhex("d9e8d9e8d9e0d9e5d93424"))  # fld1 / fld1 / fchs / fxam / fnstenv
+        expect_word(4, 0x3600)  # TOP=6, C1 and C2 set by FXAM on negative normal.
+        expect_word(8, 0x0FFF)
+        parse(b"0.1", check_call=True)
+        code.extend(bytes.fromhex("d93424"))  # fnstenv records physical tags and FSW.
+        expect_word(0, 0x077F)
+        expect_word(4, 0x2C00)  # TOP=5, C1 clear, C2 preserved.
+        expect_word(8, 0x03FF)
+        code.extend(bytes.fromhex("db3c24"))  # fstp tbyte [esp]
+        expect_dword(0, 0xCCCCD000)
+        expect_dword(4, 0xCCCCCCCC)
+        expect_word(8, 0x3FFB)
+        for sentinel in (0xBFF00000, 0x3FF00000):
+            code.extend(bytes.fromhex("dd1c24"))
+            expect_dword(0, 0)
+            expect_dword(4, sentinel)
+        parse(b"-0", check_call=True)
+        code.extend(bytes.fromhex("d93424"))
+        expect_word(8, 0x7FFF)  # Only physical slot seven holds a zero value.
+        code.extend(bytes.fromhex("ddd8d93424"))  # fstp st(0) / fnstenv
+        expect_word(8, 0xFFFF)
+    else:
+        if mode == "stack-full":
+            code.extend(bytes.fromhex("d9e8") * 8)
+        elif mode == "pending-exception":
+            code.extend(bytes.fromhex("dbe3d93424"))  # fninit / fnstenv [esp]
+            code.extend(bytes.fromhex("668124247e0366c74424048180d92424"))
+            # and control,0x037e / set status IE|ES|B / fldenv [esp].
+        parse({
+            "stack-full": b"1",
+            "pending-exception": b"1",
+            "overflow": b"1e309",
+            "underflow": b"-1e-325",
+            "subnormal": b"5e-324",
+            "invalid": 0x10000,
+        }[mode], check_call=True)
+    code.extend(bytes.fromhex("83c420"))
+    expect(bytes.fromhex("39ec"))
+    code.extend(bytes.fromhex("31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def ctype_fixture(path, symbol, *, outside_domain=None):
     atoi_fixture(path, invalid=0)
     image = bytearray(path.read_bytes())
@@ -3039,6 +3178,30 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == f"0x{address:08x}" and event["access"] == "read_string", event
         print("PASS: diagnostic CRT atoi decimal prefix, modulo overflow, LC_CTYPE, LastError and guest bounds")
+
+        atof_target = root / "atof.exe"
+        atof_report = root / "atof-stubs.hpp"
+        for mode in ("ordinary", "locale", "x87-state"):
+            atof_fixture(atof_target, mode)
+            result = invoke(exe, atof_target, atof_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(atof_report) == [], (mode, result.stderr)
+        for mode, reason in (("overflow", "numeric_profile"), ("underflow", "numeric_profile"),
+                             ("subnormal", "numeric_profile"), ("stack-full", "x87_stack_full"),
+                             ("pending-exception", "x87_pending_exception")):
+            atof_fixture(atof_target, mode)
+            for options in (("--strict-stubs",), ()):
+                result = invoke(exe, atof_target, atof_report, *options)
+                event, = map(json.loads, result.stderr.splitlines())
+                assert result.returncode == 1 and report_rows(atof_report) == [], (mode, event)
+                assert event["event"] == "unsupported_crt_atof" and event["severity"] == "fatal", event
+                assert (event["module"], event["symbol"], event["reason"]) == ("msvcr71.dll", "atof", reason), event
+                assert event["eip"] == "0xf11002c0", event
+        atof_fixture(atof_target, "invalid")
+        result = invoke(exe, atof_target, atof_report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
+        assert event["guest_address"] == "0x00010000" and event["access"] == "read_string", event
+        print("PASS: diagnostic CRT atof decimal/locale parsing, x87 return/state, cdecl and typed guards")
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"

@@ -414,6 +414,57 @@ public:
         return negative ? 0u - value : value;
     }
 
+    std::optional<double> parse_decimal_double(std::string_view text) const {
+        while (!text.empty() && is_space(static_cast<unsigned char>(text.front()))) {
+            text.remove_prefix(1);
+        }
+        const bool negative = text.starts_with('-');
+        if (negative || text.starts_with('+')) {
+            text.remove_prefix(1);
+        }
+        if (text.empty()) {
+            return 0.0;
+        }
+        char point = '.';
+        if (categories_[LC_NUMERIC - 1]) {
+            std::array<char, 2> decimal{};
+            const auto saved_error = GetLastError();
+            const auto length = GetLocaleInfoA(user_locale_, LOCALE_SDECIMAL, decimal.data(),
+                                               static_cast<int>(decimal.size()));
+            SetLastError(saved_error);
+            if (length != 2 || (decimal[0] != '.' && decimal[0] != ',')) {
+                return std::nullopt;
+            }
+            point = decimal[0];
+        }
+        const auto first = text.front();
+        if (first != point && (first < '0' || first > '9')) {
+            return 0.0;
+        }
+        std::string normalized;
+        if (point != '.' || text.find_first_of("dD") != std::string_view::npos) {
+            if (point != '.') {
+                // A foreign decimal point is an ordinary prefix terminator.
+                text = text.substr(0, text.find('.'));
+            }
+            normalized.assign(text);
+            std::ranges::replace(normalized, point, '.');
+            std::ranges::replace(normalized, 'd', 'e');
+            std::ranges::replace(normalized, 'D', 'E');
+            text = normalized;
+        }
+        double value{};
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (result.ec == std::errc::invalid_argument) {
+            return 0.0;
+        }
+        // The legacy CRT rounds some subnormals differently and its return load sets DE.
+        if (result.ec != std::errc{} || (value > 0.0 && value < std::numeric_limits<double>::min())) {
+            return std::nullopt;
+        }
+        return negative ? -value : value;
+    }
+
     std::uint32_t digit_mask(unsigned char character) const {
         constexpr std::uint32_t crt_digit_flag = 4;
         if (character < 0x80) {
@@ -726,6 +777,7 @@ constexpr Pe32ImportThunk crt_delete_scalar{"msvcr71.dll", std::string_view("??3
 constexpr Pe32ImportThunk crt_strlwr{"msvcr71.dll", std::string_view("_strlwr"), 0xf1100290};
 constexpr Pe32ImportThunk crt_strupr{"msvcr71.dll", std::string_view("_strupr"), 0xf11002a0};
 constexpr Pe32ImportThunk crt_isspace{"msvcr71.dll", std::string_view("isspace"), 0xf11002b0};
+constexpr Pe32ImportThunk crt_atof{"msvcr71.dll", std::string_view("atof"), 0xf11002c0};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1468,6 +1520,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_strlwr,
             crt_strupr,
             crt_isspace,
+            crt_atof,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -1675,6 +1728,31 @@ int wmain(int argc, wchar_t** argv) {
                     pirates::x86_abi::cdecl_call(current, guest, 1, [&](auto args) {
                         return locale.parse_decimal_integer(guest.string(args[0]));
                     });
+                    return true;
+                }
+                if (current.eip == crt_atof.guest_address) {
+                    auto result = current;
+                    std::string_view unsupported;
+                    pirates::x86_abi::cdecl_call(result, guest, 1, [&](auto args) {
+                        const auto value = locale.parse_decimal_double(guest.string(args[0]));
+                        if (!value) {
+                            unsupported = "numeric_profile";
+                        } else {
+                            switch (cpu.push_x87_return(*value)) {
+                            case DiagnosticCpu::X87Return::pushed: break;
+                            case DiagnosticCpu::X87Return::stack_full: unsupported = "x87_stack_full"; break;
+                            case DiagnosticCpu::X87Return::pending_exception: unsupported = "x87_pending_exception"; break;
+                            }
+                        }
+                        return current.eax;
+                    });
+                    if (!unsupported.empty()) {
+                        print_trace(Json{{"event", "unsupported_crt_atof"}, {"severity", "fatal"},
+                                         {"module", crt_atof.module}, {"symbol", "atof"},
+                                         {"reason", unsupported}, {"eip", hex32(current.eip)}});
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (current.eip == crt_strncmp.guest_address) {
