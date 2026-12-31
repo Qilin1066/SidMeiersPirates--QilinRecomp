@@ -361,7 +361,7 @@ GraphicsPipelineCache create_up_pipeline_cache(const vk::raii::Device& device, v
     };
     return GraphicsPipelineCache(device, create_shader_module(device, up_vertex_spirv),
         create_shader_module(device, up_fragment_spirv),
-        GraphicsPipelineFamily{.layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes}, 4);
+        GraphicsPipelineFamily{.layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes}, 8);
 }
 
 } // namespace
@@ -375,7 +375,7 @@ public:
           staging_(physical, device, queue, family, 2, sizeof(UpVertex) * 6) {}
 
     std::uint32_t draw(const VulkanSurface& color, const VulkanSurface& depth,
-        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) {
+        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
         constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
         const auto extent = color.description().extent;
         const float width = static_cast<float>(extent.width);
@@ -395,12 +395,17 @@ public:
             };
             converted.push_back({position, {channel(16), channel(8), channel(0), channel(24)}});
         }
-        const auto pipeline = pipelines_.acquire({
+        GraphicsPipelineState pipeline_state{
             .depth_test = true, .depth_write = true,
             .depth_compare = state.depth_compare == D3DCMP_LESS ? vk::CompareOp::eLess : vk::CompareOp::eLessOrEqual,
             .cull = state.cull == D3DCULL_NONE ? vk::CullModeFlags{} : vk::CullModeFlagBits::eBack,
             .front_face = vk::FrontFace::eClockwise,
-        });
+        };
+        if (opaque_color) {
+            // X8 surfaces are initialized and uploaded with alpha 255. Retain that byte when rasterizing.
+            pipeline_state.blend.colorWriteMask &= ~vk::ColorComponentFlagBits::eA;
+        }
+        const auto pipeline = pipelines_.acquire(pipeline_state);
         const std::array views{color.view(), depth.view()};
         const auto framebuffer = device_.createFramebuffer({.renderPass = *pass_, .attachmentCount = 2,
             .pAttachments = views.data(), .width = extent.width, .height = extent.height, .layers = 1});
@@ -476,11 +481,11 @@ VulkanD3d9TransferQueue::~VulkanD3d9TransferQueue() = default;
 
 std::uint32_t VulkanD3d9TransferQueue::draw_primitive_up(const vk::raii::PhysicalDevice& physical,
     const VulkanSurface& color, const VulkanSurface& depth,
-    std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) {
+    std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state, bool opaque_color) {
     if (!draw_queue_) {
         draw_queue_ = std::make_unique<DrawQueue>(physical, device_, queue_, queue_family_);
     }
-    return draw_queue_->draw(color, depth, vertices, state);
+    return draw_queue_->draw(color, depth, vertices, state, opaque_color);
 }
 
 std::uint32_t VulkanD3d9TransferQueue::initialize_opaque_color(const VulkanSurface& surface) {
@@ -812,14 +817,15 @@ std::uint32_t VulkanD3d9Surfaces::draw_primitive_up(Win32D3d9Surface& color, Win
     const auto& depth_surface = static_cast<const OwnedSurface&>(depth);
     const auto& color_desc = color_lease->description();
     const auto& depth_desc = depth_lease->description();
-    if (!color_surface.implicit_color || color_surface.guest_format != D3DFMT_A8R8G8B8 ||
+    const bool opaque_color = color_surface.guest_format == D3DFMT_X8R8G8B8;
+    if (!color_surface.implicit_color || (!opaque_color && color_surface.guest_format != D3DFMT_A8R8G8B8) ||
         depth_surface.guest_format != D3DFMT_D24S8 || !color_surface.initialized || !depth_surface.initialized ||
         color_desc.format != up_color_format || depth_desc.format != up_depth_format ||
         color_desc.extent != depth_desc.extent || !(color_desc.usage & Usage::eColorAttachment) ||
         !(depth_desc.usage & Usage::eDepthStencilAttachment)) {
         return invalid;
     }
-    return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease, vertices, state);
+    return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease, vertices, state, opaque_color);
 } catch (const vk::DeviceLostError&) {
     return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
 } catch (const vk::OutOfDeviceMemoryError&) {

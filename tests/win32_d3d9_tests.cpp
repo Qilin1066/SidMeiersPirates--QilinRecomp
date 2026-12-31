@@ -188,7 +188,7 @@ struct DrawProbeBackend final : ProbeBackend, Win32D3d9DrawBackend {
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) override {
         const auto& target = static_cast<const ProbeSurface&>(color).description;
         const auto& zbuffer = static_cast<const ProbeSurface&>(depth).description;
-        check(target.implicit_color && target.format == D3DFMT_A8R8G8B8 &&
+        check(target.implicit_color && target.format == expected_color &&
                   zbuffer.depth_stencil && zbuffer.format == D3DFMT_D24S8,
               "DrawPrimitiveUP selected the wrong implicit attachments");
         ++draws;
@@ -198,6 +198,7 @@ struct DrawProbeBackend final : ProbeBackend, Win32D3d9DrawBackend {
     }
 
     std::size_t draws{};
+    std::uint32_t expected_color = D3DFMT_A8R8G8B8;
     std::uint32_t draw_result{};
     Win32D3d9DrawState draw_state{};
     std::vector<Win32D3d9XyzrhwDiffuseVertex> last_vertices;
@@ -240,8 +241,10 @@ public:
     }
 
     Fixture(std::vector<Win32D3d9DisplayMode> modes, Win32D3d9DisplayMode current, std::uint32_t arena_capacity = 4096,
-            Win32D3d9FrameSink frame_sink = {}, std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen = {})
-        : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend, Win32D3d9AdapterIdentity{},
+            Win32D3d9FrameSink frame_sink = {}, std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen = {},
+            std::shared_ptr<ProbeBackend> custom_backend = std::make_shared<ProbeBackend>())
+        : backend(std::move(custom_backend)),
+          graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend, Win32D3d9AdapterIdentity{},
                                               std::move(modes), current, std::move(frame_sink), headless_fullscreen)),
           thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
         put(parameters + 32, 1);
@@ -986,7 +989,7 @@ void verify_standalone_d24x8_depth() {
     std::puts("PASS: standalone D24X8 reports exact depth-only format, descriptor and transfer roles");
 }
 
-void verify_draw_primitive_up() {
+void verify_draw_primitive_up(std::uint32_t color_format) {
     Fixture without_draw;
     const auto basic_factory = without_draw.factory();
     const auto basic_device = without_draw.device(basic_factory);
@@ -998,15 +1001,21 @@ void verify_draw_primitive_up() {
           "Surface-only draw refusals retained guest objects");
 
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
-    constexpr std::array<std::uint32_t, 14> params{
-        4, 4, D3DFMT_A8R8G8B8, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+    const std::array<std::uint32_t, 14> params{
+        4, 4, color_format, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
     };
     auto backend = std::make_shared<DrawProbeBackend>();
     backend->offer_pair = true;
+    backend->offer_opaque_pair = true;
+    backend->offer_lock = true;
+    backend->expected_color = color_format;
     Fixture guest(desktop, backend);
-    for (std::uint32_t index = 0; index < params.size(); ++index) {
-        guest.put(guest.parameters + 4 * index, params[index]);
-    }
+    const auto write_parameters = [&](Fixture& fixture) {
+        for (std::uint32_t index = 0; index < params.size(); ++index) {
+            fixture.put(fixture.parameters + 4 * index, params[index]);
+        }
+    };
+    write_parameters(guest);
     const auto factory = guest.factory();
     check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, multithreaded_software, guest.parameters, guest.out}) == S_OK,
           "Draw fixture could not create a windowed implicit attachment pair");
@@ -1018,15 +1027,18 @@ void verify_draw_primitive_up() {
         {3.5f, 0.5f, 0.25f, 1.0f, 0x98764321u},
         {0.5f, 3.5f, 0.25f, 1.0f, 0xffdccbfau},
     }};
-    for (std::uint32_t index = 0; index < expected.size(); ++index) {
-        const auto& vertex = expected[index];
-        const auto address = data + index * stride;
-        guest.put(address, std::bit_cast<std::uint32_t>(vertex.x));
-        guest.put(address + 4, std::bit_cast<std::uint32_t>(vertex.y));
-        guest.put(address + 8, std::bit_cast<std::uint32_t>(vertex.z));
-        guest.put(address + 12, std::bit_cast<std::uint32_t>(vertex.rhw));
-        guest.put(address + 16, vertex.diffuse);
-    }
+    const auto write_vertices = [&](Fixture& fixture) {
+        for (std::uint32_t index = 0; index < expected.size(); ++index) {
+            const auto& vertex = expected[index];
+            const auto address = data + index * stride;
+            fixture.put(address, std::bit_cast<std::uint32_t>(vertex.x));
+            fixture.put(address + 4, std::bit_cast<std::uint32_t>(vertex.y));
+            fixture.put(address + 8, std::bit_cast<std::uint32_t>(vertex.z));
+            fixture.put(address + 12, std::bit_cast<std::uint32_t>(vertex.rhw));
+            fixture.put(address + 16, vertex.diffuse);
+        }
+    };
+    write_vertices(guest);
     const auto draw = [&](std::uint32_t topology = D3DPT_TRIANGLELIST, std::uint32_t count = 1,
                           std::uint32_t source = data, std::uint32_t vertex_stride = stride) {
         return guest.method(device, 83, {topology, count, source, vertex_stride});
@@ -1071,7 +1083,35 @@ void verify_draw_primitive_up() {
           "DrawPrimitiveUP did not forward its exact render state or backend HRESULT");
     check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !backend->live,
           "DrawPrimitiveUP retained the device or its attachments");
-    std::puts("PASS: optional D3D9 UP draw checks guest vertices and exact bounded state before backend submission");
+    if (color_format == D3DFMT_X8R8G8B8) {
+        constexpr std::uint32_t window = 0x10073;
+        constexpr Win32D3d9DisplayMode mode{4, 4, 60, D3DFMT_X8R8G8B8};
+        const Win32D3d9HeadlessFullscreen fullscreen{mode, window};
+        Fixture rotation({mode}, desktop, 4096, [](Win32D3d9Frame) { return true; }, fullscreen, backend);
+        write_parameters(rotation);
+        write_vertices(rotation);
+        rotation.put(Fixture::parameters + 12, 2);
+        const auto rotation_factory = rotation.factory();
+        const auto rejects_draw = [&](std::uint32_t focus) {
+            check(rotation.method(rotation_factory, 16, {0, D3DDEVTYPE_HAL, focus, multithreaded_software,
+                                                         Fixture::parameters, Fixture::out}) == S_OK,
+                  "Could not create the excluded rotating draw profile");
+            const auto rotated_device = rotation.get(Fixture::out);
+            check(rotation.method(rotated_device, 89, {fvf}) == S_OK && rotation.method(rotated_device, 41, {}) == S_OK &&
+                      rotation.method(rotated_device, 83, {D3DPT_TRIANGLELIST, 1, data, stride}) == invalid_call &&
+                      backend->draws == 2 && rotation.method(rotated_device, 42, {}) == S_OK &&
+                      rotation.method(rotated_device, 2, {}) == 0,
+                  "Windowed X8 draw support enabled an unverified rotating profile");
+        };
+        rejects_draw(0);
+        rotation.put(Fixture::parameters + 28, window);
+        rotation.put(Fixture::parameters + 32, 0);
+        rotation.put(Fixture::parameters + 44, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
+        rotation.put(Fixture::parameters + 52, D3DPRESENT_INTERVAL_IMMEDIATE);
+        rejects_draw(window);
+        check(rotation.method(rotation_factory, 2, {}) == 0 && !backend->live, "Excluded draw profiles leaked surfaces");
+    }
+    std::printf("PASS: optional D3D9 UP draw format %u checks exact vertices and bounded windowed state\n", color_format);
 }
 
 void verify_windowed_packed_pair(std::uint32_t color, std::uint32_t depth) {
@@ -2094,7 +2134,8 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
-        verify_draw_primitive_up();
+        verify_draw_primitive_up(D3DFMT_A8R8G8B8);
+        verify_draw_primitive_up(D3DFMT_X8R8G8B8);
         verify_standalone_copy_targets(D3DFMT_R5G6B5);
         verify_standalone_copy_targets(D3DFMT_X1R5G5B5);
         verify_standalone_copy_targets(D3DFMT_A8);

@@ -553,12 +553,16 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     call(stretch, {guest_device, destination, alias_source, destination, rectangle, D3DTEXF_POINT}) == S_OK &&
                     call(stretch, {guest_device, destination, 0, source, 0, D3DTEXF_POINT}) == S_OK,
                 "Guest StretchRect did not submit first-use, repeated, in-place, and reversed Vulkan transfers");
-        if (!fullscreen_queue && !refresh_paced &&
-            call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
-                                      D3DFMT_A8R8G8B8, D3DFMT_D24S8}) == S_OK) {
+        for (const auto color_format : std::array<std::uint32_t, 2>{D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8}) {
+            if (fullscreen_queue || refresh_paced ||
+                call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                           color_format, D3DFMT_D24S8}) != S_OK) {
+                continue;
+            }
             constexpr std::uint32_t side = 8;
             constexpr std::uint32_t vertex_data = base + 0x400;
             constexpr std::uint32_t background = 0x11223344;
+            const auto alpha_mask = color_format == D3DFMT_X8R8G8B8 ? 0xff000000u : 0u;
             constexpr std::uint32_t seed_color = 0x5a1c8ee3;
             constexpr std::uint32_t near_color = 0xcbee5017;
             constexpr std::uint32_t rejected_color = 0x7f5dab26;
@@ -582,8 +586,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 UpDraw{near_box, 0.125f, near_color, true, true},
                 UpDraw{near_box, 0.25f, rejected_color, false, false},
             };
-            constexpr std::array<std::uint32_t, 14> up_parameters{
-                side, side, D3DFMT_A8R8G8B8, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
+            const std::array<std::uint32_t, 14> up_parameters{
+                side, side, color_format, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
                 D3DFMT_D24S8, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_DEFAULT,
             };
             const auto create_up_device = [&] {
@@ -612,13 +616,13 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             };
             auto up_device = create_up_device();
             std::array<std::uint32_t, side * side> expected{};
-            expected.fill(background);
+            expected.fill(background | alpha_mask);
             const auto first_frame = frames.size();
             for (std::size_t index = 0; index < draws.size(); ++index) {
                 if (index == 3) {
                     require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the first UP device");
                     up_device = create_up_device();
-                    expected.fill(background);
+                    expected.fill(background | alpha_mask);
                     require(call(method(up_device, 57), {up_device, D3DRS_CULLMODE, D3DCULL_NONE}) == S_OK &&
                                 call(method(up_device, 57), {up_device, D3DRS_ZFUNC, D3DCMP_LESS}) == S_OK,
                             "Could not set explicit guest UP depth and cull state");
@@ -647,18 +651,19 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 if (accepted) {
                     for (auto y = box.top; y < box.bottom; ++y) {
                         for (auto x = box.left; x < box.right; ++x) {
-                            expected[y * side + x] = color;
+                            expected[y * side + x] = color | alpha_mask;
                         }
                     }
                 }
                 const auto& frame = frames.back();
-                require(frame.width == side && frame.height == side && frame.guest_format == D3DFMT_A8R8G8B8 &&
+                require(frame.width == side && frame.height == side && frame.guest_format == color_format &&
                             frame.bgra.size() == sizeof(expected) &&
                             std::memcmp(frame.bgra.data(), expected.data(), sizeof(expected)) == 0,
                         "UP frame differed from native x86 BGRA pixels");
             }
             require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the second UP device");
-            std::puts("PASS: eight guest DrawPrimitiveUP frames matched native alpha, half-pixel, cull and depth behavior");
+            std::printf("PASS: eight guest DrawPrimitiveUP frames matched native RGB, %s alpha, half-pixel, cull and depth behavior\n",
+                        alpha_mask ? "opaque X8" : "guest A8");
         }
         // The bridge must destroy the still-live guest surfaces before its device.
     } else {

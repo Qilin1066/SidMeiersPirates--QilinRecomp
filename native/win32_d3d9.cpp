@@ -200,7 +200,8 @@ bool supports_windowed_pair(std::uint32_t color, std::uint32_t depth) noexcept {
 
 Win32D3d9DrawBackend* optional_draw_backend(Win32D3d9Backend* backend) {
     auto* draw = dynamic_cast<Win32D3d9DrawBackend*>(backend);
-    return draw && backend->supports_attachment_pair(D3DFMT_A8R8G8B8, D3DFMT_D24S8) ? draw : nullptr;
+    return draw && (backend->supports_attachment_pair(D3DFMT_A8R8G8B8, D3DFMT_D24S8) ||
+                    backend->supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8)) ? draw : nullptr;
 }
 
 std::optional<Win32D3d9Rect> read_rect(const X86Memory& memory, std::uint32_t address) {
@@ -616,8 +617,10 @@ std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X8
     }
     const auto& color = objects_.at(render_target);
     const auto& depth = objects_.at(depth_target);
+    const auto color_format = color.description.format;
     if (!color.surface || !depth.surface || !color.implicit_surface || !depth.implicit_surface ||
-        color.description.format != D3DFMT_A8R8G8B8 || depth.description.format != D3DFMT_D24S8) {
+        (color_format != D3DFMT_A8R8G8B8 && color_format != D3DFMT_X8R8G8B8) ||
+        depth.description.format != D3DFMT_D24S8) {
         return invalid_call;
     }
     const auto count = static_cast<std::size_t>(args[2]) * 3;

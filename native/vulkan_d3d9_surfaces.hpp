@@ -36,7 +36,7 @@ private:
     class DrawQueue;
     [[nodiscard]] std::uint32_t draw_primitive_up(const vk::raii::PhysicalDevice& physical,
         const VulkanSurface& color, const VulkanSurface& depth,
-        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state);
+        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state, bool opaque_color);
     [[nodiscard]] std::uint32_t initialize_opaque_color(const VulkanSurface& surface);
     [[nodiscard]] std::uint32_t read_color(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
                                            std::span<std::byte> pixels);
