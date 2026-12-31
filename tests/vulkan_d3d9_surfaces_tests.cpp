@@ -416,6 +416,24 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, 0, parameters, device_out}) == S_OK,
             "Guest CreateDevice failed");
     const auto guest_device = get(device_out);
+    if (owning_bridge_validation &&
+        call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_DEPTHSTENCIL,
+                                  D3DRTYPE_SURFACE, D3DFMT_D24X8}) == S_OK) {
+        const auto create_depth = method(guest_device, 29);
+        require(call(create_depth, {guest_device, 4, 4, D3DFMT_D24X8, 0, 0, 0, source_out, 0}) == S_OK &&
+                    call(create_depth, {guest_device, 4, 4, D3DFMT_D24X8, 0, 0, 0, destination_out, 0}) == S_OK,
+                "Vulkan advertised a standalone D24X8 depth surface it could not allocate");
+        const auto depth_source = get(source_out);
+        const auto depth_destination = get(destination_out);
+        require(call(method(depth_source, 12), {depth_source, description_out}) == S_OK &&
+                    get(description_out) == D3DFMT_D24X8 && get(description_out + 8) == D3DUSAGE_DEPTHSTENCIL &&
+                    call(method(guest_device, 34),
+                         {guest_device, depth_source, 0, depth_destination, 0, D3DTEXF_NONE}) == S_OK &&
+                    call(method(depth_source, 2), {depth_source}) == 0 &&
+                    call(method(depth_destination, 2), {depth_destination}) == 0,
+                "Guest D24X8 descriptor, depth copy or retirement failed");
+        std::puts("PASS: guest Vulkan D24X8 format query, standalone creation and depth copy");
+    }
     const auto create = method(guest_device, 28); // IDirect3DDevice9::CreateRenderTarget
     if (!owning_bridge_validation) {
         require(call(create, {guest_device, 1, 1, D3DFMT_X8R8G8B8, 0, 0, 0, source_out, 0}) ==
@@ -651,6 +669,64 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
                           : "PASS: exact 16 BGRA and D16 texels from first-use and repeated depth-only paired clears");
 }
 
+void verify_d24x8_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                       std::uint32_t family) {
+    constexpr auto aspect = vk::ImageAspectFlagBits::eDepth;
+    const auto pool = device.createCommandPool({.queueFamilyIndex = family});
+    const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 2});
+    VulkanD3d9TransferQueue queue(device, family);
+    VulkanD3d9Surfaces backend(physical, device, [&](VulkanD3d9Blit blit) {
+        const auto& source = *blit.source;
+        const auto& command = commands.front();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        image_barrier(command, source, Layout::eUndefined, Layout::eTransferDstOptimal, {}, {},
+                      Stage::eClear, Access::eTransferWrite);
+        command.clearDepthStencilImage(source.image(), Layout::eTransferDstOptimal, {1.0f, 0}, source.range());
+        image_barrier(command, source, Layout::eTransferDstOptimal, Layout::eGeneral,
+                      Stage::eClear, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+        command.end();
+        submit(device, family, command);
+        return queue.submit(std::move(blit), true, false);
+    });
+    if (!backend.supports_surface_format(D3DFMT_D24X8, true)) {
+        std::puts("SKIP: exact D24X8 readback requires X8_D24_UNORM_PACK32 depth transfers");
+        return;
+    }
+    const Win32D3d9SurfaceDesc desc{output_size.width, output_size.height, D3DFMT_D24X8, true};
+    const auto from = backend.create_surface(desc);
+    const auto to = backend.create_surface(desc);
+    require(from && to, "Vulkan claimed D24X8 but did not allocate both depth images");
+    const auto destination = backend.acquire_surface(*to);
+    require(destination && destination->description().format == vk::Format::eX8D24UnormPack32 &&
+                destination->range().aspectMask == aspect &&
+                backend.stretch_rect(*from, *to, {.filter = Win32D3d9Filter::none}) == S_OK,
+            "D24X8 copy used an incorrect Vulkan format, aspect or transfer path");
+    const Readback readback(physical, device, sizeof(Pixels));
+    const auto& copy = commands.back();
+    copy.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    image_barrier(copy, *destination, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                  Stage::eAllCommands, Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
+    constexpr vk::BufferImageCopy region{
+        .imageSubresource = {.aspectMask = aspect, .layerCount = 1},
+        .imageExtent = {output_size.width, output_size.height, 1},
+    };
+    copy.copyImageToBuffer(destination->image(), Layout::eTransferSrcOptimal, *readback.buffer, region);
+    constexpr vk::MemoryBarrier2 host{
+        .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+        .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
+    };
+    copy.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+    copy.end();
+    submit(device, family, copy);
+    Pixels pixels{};
+    std::memcpy(pixels.data(), readback.storage.mapMemory(0, sizeof(pixels)), sizeof(pixels));
+    readback.storage.unmapMemory();
+    for (const auto word : pixels) {
+        require((word & 0x00ffffffu) == 0x00ffffffu, "D24X8 copy lost the exact 24-bit depth value");
+    }
+    std::puts("PASS: standalone D24X8 Vulkan copy preserved all 16 depth texels without stencil");
+}
+
 void verify_implicit_color_alpha(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                                  std::uint32_t family) {
     VulkanD3d9Surfaces backend(physical, device, family);
@@ -752,6 +828,7 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
             verify_gpu(physical, device, adapter->queue_family, validation);
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD16Unorm);
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD24UnormS8Uint);
+            verify_d24x8_copy(physical, device, adapter->queue_family);
             verify_implicit_color_alpha(physical, device, adapter->queue_family);
             return;
         }

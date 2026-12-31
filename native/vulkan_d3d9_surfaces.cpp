@@ -88,6 +88,7 @@ std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexc
         switch (desc.format) {
         case D3DFMT_D16: return vk::Format::eD16Unorm;
         case D3DFMT_D24S8: return vk::Format::eD24UnormS8Uint;
+        case D3DFMT_D24X8: return vk::Format::eX8D24UnormPack32;
         default: return std::nullopt;
         }
     }

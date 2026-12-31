@@ -881,6 +881,42 @@ void verify_factory_caps() {
     std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
 }
 
+void verify_standalone_d24x8_depth() {
+    constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
+    constexpr std::uint32_t depth = D3DFMT_D24X8;
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
+    Fixture guest({desktop}, desktop);
+    const auto factory = guest.factory();
+    const auto format = [&](std::uint32_t usage, std::uint32_t resource) {
+        return guest.method(factory, 10, {0, D3DDEVTYPE_HAL, display, usage, resource, depth});
+    };
+    check(format(D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE) == not_available,
+          "D24X8 format query ignored backend support");
+    guest.backend->depth_format = depth;
+    check(format(D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE) == S_OK &&
+              format(D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE) == not_available &&
+              format(D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_TEXTURE) == not_available &&
+              guest.method(factory, 12, {0, D3DDEVTYPE_HAL, display, display, depth}) == not_available &&
+              !guest.backend->creations,
+          "D24X8 advertised an unsupported resource role, created resources or claimed a color/depth pair");
+    const auto device = guest.device(factory);
+    const auto source = guest.make_surface(device, depth, true);
+    const auto destination = guest.make_surface(device, depth, true);
+    const auto stencil = guest.make_surface(device, D3DFMT_D24S8, true);
+    check(guest.method(source, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == depth &&
+              guest.get(guest.scratch + 8) == D3DUSAGE_DEPTHSTENCIL &&
+              guest.get(guest.scratch + 24) == 4 && guest.get(guest.scratch + 28) == 4,
+          "D24X8 did not retain its standalone depth surface descriptor");
+    check(guest.method(device, 34, {source, 0, destination, 0, D3DTEXF_NONE}) == S_OK &&
+              guest.method(device, 34, {source, 0, stencil, 0, D3DTEXF_NONE}) == invalid_call &&
+              guest.backend->calls == 1,
+          "D24X8 did not limit transfers to the supported depth-only path");
+    for (const auto object : {source, destination, stencil, device, factory}) {
+        check(guest.method(object, 2, {}) == 0, "D24X8 retained a guest object");
+    }
+    std::puts("PASS: standalone D24X8 reports exact depth-only format, descriptor and transfer roles");
+}
+
 void verify_windowed_d16_pair() {
     constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
     constexpr std::uint32_t color = D3DFMT_A8R8G8B8;
@@ -1839,6 +1875,7 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
+        verify_standalone_d24x8_depth();
         verify_windowed_d16_pair();
         verify_standalone_x8_targets();
         verify_unbound_indices();

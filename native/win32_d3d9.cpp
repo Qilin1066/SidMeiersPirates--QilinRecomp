@@ -166,7 +166,7 @@ bool supports_iid(Interface type, const GUID& iid) noexcept {
 }
 
 bool supports_format(std::uint32_t format, bool depth) noexcept {
-    return depth ? (format == D3DFMT_D16 || format == D3DFMT_D24S8 || format == D3DFMT_D32)
+    return depth ? (format == D3DFMT_D16 || format == D3DFMT_D24S8 || format == D3DFMT_D24X8 || format == D3DFMT_D32)
                  : (format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8);
 }
 
