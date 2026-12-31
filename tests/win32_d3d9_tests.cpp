@@ -882,7 +882,7 @@ void verify_factory_caps() {
     std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
 }
 
-void verify_standalone_packed_targets(std::uint32_t color) {
+void verify_standalone_copy_targets(std::uint32_t color) {
     constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
     Fixture guest({desktop}, desktop);
@@ -915,7 +915,7 @@ void verify_standalone_packed_targets(std::uint32_t color) {
         check(guest.method(object, 2, {}) == 0, "Packed color retained a guest object");
     }
     std::printf("PASS: standalone %s exact target and full-copy contract\n",
-                color == D3DFMT_X1R5G5B5 ? "X1R5G5B5" : "RGB565");
+                color == D3DFMT_A8 ? "alpha-only A8" : (color == D3DFMT_X1R5G5B5 ? "X1R5G5B5" : "RGB565"));
 }
 
 void verify_standalone_d24x8_depth() {
@@ -1914,8 +1914,9 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
-        verify_standalone_packed_targets(D3DFMT_R5G6B5);
-        verify_standalone_packed_targets(D3DFMT_X1R5G5B5);
+        verify_standalone_copy_targets(D3DFMT_R5G6B5);
+        verify_standalone_copy_targets(D3DFMT_X1R5G5B5);
+        verify_standalone_copy_targets(D3DFMT_A8);
         verify_standalone_d24x8_depth();
         verify_windowed_depth_only_pair(D3DFMT_D16);
         verify_windowed_depth_only_pair(D3DFMT_D24X8);

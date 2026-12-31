@@ -83,8 +83,8 @@ public:
     bool initialized{};
 };
 
-bool packed_render_target(std::uint32_t format) noexcept {
-    return format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5;
+bool standalone_copy_format(std::uint32_t format) noexcept {
+    return format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5 || format == D3DFMT_A8;
 }
 
 std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexcept {
@@ -99,21 +99,26 @@ std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexc
     if (desc.format == D3DFMT_A8R8G8B8 || desc.format == D3DFMT_X8R8G8B8) {
         return vk::Format::eB8G8R8A8Unorm;
     }
-    if (packed_render_target(desc.format) && !desc.implicit_color && !desc.lockable) {
-        return desc.format == D3DFMT_X1R5G5B5 ? vk::Format::eA1R5G5B5UnormPack16 : vk::Format::eR5G6B5UnormPack16;
+    if (!desc.implicit_color && !desc.lockable) {
+        switch (desc.format) {
+        case D3DFMT_R5G6B5: return vk::Format::eR5G6B5UnormPack16;
+        case D3DFMT_X1R5G5B5: return vk::Format::eA1R5G5B5UnormPack16;
+        case D3DFMT_A8: return vk::Format::eA8UnormKHR;
+        }
     }
     return std::nullopt;
 }
 
-std::optional<VulkanSurfaceDesc> surface_description(const Win32D3d9SurfaceDesc& description) {
+std::optional<VulkanSurfaceDesc> surface_description(const Win32D3d9SurfaceDesc& description, bool maintenance5_enabled) {
     const auto format = surface_format(description);
-    if (!format) {
+    if (!format || (*format == vk::Format::eA8UnormKHR && !maintenance5_enabled)) {
         return std::nullopt;
     }
     const auto usage = description.depth_stencil ? Usage::eDepthStencilAttachment : Usage::eColorAttachment;
     return VulkanSurfaceDesc{
         .format = *format, .extent = {description.width, description.height},
         .usage = usage | Usage::eTransferSrc | Usage::eTransferDst, .discardable = description.discardable,
+        .maintenance5_enabled = maintenance5_enabled,
     };
 }
 
@@ -212,8 +217,9 @@ struct HeadlessD3d9Device {
             const auto features = candidate.getFormatProperties(vk::Format::eB8G8R8A8Unorm).optimalTilingFeatures;
             if (queue && (features & required) == required) {
                 physical = std::move(candidate);
-                device = create_device(physical, queue->queue_family);
-                surfaces.emplace(physical, device, queue->queue_family);
+                auto selected = create_device_with_optional_maintenance5(physical, queue->queue_family);
+                device = std::move(selected.device);
+                surfaces.emplace(physical, device, queue->queue_family, selected.maintenance5_enabled);
                 return;
             }
         }
@@ -297,14 +303,15 @@ std::uint32_t VulkanD3d9TransferQueue::submit(VulkanD3d9Blit blit, bool source_i
     });
 }
 
-std::uint32_t VulkanD3d9TransferQueue::copy_packed_color(const VulkanSurface& source, const VulkanSurface& destination,
-                                                       bool source_initialized, bool destination_initialized) {
+std::uint32_t VulkanD3d9TransferQueue::copy_standalone_color(const VulkanSurface& source, const VulkanSurface& destination,
+                                                           bool source_initialized, bool destination_initialized) {
     constexpr auto source_layout = Layout::eTransferSrcOptimal;
     constexpr auto destination_layout = Layout::eTransferDstOptimal;
     const auto& src = source.description();
     const auto& dst = destination.description();
-    const bool packed_format = src.format == vk::Format::eR5G6B5UnormPack16 || src.format == vk::Format::eA1R5G5B5UnormPack16;
-    if (source.image() == destination.image() || src.extent != dst.extent || !packed_format ||
+    const bool supported = src.format == vk::Format::eR5G6B5UnormPack16 ||
+                           src.format == vk::Format::eA1R5G5B5UnormPack16 || src.format == vk::Format::eA8UnormKHR;
+    if (source.image() == destination.image() || src.extent != dst.extent || !supported ||
         dst.format != src.format || !(src.usage & Usage::eTransferSrc) || !(dst.usage & Usage::eTransferDst)) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
@@ -474,15 +481,20 @@ VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical,
 
 VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                                        std::uint32_t transfer_queue_family)
+    : VulkanD3d9Surfaces(physical, device, transfer_queue_family, false) {}
+
+VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                                       std::uint32_t transfer_queue_family, bool maintenance5_enabled)
     : physical_(physical), store_(std::make_shared<VulkanSurfaceStore>(physical, device)),
-      transfer_queue_(std::make_unique<VulkanD3d9TransferQueue>(device, transfer_queue_family)) {}
+      transfer_queue_(std::make_unique<VulkanD3d9TransferQueue>(device, transfer_queue_family)),
+      maintenance5_enabled_(maintenance5_enabled) {}
 
 std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32D3d9SurfaceDesc& description) {
-    const auto surface_desc = surface_description(description);
+    const auto surface_desc = surface_description(description, maintenance5_enabled_);
     const bool standalone_opaque = !description.implicit_color && !description.depth_stencil &&
         (description.format == D3DFMT_X8R8G8B8 || description.format == D3DFMT_X1R5G5B5);
-    const bool packed_color = !description.depth_stencil && packed_render_target(description.format);
-    if (!surface_desc || ((standalone_opaque || packed_color) && !transfer_queue_) ||
+    const bool copy_only = !description.depth_stencil && standalone_copy_format(description.format);
+    if (!surface_desc || ((standalone_opaque || copy_only) && !transfer_queue_) ||
         (standalone_opaque && description.lockable)) {
         return nullptr;
     }
@@ -507,10 +519,10 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
 }
 
 bool VulkanD3d9Surfaces::supports_surface_format(std::uint32_t format, bool depth_stencil) const {
-    if (!depth_stencil && (format == D3DFMT_X8R8G8B8 || packed_render_target(format)) && !transfer_queue_) {
+    if (!depth_stencil && (format == D3DFMT_X8R8G8B8 || standalone_copy_format(format)) && !transfer_queue_) {
         return false;
     }
-    const auto description = surface_description({1, 1, format, depth_stencil});
+    const auto description = surface_description({1, 1, format, depth_stencil}, maintenance5_enabled_);
     return description && store_->supports(*description);
 }
 
@@ -628,19 +640,19 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
     if (!from || !to || from->store != store_ || to->store != store_) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
-    const bool packed_color = packed_render_target(from->guest_format) || packed_render_target(to->guest_format);
+    const bool copy_only = standalone_copy_format(from->guest_format) || standalone_copy_format(to->guest_format);
     if (from->guest_format != to->guest_format &&
-        (from->guest_format == D3DFMT_X8R8G8B8 || to->guest_format == D3DFMT_X8R8G8B8 || packed_color)) {
+        (from->guest_format == D3DFMT_X8R8G8B8 || to->guest_format == D3DFMT_X8R8G8B8 || copy_only)) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
 
     try {
-        if (packed_color) {
+        if (copy_only) {
             if (!transfer_queue_ || request.source_rect || request.destination_rect || request.filter != Win32D3d9Filter::none) {
                 return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
             }
-            const auto status = transfer_queue_->copy_packed_color(*store_->acquire(from->id), *store_->acquire(to->id),
-                                                                     from->initialized, to->initialized);
+            const auto status = transfer_queue_->copy_standalone_color(*store_->acquire(from->id), *store_->acquire(to->id),
+                                                                         from->initialized, to->initialized);
             if (status == S_OK) {
                 from->initialized = true;
                 to->initialized = true;

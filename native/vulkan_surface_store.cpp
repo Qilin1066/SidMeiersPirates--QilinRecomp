@@ -53,9 +53,12 @@ struct SurfaceSupport {
 
 SurfaceSupport validate_surface(const vk::raii::PhysicalDevice& physical, const VulkanSurfaceDesc& desc) {
     const auto depth = depth_stencil_aspects(desc.format);
+    constexpr auto alpha_target_usage = Usage::eColorAttachment | Usage::eTransferSrc | Usage::eTransferDst;
+    const bool alpha_target = desc.format == vk::Format::eA8UnormKHR && desc.maintenance5_enabled &&
+                              desc.usage == alpha_target_usage;
     if (!desc.extent.width || !desc.extent.height || !desc.usage || (desc.usage & ~supported_usage) ||
         (!depth && !stretch_rect_detail::supported_color(desc.format) && desc.format != vk::Format::eR5G6B5UnormPack16 &&
-         desc.format != vk::Format::eA1R5G5B5UnormPack16) ||
+         desc.format != vk::Format::eA1R5G5B5UnormPack16 && !alpha_target) ||
         (depth && (desc.usage & (Usage::eColorAttachment | Usage::eStorage))) ||
         (!depth && ((desc.usage & Usage::eDepthStencilAttachment) || desc.discardable))) {
         throw std::invalid_argument("Invalid Vulkan surface description");

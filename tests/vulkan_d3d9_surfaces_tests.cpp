@@ -447,7 +447,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
         std::puts("PASS: guest Vulkan D24X8 format query, standalone creation and depth copy");
     }
     const auto create = method(guest_device, 28); // IDirect3DDevice9::CreateRenderTarget
-    for (const auto format : std::array<std::uint32_t, 2>{D3DFMT_R5G6B5, D3DFMT_X1R5G5B5}) {
+    for (const auto format : std::array<std::uint32_t, 3>{D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_A8}) {
         if (!owning_bridge_validation ||
             call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_RENDERTARGET,
                                        D3DRTYPE_SURFACE, format}) != S_OK) {
@@ -466,7 +466,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     call(method(packed_destination, 2), {packed_destination}) == 0,
                 "Guest packed color descriptor, same-format copy or retirement failed");
         std::printf("PASS: guest Vulkan %s format query, standalone creation and color copy\n",
-                    format == D3DFMT_X1R5G5B5 ? "X1R5G5B5" : "RGB565");
+                    format == D3DFMT_A8 ? "alpha-only A8" : (format == D3DFMT_X1R5G5B5 ? "X1R5G5B5" : "RGB565"));
     }
     if (!owning_bridge_validation) {
         require(call(create, {guest_device, 1, 1, D3DFMT_X8R8G8B8, 0, 0, 0, source_out, 0}) ==
@@ -474,6 +474,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     call(create, {guest_device, 1, 1, D3DFMT_R5G6B5, 0, 0, 0, source_out, 0}) ==
                         static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out) &&
                     call(create, {guest_device, 1, 1, D3DFMT_X1R5G5B5, 0, 0, 0, source_out, 0}) ==
+                        static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out) &&
+                    call(create, {guest_device, 1, 1, D3DFMT_A8, 0, 0, 0, source_out, 0}) ==
                         static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out),
                 "Injected Vulkan scheduler advertised an owned-queue standalone format");
     }
@@ -711,13 +713,15 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
     }
 }
 
-void verify_packed_color_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
-                              std::uint32_t family, std::uint32_t guest_format) {
+void verify_standalone_color_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                                  std::uint32_t family, std::uint32_t guest_format, bool maintenance5_enabled = false) {
     constexpr auto aspect = vk::ImageAspectFlagBits::eColor;
     const bool opaque = guest_format == D3DFMT_X1R5G5B5;
-    VulkanD3d9Surfaces backend(physical, device, family);
+    const bool alpha_only = guest_format == D3DFMT_A8;
+    VulkanD3d9Surfaces backend(physical, device, family, maintenance5_enabled);
     if (!backend.supports_surface_format(guest_format, false)) {
-        std::printf("SKIP: exact %s readback requires Vulkan packed color transfers\n", opaque ? "X1R5G5B5" : "RGB565");
+        std::printf("SKIP: exact %s readback requires Vulkan color attachment transfers\n",
+                    alpha_only ? "alpha-only A8" : (opaque ? "X1R5G5B5" : "RGB565"));
         return;
     }
     const Win32D3d9SurfaceDesc desc{output_size.width, output_size.height, guest_format};
@@ -726,11 +730,12 @@ void verify_packed_color_copy(const vk::raii::PhysicalDevice& physical, const vk
     require(from && to, "Vulkan advertised a packed target that it could not allocate");
     const auto source = backend.acquire_surface(*from);
     const auto destination = backend.acquire_surface(*to);
-    const auto format = opaque ? vk::Format::eA1R5G5B5UnormPack16 : vk::Format::eR5G6B5UnormPack16;
+    const auto format = alpha_only ? vk::Format::eA8UnormKHR
+                                   : (opaque ? vk::Format::eA1R5G5B5UnormPack16 : vk::Format::eR5G6B5UnormPack16);
     require(source && destination && source->description().format == format && destination->description().format == format,
             "Packed guest target did not retain its Vulkan backing format");
     VulkanD3d9TransferQueue queue(device, family);
-    require(queue.copy_packed_color(*source, *source, opaque, opaque) == static_cast<std::uint32_t>(D3DERR_INVALIDCALL),
+    require(queue.copy_standalone_color(*source, *source, opaque, opaque) == static_cast<std::uint32_t>(D3DERR_INVALIDCALL),
             "Packed color accepted an aliasing copy");
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
     constexpr std::array colors{
@@ -740,6 +745,10 @@ void verify_packed_color_copy(const vk::raii::PhysicalDevice& physical, const vk
     };
     constexpr std::array<std::uint16_t, colors.size()> rgb565{0, 0xf800, 0x07e0, 0x001f, 0xffff};
     constexpr std::array<std::uint16_t, colors.size()> x1rgb555{0x8000, 0xfc00, 0x83e0, 0x801f, 0xffff};
+    constexpr std::array<std::uint16_t, colors.size()> alpha{0, 0x12, 0x34, 0x56, 0x78};
+    constexpr auto texels = output_size.width * output_size.height;
+    const auto stride = alpha_only ? sizeof(std::uint8_t) : sizeof(std::uint16_t);
+    const auto bytes = stride * texels;
     const std::size_t first = opaque ? 0 : 1;
     for (std::size_t turn = first; turn < colors.size(); ++turn) {
         const bool initialized = opaque || turn > first;
@@ -750,16 +759,21 @@ void verify_packed_color_copy(const vk::raii::PhysicalDevice& physical, const vk
             image_barrier(clear, *source, initialized ? Layout::eGeneral : Layout::eUndefined, Layout::eTransferDstOptimal,
                           initialized ? Stage::eAllCommands : Stage::eNone,
                           initialized ? Access::eMemoryWrite : Access::eNone, Stage::eClear, Access::eTransferWrite);
-            clear.clearColorImage(source->image(), Layout::eTransferDstOptimal, {.float32 = colors[turn]}, source->range());
+            auto color = colors[turn];
+            if (alpha_only) {
+                color[3] = static_cast<float>(alpha[turn]) / 255.0f;
+            }
+            clear.clearColorImage(source->image(), Layout::eTransferDstOptimal, {.float32 = color}, source->range());
             image_barrier(clear, *source, Layout::eTransferDstOptimal, Layout::eGeneral,
                           Stage::eClear, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
             clear.end();
             submit(device, family, clear);
         }
-        require(queue.copy_packed_color(*source, *destination, true, initialized) == S_OK, "Production packed color copy failed");
+        require(queue.copy_standalone_color(*source, *destination, true, initialized) == S_OK,
+                "Production standalone color copy failed");
 
-        std::array<std::uint16_t, output_size.width * output_size.height> pixels{};
-        const Readback readback(physical, device, sizeof(pixels));
+        std::array<std::byte, texels * sizeof(std::uint16_t)> pixels{};
+        const Readback readback(physical, device, bytes);
         const auto& copy = commands.back();
         copy.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         image_barrier(copy, *destination, Layout::eGeneral, Layout::eTransferSrcOptimal,
@@ -778,14 +792,40 @@ void verify_packed_color_copy(const vk::raii::PhysicalDevice& physical, const vk
         copy.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
         copy.end();
         submit(device, family, copy);
-        std::memcpy(pixels.data(), readback.storage.mapMemory(0, sizeof(pixels)), sizeof(pixels));
+        std::memcpy(pixels.data(), readback.storage.mapMemory(0, bytes), bytes);
         readback.storage.unmapMemory();
-        for (const auto word : pixels) {
-            require(word == (opaque ? x1rgb555[turn] : rgb565[turn]), "Copy changed an exact packed color word");
+        for (std::size_t index = 0; index < texels; ++index) {
+            std::uint16_t word{};
+            std::memcpy(&word, pixels.data() + index * stride, stride);
+            require(word == (alpha_only ? alpha[turn] : (opaque ? x1rgb555[turn] : rgb565[turn])),
+                    "Copy changed an exact standalone color value");
         }
     }
-    std::puts(opaque ? "PASS: standalone Vulkan X1R5G5B5 copies preserved 80 exact opaque packed words"
-                     : "PASS: standalone Vulkan RGB565 copies preserved 64 exact packed color words");
+    if (alpha_only) {
+        std::puts("PASS: standalone Vulkan A8 copies preserved 64 exact one-byte alpha texels");
+    } else {
+        std::puts(opaque ? "PASS: standalone Vulkan X1R5G5B5 copies preserved 80 exact opaque packed words"
+                         : "PASS: standalone Vulkan RGB565 copies preserved 64 exact packed color words");
+    }
+}
+
+void verify_alpha_only_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                            std::uint32_t family) {
+    using Usage = vk::ImageUsageFlagBits;
+    constexpr auto target = Usage::eColorAttachment | Usage::eTransferSrc | Usage::eTransferDst;
+    const Win32D3d9SurfaceDesc guest{output_size.width, output_size.height, D3DFMT_A8};
+    VulkanD3d9Surfaces disabled(physical, device, family);
+    VulkanSurfaceStore default_store(physical, device);
+    require(!disabled.supports_surface_format(D3DFMT_A8, false) && !disabled.create_surface(guest) &&
+                !default_store.supports({vk::Format::eA8UnormKHR, output_size, target}),
+            "A8 was advertised or allocated when logical maintenance5 was disabled");
+    std::puts("PASS: standalone A8 stays unavailable on the default Vulkan logical device");
+    auto selected = create_device_with_optional_maintenance5(physical, family);
+    if (!selected.maintenance5_enabled) {
+        std::puts("SKIP: standalone Vulkan A8 copy requires logical maintenance5");
+        return;
+    }
+    verify_standalone_color_copy(physical, selected.device, family, D3DFMT_A8, selected.maintenance5_enabled);
 }
 
 void verify_d24x8_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
@@ -949,8 +989,9 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD24UnormS8Uint);
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eX8D24UnormPack32);
             verify_d24x8_copy(physical, device, adapter->queue_family);
-            verify_packed_color_copy(physical, device, adapter->queue_family, D3DFMT_R5G6B5);
-            verify_packed_color_copy(physical, device, adapter->queue_family, D3DFMT_X1R5G5B5);
+            verify_standalone_color_copy(physical, device, adapter->queue_family, D3DFMT_R5G6B5);
+            verify_standalone_color_copy(physical, device, adapter->queue_family, D3DFMT_X1R5G5B5);
+            verify_alpha_only_copy(physical, device, adapter->queue_family);
             verify_implicit_color_alpha(physical, device, adapter->queue_family);
             return;
         }

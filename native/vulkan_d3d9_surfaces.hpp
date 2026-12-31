@@ -24,8 +24,8 @@ class VulkanD3d9TransferQueue {
 public:
     VulkanD3d9TransferQueue(const vk::raii::Device& device, std::uint32_t queue_family);
     [[nodiscard]] std::uint32_t submit(VulkanD3d9Blit blit, bool source_initialized, bool destination_initialized);
-    [[nodiscard]] std::uint32_t copy_packed_color(const VulkanSurface& source, const VulkanSurface& destination,
-                                                  bool source_initialized, bool destination_initialized);
+    [[nodiscard]] std::uint32_t copy_standalone_color(const VulkanSurface& source, const VulkanSurface& destination,
+                                                      bool source_initialized, bool destination_initialized);
     [[nodiscard]] std::uint32_t clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
         bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value = {},
         vk::ClearDepthStencilValue depth_value = {1.0f, 0});
@@ -53,6 +53,9 @@ public:
                        Schedule schedule);
     VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                        std::uint32_t transfer_queue_family);
+    // Supply the opt-in result from creation of this exact logical device.
+    VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                       std::uint32_t transfer_queue_family, bool maintenance5_enabled);
     VulkanD3d9Surfaces(const VulkanD3d9Surfaces&) = delete;
     VulkanD3d9Surfaces& operator=(const VulkanD3d9Surfaces&) = delete;
 
@@ -73,6 +76,7 @@ private:
     std::shared_ptr<VulkanSurfaceStore> store_;
     Schedule schedule_;
     std::unique_ptr<VulkanD3d9TransferQueue> transfer_queue_;
+    bool maintenance5_enabled_{};
 };
 
 // Owns a headless Vulkan 1.3 device and its transfer queue for the lifetime of

@@ -15,6 +15,7 @@ struct VulkanSurfaceDesc {
     vk::Extent2D extent;
     vk::ImageUsageFlags usage;
     bool discardable{};
+    bool maintenance5_enabled{};
 };
 
 class VulkanSurface {
