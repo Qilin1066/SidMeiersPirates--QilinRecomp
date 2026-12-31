@@ -1384,6 +1384,7 @@ constexpr Pe32ImportThunk message_box{"user32.dll", std::string_view("MessageBox
 constexpr std::string_view crt_string_destructor_name =
     "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ";
 constexpr Pe32ImportThunk crt_string_destruct{"msvcp71.dll", crt_string_destructor_name, 0xf1100340};
+constexpr Pe32ImportThunk send_input{"user32.dll", std::string_view("SendInput"), 0xf1100350};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2170,6 +2171,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_is_mb_lead,
             get_startup_info,
             get_key_state,
+            send_input,
             get_crt_argv,
             crt_strchr,
             crt_strrchr,
@@ -2252,6 +2254,7 @@ int wmain(int argc, wchar_t** argv) {
         const bool trace_thunks = options.trace_thunk_entry || options.trace_d3d9_return;
         const auto executor = trace_thunks ? ThunkEntryTrace::step : DiagnosticCpu::step;
         void* context = trace_thunks ? static_cast<void*>(&thunk_entry) : static_cast<void*>(&cpu);
+        std::uint32_t num_lock_state = 0;
         const auto result = GuestHarness(*thunks, std::cerr, GuestTraceOptions{
             .extra_symbols = diagnostic_imports,
             .unimplemented_imports = image.unimplemented_imports(),
@@ -2819,13 +2822,67 @@ int wmain(int argc, wchar_t** argv) {
                     return true;
                 }
                 if (current.eip == get_key_state.guest_address) {
-                    // The headless process begins with no keyboard events and no toggled keys.
                     pirates::x86_abi::stdcall(current, guest, 1, [&](auto args) {
                         if (args[0] > 0xffu) {
                             current.last_error = ERROR_INVALID_PARAMETER;
                         }
-                        return std::uint32_t{0};
+                        return args[0] == VK_NUMLOCK ? num_lock_state : 0u;
                     });
+                    return true;
+                }
+                if (current.eip == send_input.guest_address) {
+                    auto result = current;
+                    std::string_view unsupported;
+                    std::optional<std::uint32_t> rejected_record;
+                    pirates::x86_abi::stdcall(result, guest, 3, [&](auto args) {
+                        constexpr std::size_t input_bytes = 28;
+                        constexpr std::uint32_t pressed = 0x8000u;
+                        constexpr std::uint32_t toggled = 1u;
+                        const auto count = args[0];
+                        if (!count || count > 2) {
+                            unsupported = "input_count";
+                            return 0u;
+                        }
+                        if (args[2] != input_bytes) {
+                            unsupported = "input_size";
+                            return 0u;
+                        }
+
+                        const auto inputs = guest.read(args[1], count * input_bytes);
+                        auto pending_state = num_lock_state;
+                        for (std::uint32_t index = 0; index < count; ++index) {
+                            const auto record = inputs.subspan(index * input_bytes, input_bytes);
+                            const auto kind = pirates::x86_abi::read32(record);
+                            // This DWORD contains the virtual key and a zero scan code.
+                            const auto key = pirates::x86_abi::read32(record, 4);
+                            const auto flags = pirates::x86_abi::read32(record, 8);
+                            if (kind != INPUT_KEYBOARD || key != VK_NUMLOCK ||
+                                (flags != 0 && flags != KEYEVENTF_KEYUP)) {
+                                unsupported = "keyboard_profile";
+                                rejected_record = index;
+                                return 0u;
+                            }
+                            if (flags == KEYEVENTF_KEYUP) {
+                                pending_state &= ~pressed;
+                            } else if (!(pending_state & pressed)) {
+                                pending_state = (pending_state ^ toggled) | pressed;
+                            }
+                        }
+                        num_lock_state = pending_state;
+                        return count;
+                    });
+                    if (!unsupported.empty()) {
+                        Json event{{"event", "unsupported_send_input"}, {"severity", "fatal"},
+                                   {"module", send_input.module}, {"symbol", "SendInput"},
+                                   {"reason", unsupported}, {"num_lock_state", num_lock_state},
+                                   {"eip", hex32(current.eip)}, {"guest_return", hex32(result.eip)}};
+                        if (rejected_record) {
+                            event["record_index"] = *rejected_record;
+                        }
+                        print_trace(event);
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (current.eip == crt_string_construct.guest_address) {

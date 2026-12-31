@@ -2934,6 +2934,124 @@ def headless_key_state_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def headless_send_input_fixture(path, mode):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    for offset, text in ((0xB0, b"user32.dll\0"), (0xD0, b"\0\0SendInput\0"),
+                         (0x110, b"\0\0CloseHandle\0"), (0x180, b"\0\0GetKeyState\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(text)] = text
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, IDATA_RVA + 0x180, 0, 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xF0, IDATA_RVA + 0x110, 0)
+
+    record_offset = 0x80
+    code = bytearray(bytes.fromhex("89e5"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def push(value):
+        code.extend(b"\x68" + struct.pack("<I", value))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def query(key, state):
+        push(key)
+        address(bytes.fromhex("ff15"), FIXTURE_IAT + 4)
+        expect(bytes.fromhex("663d") + struct.pack("<H", state))
+
+    def send(count, offset, expected):
+        push(40 if mode == "input-size" else 28)
+        if mode == "null":
+            push(0)
+        elif mode == "unmapped":
+            push(0x10000)
+        elif mode == "truncated":
+            code.extend(bytes.fromhex("8d45e850"))  # Only one complete record remains mapped at EBP-24.
+        else:
+            address(b"\x68", RELOC_RVA + offset)
+        push(count)
+        address(bytes.fromhex("ff15"), FIXTURE_IAT)
+        continuation = IMAGE_BASE + TEXT_RVA + len(code)
+        expect(b"\x3d" + struct.pack("<I", expected))
+        return continuation
+
+    push(0)
+    address(bytes.fromhex("ff15"), KERNEL_IAT + 4)  # Guest LastError=6.
+    if mode == "ordinary":
+        query(0x90, 0)
+        send(2, record_offset, 2)
+        query(0x90, 1)
+        send(1, record_offset, 1)
+        query(0x90, 0x8000)
+        send(1, record_offset, 1)
+        query(0x90, 0x8000)  # Repeated key-down does not toggle the key again.
+        send(1, record_offset + 28, 1)
+        query(0x90, 0)
+        query(0x14, 0)
+        continuation = None
+    else:
+        continuation = send({"zero-count": 0, "high-count": 3}.get(mode, 2), record_offset, 2)
+    address(bytes.fromhex("ff15"), KERNEL_IAT)
+    expect(bytes.fromhex("83f806"))
+    expect(bytes.fromhex("39ec"))
+    code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+    image = bytearray(path.read_bytes())
+    first = (1, 0x90, 0, 0, 0x13579BDF, 0x2468ACE0)
+    second = {
+        "mouse": (0, 0x90, 0, 2),
+        "other-key": (1, 0x41, 0, 2),
+        "scan": (1, 0x90, 0x45, 2),
+        "flags": (1, 0x90, 0, 3),
+    }.get(mode, (1, 0x90, 0, 2))
+    offset = RELOC_RAW + record_offset
+    struct.pack_into("<IHHIIIII", image, offset, *first, 0xA5A5A5A5, 0x5A5A5A5A)
+    struct.pack_into("<IHHIIIII", image, offset + 28, *second, 1, 7, 0x11223344, 0x55667788)
+    path.write_bytes(image)
+    return continuation
+
+
+def test_headless_send_input(exe, root):
+    target = root / "headless-send-input.exe"
+    report = root / "headless-send-input-stubs.hpp"
+    headless_send_input_fixture(target, "ordinary")
+    result = invoke(exe, target, report, "--strict-stubs")
+    event, = map(json.loads, result.stderr.splitlines())
+    assert result.returncode == 0 and report_rows(report) == [], event
+    assert event == {"event": "execution_complete", "guest_exit_code": 0}, event
+    for mode, address in (("null", 0), ("unmapped", 0x10000), ("truncated", None)):
+        headless_send_input_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert event["event"] == "invalid_guest_memory" and event["access"] == "read" and event["size"] == 56, event
+        if address is None:
+            address = int(event["esp"], 16) - 8
+        assert int(event["guest_address"], 16) == address, event
+    for mode in ("mouse", "other-key", "scan", "flags", "zero-count", "high-count", "input-size"):
+        continuation = headless_send_input_fixture(target, mode)
+        for options in (("--strict-stubs",), ()):
+            result = invoke(exe, target, report, *options)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+            assert event["event"] == "unsupported_send_input" and event["severity"] == "fatal", event
+            assert (event["module"], event["symbol"]) == ("user32.dll", "SendInput"), event
+            assert int(event["guest_return"], 16) == continuation and event["num_lock_state"] == 0, event
+            if mode in ("mouse", "other-key", "scan", "flags"):
+                assert event["reason"] == "keyboard_profile" and event["record_index"] == 1, event
+            else:
+                expected = "input_size" if mode == "input-size" else "input_count"
+                assert event["reason"] == expected and "record_index" not in event, event
+    print("PASS: diagnostic SendInput virtual Num Lock, checked x86 batches and atomic strict stops")
+
+
 def startup_info_fixture(path, *, invalid=False):
     image = single_module_fixture(path, ("GetStartupInfoA",))
     code = bytearray(bytes.fromhex("89e583ec4889e7b912000000b8a5a5a5a5fcf3ab"))
@@ -5012,6 +5130,7 @@ def test_diagnostic_win32(exe):
         result = invoke(exe, keys_target, keys_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(keys_report) == [], result.stderr
         print("PASS: deterministic headless GetKeyState for toggle and ordinary keys")
+        test_headless_send_input(exe, root)
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"
