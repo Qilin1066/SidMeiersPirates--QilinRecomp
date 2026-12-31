@@ -1110,6 +1110,7 @@ constexpr Pe32ImportThunk crt_strupr{"msvcr71.dll", std::string_view("_strupr"),
 constexpr Pe32ImportThunk crt_isspace{"msvcr71.dll", std::string_view("isspace"), 0xf11002b0};
 constexpr Pe32ImportThunk crt_atof{"msvcr71.dll", std::string_view("atof"), 0xf11002c0};
 constexpr Pe32ImportThunk crt_qsort{"msvcr71.dll", std::string_view("qsort"), 0xf11002d0};
+constexpr Pe32ImportThunk variant_init{"oleaut32.dll", std::uint16_t{8}, 0xf11002e0};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1888,6 +1889,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_isspace,
             crt_atof,
             crt_qsort,
+            variant_init,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -2112,6 +2114,15 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == crt_qsort.guest_address) {
                     cpu.begin_qsort(current, guest);
+                    return true;
+                }
+                if (current.eip == variant_init.guest_address) {
+                    const auto saved_eax = current.eax;
+                    pirates::x86_abi::stdcall(current, guest, 1, [&](auto args) {
+                        // Native x86 VariantInit clears the full 16-byte wire record.
+                        std::ranges::fill(guest.write(args[0], 16), std::byte{});
+                        return saved_eax;
+                    });
                     return true;
                 }
                 if (current.eip == crt_atof.guest_address) {

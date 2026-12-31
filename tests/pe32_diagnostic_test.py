@@ -3229,6 +3229,84 @@ def test_dxdiag(exe, root):
     print("PASS: diagnostic DxDiag COM lifetime, exact SystemInfo child and bounded named-query stops")
 
 
+def variant_init_fixture(path, mode):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    for offset, data in ((0xB0, b"oleaut32.dll\0"), (0x110, b"\0\0CloseHandle\0")):
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(data)] = data
+    ordinal = 9 if mode == "variant-clear" else 8
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, 0x80000000 | ordinal, 0, 0, 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xF0, IDATA_RVA + 0x110, 0)
+    code = bytearray(bytes.fromhex("89e583ec20"))  # mov ebp,esp / sub esp,32
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        address(bytes.fromhex("ff15"), slot)
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    code.extend(bytes.fromhex("6a00"))
+    call(KERNEL_IAT + 4)  # CloseHandle(NULL) sets LastError=6.
+    if mode == "ordinary":
+        guards = {1: 0x13579BDF, 21: 0x2468ACE0}
+        fills = {offset: 0xA5A55A5A for offset in (5, 9, 13, 17)}
+        for offset, value in (guards | fills).items():
+            code.extend(bytes.fromhex("c74424") + struct.pack("<BI", offset, value))
+        code.extend(bytes.fromhex("8d44240550"))  # lea eax,[esp+5] / push eax (unaligned).
+    elif mode == "read-only":
+        address(b"\x68", IDATA_RVA + 0x140)
+    elif mode == "truncated":
+        code.extend(b"\x55")  # Only the last four bytes of the stack map are available at EBP.
+    elif mode == "null":
+        code.extend(bytes.fromhex("6a00"))
+    else:
+        assert mode == "variant-clear"
+        code.extend(b"\x54")  # pass a valid writable scratch pointer
+    code.extend(b"\xb8" + struct.pack("<I", REGISTER_MARKER))
+    call(FIXTURE_IAT)
+    expect(b"\x3d" + struct.pack("<I", REGISTER_MARKER))  # void thunk preserves EAX.
+    if mode == "ordinary":
+        for offset, expected in (guards | dict.fromkeys(fills, 0)).items():
+            expect(bytes.fromhex("817c24") + struct.pack("<BI", offset, expected))
+    call(KERNEL_IAT)
+    expect(bytes.fromhex("83f806"))
+    code.extend(bytes.fromhex("83c420"))
+    expect(bytes.fromhex("39ec"))  # stdcall must reclaim the VariantInit pointer.
+    code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def test_variant_init(exe, root):
+    target = root / "variant-init.exe"
+    report = root / "variant-init-stubs.hpp"
+    variant_init_fixture(target, "ordinary")
+    result = invoke(exe, target, report, "--strict-stubs")
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+    for mode, expected in (("read-only", IMAGE_BASE + IDATA_RVA + 0x140), ("truncated", None), ("null", 0)):
+        variant_init_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert event["event"] == "invalid_guest_memory" and event["access"] == "write" and event["size"] == 16, event
+        if expected is None:
+            expected = int(event["esp"], 16) + 40  # faulting ESP is below 32 locals, argument and return.
+        assert int(event["guest_address"], 16) == expected and int(event["eax"], 16) == REGISTER_MARKER, event
+    variant_init_fixture(target, "variant-clear")
+    result = invoke(exe, target, report, "--strict-stubs")
+    event, = map(json.loads, result.stderr.splitlines())
+    assert result.returncode == 1 and report_rows(report) == [("oleaut32.dll", "#9", 1)], event
+    assert (event["event"], event["module"], event["symbol"]) == ("unimplemented_iat", "oleaut32.dll", "#9"), event
+    print("PASS: diagnostic OleAut32 VariantInit ordinal, exact 16-byte write, guards and stdcall")
+
+
 def test_thunk_entry_trace(exe, root):
     target = root / "trace-message.exe"
     report = root / "trace-message.hpp"
@@ -3512,6 +3590,7 @@ def main():
         test_thunk_entry_trace(exe, root)
         test_com_creation_metadata(exe, root)
         test_dxdiag(exe, root)
+        test_variant_init(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)
