@@ -68,6 +68,7 @@ public:
     }
 
     auto byte(std::uint32_t address) const { return std::to_integer<unsigned>(memory_.read(address, 1).front()); }
+    auto string(std::uint32_t address) const { return memory_.string(address); }
 
     template<class T>
     void copy(std::uint32_t address, std::span<const T> values) {
@@ -75,13 +76,13 @@ public:
         std::ranges::copy(bytes, memory_.write(address, bytes.size()).begin());
     }
 
-    auto call(std::string_view name, std::initializer_list<std::uint32_t> args) {
+    auto call(std::string_view name, std::initializer_list<std::uint32_t> args, bool preserve_last_error = false) {
         const auto imports = Win32Thunks::imports();
         const auto entry = std::ranges::find_if(imports, [&](const auto& candidate) {
             return candidate.symbol == Pe32ImportSymbol{name};
         });
         check(entry != imports.end(), "Missing import in the runtime IAT table");
-        return invoke(entry->guest_address, args);
+        return invoke(entry->guest_address, args, preserve_last_error);
     }
 
     auto method(std::uint32_t object, std::uint32_t slot, std::initializer_list<std::uint32_t> args) {
@@ -91,7 +92,7 @@ public:
     }
 
 private:
-    std::uint32_t invoke(std::uint32_t entry, std::span<const std::uint32_t> args) {
+    std::uint32_t invoke(std::uint32_t entry, std::span<const std::uint32_t> args, bool preserve_last_error = false) {
         constexpr std::uint32_t return_to = 0x401000;
         put(stack, return_to);
         auto next = stack + 4;
@@ -99,9 +100,11 @@ private:
             put(next, value);
             next += 4;
         }
-        X86ThreadState state{0, stack, entry, 0x4321};
+        constexpr std::uint32_t last_error = 0x4321;
+        X86ThreadState state{0, stack, entry, last_error};
         check(runtime.invoke(state, memory_), "Runtime rejected a shim address");
         check(state.eip == return_to && state.esp == next, "Incorrect multimedia stdcall return or stack cleanup");
+        check(!preserve_last_error || state.last_error == last_error, "Multimedia thunk altered guest last error");
         return state.eax;
     }
 
@@ -118,6 +121,36 @@ constexpr auto out = Fixture::data;
 constexpr auto desc = Fixture::data + 0x40;
 constexpr auto format = Fixture::data + 0x80;
 constexpr auto lock_out = Fixture::data + 0x100;
+
+void miles_redist_directory() {
+    Fixture guest;
+    constexpr std::string_view symbol = "_AIL_set_redist_directory@4";
+    constexpr auto input = Fixture::data;
+    const auto set = [&](std::string_view path) {
+        const std::string terminated(path);
+        guest.copy(input, std::span(terminated.c_str(), terminated.size() + 1));
+        return guest.call(symbol, {input}, true);
+    };
+    const auto directory = set(".\\sound-data");
+    check(directory >= Fixture::arena_base && directory < Fixture::arena_base + Fixture::arena_size &&
+              guest.string(directory) == ".\\sound-data/" && guest.string(input) == ".\\sound-data",
+          "Miles did not copy the guest path and append the native separator");
+    check(set("already/") == directory && guest.string(directory) == "already/" &&
+              set("already\\") == directory && guest.string(directory) == "already\\" &&
+              set("C:") == directory && guest.string(directory) == "C:",
+          "Miles changed paths with a trailing separator or drive marker");
+    check(guest.call(symbol, {directory}, true) == directory && guest.string(directory) == "C:",
+          "Miles did not allow reuse of the returned string as input");
+    const std::string longest(MAX_PATH - 2, 'a');
+    check(set(longest) == directory && guest.string(directory) == longest + "/",
+          "Miles could not store the longest supported terminated path");
+    check(set(longest + "a") == 0 && guest.string(directory) == longest + "/" &&
+              guest.call(symbol, {0x500000}, true) == 0 && guest.string(directory) == longest + "/",
+          "Miles changed the stored path after rejecting malformed guest input");
+    check(set("") == directory && guest.string(directory).empty() &&
+              guest.call(symbol, {0}, true) == directory && guest.string(directory).empty(),
+          "Miles did not clear and reuse its buffer");
+}
 
 std::uint32_t make_sound(Fixture& guest, std::uint32_t bytes) {
     check(guest.call("DirectSoundCreate8", {0, out, 0}) == DS_OK, "DirectSoundCreate8 failed");
@@ -1926,6 +1959,7 @@ int main(int argc, char* argv[]) {
             std::puts("PASS: silent WASAPI underrun recovery and monotonic PCM cursor");
             return 0;
         }
+        miles_redist_directory();
         Fixture guest;
         sound_wrap(guest);
         Fixture waveform;

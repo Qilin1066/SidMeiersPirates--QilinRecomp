@@ -64,7 +64,7 @@ static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == offsetof(DIDEVICEINSTANCEA, guidF
 enum Export : std::uint32_t {
     sound_create, sound_create8, time_get, time_begin, time_end, time_caps, input_create,
     wave_count, wave_open, wave_prepare, wave_write, wave_position, wave_reset, wave_unprepare, wave_close,
-    wave_pause, wave_restart
+    wave_pause, wave_restart, miles_set_redist_directory
 };
 
 constexpr auto token(Interface type, std::uint32_t index) {
@@ -89,11 +89,13 @@ constexpr std::array import_table{
     Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutClose"}, token(Interface::exports, wave_close)},
     Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutPause"}, token(Interface::exports, wave_pause)},
     Pe32ImportThunk{"winmm.dll", std::string_view{"waveOutRestart"}, token(Interface::exports, wave_restart)},
+    Pe32ImportThunk{"mss32.dll", std::string_view{"_AIL_set_redist_directory@4"},
+                   token(Interface::exports, miles_set_redist_directory)},
 };
 
 // Guest stdcall argument counts, including the COM 'this' pointer for each SDK vtable.
 constexpr std::array<std::uint8_t, Win32Media::import_count> export_args{
-    3, 3, 0, 1, 1, 2, 5, 0, 6, 3, 3, 3, 1, 3, 1, 1, 1,
+    3, 3, 0, 1, 1, 2, 5, 0, 6, 3, 3, 3, 1, 3, 1, 1, 1, 1,
 };
 static_assert(import_table.size() == export_args.size());
 constexpr std::array<std::uint8_t, 12> sound_args{3, 1, 1, 4, 2, 3, 3, 1, 2, 2, 2, 2};
@@ -197,13 +199,14 @@ public:
         std::uint32_t size{};
     };
 
-    Block take(std::uint32_t size) {
+    Block take(std::uint32_t size, const X86Memory* memory = nullptr) {
         const auto aligned = (size + 3u) & ~3u;
         const auto found = std::ranges::find_if(free_, [=](const auto& span) { return span.second >= aligned; });
         if (found == free_.end()) {
             reject(E_OUTOFMEMORY);
         }
         const Block result{found->first, aligned};
+        if (memory) { static_cast<void>(memory->write(result.address, result.size)); }
         const auto remaining = found->second - aligned;
         if (remaining) {
             free_.emplace(result.address + aligned, remaining);
@@ -706,6 +709,7 @@ private:
     bool focus_message(const X86WindowMessage& message);
     void refresh_focus(bool clear_gamepads = false);
     std::uint32_t exports(std::uint32_t slot, Args args, const X86Memory& memory);
+    std::uint32_t set_redist_directory(std::uint32_t address, const X86Memory& memory);
     std::uint32_t wave(std::uint32_t slot, Args args, const X86Memory& memory);
     static void refresh_headers(WaveDevice& wave, const X86Memory& memory);
     static void retire_wave(WaveDevice& wave, std::uint64_t played);
@@ -717,6 +721,7 @@ private:
     std::uint32_t create(Object obj, std::span<std::byte> result, const X86Memory& memory);
 
     Arena arena_;
+    Arena::Block redist_directory_{};
     bool headless_;
     std::function<std::optional<Win32GamepadState>()> poll_gamepad_;
     XInputGamepad physical_gamepad_;
@@ -834,9 +839,30 @@ std::uint32_t Win32Media::Impl::create(Object obj, std::span<std::byte> result, 
     return S_OK;
 }
 
+std::uint32_t Win32Media::Impl::set_redist_directory(std::uint32_t address, const X86Memory& memory) {
+    // The path is guest state. No host file or provider is opened here.
+    const auto path = address ? memory.string(address) : std::string_view{};
+    const bool add_separator = !path.empty() && path.find_last_of("/\\:") != path.size() - 1;
+    const auto terminated_size = path.size() + static_cast<std::size_t>(add_separator) + 1;
+    if (terminated_size > MAX_PATH) { return 0; }
+    const auto block = redist_directory_.address ? redist_directory_ : arena_.take(MAX_PATH, &memory);
+    const auto output = memory.write(block.address, terminated_size);
+    if (!path.empty()) {
+        std::memmove(output.data(), path.data(), path.size());
+    }
+    if (add_separator) {
+        output[path.size()] = std::byte{'/'};
+    }
+    output.back() = std::byte{};
+    redist_directory_ = block;
+    return block.address;
+}
+
 std::uint32_t Win32Media::Impl::exports(std::uint32_t slot, Args args, const X86Memory& memory) {
-    if (slot >= wave_count) { return wave(slot, args, memory); }
+    if (slot >= wave_count && slot <= wave_restart) { return wave(slot, args, memory); }
     switch (slot) {
+    case miles_set_redist_directory:
+        return set_redist_directory(args[0], memory);
     case sound_create: case sound_create8: {
         const auto result = memory.write(args[1], 4);
         write32(result, 0, 0);
@@ -1627,20 +1653,25 @@ bool Win32Media::invoke(X86ThreadState& thread, const X86Memory& memory, bool* u
         return false;
     }
     const auto [type, slot, arity] = *decoded;
+    const bool redist_directory = type == Interface::exports && slot == miles_set_redist_directory;
+    const bool wave_export = type == Interface::exports && slot >= wave_count && slot <= wave_restart;
 
     x86_abi::stdcall(thread, memory, arity, [&](Args args) -> std::uint32_t {
         const auto live = [&]() -> std::uint32_t {
             try {
                 return impl_->call(type, slot, args, memory);
             } catch (const MediaError& error) {
+                if (redist_directory) { return 0; }
                 return static_cast<std::uint32_t>(error.result);
             } catch (const X86MemoryFault& fault) {
                 trace_guest_memory_fault(thread, fault);
-                if (type == Interface::exports && slot >= wave_count) { return MMSYSERR_INVALPARAM; }
+                if (redist_directory) { return 0; }
+                if (wave_export) { return MMSYSERR_INVALPARAM; }
                 if (type == Interface::exports && slot >= time_get && slot <= time_caps) { return TIMERR_STRUCT; }
                 return static_cast<std::uint32_t>(E_POINTER);
             } catch (const std::bad_alloc&) {
-                if (type == Interface::exports && slot >= wave_count) { return MMSYSERR_NOMEM; }
+                if (redist_directory) { return 0; }
+                if (wave_export) { return MMSYSERR_NOMEM; }
                 return static_cast<std::uint32_t>(E_OUTOFMEMORY);
             }
         };
