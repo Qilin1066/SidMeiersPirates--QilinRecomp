@@ -840,11 +840,14 @@ private:
         // IDirect3DDevice9 guest vtable slots; the thunk keeps optional methods ordinal until dispatch.
         switch (slot) {
         case 23: return "CreateTexture";
+        case 26: return "CreateVertexBuffer";
         case 65: return "SetTexture";
         case 67: return "SetTextureStageState";
         case 69: return "SetSamplerState";
+        case 81: return "DrawPrimitive";
         case 83: return "DrawPrimitiveUP";
         case 89: return "SetFVF";
+        case 100: return "SetStreamSource";
         default: return {};
         }
     }
@@ -858,6 +861,28 @@ private:
                 {"width", read32(stack, 8)}, {"height", read32(stack, 12)}, {"levels", read32(stack, 16)},
                 {"usage", read32(stack, 20)}, {"format", read32(stack, 24)}, {"pool", read32(stack, 28)},
                 {"output_present", read32(stack, 32) != 0}, {"shared_handle_present", read32(stack, 36) != 0},
+            }};
+        }
+        if (symbol == "CreateVertexBuffer") {
+            const auto stack = memory.read(thread.esp, 8 * sizeof(std::uint32_t));
+            return D3d9Inputs{"create_vertex_buffer_inputs", {
+                {"length", read32(stack, 8)}, {"usage", read32(stack, 12)}, {"fvf", read32(stack, 16)},
+                {"pool", read32(stack, 20)}, {"output_present", read32(stack, 24) != 0},
+                {"shared_handle_present", read32(stack, 28) != 0},
+            }};
+        }
+        if (symbol == "SetStreamSource") {
+            const auto stack = memory.read(thread.esp, 6 * sizeof(std::uint32_t));
+            return D3d9Inputs{"set_stream_source_inputs", {
+                {"stream", read32(stack, 8)}, {"buffer_present", read32(stack, 12) != 0},
+                {"offset", read32(stack, 16)}, {"stride", read32(stack, 20)},
+            }};
+        }
+        if (symbol == "DrawPrimitive") {
+            const auto stack = memory.read(thread.esp, 5 * sizeof(std::uint32_t));
+            return D3d9Inputs{"draw_primitive_inputs", {
+                {"primitive_type", read32(stack, 8)}, {"start_vertex", read32(stack, 12)},
+                {"primitive_count", read32(stack, 16)},
             }};
         }
         if (symbol == "SetTexture") {

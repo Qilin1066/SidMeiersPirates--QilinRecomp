@@ -4351,7 +4351,7 @@ def d3d9_create_device_fixture(path, mode):
     parameter(0, 709)
     parameter(4, 363)
     parameter(40, 75)  # D3DFMT_D24S8.
-    for windowed in ((1,) if mode == "texture_trace" else (1, 0)):
+    for windowed in ((1,) if mode in ("texture_trace", "stream_trace") else (1, 0)):
         parameter(8, 21 if windowed else 22)  # A8R8G8B8 or X8R8G8B8.
         parameter(16, 0 if windowed else 2)
         parameter(20, 0 if windowed else 3)
@@ -4412,7 +4412,7 @@ def d3d9_create_device_fixture(path, mode):
         expect(bytes.fromhex("39ec"))
         code.extend(bytes.fromhex("31c0c3"))
         assert len(code) <= IDATA_RAW - TEXT_RAW
-    elif mode == "texture_trace":
+    elif mode in ("texture_trace", "stream_trace"):
         # A backend can supply surfaces without the opt-in texture profile.
         for argument in (21, 3, 0, 22, 1, 0):
             code.extend(bytes((0x6A, argument)))
@@ -4433,12 +4433,17 @@ def d3d9_create_device_fixture(path, mode):
             code.extend(bytes.fromhex("8b463c8b1050ff92") + struct.pack("<I", slot * 4))
             expect(b"\x3d" + struct.pack("<I", result))
 
-        device_call(23, (2, 2, 2, 0, 21, 1, None, 0), 0x8876086C)
-        device_call(65, (1, 0xFFFFFFFF), 0x8876086C)
-        device_call(67, (0, 1, 2), 0)
-        device_call(69, (0, 5, 2), 0x8876086C)
-        device_call(89, (0x144,), 0)
-        device_call(83, (4, 2, 0xFFFFFFFF, 29), 0x8876086C)
+        if mode == "texture_trace":
+            device_call(23, (2, 2, 2, 0, 21, 1, None, 0), 0x8876086C)
+            device_call(65, (1, 0xFFFFFFFF), 0x8876086C)
+            device_call(67, (0, 1, 2), 0)
+            device_call(69, (0, 5, 2), 0x8876086C)
+            device_call(89, (0x144,), 0)
+            device_call(83, (4, 2, 0xFFFFFFFF, 29), 0x8876086C)
+        else:
+            device_call(26, (0, 8, 0x144, 1, None, 0), 0x8876086C)
+            device_call(100, (1, 0xFFFFFFFF, 12, 32), 0x8876086C)
+            device_call(81, (4, 7, 2), 0x8876086C)
         struct.pack_into("<i", code, skip_texture, len(code) - skip_texture - 4)
         code.extend(bytes.fromhex("8b463c8b1050ff52088b1353ff520883c440"))
         expect(bytes.fromhex("39ec"))
@@ -5003,6 +5008,33 @@ def test_vulkan_d3d9(exe):
         else:
             assert capability["result_eax"] == "0x8876086a" and not texture_calls, events
             print("SKIP: Vulkan device does not expose the optional guest texture profile")
+
+        d3d9_create_device_fixture(target, "stream_trace")
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        capability, = [event for event in events if event.get("symbol") == "CheckDeviceFormat"]
+        expected_stream = {
+            "CreateVertexBuffer": ("create_vertex_buffer_inputs",
+                                   {"length": 0, "usage": 8, "fvf": 0x144, "pool": 1,
+                                    "output_present": True, "shared_handle_present": False}),
+            "SetStreamSource": ("set_stream_source_inputs",
+                                {"stream": 1, "buffer_present": True, "offset": 12, "stride": 32}),
+            "DrawPrimitive": ("draw_primitive_inputs",
+                              {"primitive_type": 4, "start_vertex": 7, "primitive_count": 2}),
+        }
+        stream_calls = [event for event in events if event.get("symbol") in expected_stream]
+        if capability["result_eax"] == "0x00000000":
+            assert [event["symbol"] for event in stream_calls] == list(expected_stream), events
+            for event in stream_calls:
+                field, inputs = expected_stream[event["symbol"]]
+                assert event == {"event": "d3d9_call_return", "module": "d3d9.dll", "interface": "IDirect3DDevice9",
+                                 "symbol": event["symbol"], "eip": event["eip"], "guest_return": event["guest_return"],
+                                 "result_eax": "0x8876086c", field: inputs}, event
+            print("PASS: exact scalar vertex buffer, stream binding and non-indexed draw return trace")
+        else:
+            assert capability["result_eax"] == "0x8876086a" and not stream_calls, events
+            print("SKIP: Vulkan device does not expose the optional guest stream profile")
 
         d3d9_create_device_fixture(target, "caps_trace")
         for profile in (("--vulkan-d3d9",), ("--vulkan-d3d9-headless-fullscreen", "800", "600", "60")):
