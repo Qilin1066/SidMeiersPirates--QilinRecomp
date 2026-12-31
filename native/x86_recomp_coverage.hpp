@@ -4,6 +4,7 @@
 #include "x86_code_watch.hpp"
 
 #include <array>
+#include <compare>
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -68,11 +69,27 @@ private:
         std::uint64_t blockers{};
     };
     enum class ThunkBlocker : std::uint8_t { none, unimplemented, unsupported_d3d9_method };
+    enum class D3d9Kind : std::uint8_t { render_state, sampler_state, texture_stage_state, format, first_shader_opcode };
+    struct D3d9Key {
+        D3d9Kind kind;
+        std::uint32_t selector;
+        std::uint32_t binding{};
+        std::uint32_t slot{};
+        std::uint32_t shader_version{};
+        auto operator<=>(const D3d9Key&) const = default;
+    };
+    struct D3d9Detail {
+        D3d9Key key;
+        std::string_view method;
+        std::optional<std::uint32_t> value{};
+        std::optional<std::uint32_t> shader_word_offset{};
+    };
     struct Event {
         CoverageThunk identity;
         Site caller;
         std::uint64_t sequence;
         ThunkBlocker blocker;
+        std::optional<D3d9Detail> d3d9_detail{};
     };
     struct Unimplemented {
         Event first;
@@ -87,6 +104,7 @@ private:
 
     void note_unimplemented(const Event& event);
     void mark_current_unimplemented(ThunkBlocker blocker);
+    [[nodiscard]] std::optional<D3d9Detail> inspect_d3d9(const CoverageThunk& identity) const;
     void note_blocker();
     void transfer(const x86::ControlTransfer& event);
     void complete_return(std::uint32_t esp, std::uint32_t address);
@@ -99,9 +117,11 @@ private:
     std::map<std::uint32_t, Function> functions_;
     std::map<std::uint32_t, Count> misses_;
     std::map<std::uint32_t, Unimplemented> unimplemented_;
+    std::map<D3d9Key, Unimplemented> d3d9_states_;
     std::vector<Event> events_;
     std::optional<Event> pending_;
     std::optional<Event> current_;
+    const x86::GuestContext* guest_{};
     Site caller_{};
     std::uint64_t thunk_count_{};
     std::vector<CodeWrite> code_writes_;
