@@ -824,6 +824,44 @@ std::string guest_ansi(std::wstring_view value) {
     return result;
 }
 
+std::uint32_t convert_guest_acp(X86ThreadState& thread, const X86Memory& memory,
+                                std::span<const std::uint32_t> args) {
+    const auto capacity = std::bit_cast<std::int32_t>(args[5]);
+    if (!args[2] || !args[3] || capacity < 0 || (capacity && (!args[4] || args[2] == args[4]))) {
+        thread.last_error = ERROR_INVALID_PARAMETER;
+        return 0;
+    }
+    const auto input = memory.wide_string(args[2]);
+    const auto convert = [&](char* output, int size) {
+        const auto saved_error = GetLastError();
+        const auto written = ::WideCharToMultiByte(CP_ACP, 0, input.c_str(), -1, output, size, nullptr, nullptr);
+        const auto error = GetLastError();
+        SetLastError(saved_error);
+        return std::pair{written, error};
+    };
+    const auto [required, query_error] = convert(nullptr, 0);
+    if (!required) {
+        thread.last_error = query_error;
+        return 0;
+    }
+    if (!capacity) {
+        return static_cast<std::uint32_t>(required);
+    }
+
+    const auto limit = std::min(capacity, required);
+    const auto output = memory.write(args[4], static_cast<std::size_t>(limit));
+    // The native short-buffer path can write a prefix before reporting failure.
+    std::vector<std::byte> staged(output.begin(), output.end());
+    const auto [written, error] = convert(reinterpret_cast<char*>(staged.data()), limit);
+    if (written || error == ERROR_INSUFFICIENT_BUFFER) {
+        std::ranges::copy(staged, output.begin());
+    }
+    if (!written) {
+        thread.last_error = error;
+    }
+    return static_cast<std::uint32_t>(written);
+}
+
 std::string default_legacy_locale_name(LCID user_locale) {
     const auto get_part = [user_locale](LCTYPE part) -> std::wstring {
         std::array<wchar_t, 128> text{};
@@ -1309,6 +1347,7 @@ constexpr Pe32ImportThunk crt_qsort{"msvcr71.dll", std::string_view("qsort"), 0x
 constexpr Pe32ImportThunk variant_init{"oleaut32.dll", std::uint16_t{8}, 0xf11002e0};
 constexpr Pe32ImportThunk variant_clear{"oleaut32.dll", std::uint16_t{9}, 0xf11002f0};
 constexpr Pe32ImportThunk sys_string_len{"oleaut32.dll", std::uint16_t{7}, 0xf1100300};
+constexpr Pe32ImportThunk wide_char_to_multi_byte{"kernel32.dll", std::string_view("WideCharToMultiByte"), 0xf1100310};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2090,6 +2129,7 @@ int wmain(int argc, wchar_t** argv) {
             variant_init,
             variant_clear,
             sys_string_len,
+            wide_char_to_multi_byte,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -2362,6 +2402,23 @@ int wmain(int argc, wchar_t** argv) {
                     if (!length) {
                         print_trace(Json{{"event", "unsupported_bstr_pointer"}, {"severity", "fatal"},
                                          {"module", sys_string_len.module}, {"symbol", "SysStringLen"}, {"ordinal", 7},
+                                         {"eip", hex32(current.eip)}, {"guest_return", hex32(result.eip)}});
+                        return false;
+                    }
+                    current = result;
+                    return true;
+                }
+                if (current.eip == wide_char_to_multi_byte.guest_address) {
+                    auto result = current;
+                    bool unsupported = false;
+                    pirates::x86_abi::stdcall(result, guest, 8, [&](auto args) {
+                        unsupported = args[0] != CP_ACP || args[1] || (args[3] != UINT32_MAX && args[3] != 0) ||
+                                      args[6] || args[7];
+                        return unsupported ? 0u : convert_guest_acp(result, guest, args);
+                    });
+                    if (unsupported) {
+                        print_trace(Json{{"event", "unsupported_acp_conversion"}, {"severity", "fatal"},
+                                         {"module", wide_char_to_multi_byte.module}, {"symbol", "WideCharToMultiByte"},
                                          {"eip", hex32(current.eip)}, {"guest_return", hex32(result.eip)}});
                         return false;
                     }

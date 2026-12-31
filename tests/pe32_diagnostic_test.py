@@ -3727,6 +3727,119 @@ def test_sys_string_len(exe, root):
     print("PASS: diagnostic OleAut32 SysStringLen ordinal, native length, stable bytes and checked ownership")
 
 
+def widechar_acp_fixture(path, mode):
+    image = single_module_fixture(path, ("WideCharToMultiByte", "GetLastError", "CloseHandle"))
+    input_rva = IDATA_RVA + 0x141
+    text = "A\u00e9Z" if mode == "accent" else " "
+    wide = (text + "\0").encode("utf-16le")
+    image[IDATA_RAW + 0x141:IDATA_RAW + 0x141 + len(wide)] = wide
+    code = bytearray(bytes.fromhex("89e583ec20"))  # mov ebp,esp / sub esp,32
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def push(value):
+        code.extend(b"\x68" + struct.pack("<I", value & 0xFFFFFFFF))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    push(0)
+    address(bytes.fromhex("ff15"), KERNEL_IAT + 8)  # CloseHandle(NULL): guest LastError=6.
+    canaries = bytearray(b"\xa5" * 16)
+    for offset in range(1, 17, 4):
+        code.extend(bytes.fromhex("c74424") + struct.pack("<BI", offset, 0xA5A5A5A5))
+    if mode == "boundary":
+        code.extend(bytes.fromhex("8b7d0066c74502a5a5"))  # Save return address and fill last two stack bytes.
+
+    push(0x10000 if mode == "used-default" else 0)
+    push(0x10000 if mode == "default-char" else 0)
+    push({"short": 1, "sizing": 0, "negative-capacity": -1}.get(mode, 10))
+    if mode == "sizing":
+        push(0x10000)  # A size query ignores this inaccessible output.
+    elif mode == "null-out":
+        push(0)
+    elif mode == "in-place":
+        address(b"\x68", input_rva)
+    elif mode == "readonly-out":
+        address(b"\x68", IDATA_RVA + 0x160)
+    elif mode in ("boundary", "truncated-out"):
+        code.extend(bytes.fromhex("8d45") + bytes((2 if mode == "boundary" else 3, 0x50)))
+    else:
+        code.extend(bytes.fromhex("8d44241150"))  # Unaligned [local+5], accounting for three pushes.
+    push({"zero-count": 0, "fixed-count": 1, "other-negative-count": -2}.get(mode, -1))
+    if mode in ("null-in", "unmapped-in"):
+        push(0 if mode == "null-in" else 0x10000)
+    elif mode == "unterminated-in":
+        code.extend(bytes.fromhex("66c7450241008d450250"))  # Last WCHAR is 'A', with no NUL in the map.
+    else:
+        address(b"\x68", input_rva)
+    push(0x80 if mode == "flags" else 0)
+    push(65001 if mode == "code-page" else 0)
+    address(bytes.fromhex("ff15"), KERNEL_IAT)
+    continuation = IMAGE_BASE + TEXT_RVA + len(code)
+
+    result = 0
+    error = 87
+    if mode in ("ordinary", "boundary", "short", "accent", "sizing"):
+        result, error = {"ordinary": (2, 6), "boundary": (2, 6), "short": (0, 122),
+                         "accent": (4, 6), "sizing": (2, 6)}[mode]
+        if mode == "ordinary":
+            canaries[4:6] = b" \0"
+        elif mode == "short":
+            canaries[4] = 32
+        elif mode == "accent":
+            canaries[4:8] = b"A\xe9Z\0"
+        elif mode == "boundary":
+            expect(bytes.fromhex("66817d022000"))
+            code.extend(bytes.fromhex("897d00"))  # Restore the entry return address.
+    expect(b"\x3d" + struct.pack("<I", result))
+    address(bytes.fromhex("ff15"), KERNEL_IAT + 4)
+    expect(b"\x3d" + struct.pack("<I", error))
+    for index in range(0, len(canaries), 4):
+        expect(bytes.fromhex("817c24") + bytes((index + 1,)) + canaries[index:index + 4])
+    code.extend(bytes.fromhex("83c420"))
+    expect(bytes.fromhex("39ec"))  # stdcall cleans all eight arguments.
+    code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+    return continuation
+
+
+def test_widechar_acp(exe, root):
+    target = root / "widechar-acp.exe"
+    report = root / "widechar-acp-stubs.hpp"
+    modes = ["ordinary", "short", "sizing", "boundary", "null-in", "null-out",
+             "zero-count", "negative-capacity", "in-place"]
+    if ctypes.windll.kernel32.GetACP() == 1252:
+        modes.append("accent")
+    for mode in modes:
+        widechar_acp_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
+    for mode, access, address in (("unmapped-in", "read_string", 0x10000), ("unterminated-in", "read_string", None),
+                                  ("readonly-out", "write", IMAGE_BASE + IDATA_RVA + 0x160), ("truncated-out", "write", None)):
+        widechar_acp_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert event["event"] == "invalid_guest_memory" and event["access"] == access and event["size"] == 2, event
+        if address is None:
+            address = int(event["esp"], 16) + 68 + (2 if mode == "unterminated-in" else 3)
+        assert int(event["guest_address"], 16) == address, event
+    for mode in ("code-page", "flags", "fixed-count", "other-negative-count", "default-char", "used-default"):
+        continuation = widechar_acp_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert event["event"] == "unsupported_acp_conversion" and event["severity"] == "fatal", event
+        assert (event["module"], event["symbol"]) == ("kernel32.dll", "WideCharToMultiByte"), event
+        assert int(event["guest_return"], 16) == continuation, event
+    print("PASS: diagnostic WideCharToMultiByte ACP sizing, short/output bounds, native bytes and stdcall")
+
+
 def test_thunk_entry_trace(exe, root):
     target = root / "trace-message.exe"
     report = root / "trace-message.hpp"
@@ -4015,6 +4128,7 @@ def main():
         test_variant_init(exe, root)
         test_variant_clear(exe, root)
         test_sys_string_len(exe, root)
+        test_widechar_acp(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)
