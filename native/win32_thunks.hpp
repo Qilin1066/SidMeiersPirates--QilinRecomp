@@ -118,6 +118,9 @@ public:
     Win32Thunks& operator=(const Win32Thunks&) = delete;
 
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
+    // Resolve a guest ANSI path within the configured data root and take a bounded read-only snapshot.
+    [[nodiscard]] std::optional<std::vector<std::byte>> read_sandbox_file(
+        std::string_view guest_path, std::size_t max_bytes) const;
     // Bind only with a mapper that copies the supplied bytes into guest read-only, non-executable pages.
     // The caller owns the pages and keeps both callbacks alive until the thunk table is destroyed.
     static constexpr std::size_t file_view_limit = 128 * 1024 * 1024;

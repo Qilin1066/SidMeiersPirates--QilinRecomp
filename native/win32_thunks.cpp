@@ -419,6 +419,16 @@ NativeHandle checked_handle(HANDLE handle) {
     return NativeHandle(handle);
 }
 
+void require_regular_file(HANDLE handle) {
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof(info))) {
+        api_error(GetLastError());
+    }
+    if (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        api_error(ERROR_ACCESS_DENIED);
+    }
+}
+
 struct CloseSearch {
     void operator()(void* handle) const noexcept { FindClose(handle); }
 };
@@ -912,6 +922,8 @@ public:
             (d3d9_ && d3d9_->invoke(thread, memory)) || (heap_ && heap_->invoke(thread, memory));
     }
 
+    std::optional<std::vector<std::byte>> read_sandbox_file(std::string_view guest_path, std::size_t max_bytes);
+
 private:
     static constexpr std::size_t message_limit = 10000;
 
@@ -1169,6 +1181,34 @@ std::uint32_t Win32Thunks::Impl::insert(std::shared_ptr<Object> object) {
     return token;
 }
 
+std::optional<std::vector<std::byte>> Win32Thunks::Impl::read_sandbox_file(
+    std::string_view guest_path, std::size_t max_bytes) try {
+    NativeHandle handle;
+    {
+        const std::lock_guard lock(paths_);
+        const auto target = virtual_path(root_, widen(guest_path), current_directory_);
+        handle = checked_handle(::CreateFileW(target.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        require_regular_file(handle.get());
+    }
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(handle.get(), &size) || size.QuadPart < 0 ||
+        static_cast<std::uint64_t>(size.QuadPart) > std::min(max_bytes, Win32Thunks::file_view_limit)) {
+        return std::nullopt;
+    }
+    std::vector<std::byte> bytes(static_cast<std::size_t>(size.QuadPart));
+    if (!bytes.empty()) {
+        const auto requested = static_cast<DWORD>(bytes.size());
+        DWORD count{};
+        if (!::ReadFile(handle.get(), bytes.data(), requested, &count, nullptr) || count != requested) {
+            return std::nullopt;
+        }
+    }
+    return bytes;
+} catch (const ApiError&) {
+    return std::nullopt;
+}
+
 std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                                             const X86Memory& memory) {
     auto name = api == Api::CreateFileWide ? memory.wide_string(args[0]) : widen(memory.string(args[0]));
@@ -1206,13 +1246,7 @@ std::uint32_t Win32Thunks::Impl::create_file(Api api, std::span<const std::uint3
     const auto open_error = GetLastError();
     auto handle = checked_handle(raw);
 
-    FILE_ATTRIBUTE_TAG_INFO info{};
-    if (!GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &info, sizeof(info))) {
-        api_error(GetLastError());
-    }
-    if (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
-        api_error(ERROR_ACCESS_DENIED);
-    }
+    require_regular_file(handle.get());
     if (disposition == CREATE_ALWAYS && open_error == ERROR_ALREADY_EXISTS && !SetEndOfFile(handle.get())) {
         api_error(GetLastError());
     }
@@ -2618,6 +2652,11 @@ Win32Thunks::Win32Thunks(const std::filesystem::path& data_directory, MessageHan
 
 Win32Thunks::~Win32Thunks() {
     impl_->shutdown_guest_threads();
+}
+
+std::optional<std::vector<std::byte>> Win32Thunks::read_sandbox_file(
+    std::string_view guest_path, std::size_t max_bytes) const {
+    return impl_->read_sandbox_file(guest_path, max_bytes);
 }
 
 std::span<const Pe32ImportThunk> Win32Thunks::file_mapping_imports() noexcept {

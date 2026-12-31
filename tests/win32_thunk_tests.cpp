@@ -178,6 +178,13 @@ void file_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
         fixture << "abcdefgh";
         check(fixture.good(), "Could not write fixture file");
     }
+    const auto snapshot = runtime.read_sandbox_file("D:\\mixed/DEMO.bin", 8);
+    check(snapshot && snapshot->size() == 8 && std::memcmp(snapshot->data(), "abcdefgh", 8) == 0,
+          "Sandbox snapshot did not resolve the case-insensitive file");
+    check(!runtime.read_sandbox_file("mixed\\Demo.bin", 7) &&
+              !runtime.read_sandbox_file("mixed", 8) && !runtime.read_sandbox_file("mixed\\absent.bin", 8) &&
+              !runtime.read_sandbox_file("..\\escape.bin", 8),
+          "Sandbox snapshot accepted an oversized, missing, directory or escaping path");
     Guest guest;
     guest.string(path, "D:\\mixed/DEMO.bin");
     guest.cpu.last_error = ERROR_ALREADY_EXISTS;
@@ -619,6 +626,9 @@ void file_search_calls(Win32Thunks& runtime, const std::filesystem::path& root) 
     constexpr std::size_t find_data_bytes = 320;
     const DataDirectory outside;
     make_directory_junction(root / L"MiXeD" / L"Link.BIN", outside.path);
+    check(!runtime.read_sandbox_file("mixed\\Link.BIN", 128) &&
+              !runtime.read_sandbox_file("mixed\\Link.BIN\\Demo.BIN", 128),
+          "Sandbox snapshot accepted a directory junction");
 
     Guest guest;
     const auto check_entry = [&] {
