@@ -125,9 +125,8 @@ std::optional<VulkanSurfaceDesc> surface_description(const Win32D3d9SurfaceDesc&
 }
 
 bool attachment_pair_formats(std::uint32_t color, std::uint32_t depth) noexcept {
-    return (color == D3DFMT_R5G6B5 && depth == D3DFMT_D16) ||
-           ((color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8) &&
-            (depth == D3DFMT_D16 || depth == D3DFMT_D24S8 || depth == D3DFMT_D24X8));
+    return (color == D3DFMT_A8R8G8B8 || color == D3DFMT_X8R8G8B8 || color == D3DFMT_R5G6B5) &&
+           (depth == D3DFMT_D16 || depth == D3DFMT_D24S8 || depth == D3DFMT_D24X8);
 }
 
 std::optional<ColorBlitRect> rectangle(const std::optional<Win32D3d9Rect>& rect) noexcept {
@@ -347,8 +346,7 @@ std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease colo
     constexpr auto depth_stages = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
     const auto color_format = color ? color->description().format : vk::Format::eUndefined;
     const auto depth_format = depth_stencil ? depth_stencil->description().format : vk::Format::eUndefined;
-    const bool supported_color = color_format == vk::Format::eB8G8R8A8Unorm ||
-        (color_format == vk::Format::eR5G6B5UnormPack16 && depth_format == vk::Format::eD16Unorm);
+    const bool supported_color = color_format == vk::Format::eB8G8R8A8Unorm || color_format == vk::Format::eR5G6B5UnormPack16;
     const bool has_stencil = depth_format == vk::Format::eD24UnormS8Uint;
     const bool depth_only = depth_format == vk::Format::eD16Unorm || depth_format == vk::Format::eX8D24UnormPack32;
     if (!color || !depth_stencil || !color->view() || !depth_stencil->view() ||

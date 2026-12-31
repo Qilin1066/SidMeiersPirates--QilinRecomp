@@ -146,17 +146,20 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             return call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, D3DRTYPE_SURFACE,
                                              format}) == S_OK;
         };
-        if (!fullscreen_queue && supports(D3DUSAGE_RENDERTARGET, D3DFMT_R5G6B5) &&
-            supports(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D16)) {
-            constexpr std::array<std::uint32_t, 14> packed_params{
-                4, 4, D3DFMT_R5G6B5, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D16, 0, 0, 0,
+        for (const auto depth_format : std::array<std::uint32_t, 3>{D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D24X8}) {
+            if (fullscreen_queue || !supports(D3DUSAGE_RENDERTARGET, D3DFMT_R5G6B5) ||
+                !supports(D3DUSAGE_DEPTHSTENCIL, depth_format)) {
+                continue;
+            }
+            const std::array<std::uint32_t, 14> packed_params{
+                4, 4, D3DFMT_R5G6B5, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, depth_format, 0, 0, 0,
             };
             for (std::uint32_t index = 0; index < packed_params.size(); ++index) {
                 put(parameters + 4 * index, packed_params[index]);
             }
             require(call(method(factory, 9), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_R5G6B5, 1}) == S_OK &&
                         call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_R5G6B5,
-                                                   D3DFMT_D16}) == S_OK &&
+                                                   depth_format}) == S_OK &&
                         call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
                                                    parameters, device_out}) == S_OK,
                     "Windowed RGB565 guest device could not create its advertised color/depth pair");
@@ -166,21 +169,23 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     "Windowed RGB565 guest device lost an implicit attachment");
             const auto packed_color = get(source_out);
             const auto packed_depth = get(destination_out);
+            const auto before = frames.size();
             require(call(method(packed_color, 12), {packed_color, description_out}) == S_OK &&
                         get(description_out) == D3DFMT_R5G6B5 &&
                         call(method(packed_depth, 12), {packed_depth, description_out}) == S_OK &&
-                        get(description_out) == D3DFMT_D16 &&
-                        call(method(packed_device, 17), {packed_device, 0, 0, 0, 0}) == S_OK && frames.size() == 1 &&
+                        get(description_out) == depth_format &&
+                        call(method(packed_device, 17), {packed_device, 0, 0, 0, 0}) == S_OK && frames.size() == before + 1 &&
                         frames.back().guest_format == D3DFMT_R5G6B5 && frames.back().bgra.size() == sizeof(Pixels),
                     "Windowed RGB565 guest device lost its exact descriptors or owned frame");
             for (std::size_t index = 0; index < sizeof(Pixels); index += 4) {
                 require(x86_abi::read32(frames.back().bgra, index) == 0xff000000u,
-                        "Guest RGB565/D16 clear did not present as opaque BGRA black");
+                        "Guest RGB565 clear did not present as opaque BGRA black");
             }
             require(call(method(packed_color, 2), {packed_color}) == 0 && call(method(packed_depth, 2), {packed_depth}) == 0 &&
                         call(method(packed_device, 2), {packed_device}) == 0,
                     "Windowed RGB565 guest device retained implicit attachments");
-            std::puts("PASS: guest RGB565/D16 windowed Vulkan device presented 16 opaque clear pixels");
+            std::printf("PASS: guest RGB565 windowed Vulkan device with depth format %u presented 16 opaque clear pixels\n",
+                        depth_format);
             for (std::uint32_t index = 0; index < packed_params.size(); ++index) {
                 put(parameters + 4 * index, 0);
             }
@@ -849,44 +854,62 @@ void verify_standalone_color_copy(const vk::raii::PhysicalDevice& physical, cons
 }
 
 void verify_implicit_rgb565_capture(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
-                                   std::uint32_t family) {
+                                   std::uint32_t family, std::uint32_t depth_format) {
     VulkanD3d9Surfaces backend(physical, device, family);
-    if (!backend.supports_attachment_pair(D3DFMT_R5G6B5, D3DFMT_D16)) {
-        std::puts("SKIP: exact implicit RGB565 capture requires RGB565 and D16 attachment transfers");
+    if (!backend.supports_attachment_pair(D3DFMT_R5G6B5, depth_format)) {
+        std::printf("SKIP: exact implicit RGB565 capture requires depth format %u attachment transfers\n", depth_format);
         return;
     }
+    using Aspect = vk::ImageAspectFlagBits;
     constexpr auto width = output_size.width;
     constexpr auto height = output_size.height;
+    constexpr auto texels = width * height;
+    const bool depth16 = depth_format == D3DFMT_D16;
+    const bool has_stencil = depth_format == D3DFMT_D24S8;
+    const auto storage = depth16 ? vk::Format::eD16Unorm
+        : (has_stencil ? vk::Format::eD24UnormS8Uint : vk::Format::eX8D24UnormPack32);
+    const auto aspects = has_stencil ? Aspect::eDepth | Aspect::eStencil : vk::ImageAspectFlags{Aspect::eDepth};
     const auto color = backend.create_surface({.width = width, .height = height, .format = D3DFMT_R5G6B5,
                                                .implicit_color = true});
-    const auto depth = backend.create_surface({width, height, D3DFMT_D16, true});
+    const auto depth = backend.create_surface({width, height, depth_format, true});
     require(color && depth && backend.clear_attachment_pair(*color, *depth) == S_OK,
-            "Vulkan failed to initialize the implicit RGB565/D16 pair");
+            "Vulkan failed to initialize the implicit RGB565/depth pair");
     const auto color_image = backend.acquire_surface(*color);
     const auto depth_image = backend.acquire_surface(*depth);
     require(color_image && depth_image &&
                 color_image->description().format == vk::Format::eR5G6B5UnormPack16 &&
-                depth_image->description().format == vk::Format::eD16Unorm,
-            "Implicit RGB565/D16 did not use the claimed packed color and depth formats");
-    std::array<std::uint16_t, width * height> depths{};
-    const Readback depth_readback(physical, device, sizeof(depths));
+                depth_image->description().format == storage && depth_image->range().aspectMask == aspects,
+            "Implicit RGB565 pair did not use the claimed packed color/depth formats and aspects");
+    constexpr vk::ClearColorValue mixed{.float32 = std::array{9.0f / 31, 19.0f / 63, 21.0f / 31, 0.0f}};
+    VulkanD3d9TransferQueue queue(device, family);
+    if (!has_stencil) {
+        require(queue.clear_attachments(color_image, depth_image, true, true, mixed, {1.0f, 1}) ==
+                    static_cast<std::uint32_t>(D3DERR_INVALIDCALL),
+                "RGB565 depth-only pair accepted a stencil clear");
+    }
+    const auto stencil = has_stencil ? 0xc3u : 0u;
+    require(queue.clear_attachments(color_image, depth_image, true, true, mixed, {1.0f, stencil}) == S_OK,
+            "RGB565 paired color/depth clear failed");
+    const auto depth_stride = depth16 ? sizeof(std::uint16_t) : sizeof(std::uint32_t);
+    const auto stencil_offset = texels * depth_stride;
+    const auto byte_count = stencil_offset + (has_stencil ? texels : 0);
+    std::array<std::byte, texels * (sizeof(std::uint32_t) + 1)> packed_depth{};
+    const Readback depth_readback(physical, device, byte_count);
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
     const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
     const auto& command = commands.front();
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    image_barrier(command, *color_image, Layout::eGeneral, Layout::eTransferDstOptimal,
-                  Stage::eAllCommands, Access::eMemoryWrite, Stage::eClear, Access::eTransferWrite);
-    constexpr vk::ClearColorValue mixed{.float32 = std::array{9.0f / 31, 19.0f / 63, 21.0f / 31, 0.0f}};
-    command.clearColorImage(color_image->image(), Layout::eTransferDstOptimal, mixed, color_image->range());
-    image_barrier(command, *color_image, Layout::eTransferDstOptimal, Layout::eGeneral,
-                  Stage::eClear, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
     image_barrier(command, *depth_image, Layout::eGeneral, Layout::eTransferSrcOptimal,
                   Stage::eAllCommands, Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
-    constexpr vk::BufferImageCopy region{
-        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eDepth, .layerCount = 1},
-        .imageExtent = {width, height, 1},
+    const auto copy = [&](Aspect aspect, vk::DeviceSize offset) {
+        const vk::BufferImageCopy region{.bufferOffset = offset, .imageSubresource = {.aspectMask = aspect, .layerCount = 1},
+                                         .imageExtent = {width, height, 1}};
+        command.copyImageToBuffer(depth_image->image(), Layout::eTransferSrcOptimal, *depth_readback.buffer, region);
     };
-    command.copyImageToBuffer(depth_image->image(), Layout::eTransferSrcOptimal, *depth_readback.buffer, region);
+    copy(Aspect::eDepth, 0);
+    if (has_stencil) {
+        copy(Aspect::eStencil, stencil_offset);
+    }
     constexpr vk::MemoryBarrier2 host{
         .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
         .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
@@ -894,17 +917,22 @@ void verify_implicit_rgb565_capture(const vk::raii::PhysicalDevice& physical, co
     command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
     command.end();
     submit(device, family, command);
-    std::memcpy(depths.data(), depth_readback.storage.mapMemory(0, sizeof(depths)), sizeof(depths));
+    std::memcpy(packed_depth.data(), depth_readback.storage.mapMemory(0, byte_count), byte_count);
     depth_readback.storage.unmapMemory();
     Win32D3d9Frame frame;
     require(backend.capture_frame(*color, frame) == S_OK && frame.width == width && frame.height == height &&
                 frame.guest_format == D3DFMT_R5G6B5 && frame.bgra.size() == sizeof(Pixels),
             "Vulkan RGB565 capture lost canonical BGRA frame shape or format metadata");
-    for (std::size_t index = 0; index < depths.size(); ++index) {
-        require(depths[index] == 0xffffu && x86_abi::read32(frame.bgra, index * 4) == 0xff4a4dadu,
-                "Implicit packed attachment depth or converted color pixel changed");
+    const auto depth_mask = depth16 ? 0xffffu : 0x00ffffffu;
+    for (std::size_t index = 0; index < texels; ++index) {
+        std::uint32_t value{};
+        std::memcpy(&value, packed_depth.data() + index * depth_stride, depth_stride);
+        require((value & depth_mask) == depth_mask && x86_abi::read32(frame.bgra, index * 4) == 0xff4a4dadu &&
+                    (!has_stencil || std::to_integer<std::uint32_t>(packed_depth[stencil_offset + index]) == stencil),
+                "Implicit packed attachment depth, stencil or converted color pixel changed");
     }
-    std::puts("PASS: implicit RGB565 decoded 16 exact nonblack opaque BGRA pixels with 16 exact D16 clear words");
+    std::printf("PASS: implicit RGB565 decoded 16 exact nonblack opaque BGRA pixels and 16 depth clear words for format %u%s\n",
+                depth_format, has_stencil ? " plus 16 stencil bytes" : "");
 }
 
 void verify_alpha_only_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
@@ -1089,7 +1117,9 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
             verify_d24x8_copy(physical, device, adapter->queue_family);
             verify_standalone_color_copy(physical, device, adapter->queue_family, D3DFMT_R5G6B5);
             verify_standalone_color_copy(physical, device, adapter->queue_family, D3DFMT_X1R5G5B5);
-            verify_implicit_rgb565_capture(physical, device, adapter->queue_family);
+            verify_implicit_rgb565_capture(physical, device, adapter->queue_family, D3DFMT_D16);
+            verify_implicit_rgb565_capture(physical, device, adapter->queue_family, D3DFMT_D24S8);
+            verify_implicit_rgb565_capture(physical, device, adapter->queue_family, D3DFMT_D24X8);
             verify_alpha_only_copy(physical, device, adapter->queue_family);
             verify_implicit_color_alpha(physical, device, adapter->queue_family);
             return;
