@@ -244,6 +244,17 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, focus, behavior, parameters, device_out}) == S_OK,
                         "Owned Vulkan two-buffer lockable device creation failed");
                 const auto dual = get(device_out);
+                constexpr auto factory_caps = description_out + 0x200;
+                require(call(method(factory, 14), {factory, 0, D3DDEVTYPE_HAL, factory_caps}) == S_OK &&
+                            call(method(dual, 7), {dual, description_out}) == S_OK &&
+                            std::memcmp(memory.read(factory_caps, sizeof(D3DCAPS9)).data(),
+                                        memory.read(description_out, sizeof(D3DCAPS9)).data(), sizeof(D3DCAPS9)) == 0,
+                        "Vulkan device did not return the same capabilities as its HAL factory");
+                if (fullscreen_queue) {
+                    const auto intervals = D3DPRESENT_INTERVAL_IMMEDIATE | (refresh_paced ? D3DPRESENT_INTERVAL_ONE : 0u);
+                    require(get(description_out + offsetof(D3DCAPS9, PresentationIntervals)) == intervals,
+                            "Vulkan fullscreen device reported the wrong proven presentation intervals");
+                }
                 const auto get_buffer = [&](std::uint32_t index) {
                     require(call(method(dual, 18), {dual, 0, index, D3DBACKBUFFER_TYPE_MONO, source_out}) == S_OK,
                             "GetBackBuffer rejected an index in the Vulkan pair");

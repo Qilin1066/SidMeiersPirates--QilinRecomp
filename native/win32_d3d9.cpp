@@ -65,9 +65,10 @@ constexpr auto check_device_type = offsetof(IDirect3D9Vtbl, CheckDeviceType) / s
 constexpr auto check_device_format = offsetof(IDirect3D9Vtbl, CheckDeviceFormat) / sizeof(void*);
 constexpr auto check_device_multisample = offsetof(IDirect3D9Vtbl, CheckDeviceMultiSampleType) / sizeof(void*);
 constexpr auto check_depth_stencil_match = offsetof(IDirect3D9Vtbl, CheckDepthStencilMatch) / sizeof(void*);
-constexpr auto device_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
+constexpr auto factory_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
+constexpr auto device_caps = offsetof(IDirect3DDevice9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_target = offsetof(IDirect3DDevice9Vtbl, CreateRenderTarget) / sizeof(void*);
 constexpr auto create_depth = offsetof(IDirect3DDevice9Vtbl, CreateDepthStencilSurface) / sizeof(void*);
 constexpr auto present_frame = offsetof(IDirect3DDevice9Vtbl, Present) / sizeof(void*);
@@ -101,10 +102,11 @@ constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}
                                      Method{check_device_format, 7, "CheckDeviceFormat"},
                                      Method{check_device_multisample, 7, "CheckDeviceMultiSampleType"},
                                      Method{check_depth_stencil_match, 6, "CheckDepthStencilMatch"},
-                                     Method{device_caps, 4, "GetDeviceCaps"},
+                                     Method{factory_caps, 4, "GetDeviceCaps"},
                                      Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
-    Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
+    Method{get_factory, 2, "GetDirect3D"}, Method{device_caps, 2, "GetDeviceCaps"},
+    Method{create_target, 9, "CreateRenderTarget"},
     Method{create_depth, 9, "CreateDepthStencilSurface"}, Method{stretch, 6, "StretchRect"},
     Method{get_back_buffer, 5, "GetBackBuffer"}, Method{get_target, 3, "GetRenderTarget"},
     Method{get_depth, 2, "GetDepthStencilSurface"},
@@ -269,6 +271,7 @@ private:
     void retire(std::uint32_t address, Object& object) noexcept;
     std::uint32_t query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory);
     std::uint32_t make_device(Args args, const X86Memory& memory);
+    std::uint32_t write_device_caps(std::uint32_t type, std::uint32_t destination, const X86Memory& memory) const;
     std::uint32_t get_attachment(Object& device, std::size_t index, std::uint32_t destination, const X86Memory& memory);
     std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
     std::uint32_t stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory);
@@ -536,6 +539,33 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
 bool Win32D3d9::Impl::supports_headless_fullscreen() const {
     return headless_fullscreen_ && backend_->supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8) &&
            backend_->supports_lockable_backbuffer(D3DFMT_X8R8G8B8);
+}
+
+std::uint32_t Win32D3d9::Impl::write_device_caps(std::uint32_t type, std::uint32_t destination,
+                                               const X86Memory& memory) const {
+    if (!destination) {
+        return bad_pointer;
+    }
+    const auto caps = output(memory, destination, sizeof(D3DCAPS9));
+    std::ranges::fill(caps, std::byte{});
+    switch (type) {
+    case D3DDEVTYPE_HAL:
+        // This bridge exposes explicit surfaces and transfers without a raster pipeline.
+        write32(caps, offsetof(D3DCAPS9, DeviceType), D3DDEVTYPE_HAL);
+        write32(caps, offsetof(D3DCAPS9, AdapterOrdinal), D3DADAPTER_DEFAULT);
+        if (supports_headless_fullscreen()) {
+            const auto intervals = D3DPRESENT_INTERVAL_IMMEDIATE |
+                (headless_fullscreen_->scheduler ? D3DPRESENT_INTERVAL_ONE : 0u);
+            write32(caps, offsetof(D3DCAPS9, PresentationIntervals), intervals);
+        }
+        return S_OK;
+    case D3DDEVTYPE_REF:
+    case D3DDEVTYPE_SW:
+    case D3DDEVTYPE_NULLREF:
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    default:
+        return static_cast<std::uint32_t>(D3DERR_INVALIDDEVICE);
+    }
 }
 
 bool Win32D3d9::Impl::accepts_fullscreen_window(std::uint32_t guest_window) const noexcept {
@@ -967,39 +997,15 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 return invalid_call;
             }
         }
-        if (thunk.slot == device_caps) {
-            if (args[1] != D3DADAPTER_DEFAULT) {
-                return invalid_call;
-            }
-            if (!args[3]) {
-                return bad_pointer;
-            }
-            const auto caps = output(memory, args[3], sizeof(D3DCAPS9));
-            std::ranges::fill(caps, std::byte{});
-            switch (args[2]) {
-            case D3DDEVTYPE_HAL:
-                // This bridge exposes explicit surfaces and transfers without a raster pipeline.
-                write32(caps, offsetof(D3DCAPS9, DeviceType), D3DDEVTYPE_HAL);
-                write32(caps, offsetof(D3DCAPS9, AdapterOrdinal), D3DADAPTER_DEFAULT);
-                if (supports_headless_fullscreen()) {
-                    const auto intervals = D3DPRESENT_INTERVAL_IMMEDIATE |
-                        (headless_fullscreen_->scheduler ? D3DPRESENT_INTERVAL_ONE : 0u);
-                    write32(caps, offsetof(D3DCAPS9, PresentationIntervals), intervals);
-                }
-                return S_OK;
-            case D3DDEVTYPE_REF:
-            case D3DDEVTYPE_SW:
-            case D3DDEVTYPE_NULLREF:
-                return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
-            default:
-                return static_cast<std::uint32_t>(D3DERR_INVALIDDEVICE);
-            }
+        if (thunk.slot == factory_caps) {
+            return args[1] == D3DADAPTER_DEFAULT ? write_device_caps(args[2], args[3], memory) : invalid_call;
         }
         return thunk.slot == create_device ? make_device(args, memory) : invalid_call;
     }
     if (thunk.type == Interface::device) {
         switch (thunk.slot) {
         case get_factory: return get_parent(object, args[1], memory);
+        case device_caps: return write_device_caps(D3DDEVTYPE_HAL, args[1], memory);
         case create_target: return create_surface(args[0], false, args, memory);
         case create_depth: return create_surface(args[0], true, args, memory);
         case get_back_buffer: {

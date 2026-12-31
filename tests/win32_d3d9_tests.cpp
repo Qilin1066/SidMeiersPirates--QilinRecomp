@@ -798,6 +798,7 @@ void verify_depth_stencil_match() {
 
 void verify_factory_caps() {
     constexpr std::uint32_t slot = 14;
+    constexpr std::uint32_t device_slot = 7;
     constexpr std::uint32_t output = Fixture::out;
     constexpr std::uint32_t record_size = 304;
     constexpr std::uint32_t canary = 0xa5a5a5a5;
@@ -806,6 +807,7 @@ void verify_factory_caps() {
 
     Fixture guest;
     const auto factory = guest.factory();
+    const auto device = guest.device(factory);
     const auto description = guest.thunks.describe(guest.entry(factory, slot));
     check(description && description->interface_name == "IDirect3D9" &&
               description->symbol == Pe32ImportSymbol{std::string_view{"GetDeviceCaps"}},
@@ -830,6 +832,18 @@ void verify_factory_caps() {
     check(guest.method(factory, slot, {0, D3DDEVTYPE_HAL, output}) == 0, "HAL GetDeviceCaps failed");
     verify_bytes(D3DDEVTYPE_HAL, 0); // One adapter and a surface-only bridge advertise no draw capabilities.
 
+    const auto get_device_caps = guest.entry(device, device_slot);
+    const auto device_description = guest.thunks.describe(get_device_caps);
+    check(device_description && device_description->interface_name == "IDirect3DDevice9" &&
+              device_description->symbol == Pe32ImportSymbol{std::string_view{"GetDeviceCaps"}},
+          "GetDeviceCaps was not published in the guest IDirect3DDevice9 vtable");
+    fill();
+    check(guest.method(device, device_slot, {output}) == S_OK, "Device GetDeviceCaps failed");
+    verify_bytes(D3DDEVTYPE_HAL, 0);
+    fill();
+    check(guest.invoke(get_device_caps, {factory, output}) == invalid_call, "Device GetDeviceCaps accepted a factory");
+    verify_bytes(canary, canary);
+
     fill();
     check(guest.method(factory, slot, {1, D3DDEVTYPE_HAL, output}) == invalid_call &&
               guest.method(factory, slot, {UINT32_MAX, D3DDEVTYPE_HAL, 0}) == invalid_call,
@@ -839,7 +853,8 @@ void verify_factory_caps() {
     guest.put(Fixture::scratch, canary);
     const auto vtable = guest.get(factory);
     for (const auto address : {0u, Fixture::scratch, Fixture::read_only, factory}) {
-        check(guest.method(factory, slot, {0, D3DDEVTYPE_HAL, address}) == bad_pointer,
+        check(guest.method(factory, slot, {0, D3DDEVTYPE_HAL, address}) == bad_pointer &&
+                  guest.method(device, device_slot, {address}) == bad_pointer,
               "GetDeviceCaps accepted an invalid, short or reserved guest output");
     }
     check(guest.get(Fixture::scratch) == canary && guest.get(Fixture::read_only) == 0 && guest.get(factory) == vtable,
@@ -857,7 +872,11 @@ void verify_factory_caps() {
               "GetDeviceCaps did not reject an unrecognized device type");
         verify_bytes(0, 0);
     }
-    check(guest.method(factory, 2, {}) == 0, "GetDeviceCaps retained the factory");
+    check(guest.method(device, 2, {}) == 0 &&
+              guest.invoke(get_device_caps, {device, output}) == invalid_call &&
+              guest.method(factory, 2, {}) == 0 && !guest.backend->creations,
+          "GetDeviceCaps created surfaces, retained an object or accepted a released device");
+    std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
 }
 
 void verify_color_and_ownership() {
