@@ -39,7 +39,7 @@ constexpr bool legacy_dependent_texture(Opcode opcode) noexcept {
 
 enum class File : unsigned {
     temporary = 0, input = 1, constant = 2, texture = 3, raster = 4, color = 5,
-    output = 6, target = 8, depth = 9, sampler = 10,
+    output = 6, target = 8, depth = 9, sampler = 10, misc = 17,
 };
 
 struct Register {
@@ -57,6 +57,7 @@ struct Attribute {
     bool position = false;
 };
 
+constexpr Register pixel_position{File::misc, 0};
 constexpr std::string_view lanes = "xyzw";
 constexpr unsigned identity_swizzle = 0xe4;
 constexpr std::size_t max_shader_words = 262144;
@@ -128,6 +129,7 @@ private:
     unsigned model_{};
     unsigned minor_{};
     unsigned runtime_constants_{};
+    unsigned pixel_position_mask_{};
     bool executable_ = false;
     bool uses_nrm_ = false;
     bool uses_log_ = false;
@@ -207,6 +209,16 @@ void Translator::declare(std::span<const std::uint32_t> operands) {
         return;
     }
 
+    if (reg == pixel_position) {
+        if (vertex() || model_ != 3 || info != 0x80000000u || modifier != 0 || (mask & ~3u) != 0) {
+            fail("invalid PS3 VPOS declaration");
+        }
+        if (pixel_position_mask_) fail("duplicate PS3 VPOS declaration");
+        pixel_position_mask_ = mask;
+        locals_.insert(reg);
+        return;
+    }
+
     if ((info & ~0x800f000fu) != 0) fail("invalid semantic declaration bits");
     const auto usage = info & 15u;
     const auto semantic_index = (info >> 16) & 15u;
@@ -283,7 +295,14 @@ std::string Translator::source(std::uint32_t token) {
     check_parameter(token);
     const auto reg = reg_of(token);
     std::string value = reg_name(reg);
-    if (reg.file == File::constant && reg.index < constant_limit()) {
+    const auto swizzle = (token >> 16) & 0xffu;
+    if (reg == pixel_position) {
+        unsigned accessed = 0;
+        for (unsigned lane = 0; lane < lanes.size(); ++lane) {
+            accessed |= 1u << ((swizzle >> (2u * lane)) & 3u);
+        }
+        if ((accessed & ~pixel_position_mask_) != 0) fail("read from an undeclared PS3 VPOS component");
+    } else if (reg.file == File::constant && reg.index < constant_limit()) {
         const auto entry = constants_.find(reg.index);
         if (entry == constants_.end()) {
             runtime_constants_ = std::max(runtime_constants_, reg.index + 1);
@@ -305,7 +324,7 @@ std::string Translator::source(std::uint32_t token) {
             fail("read from an unsupported or undeclared register");
         }
     }
-    value += swizzle_suffix((token >> 16) & 0xffu);
+    value += swizzle_suffix(swizzle);
     switch ((token >> 24) & 15u) {
     case 0: return value;
     case 1: return "(-" + value + ')';
@@ -839,6 +858,12 @@ std::string Translator::glsl() const {
         code += std::format("    {}{} = {};\n", reg_name(input.reg), suffix,
                             !vertex() && model_ < 3 && input.reg.file == File::input
                             ? "clamp(" + load + ", 0.0, 1.0)" : load);
+    }
+    if (pixel_position_mask_) {
+        // D3D9 VPOS names pixel centers at integer framebuffer coordinates.
+        const auto suffix = mask_suffix(pixel_position_mask_);
+        code += std::format("    {}{} = (gl_FragCoord - vec4(0.5)){};\n",
+                            reg_name(pixel_position), suffix, suffix);
     }
     code += body_;
     for (const auto& output : outputs_) {

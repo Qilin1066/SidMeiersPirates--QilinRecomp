@@ -846,6 +846,37 @@ def check_math(tool, root):
     check_sign(tool, root)
 
 
+def check_pixel_position(tool, root):
+    shader = root / "pixel-position.bin"
+    output = root / "pixel-position.spv"
+    declaration = (0x0200001F, 0x80000000, register(17, mask=3))
+    xyxx = register(17, source=True, swizzle=4)
+    copy = instruction(1, register(8), xyxx)
+    for mask, swizzle in ((1, 0), (2, 0x55), (3, 4)):
+        binary(shader, (0xFFFF0300, *declaration[:2], register(17, mask=mask),
+                        *instruction(1, register(8), register(17, source=True, swizzle=swizzle)), 0xFFFF))
+        run(tool, "d3d", shader, output)
+        instructions = spirv(output)
+        check_stage(instructions, 4)
+        assert any(opcode == 71 and args[1:] == [11, 15] for opcode, args in instructions), "Missing FragCoord"
+        run(tool, "validate", output)
+        output.unlink()
+
+    invalid = (
+        (0xFFFF0200, *declaration, *copy),
+        (0xFFFE0300, *declaration, *copy),
+        (0xFFFF0300, *copy),
+        (0xFFFF0300, *declaration, *declaration, *copy),
+        (0xFFFF0300, *declaration[:2], register(17, mask=4), *copy),
+        (0xFFFF0300, *declaration[:2], register(17, mask=1), *copy),
+        (0xFFFF0300, *declaration, *instruction(1, register(8), register(17, source=True))),
+    )
+    for code in invalid:
+        binary(shader, (*code, 0xFFFF))
+        run(tool, "d3d", shader, output, succeeds=False)
+        assert not output.exists()
+
+
 def check(tool, root, *, full=True):
     vertex = root / "vertex.bin"
     vertex_words = (
@@ -905,6 +936,8 @@ def check(tool, root, *, full=True):
     check_stage(fixed_instructions, 4)
     assert sum(opcode == 87 for opcode, _ in fixed_instructions) == 2
     run(tool, "validate", fixed_spv)
+
+    check_pixel_position(tool, root)
 
     invalid = root / "invalid.bin"
     output = root / "invalid.spv"

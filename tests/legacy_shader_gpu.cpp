@@ -128,7 +128,7 @@ vk::raii::RenderPass create_pass(const vk::raii::Device& device, vk::Format dept
 }
 
 GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPass pass, vk::PipelineLayout layout,
-                                   LegacyShaderModule vertex, LegacyShaderModule pixel) {
+                                   LegacyShaderModule vertex, LegacyShaderModule pixel, bool color_input = true) {
     if (vertex.stage != pirates::shader::Stage::vertex || pixel.stage != pirates::shader::Stage::fragment) {
         throw std::runtime_error("The translated shaders have unexpected stages");
     }
@@ -140,14 +140,15 @@ GraphicsPipelineCache create_cache(const vk::raii::Device& device, vk::RenderPas
                                             .offset = offsetof(Vertex, color)},
     };
     return GraphicsPipelineCache(device, std::move(vertex.module), std::move(pixel.module), GraphicsPipelineFamily{
-        .layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes,
+        .layout = layout, .render_pass = pass, .bindings = bindings,
+        .attributes = std::span(attributes).first(color_input ? attributes.size() : 1),
     }, 2);
 }
 
 enum class DrawShader {
     fixed_function, vector_math, exp_log, distance_lighting, derivatives, power_trigonometry, partial_exp_log, sm2_sincos,
     legacy_texkill, texkill, masked_texkill, depth_output, sign, texture_dot, texture_dot_bx2, texture_matrix_depth,
-    texture_matrix_3x3,
+    texture_matrix_3x3, pixel_position,
 };
 
 struct DrawTest {
@@ -177,6 +178,21 @@ GraphicsPipelineCache create_indexed_cache(const vk::raii::Device& device, const
     };
     using namespace pirates::shader;
     constexpr std::uint32_t def = 0x05000051u;
+    if (shader == DrawShader::pixel_position) {
+        constexpr std::array position_vertex{
+            0xFFFE0300u, dcl, position, 0x900F0000u, dcl, position, 0xE00F0000u,
+            mov, 0xE00F0000u, 0x90E40000u, 0x0000FFFFu,
+        };
+        // Original shader equivalent to float4(VPOS.xy / 8, 0, 1).
+        constexpr std::array pixel_code{
+            0xFFFF0300u, def, 0xA00F0000u, 0x3E000000u, 0u, 0x3F800000u, 0u,
+            dcl, 0x80000000u, 0x90031000u,
+            0x04000004u, 0x800F0800u, 0x90041000u, 0xA0500000u, 0xA0950000u, 0x0000FFFFu,
+        };
+        return create_cache(device, pass, layout,
+            create_d3d_shader(device, position_vertex, debug, "Synthetic D3D9 position-only VS"),
+            create_d3d_shader(device, pixel_code, debug, "Synthetic D3D9 VPOS PS"), false);
+    }
     if (shader == DrawShader::texture_matrix_3x3) {
         constexpr std::array coordinate_vertex{
             0xFFFE0200u, dcl, position, 0x900F0000u, dcl, color, 0x900F0001u,
@@ -612,7 +628,11 @@ void check_pixels(const BoundBuffer& readback, vk::Format depth_stencil_format, 
             const bool left = x < target_size.width / 2;
             const bool bottom = y >= target_size.height / 2;
             const bool near_visible = bottom && !test.discard_near;
-            const auto& expected_color = left ? (near_visible ? test.near_color : test.seed_color) : clear_color;
+            auto expected_color = left ? (near_visible ? test.near_color : test.seed_color) : clear_color;
+            if (left && test.shader == DrawShader::pixel_position) {
+                expected_color = {static_cast<int>((x * 255u + 4) / 8),
+                                  static_cast<int>((y * 255u + 4) / 8), 0, 255};
+            }
             for (std::size_t channel = 0; channel < expected_color.size(); ++channel) {
                 const auto color = pixels[index * 4 + channel];
                 if (std::abs(static_cast<int>(color) - expected_color[channel]) > 1) {
@@ -1177,6 +1197,7 @@ std::string verify_adapter(VulkanValidationLog& validation) {
         DrawTest{DrawShader::sign, "VS3 SGN", {64, 191, 128, 64}, {128, 64, 128, 64}},
         DrawTest{DrawShader::texture_dot, "PS 1.2 TEXDP3", {128, 128, 128, 128}, {135, 135, 135, 135}},
         DrawTest{DrawShader::texture_dot_bx2, "PS 1.3 TEXDP3 _bx2", {32, 32, 32, 32}, {48, 48, 48, 48}},
+        DrawTest{DrawShader::pixel_position, "PS3 VPOS", {}, {}},
     };
     const VulkanLoader loader;
     bool debug_enabled = false;
