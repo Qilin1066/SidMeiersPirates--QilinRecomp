@@ -35,7 +35,7 @@ Each ID matches the numbered engineering brief. [RECOMP_STATUS.md](RECOMP_STATUS
 | C17 | Watch lifted code pages and invalidate stale dispatch | Write to synthetic lifted pages both through guest stores and the host instrumentation path. Verify affected entries invalidate, unaffected entries remain usable, and unsupported modified code yields a bounded, attributable trap. |
 | C18 | Parse PE resources and expose Win32 resource thunks | Check FindResourceA/W, LoadResource, LockResource, SizeofResource, and LoadStringA against nested named and numeric resources, language variants, missing entries, and truncated resource tables. |
 | C19 | Implement static/dynamic TLS and DLL lifecycle | Verify per-thread slot contents, callback order, process and thread attach/detach, and DllMain ordering including a failed attach. Use a synthetic image with observable callback markers. |
-| C20 | Virtualize guest heaps and check guard bytes | Exercise HeapCreate/Alloc/ReAlloc/Free and GlobalAlloc/LocalAlloc, including alignment, zero-init, realloc failure, double free, heap ownership, and deterministic guard-byte corruption reporting. |
+| C20 | Virtualize guest heaps and check guard bytes | Exercise HeapCreate/Alloc/ReAlloc/Free and GlobalAlloc/LocalAlloc, including alignment, zero-init, realloc failure, double free, heap ownership, and deterministic guard-byte corruption reporting. Compare first-fit addresses and arena bytes against the original allocator under append-heavy and fragmented workloads. |
 
 ## Track D — Win32, files, registry, and synchronization
 
