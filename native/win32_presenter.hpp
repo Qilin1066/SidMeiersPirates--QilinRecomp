@@ -9,6 +9,8 @@
 #include <memory>
 #include <string>
 
+namespace pirates { struct Win32D3d9Frame; }
+
 namespace pirates::smoke {
 
 struct PresentationOptions {
@@ -17,6 +19,7 @@ struct PresentationOptions {
     bool histogram = false;
     // Runs on the presenter thread. Captured state must outlive finish().
     std::function<void(const HostWindowMessage&)> input_sink{};
+    bool bgra_upload = false;
 };
 
 struct PresentationExtent {
@@ -32,6 +35,8 @@ struct PresentationFrame {
 struct PresenterStats {
     std::uint64_t presented{};
     std::uint64_t coalesced{};
+    std::uint64_t bgra_presented{};
+    std::uint64_t bgra_discarded{};
     std::uint64_t recreations{};
     std::uint32_t slot_mask{};
     std::uint32_t histogram_samples{};
@@ -58,6 +63,8 @@ public:
 
     // Publishes the latest frame and returns without waiting for a GPU operation.
     bool present(PresentationFrame frame);
+    // Publishes an immutable BGRA frame for the upload profile. Stale extents are discarded.
+    bool present_bgra(std::shared_ptr<const Win32D3d9Frame> frame);
     void resize(std::uint32_t width, std::uint32_t height);
     void minimize();
     void restore();

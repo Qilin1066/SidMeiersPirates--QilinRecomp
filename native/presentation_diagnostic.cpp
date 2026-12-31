@@ -1,4 +1,5 @@
 #include "win32_presenter.hpp"
+#include "win32_d3d9.hpp"
 
 #include <bit>
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace pirates::smoke {
 namespace {
@@ -187,6 +189,83 @@ void run_presentation(const PresentationOptions& options, std::uint64_t frames, 
                 stats.device_name.c_str(), static_cast<unsigned long long>(stats.presented), static_cast<unsigned long long>(stats.coalesced),
                 static_cast<unsigned long long>(stats.recreations), std::popcount(stats.slot_mask),
                 stats.histogram_samples);
+}
+
+void run_bgra_presentation() {
+    constexpr PresentationExtent initial{320, 240};
+    constexpr PresentationExtent resized{352, 256};
+    for (const auto slots : {2u, 3u}) {
+        Win32Presenter presenter(PresentationOptions{.frames_in_flight = slots, .bgra_upload = true}, initial);
+        const auto wait = [&](auto reached, const char* failure) {
+            return wait_for_state(presenter, Clock::now() + 5s, reached, failure);
+        };
+        const auto wait_for_extent = [&](PresentationExtent extent) {
+            wait([extent](const PresenterStats& stats) {
+                return stats.drawable && stats.width == extent.width && stats.height == extent.height;
+            }, "The BGRA diagnostic client did not reach the requested extent");
+        };
+        const auto submit = [&](PresentationExtent extent, std::uint32_t phase) {
+            Win32D3d9Frame data{.width = extent.width, .height = extent.height, .guest_format = 22, .bgra = {}};
+            data.bgra.resize(*Win32D3d9Frame::bgra_size(extent.width, extent.height));
+            for (std::uint32_t y = 0; y < extent.height; ++y) {
+                for (std::uint32_t x = 0; x < extent.width; ++x) {
+                    const auto offset = (y * extent.width + x) * 4;
+                    data.bgra[offset] = static_cast<std::byte>((x + phase * 31) & 255);
+                    data.bgra[offset + 1] = static_cast<std::byte>((y + phase * 17) & 255);
+                    data.bgra[offset + 2] = static_cast<std::byte>((x + y + phase * 11) & 255);
+                    data.bgra[offset + 3] = std::byte{255};
+                }
+            }
+            if (!presenter.present_bgra(std::make_shared<const Win32D3d9Frame>(std::move(data)))) {
+                throw std::runtime_error("The BGRA diagnostic frame was rejected before presentation");
+            }
+        };
+
+        wait_for_extent(initial);
+        const auto short_frame = std::make_shared<const Win32D3d9Frame>(
+            Win32D3d9Frame{.width = initial.width, .height = initial.height, .guest_format = 22, .bgra = {}});
+        if (presenter.present_bgra(short_frame)) {
+            throw std::runtime_error("The BGRA presenter accepted a truncated payload");
+        }
+
+        for (std::uint32_t sequence = 1; sequence <= slots + 1; ++sequence) {
+            submit(initial, sequence);
+            wait([sequence](const PresenterStats& stats) {
+                return stats.bgra_presented == sequence;
+            }, "The Vulkan swapchain did not present the uploaded BGRA frame");
+        }
+        const auto first = presenter.stats();
+        if (first.slot_mask != (1u << slots) - 1 || first.bgra_presented != first.presented) {
+            throw std::runtime_error("BGRA uploads did not cycle through all frame slots");
+        }
+
+        presenter.resize(resized.width, resized.height);
+        wait_for_extent(resized);
+        submit(initial, slots + 2);
+        const auto after_discard = wait([](const PresenterStats& stats) {
+            return stats.bgra_discarded == 1;
+        }, "A stale-size upload was not discarded after resize");
+        if (after_discard.presented != first.presented || after_discard.recreations <= first.recreations) {
+            throw std::runtime_error("Discarding a stale-size upload did not preserve the resize boundary");
+        }
+        submit(resized, slots + 3);
+        wait([&](const PresenterStats& stats) {
+            return stats.bgra_presented == first.bgra_presented + 1;
+        }, "The resized swapchain did not present the matching upload");
+
+        if (!presenter.present({})) {
+            throw std::runtime_error("The upload profile rejected a plain clear frame");
+        }
+        const auto last = wait([&](const PresenterStats& stats) {
+            return stats.presented == first.presented + 2;
+        }, "The plain clear path did not present after BGRA uploads");
+        presenter.finish();
+        if (last.bgra_presented != first.bgra_presented + 1 || last.bgra_discarded != 1) {
+            throw std::runtime_error("The clear path changed the BGRA upload counters");
+        }
+        std::printf("PASS: %u Win32 Vulkan frame slots, %llu BGRA uploads, resize discard and clear path on %s\n",
+                    slots, static_cast<unsigned long long>(last.bgra_presented), last.device_name.c_str());
+    }
 }
 
 } // namespace pirates::smoke

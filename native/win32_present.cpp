@@ -1,8 +1,10 @@
 #include "win32_swapchain.hpp"
+#include "win32_d3d9.hpp"
 #include "vulkan_histogram.hpp"
 #include "vulkan_wsi.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -13,6 +15,7 @@
 namespace pirates::smoke {
 namespace {
 
+constexpr auto copy_stage = vk::PipelineStageFlagBits2::eCopy;
 constexpr auto color_stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
 constexpr vk::ImageSubresourceRange color_range{
     .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -86,7 +89,7 @@ vk::raii::Device make_device(const Adapter& adapter) {
 
 std::optional<vk::SwapchainCreateInfoKHR> swapchain_info(const vk::raii::PhysicalDevice& physical,
                                                         vk::SurfaceKHR surface, vk::Extent2D window,
-                                                        std::uint32_t frames_in_flight) {
+                                                        std::uint32_t frames_in_flight, bool bgra_upload) {
     const auto caps = physical.getSurfaceCapabilitiesKHR(surface);
     if (!window.width || !window.height || !caps.maxImageExtent.width || !caps.maxImageExtent.height) {
         return std::nullopt;
@@ -101,8 +104,13 @@ std::optional<vk::SwapchainCreateInfoKHR> swapchain_info(const vk::raii::Physica
     if (!extent.width || !extent.height) {
         return std::nullopt;
     }
-    if (!(caps.supportedUsageFlags & vk::ImageUsageFlagBits::eColorAttachment)) {
-        throw std::runtime_error("The presentation surface does not support color attachments");
+    auto usage = vk::ImageUsageFlags(vk::ImageUsageFlagBits::eColorAttachment);
+    if (bgra_upload) {
+        usage |= vk::ImageUsageFlagBits::eTransferDst;
+    }
+    if ((caps.supportedUsageFlags & usage) != usage) {
+        throw std::runtime_error(bgra_upload ? "The presentation surface does not support BGRA transfer destinations"
+                                             : "The presentation surface does not support color attachments");
     }
 
     const auto formats = physical.getSurfaceFormatsKHR(surface);
@@ -115,6 +123,10 @@ std::optional<vk::SwapchainCreateInfoKHR> swapchain_info(const vk::raii::Physica
     auto format = preferred == formats.end() ? formats.front() : *preferred;
     if (format.format == vk::Format::eUndefined) {
         format.format = vk::Format::eB8G8R8A8Unorm;
+    }
+    if (bgra_upload && (format.format != vk::Format::eB8G8R8A8Unorm ||
+                        format.colorSpace != vk::ColorSpaceKHR::eSrgbNonlinear)) {
+        throw std::runtime_error("The presentation surface has no B8G8R8A8 UNORM sRGB-nonlinear format");
     }
 
     constexpr std::array alpha_modes{vk::CompositeAlphaFlagBitsKHR::eOpaque,
@@ -138,7 +150,7 @@ std::optional<vk::SwapchainCreateInfoKHR> swapchain_info(const vk::raii::Physica
         .imageColorSpace = format.colorSpace,
         .imageExtent = extent,
         .imageArrayLayers = 1,
-        .imageUsage = vk::ImageUsageFlagBits::eColorAttachment,
+        .imageUsage = usage,
         .preTransform = caps.currentTransform,
         .compositeAlpha = *alpha,
         .presentMode = vk::PresentModeKHR::eFifo,
@@ -146,12 +158,38 @@ std::optional<vk::SwapchainCreateInfoKHR> swapchain_info(const vk::raii::Physica
     };
 }
 
+struct BgraUpload {
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::raii::Buffer buffer;
+    vk::DeviceSize capacity;
+
+    BgraUpload(const vk::raii::Device& device, const vk::PhysicalDeviceMemoryProperties& properties, vk::DeviceSize size)
+        : buffer(device.createBuffer({.size = size, .usage = vk::BufferUsageFlagBits::eTransferSrc})), capacity(size) {
+        const auto required = buffer.getMemoryRequirements();
+        constexpr auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+        for (std::uint32_t type = 0; type < properties.memoryTypeCount; ++type) {
+            if ((required.memoryTypeBits & (1u << type)) && (properties.memoryTypes[type].propertyFlags & flags) == flags) {
+                memory = device.allocateMemory({.allocationSize = required.size, .memoryTypeIndex = type});
+                buffer.bindMemory(*memory, 0);
+                return;
+            }
+        }
+        throw std::runtime_error("No Vulkan host-coherent memory for BGRA frame upload");
+    }
+
+    void stage(std::span<const std::byte> bytes) const {
+        std::memcpy(memory.mapMemory(0, bytes.size()), bytes.data(), bytes.size());
+        memory.unmapMemory();
+    }
+};
+
 struct Slot {
     vk::raii::CommandPool pool;
     vk::raii::CommandBuffer command;
     vk::raii::Semaphore acquired;
     vk::raii::Fence finished;
     bool submitted = false;
+    std::optional<BgraUpload> upload{};
 };
 
 Slot make_slot(const vk::raii::Device& device, std::uint32_t family) {
@@ -251,6 +289,45 @@ void record_frame(const vk::raii::CommandBuffer& command, const SwapImage& image
     command.end();
 }
 
+void record_bgra_frame(const vk::raii::CommandBuffer& command, vk::Image image, vk::Extent2D extent,
+                       vk::Buffer upload, const DebugUtils& debug, const std::string& frame_label,
+                       const GuestDrawLabel& guest) {
+    const vk::ImageMemoryBarrier2 to_transfer{
+        .srcStageMask = copy_stage,
+        .dstStageMask = copy_stage,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = color_range,
+    };
+    const vk::ImageMemoryBarrier2 to_present{
+        .srcStageMask = copy_stage,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::ePresentSrcKHR,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = color_range,
+    };
+    const vk::BufferImageCopy copy{
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+        .imageExtent = {extent.width, extent.height, 1},
+    };
+    command.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    {
+        const DebugUtils::ScopedLabel frame(debug, command, frame_label.c_str());
+        const DebugUtils::ScopedLabel pass(debug, command, "Swapchain BGRA frame upload", guest);
+        command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_transfer});
+        command.copyBufferToImage(upload, image, vk::ImageLayout::eTransferDstOptimal, copy);
+        command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_present});
+    }
+    command.end();
+}
+
 void wait_fence(const vk::raii::Device& device, vk::Fence fence) {
     if (device.waitForFences(fence, VK_TRUE, fence_timeout_ns) != vk::Result::eSuccess) {
         throw std::runtime_error("Timed out draining a Vulkan swapchain fence");
@@ -269,11 +346,11 @@ static bool consume_injection(std::optional<WsiResultInjection>* pending, WsiRes
 
 class WindowSwapchain::Impl {
 public:
-    Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation, bool allow_present_fences);
+    Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation, bool allow_present_fences, bool bgra_upload);
     ~Impl();
     FrameOutcome render(vk::Extent2D window, std::uint64_t revision, const std::array<float, 4>& clear,
                         std::span<const std::uint32_t> bins, const GuestDrawLabel& guest,
-                        std::optional<WsiResultInjection>* injection);
+                        std::optional<WsiResultInjection>* injection, const Win32D3d9Frame* bgra);
     std::string_view device_name() const noexcept { return adapter_.graphics.properties.deviceName.data(); }
     bool uses_present_fences() const noexcept { return adapter_.present_fences; }
 
@@ -282,6 +359,7 @@ private:
     bool rebuild(vk::Extent2D window, std::uint64_t revision);
 
     VulkanLoader loader_;
+    const bool bgra_upload_;
     bool instance_maintenance_;
     bool debug_utils_enabled_ = false;
     vk::raii::Instance instance_;
@@ -302,8 +380,9 @@ private:
 };
 
 WindowSwapchain::Impl::Impl(HWND window, std::uint32_t frames, VulkanValidationLog& validation,
-                            bool allow_present_fences)
-    : instance_maintenance_(allow_present_fences && loader_.supports_extensions(maintenance_extensions)),
+                            bool allow_present_fences, bool bgra_upload)
+    : bgra_upload_(bgra_upload),
+      instance_maintenance_(allow_present_fences && loader_.supports_extensions(maintenance_extensions)),
       instance_(create_window_instance(loader_,
           std::span(maintenance_extensions).first(instance_maintenance_ ? maintenance_extensions.size() : 0),
           &debug_utils_enabled_, &validation)),
@@ -365,7 +444,8 @@ void WindowSwapchain::Impl::drain() {
 
 bool WindowSwapchain::Impl::rebuild(vk::Extent2D window, std::uint64_t revision) {
     try {
-        const auto info = swapchain_info(adapter_.physical, *surface_, window, static_cast<std::uint32_t>(slots_.size()));
+        const auto info = swapchain_info(adapter_.physical, *surface_, window, static_cast<std::uint32_t>(slots_.size()),
+                                         bgra_upload_);
         if (!info) {
             return false;
         }
@@ -398,9 +478,17 @@ bool WindowSwapchain::Impl::rebuild(vk::Extent2D window, std::uint64_t revision)
 
 FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t revision,
                                           const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
-                                          const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection) {
+                                          const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection,
+                                          const Win32D3d9Frame* bgra) {
     if ((stale_ || revision != revision_) && !rebuild(window, revision)) {
         return {false, recreations_, slot_mask_, std::nullopt};
+    }
+    if (bgra) {
+        const auto size = Win32D3d9Frame::bgra_size(bgra->width, bgra->height);
+        if (!bgra_upload_ || !size || *size != bgra->bgra.size() ||
+            bgra->width != swapchain_->extent.width || bgra->height != swapchain_->extent.height) {
+            return {false, recreations_, slot_mask_, std::nullopt, true};
+        }
     }
     const auto submission_slot = next_slot_;
     auto& slot = slots_[submission_slot];
@@ -408,6 +496,14 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
         return {false, recreations_, slot_mask_, std::nullopt};
     }
     slot.submitted = false;
+    if (bgra) {
+        if (!slot.upload || slot.upload->capacity < bgra->bgra.size()) {
+            slot.upload.emplace(device_, adapter_.physical.getMemoryProperties(), bgra->bgra.size());
+            const auto label = debug_.enabled() ? std::format("Present BGRA upload slot {}", submission_slot) : std::string{};
+            debug_.name(device_, *slot.upload->buffer, label.c_str());
+        }
+        slot.upload->stage(bgra->bgra);
+    }
     std::uint32_t index{};
     // A failed acquire supplies neither a usable image nor a semaphore signal.
     auto acquire = vk::Result::eErrorOutOfDateKHR;
@@ -442,8 +538,12 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     const auto frame_label = debug_.enabled() ? std::format("Frame {} | swapchain {} | image {} | slot {}",
                                                             frame_sequence_ + 1, recreations_, index, submission_slot)
                                              : std::string{};
-    record_frame(slot.command, image, swapchain_->extent, clear, bins, debug_, frame_label, guest);
-    const vk::SemaphoreSubmitInfo wait{.semaphore = *slot.acquired, .stageMask = color_stage};
+    if (bgra) {
+        record_bgra_frame(slot.command, image.image, swapchain_->extent, *slot.upload->buffer, debug_, frame_label, guest);
+    } else {
+        record_frame(slot.command, image, swapchain_->extent, clear, bins, debug_, frame_label, guest);
+    }
+    const vk::SemaphoreSubmitInfo wait{.semaphore = *slot.acquired, .stageMask = bgra ? copy_stage : color_stage};
     const vk::SemaphoreSubmitInfo signal{.semaphore = *image.ready, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
     const vk::CommandBufferSubmitInfo command{.commandBuffer = *slot.command};
     device_.resetFences(*slot.finished);
@@ -492,14 +592,16 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
 }
 
 WindowSwapchain::WindowSwapchain(void* hwnd, std::uint32_t frames_in_flight, VulkanValidationLog& validation,
-                                 bool allow_present_fences)
-    : impl_(std::make_unique<Impl>(static_cast<HWND>(hwnd), frames_in_flight, validation, allow_present_fences)) {}
+                                 bool allow_present_fences, bool bgra_upload)
+    : impl_(std::make_unique<Impl>(static_cast<HWND>(hwnd), frames_in_flight, validation, allow_present_fences,
+                                   bgra_upload)) {}
 WindowSwapchain::~WindowSwapchain() = default;
 
 FrameOutcome WindowSwapchain::render(std::uint32_t width, std::uint32_t height, std::uint64_t revision,
                                      const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
-                                     const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection) {
-    return impl_->render({width, height}, revision, clear, bins, guest, injection);
+                                     const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection,
+                                     const Win32D3d9Frame* bgra) {
+    return impl_->render({width, height}, revision, clear, bins, guest, injection, bgra);
 }
 
 std::string_view WindowSwapchain::device_name() const noexcept { return impl_->device_name(); }

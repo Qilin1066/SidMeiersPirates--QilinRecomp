@@ -114,6 +114,7 @@ namespace pirates::smoke {
 
 void run_presentation(const PresentationOptions& options, std::uint64_t frames, bool exercise_resize,
                       std::optional<PresentationExtent> initial_client);
+void run_bgra_presentation();
 
 } // namespace pirates::smoke
 #endif
@@ -225,6 +226,7 @@ int main(int argc, char* argv[]) {
         "                          [--width PIXELS --height PIXELS]\n"
         "                          [--frames-in-flight 2|3] [--histogram] [--exercise-resize]\n"
         "       PiratesVulkanSmoke --exercise-wsi-recovery [--present-fences|--core-wsi]\n"
+        "       PiratesVulkanSmoke --exercise-bgra-present\n"
 #endif
         "Replay state can be decimal or hexadecimal with a 0x prefix.\n"
         "Set PIRATES_VULKAN_VALIDATION=1 to enable Vulkan validation.\n";
@@ -235,6 +237,10 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 #ifdef _WIN32
+        if (matches(option, "--exercise-bgra-present") && argc == 2) {
+            pirates::smoke::run_bgra_presentation();
+            return 0;
+        }
         if (matches(option, "--exercise-wsi-recovery")) {
             using Mode = pirates::smoke::WsiRecoveryMode;
             auto mode = Mode::all;

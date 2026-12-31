@@ -660,6 +660,7 @@ if(WIN32)
     option(PIRATES_ENABLE_PRESENT_TEST "Run the Win32 swapchain smoke test through CTest" OFF)
     if(BUILD_TESTING AND PIRATES_ENABLE_PRESENT_TEST)
         add_test(NAME pirates-vulkan-present COMMAND PiratesVulkanSmoke --present)
+        add_test(NAME pirates-vulkan-bgra-present COMMAND PiratesVulkanSmoke --exercise-bgra-present)
         add_test(NAME pirates-vulkan-native-size-cap COMMAND PiratesVulkanSmoke --present
             --width 709 --height 363 --fps 24 --frames 4)
         add_test(NAME pirates-vulkan-resize COMMAND PiratesVulkanSmoke --present --frames 12
@@ -675,7 +676,7 @@ if(WIN32)
         add_test(NAME pirates-vulkan-guest-input COMMAND PiratesWin32ThunkTests --present-input)
         set_tests_properties(pirates-vulkan-present pirates-vulkan-resize pirates-vulkan-resize-three-slots
             pirates-vulkan-recovery-present-fences pirates-vulkan-recovery-core-wsi
-            pirates-vulkan-guest-input pirates-vulkan-native-size-cap
+            pirates-vulkan-guest-input pirates-vulkan-native-size-cap pirates-vulkan-bgra-present
             PROPERTIES LABELS "gpu;desktop" RUN_SERIAL TRUE TIMEOUT 30)
     endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")

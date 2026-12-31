@@ -1,5 +1,6 @@
 #include "win32_presenter.hpp"
 #include "vulkan_debug.hpp"
+#include "win32_d3d9.hpp"
 #include "win32_swapchain.hpp"
 
 #include <windows.h>
@@ -566,6 +567,11 @@ void run_swapchain_recovery_diagnostic(WsiRecoveryMode mode) {
 }
 
 class Win32Presenter::Impl {
+    struct PendingFrame {
+        PresentationFrame frame{};
+        std::shared_ptr<const Win32D3d9Frame> bgra{};
+    };
+
 public:
     explicit Impl(PresentationOptions options, std::optional<PresentationExtent> initial_client = {})
         : options_(checked_options(std::move(options))), initial_client_(initial_client), wake_(make_wake_event()),
@@ -581,19 +587,17 @@ public:
         check_failure();
     }
 
-    bool present(PresentationFrame frame) {
-        {
-            const std::lock_guard lock(mutex_);
-            if (status_.closed) {
-                return false;
-            }
-            if (pending_) {
-                ++status_.coalesced;
-            }
-            pending_ = std::move(frame);
+    bool present(PresentationFrame frame) { return enqueue({.frame = std::move(frame)}); }
+
+    bool present_bgra(std::shared_ptr<const Win32D3d9Frame> frame) {
+        if (!options_.bgra_upload || !frame) {
+            return false;
         }
-        SetEvent(wake_.get());
-        return true;
+        const auto size = Win32D3d9Frame::bgra_size(frame->width, frame->height);
+        if (!size || *size != frame->bgra.size()) {
+            return false;
+        }
+        return enqueue({.bgra = std::move(frame)});
     }
 
     void request(WindowRequest request) {
@@ -628,6 +632,21 @@ public:
     }
 
 private:
+    bool enqueue(PendingFrame frame) {
+        {
+            const std::lock_guard lock(mutex_);
+            if (status_.closed) {
+                return false;
+            }
+            if (pending_) {
+                ++status_.coalesced;
+            }
+            pending_ = std::move(frame);
+        }
+        SetEvent(wake_.get());
+        return true;
+    }
+
     void request_stop() noexcept {
         owner_.request_stop();
         SetEvent(wake_.get());
@@ -656,7 +675,7 @@ private:
 
     void run(std::stop_token stop, VulkanValidationLog& validation) {
         PresentationWindow window(options_.input_sink, initial_client_);
-        WindowSwapchain renderer(window.handle(), options_.frames_in_flight, validation);
+        WindowSwapchain renderer(window.handle(), options_.frames_in_flight, validation, true, options_.bgra_upload);
         {
             const std::lock_guard lock(mutex_);
             status_.device_name = renderer.device_name();
@@ -688,7 +707,7 @@ private:
             const auto now = Clock::now();
             const bool drawable = window.drawable();
             DWORD timeout = INFINITE;
-            std::optional<PresentationFrame> frame;
+            std::optional<PendingFrame> frame;
             {
                 const std::lock_guard lock(mutex_);
                 status_.drawable = drawable;
@@ -704,10 +723,10 @@ private:
             }
 
             if (frame) {
-                const auto result = renderer.render(window.width(), window.height(), last_revision, frame->clear,
+                const auto result = renderer.render(window.width(), window.height(), last_revision, frame->frame.clear,
                                                     options_.histogram ? std::span(timing.bins()) :
                                                                          std::span<const std::uint32_t>{},
-                                                    frame->guest);
+                                                    frame->frame.guest, nullptr, frame->bgra.get());
                 const auto submitted = Clock::now();
                 {
                     const std::lock_guard lock(mutex_);
@@ -715,9 +734,14 @@ private:
                     status_.slot_mask = result.slot_mask;
                     if (result.presented) {
                         ++status_.presented;
+                        if (frame->bgra) {
+                            ++status_.bgra_presented;
+                        }
                         timing.presented(submitted);
                         status_.histogram_samples = timing.samples();
                         status_.min_frame_interval_us = timing.min_us();
+                    } else if (result.discarded) {
+                        ++status_.bgra_discarded;
                     } else if (pending_) {
                         ++status_.coalesced;
                     } else {
@@ -726,6 +750,9 @@ private:
                 }
                 if (result.presented) {
                     deadline = submitted + period;
+                    continue;
+                }
+                if (result.discarded) {
                     continue;
                 }
                 // Keep pumping messages while the next acquire or frame fence is unavailable.
@@ -743,7 +770,7 @@ private:
     const std::optional<PresentationExtent> initial_client_;
     std::unique_ptr<void, CloseEvent> wake_;
     mutable std::mutex mutex_;
-    std::optional<PresentationFrame> pending_;
+    std::optional<PendingFrame> pending_;
     std::deque<WindowRequest> requests_;
     PresenterStats status_;
     std::exception_ptr failure_;
@@ -763,6 +790,9 @@ Win32Presenter::Win32Presenter(PresentationOptions options, PresentationExtent i
 Win32Presenter::~Win32Presenter() = default;
 
 bool Win32Presenter::present(PresentationFrame frame) { return impl_->present(std::move(frame)); }
+bool Win32Presenter::present_bgra(std::shared_ptr<const Win32D3d9Frame> frame) {
+    return impl_->present_bgra(std::move(frame));
+}
 
 void Win32Presenter::resize(std::uint32_t width, std::uint32_t height) {
     const auto extent = checked_client_extent({width, height});
