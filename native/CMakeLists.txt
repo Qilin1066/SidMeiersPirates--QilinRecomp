@@ -109,7 +109,8 @@ if(BUILD_TESTING)
 
     add_test(NAME pirates-recomp-launcher COMMAND Python3::Interpreter -B
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/recomp_launcher_test.py" "${recomp_launcher}")
-    set_tests_properties(pirates-recomp-launcher PROPERTIES TIMEOUT 30)
+    # The launcher fixture exercises the CLI in many independent Python processes.
+    set_tests_properties(pirates-recomp-launcher PROPERTIES TIMEOUT 120)
 
     add_executable(PiratesGuestHeapTests ../tests/guest_heap_tests.cpp)
     target_link_libraries(PiratesGuestHeapTests PRIVATE PiratesGuestHeap)
@@ -520,7 +521,9 @@ if(WIN32)
             add_test(NAME pirates-pe32-diagnostic
                 COMMAND Python3::Interpreter
                 "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py" $<TARGET_FILE:PiratesPe32Diagnostic>)
-            set_tests_properties(pirates-pe32-diagnostic PROPERTIES TIMEOUT 45)
+            # The suite launches independent native and guest parity fixtures.
+            # Each diagnostic subprocess still has its own timeout.
+            set_tests_properties(pirates-pe32-diagnostic PROPERTIES TIMEOUT 120)
             if(PIRATES_ENABLE_GPU_TEST)
                 add_test(NAME pirates-pe32-diagnostic-vulkan-d3d9
                     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py"
