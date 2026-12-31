@@ -80,6 +80,12 @@ constexpr auto begin_scene = offsetof(IDirect3DDevice9Vtbl, BeginScene) / sizeof
 constexpr auto end_scene = offsetof(IDirect3DDevice9Vtbl, EndScene) / sizeof(void*);
 constexpr auto set_indices = offsetof(IDirect3DDevice9Vtbl, SetIndices) / sizeof(void*);
 constexpr auto get_indices = offsetof(IDirect3DDevice9Vtbl, GetIndices) / sizeof(void*);
+constexpr auto set_fvf = offsetof(IDirect3DDevice9Vtbl, SetFVF) / sizeof(void*);
+constexpr auto set_render_state = offsetof(IDirect3DDevice9Vtbl, SetRenderState) / sizeof(void*);
+constexpr auto draw_primitive_up = offsetof(IDirect3DDevice9Vtbl, DrawPrimitiveUP) / sizeof(void*);
+constexpr std::uint32_t xyzrhw_diffuse_fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+constexpr std::uint32_t xyzrhw_diffuse_stride = 20;
+constexpr std::uint32_t max_up_triangles = 4096;
 constexpr auto get_device = offsetof(IDirect3DSurface9Vtbl, GetDevice) / sizeof(void*);
 constexpr auto get_type = offsetof(IDirect3DSurface9Vtbl, GetType) / sizeof(void*);
 constexpr auto get_desc = offsetof(IDirect3DSurface9Vtbl, GetDesc) / sizeof(void*);
@@ -88,6 +94,7 @@ constexpr auto unlock_rect = offsetof(IDirect3DSurface9Vtbl, UnlockRect) / sizeo
 constexpr std::size_t guest_locked_rect_size = 2 * sizeof(std::uint32_t);
 static_assert(lock_rect == 13 && unlock_rect == 14);
 static_assert(set_indices == 104 && get_indices == 105);
+static_assert(set_fvf == 89 && set_render_state == 57 && draw_primitive_up == 83);
 
 struct Method {
     std::uint32_t slot;
@@ -121,6 +128,8 @@ constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{
                                      Method{unlock_rect, 1, "UnlockRect"}};
 constexpr Method create_factory{0, 1, "Direct3DCreate9"};
 constexpr Method present_method{present_frame, 5, "Present"};
+constexpr std::array draw_methods{Method{set_fvf, 2, "SetFVF"}, Method{set_render_state, 3, "SetRenderState"},
+                                  Method{draw_primitive_up, 5, "DrawPrimitiveUP"}};
 
 struct Thunk {
     Interface type;
@@ -139,7 +148,7 @@ std::optional<Thunk> decode(std::uint32_t address) noexcept {
     return Thunk{static_cast<Interface>(index), slot};
 }
 
-const Method* method(Thunk thunk, bool presents = false) noexcept {
+const Method* method(Thunk thunk, bool presents = false, bool draws = false) noexcept {
     if (thunk.type == Interface::exports) {
         return &create_factory;
     }
@@ -148,6 +157,12 @@ const Method* method(Thunk thunk, bool presents = false) noexcept {
     }
     if (presents && thunk.type == Interface::device && thunk.slot == present_frame) {
         return &present_method;
+    }
+    if (draws && thunk.type == Interface::device) {
+        const auto found = std::ranges::find(draw_methods, thunk.slot, &Method::slot);
+        if (found != draw_methods.end()) {
+            return &*found;
+        }
     }
     std::span<const Method> methods = factory_methods;
     if (thunk.type == Interface::device) {
@@ -183,6 +198,11 @@ bool supports_windowed_pair(std::uint32_t color, std::uint32_t depth) noexcept {
            (depth == D3DFMT_D16 || depth == D3DFMT_D24S8 || depth == D3DFMT_D24X8);
 }
 
+Win32D3d9DrawBackend* optional_draw_backend(Win32D3d9Backend* backend) {
+    auto* draw = dynamic_cast<Win32D3d9DrawBackend*>(backend);
+    return draw && backend->supports_attachment_pair(D3DFMT_A8R8G8B8, D3DFMT_D24S8) ? draw : nullptr;
+}
+
 std::optional<Win32D3d9Rect> read_rect(const X86Memory& memory, std::uint32_t address) {
     if (!address) {
         return std::nullopt;
@@ -210,11 +230,34 @@ struct Object {
     bool implicit_surface{};
     bool refresh_paced{};
     std::uint32_t fullscreen_window{};
+    bool xyzrhw_diffuse{};
+    Win32D3d9DrawState draw_state{};
     std::array<std::uint32_t, 3> attachments{}; // Color 0, depth/stencil, color 1.
     Win32D3d9SurfaceDesc description{};
     std::unique_ptr<Win32D3d9Surface> surface{};
     std::unique_ptr<Win32D3d9Surface> discard_spare{};
 };
+
+std::uint32_t set_draw_state(Win32D3d9DrawState& state, std::uint32_t selector, std::uint32_t value) noexcept {
+    switch (selector) {
+    case D3DRS_ZENABLE: return value == D3DZB_TRUE ? S_OK : invalid_call;
+    case D3DRS_ZWRITEENABLE: return value == 1 ? S_OK : invalid_call;
+    case D3DRS_ZFUNC:
+        if (value == D3DCMP_LESS || value == D3DCMP_LESSEQUAL) {
+            state.depth_compare = value;
+            return S_OK;
+        }
+        break;
+    case D3DRS_CULLMODE:
+        if (value == D3DCULL_NONE || value == D3DCULL_CCW) {
+            state.cull = value;
+            return S_OK;
+        }
+        break;
+    default: break;
+    }
+    return invalid_call;
+}
 
 struct PresentWork {
     Win32D3d9Frame frame;
@@ -249,6 +292,7 @@ public:
          std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink,
          std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen)
         : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)),
+          draw_backend_(optional_draw_backend(backend_.get())),
           adapter_(std::move(adapter)), display_modes_(std::move(display_modes)), current_display_mode_(current_display_mode),
           frame_sink_(std::move(frame_sink)), headless_fullscreen_(std::move(headless_fullscreen)) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
@@ -279,6 +323,7 @@ public:
     std::uint32_t dispatch(Thunk thunk, Args args, const X86Memory& memory, PresentWork* work = nullptr);
     std::uint32_t present(Thunk thunk, Args args, const X86Memory& memory);
     [[nodiscard]] bool has_frame_sink() const noexcept { return static_cast<bool>(frame_sink_); }
+    [[nodiscard]] bool has_draw_backend() const noexcept { return draw_backend_ != nullptr; }
 
 private:
     std::span<std::byte> output(const X86Memory& memory, std::uint32_t address, std::size_t size) const;
@@ -288,6 +333,7 @@ private:
     void retire(std::uint32_t address, Object& object) noexcept;
     std::uint32_t query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory);
     std::uint32_t make_device(Args args, const X86Memory& memory);
+    std::uint32_t draw_up(const Object& device, Args args, const X86Memory& memory);
     std::uint32_t write_device_caps(std::uint32_t type, std::uint32_t destination, const X86Memory& memory) const;
     std::uint32_t get_attachment(Object& device, std::size_t index, std::uint32_t destination, const X86Memory& memory);
     std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
@@ -310,6 +356,7 @@ private:
     std::uint64_t next_;
     std::array<std::uint32_t, 2> free_{};
     std::shared_ptr<Win32D3d9Backend> backend_;
+    Win32D3d9DrawBackend* const draw_backend_;
     Win32D3d9AdapterIdentity adapter_;
     const std::vector<Win32D3d9DisplayMode> display_modes_;
     const std::optional<Win32D3d9DisplayMode> current_display_mode_;
@@ -557,6 +604,42 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
 bool Win32D3d9::Impl::supports_headless_fullscreen() const {
     return headless_fullscreen_ && backend_->supports_attachment_pair(D3DFMT_X8R8G8B8, D3DFMT_D24S8) &&
            backend_->supports_lockable_backbuffer(D3DFMT_X8R8G8B8);
+}
+
+std::uint32_t Win32D3d9::Impl::draw_up(const Object& device, Args args, const X86Memory& memory) {
+    const auto [render_target, depth_target, secondary] = device.attachments;
+    if (!draw_backend_ || !device.inside_scene || !device.xyzrhw_diffuse || device.fullscreen_window ||
+        !render_target || !depth_target || secondary || is_locked(render_target) || presenting_device_ == args[0] ||
+        args[1] != D3DPT_TRIANGLELIST || args[2] == 0 || args[2] > max_up_triangles || !args[3] ||
+        args[4] != xyzrhw_diffuse_stride) {
+        return invalid_call;
+    }
+    const auto& color = objects_.at(render_target);
+    const auto& depth = objects_.at(depth_target);
+    if (!color.surface || !depth.surface || !color.implicit_surface || !depth.implicit_surface ||
+        color.description.format != D3DFMT_A8R8G8B8 || depth.description.format != D3DFMT_D24S8) {
+        return invalid_call;
+    }
+    const auto count = static_cast<std::size_t>(args[2]) * 3;
+    const auto bytes = memory.read(args[3], count * xyzrhw_diffuse_stride);
+    constexpr float minimum = -0.5f;
+    const auto right = static_cast<float>(color.description.width) - 0.5f;
+    const auto bottom = static_cast<float>(color.description.height) - 0.5f;
+    std::vector<Win32D3d9XyzrhwDiffuseVertex> vertices;
+    vertices.reserve(count);
+    for (std::size_t offset = 0; offset < bytes.size(); offset += xyzrhw_diffuse_stride) {
+        const auto vertex = bytes.subspan(offset, xyzrhw_diffuse_stride);
+        const Win32D3d9XyzrhwDiffuseVertex decoded{
+            std::bit_cast<float>(read32(vertex, 0)), std::bit_cast<float>(read32(vertex, 4)),
+            std::bit_cast<float>(read32(vertex, 8)), std::bit_cast<float>(read32(vertex, 12)), read32(vertex, 16),
+        };
+        if (!(decoded.x >= minimum && decoded.x <= right && decoded.y >= minimum && decoded.y <= bottom &&
+              decoded.z >= 0.0f && decoded.z <= 1.0f) || decoded.rhw != 1.0f) {
+            return invalid_call;
+        }
+        vertices.push_back(decoded);
+    }
+    return draw_backend_->draw_primitive_up(*color.surface, *depth.surface, vertices, device.draw_state);
 }
 
 std::uint32_t Win32D3d9::Impl::write_device_caps(std::uint32_t type, std::uint32_t destination,
@@ -1058,6 +1141,14 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             write32(output(memory, args[1], sizeof(std::uint32_t)), 0, 0);
             return S_OK;
+        case set_fvf:
+            if (args[1] != xyzrhw_diffuse_fvf) {
+                return invalid_call;
+            }
+            object.xyzrhw_diffuse = true;
+            return S_OK;
+        case set_render_state: return set_draw_state(object.draw_state, args[1], args[2]);
+        case draw_primitive_up: return draw_up(object, args, memory);
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
         case present_frame: {
             if (!work || object.inside_scene || !object.attachments[0] || is_locked(object.attachments[0]) ||
@@ -1168,7 +1259,7 @@ std::optional<Win32ThunkDescription> Win32D3d9::describe(std::uint32_t address) 
 
 bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
     const auto thunk = decode(thread.eip);
-    const auto* entry = thunk ? method(*thunk, impl_->has_frame_sink()) : nullptr;
+    const auto* entry = thunk ? method(*thunk, impl_->has_frame_sink(), impl_->has_draw_backend()) : nullptr;
     if (!entry) {
         return false;
     }

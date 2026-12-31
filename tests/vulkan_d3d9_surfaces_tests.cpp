@@ -5,6 +5,7 @@
 #include <d3d9.h>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -552,6 +553,113 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     call(stretch, {guest_device, destination, alias_source, destination, rectangle, D3DTEXF_POINT}) == S_OK &&
                     call(stretch, {guest_device, destination, 0, source, 0, D3DTEXF_POINT}) == S_OK,
                 "Guest StretchRect did not submit first-use, repeated, in-place, and reversed Vulkan transfers");
+        if (!fullscreen_queue && !refresh_paced &&
+            call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                      D3DFMT_A8R8G8B8, D3DFMT_D24S8}) == S_OK) {
+            constexpr std::uint32_t side = 8;
+            constexpr std::uint32_t vertex_data = base + 0x400;
+            constexpr std::uint32_t background = 0x11223344;
+            constexpr std::uint32_t seed_color = 0x5a1c8ee3;
+            constexpr std::uint32_t near_color = 0xcbee5017;
+            constexpr std::uint32_t rejected_color = 0x7f5dab26;
+            struct Rect { std::uint32_t left, top, right, bottom; };
+            struct UpDraw {
+                Rect box;
+                float z;
+                std::uint32_t color;
+                bool reverse;
+                bool accepted;
+            };
+            constexpr Rect seed{1, 1, 5, 7};
+            constexpr Rect near_box{3, 2, 7, 6};
+            constexpr std::array draws{
+                UpDraw{seed, 0.375f, seed_color, false, true},
+                UpDraw{seed, 0.375f, near_color, false, true},
+                UpDraw{seed, 0.25f, rejected_color, true, false},
+                UpDraw{seed, 0.375f, seed_color, false, true},
+                UpDraw{seed, 0.375f, rejected_color, false, false},
+                UpDraw{seed, 0.75f, rejected_color, false, false},
+                UpDraw{near_box, 0.125f, near_color, true, true},
+                UpDraw{near_box, 0.25f, rejected_color, false, false},
+            };
+            constexpr std::array<std::uint32_t, 14> up_parameters{
+                side, side, D3DFMT_A8R8G8B8, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
+                D3DFMT_D24S8, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_DEFAULT,
+            };
+            const auto create_up_device = [&] {
+                auto offset = parameters;
+                for (const auto parameter : up_parameters) {
+                    put(offset, parameter);
+                    offset += 4;
+                }
+                require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                                   parameters, device_out}) == S_OK,
+                        "Could not create UP drawing attachments");
+                const auto up_device = get(device_out);
+                require(call(method(up_device, 18), {up_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, source_out}) == S_OK,
+                        "Could not fetch the UP drawing target");
+                const auto target = get(source_out);
+                require(call(method(target, 13), {target, description_out, 0, 0}) == S_OK &&
+                            get(description_out) == side * 4, "Could not seed the UP background");
+                const auto pixels = get(description_out + 4);
+                for (std::uint32_t index = 0; index < side * side; ++index) {
+                    put(pixels + 4 * index, background);
+                }
+                require(call(method(target, 14), {target}) == S_OK && call(method(target, 2), {target}) == 0 &&
+                            call(method(up_device, 89), {up_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE}) == S_OK,
+                        "Could not unlock the UP target or set the guest FVF");
+                return up_device;
+            };
+            auto up_device = create_up_device();
+            std::array<std::uint32_t, side * side> expected{};
+            expected.fill(background);
+            const auto first_frame = frames.size();
+            for (std::size_t index = 0; index < draws.size(); ++index) {
+                if (index == 3) {
+                    require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the first UP device");
+                    up_device = create_up_device();
+                    expected.fill(background);
+                    require(call(method(up_device, 57), {up_device, D3DRS_CULLMODE, D3DCULL_NONE}) == S_OK &&
+                                call(method(up_device, 57), {up_device, D3DRS_ZFUNC, D3DCMP_LESS}) == S_OK,
+                            "Could not set explicit guest UP depth and cull state");
+                }
+                const auto& [box, z, color, reverse, accepted] = draws[index];
+                const std::array points{
+                    std::pair{box.left, box.top}, std::pair{box.right, box.top},
+                    std::pair{box.left, box.bottom}, std::pair{box.right, box.bottom},
+                };
+                const auto order = reverse ? std::array{0, 2, 1, 2, 3, 1} : std::array{0, 1, 2, 2, 1, 3};
+                auto offset = vertex_data;
+                for (const auto vertex : order) {
+                    const auto [x, y] = points[static_cast<std::size_t>(vertex)];
+                    put(offset, std::bit_cast<std::uint32_t>(static_cast<float>(x) - 0.5f));
+                    put(offset + 4, std::bit_cast<std::uint32_t>(static_cast<float>(y) - 0.5f));
+                    put(offset + 8, std::bit_cast<std::uint32_t>(z));
+                    put(offset + 12, std::bit_cast<std::uint32_t>(1.0f));
+                    put(offset + 16, color);
+                    offset += 20;
+                }
+                require(call(method(up_device, 41), {up_device}) == S_OK &&
+                            call(method(up_device, 83), {up_device, D3DPT_TRIANGLELIST, 2, vertex_data, 20}) == S_OK &&
+                            call(method(up_device, 42), {up_device}) == S_OK &&
+                            call(method(up_device, 17), {up_device, 0, 0, 0, 0}) == S_OK &&
+                            frames.size() == first_frame + index + 1, "UP draw did not present one guest frame");
+                if (accepted) {
+                    for (auto y = box.top; y < box.bottom; ++y) {
+                        for (auto x = box.left; x < box.right; ++x) {
+                            expected[y * side + x] = color;
+                        }
+                    }
+                }
+                const auto& frame = frames.back();
+                require(frame.width == side && frame.height == side && frame.guest_format == D3DFMT_A8R8G8B8 &&
+                            frame.bgra.size() == sizeof(expected) &&
+                            std::memcmp(frame.bgra.data(), expected.data(), sizeof(expected)) == 0,
+                        "UP frame differed from native x86 BGRA pixels");
+            }
+            require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the second UP device");
+            std::puts("PASS: eight guest DrawPrimitiveUP frames matched native alpha, half-pixel, cull and depth behavior");
+        }
         // The bridge must destroy the still-live guest surfaces before its device.
     } else {
         require(first == static_cast<std::uint32_t>(D3DERR_DEVICELOST) && second == S_OK &&

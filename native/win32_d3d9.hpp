@@ -119,6 +119,31 @@ public:
     virtual std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface&, std::span<const std::byte>) { return {}; }
 };
 
+struct Win32D3d9XyzrhwDiffuseVertex {
+    float x;
+    float y;
+    float z;
+    float rhw;
+    std::uint32_t diffuse;
+};
+
+struct Win32D3d9DrawState {
+    bool depth_test{true};
+    bool depth_write{true};
+    std::uint32_t depth_compare{4}; // D3DCMP_LESSEQUAL
+    std::uint32_t cull{3}; // D3DCULL_CCW
+};
+
+// Optional companion interface implemented by a surface backend with a real
+// draw path. The bridge owns and validates the vertices for the duration of
+// the call. An asynchronous backend must retain its own copy before returning.
+class Win32D3d9DrawBackend {
+public:
+    virtual ~Win32D3d9DrawBackend() = default;
+    virtual std::uint32_t draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) = 0;
+};
+
 // The bridge serializes dispatch to its dedicated writable x86 arena and backend.
 // The backend must be exclusive to the bridge during dispatch and must not reenter it.
 // Concurrent callers keep their object references live and use stacks and outputs disjoint

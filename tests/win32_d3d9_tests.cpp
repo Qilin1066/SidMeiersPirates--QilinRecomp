@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -67,7 +68,7 @@ struct ProbeSurface final : Win32D3d9Surface {
     std::size_t& live_count;
 };
 
-struct ProbeBackend final : Win32D3d9Backend {
+struct ProbeBackend : Win32D3d9Backend {
     bool supports_surface_format(std::uint32_t format, bool depth_stencil) const override {
         ++format_queries;
         return format == (depth_stencil ? depth_format : color_format);
@@ -182,6 +183,26 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::uint32_t result{};
 };
 
+struct DrawProbeBackend final : ProbeBackend, Win32D3d9DrawBackend {
+    std::uint32_t draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) override {
+        const auto& target = static_cast<const ProbeSurface&>(color).description;
+        const auto& zbuffer = static_cast<const ProbeSurface&>(depth).description;
+        check(target.implicit_color && target.format == D3DFMT_A8R8G8B8 &&
+                  zbuffer.depth_stencil && zbuffer.format == D3DFMT_D24S8,
+              "DrawPrimitiveUP selected the wrong implicit attachments");
+        ++draws;
+        last_vertices.assign(vertices.begin(), vertices.end());
+        draw_state = state;
+        return draw_result;
+    }
+
+    std::size_t draws{};
+    std::uint32_t draw_result{};
+    Win32D3d9DrawState draw_state{};
+    std::vector<Win32D3d9XyzrhwDiffuseVertex> last_vertices;
+};
+
 class Fixture {
 public:
     static constexpr std::uint32_t stack = 0x100020;
@@ -206,6 +227,14 @@ public:
 
     explicit Fixture(std::vector<Win32D3d9DisplayMode> modes)
         : graphics(std::make_shared<Win32D3d9>(arena, 4096, backend, Win32D3d9AdapterIdentity{}, std::move(modes))),
+          thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
+        put(parameters + 32, 1);
+    }
+
+    Fixture(Win32D3d9DisplayMode current, std::shared_ptr<ProbeBackend> custom_backend)
+        : backend(std::move(custom_backend)),
+          graphics(std::make_shared<Win32D3d9>(arena, 4096, backend, Win32D3d9AdapterIdentity{},
+                                              std::vector{current}, current)),
           thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
         put(parameters + 32, 1);
     }
@@ -955,6 +984,94 @@ void verify_standalone_d24x8_depth() {
         check(guest.method(object, 2, {}) == 0, "D24X8 retained a guest object");
     }
     std::puts("PASS: standalone D24X8 reports exact depth-only format, descriptor and transfer roles");
+}
+
+void verify_draw_primitive_up() {
+    Fixture without_draw;
+    const auto basic_factory = without_draw.factory();
+    const auto basic_device = without_draw.device(basic_factory);
+    for (const auto slot : {57u, 83u, 89u}) {
+        check(without_draw.refuses(without_draw.entry(basic_device, slot)),
+              "Surface-only backend resolved an optional draw entry");
+    }
+    check(without_draw.method(basic_device, 2, {}) == 0 && without_draw.method(basic_factory, 2, {}) == 0,
+          "Surface-only draw refusals retained guest objects");
+
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 4, D3DFMT_A8R8G8B8, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+    };
+    auto backend = std::make_shared<DrawProbeBackend>();
+    backend->offer_pair = true;
+    Fixture guest(desktop, backend);
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + 4 * index, params[index]);
+    }
+    const auto factory = guest.factory();
+    check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, multithreaded_software, guest.parameters, guest.out}) == S_OK,
+          "Draw fixture could not create a windowed implicit attachment pair");
+    const auto device = guest.get(guest.out);
+    static constexpr auto data = Fixture::scratch + 1;
+    static constexpr std::uint32_t stride = 20;
+    constexpr std::array<Win32D3d9XyzrhwDiffuseVertex, 3> expected{{
+        {-0.5f, -0.5f, 0.25f, 1.0f, 0x5212aaffu},
+        {3.5f, 0.5f, 0.25f, 1.0f, 0x98764321u},
+        {0.5f, 3.5f, 0.25f, 1.0f, 0xffdccbfau},
+    }};
+    for (std::uint32_t index = 0; index < expected.size(); ++index) {
+        const auto& vertex = expected[index];
+        const auto address = data + index * stride;
+        guest.put(address, std::bit_cast<std::uint32_t>(vertex.x));
+        guest.put(address + 4, std::bit_cast<std::uint32_t>(vertex.y));
+        guest.put(address + 8, std::bit_cast<std::uint32_t>(vertex.z));
+        guest.put(address + 12, std::bit_cast<std::uint32_t>(vertex.rhw));
+        guest.put(address + 16, vertex.diffuse);
+    }
+    const auto draw = [&](std::uint32_t topology = D3DPT_TRIANGLELIST, std::uint32_t count = 1,
+                          std::uint32_t source = data, std::uint32_t vertex_stride = stride) {
+        return guest.method(device, 83, {topology, count, source, vertex_stride});
+    };
+    constexpr auto fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+    const auto state = [&](std::uint32_t selector, std::uint32_t value) {
+        return guest.method(device, 57, {selector, value});
+    };
+    check(draw() == invalid_call && guest.method(device, 41, {}) == S_OK && draw() == invalid_call &&
+              guest.method(device, 89, {D3DFVF_XYZ}) == invalid_call && guest.method(device, 89, {fvf}) == S_OK,
+          "DrawPrimitiveUP accepted a missing FVF or scene");
+    check(draw(D3DPT_TRIANGLESTRIP) == invalid_call && draw(D3DPT_TRIANGLELIST, 0) == invalid_call &&
+              draw(D3DPT_TRIANGLELIST, 4097) == invalid_call &&
+              draw(D3DPT_TRIANGLELIST, UINT32_MAX) == invalid_call &&
+              draw(D3DPT_TRIANGLELIST, 1, 0) == invalid_call &&
+              draw(D3DPT_TRIANGLELIST, 1, data, stride - 4) == invalid_call &&
+              draw(D3DPT_TRIANGLELIST, 1, Fixture::scratch + 0xfe) == bad_pointer && !backend->draws,
+          "DrawPrimitiveUP accepted malformed vertex stream parameters");
+    guest.put(data + 2 * stride + 8, 0x7fc00000u);
+    check(draw() == invalid_call && !backend->draws, "DrawPrimitiveUP submitted before checking every guest vertex");
+    guest.put(data + 2 * stride + 8, std::bit_cast<std::uint32_t>(expected.back().z));
+    check(state(D3DRS_ZENABLE, D3DZB_FALSE) == invalid_call && state(D3DRS_ZWRITEENABLE, 0) == invalid_call &&
+              state(D3DRS_ZFUNC, D3DCMP_ALWAYS) == invalid_call && state(D3DRS_CULLMODE, D3DCULL_CW) == invalid_call &&
+              state(D3DRS_ALPHABLENDENABLE, 1) == invalid_call && draw() == S_OK && backend->draws == 1 &&
+              backend->draw_state.depth_test && backend->draw_state.depth_write &&
+              backend->draw_state.depth_compare == D3DCMP_LESSEQUAL && backend->draw_state.cull == D3DCULL_CCW,
+          "Rejected render state mutated the default DrawPrimitiveUP state");
+    check(backend->last_vertices.size() == expected.size(), "DrawPrimitiveUP changed the vertex count");
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        const auto& vertex = backend->last_vertices[index];
+        const auto& original = expected[index];
+        check(vertex.x == original.x && vertex.y == original.y && vertex.z == original.z &&
+                  vertex.rhw == original.rhw && vertex.diffuse == original.diffuse,
+              "DrawPrimitiveUP changed an unaligned guest vertex or ARGB color");
+    }
+    backend->draw_result = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    check(state(D3DRS_ZENABLE, D3DZB_TRUE) == S_OK && state(D3DRS_ZWRITEENABLE, 1) == S_OK &&
+              state(D3DRS_ZFUNC, D3DCMP_LESS) == S_OK && state(D3DRS_CULLMODE, D3DCULL_NONE) == S_OK &&
+              draw() == backend->draw_result && backend->draws == 2 &&
+              backend->draw_state.depth_compare == D3DCMP_LESS && backend->draw_state.cull == D3DCULL_NONE &&
+              guest.method(device, 42, {}) == S_OK && draw() == invalid_call && backend->draws == 2,
+          "DrawPrimitiveUP did not forward its exact render state or backend HRESULT");
+    check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !backend->live,
+          "DrawPrimitiveUP retained the device or its attachments");
+    std::puts("PASS: optional D3D9 UP draw checks guest vertices and exact bounded state before backend submission");
 }
 
 void verify_windowed_packed_pair(std::uint32_t color, std::uint32_t depth) {
@@ -1977,6 +2094,7 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
+        verify_draw_primitive_up();
         verify_standalone_copy_targets(D3DFMT_R5G6B5);
         verify_standalone_copy_targets(D3DFMT_X1R5G5B5);
         verify_standalone_copy_targets(D3DFMT_A8);

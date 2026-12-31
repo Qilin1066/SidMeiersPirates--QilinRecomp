@@ -23,6 +23,7 @@ struct VulkanD3d9Blit {
 class VulkanD3d9TransferQueue {
 public:
     VulkanD3d9TransferQueue(const vk::raii::Device& device, std::uint32_t queue_family);
+    ~VulkanD3d9TransferQueue();
     [[nodiscard]] std::uint32_t submit(VulkanD3d9Blit blit, bool source_initialized, bool destination_initialized);
     [[nodiscard]] std::uint32_t copy_standalone_color(const VulkanSurface& source, const VulkanSurface& destination,
                                                       bool source_initialized, bool destination_initialized);
@@ -32,6 +33,10 @@ public:
 
 private:
     friend class VulkanD3d9Surfaces;
+    class DrawQueue;
+    [[nodiscard]] std::uint32_t draw_primitive_up(const vk::raii::PhysicalDevice& physical,
+        const VulkanSurface& color, const VulkanSurface& depth,
+        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state);
     [[nodiscard]] std::uint32_t initialize_opaque_color(const VulkanSurface& surface);
     [[nodiscard]] std::uint32_t read_color(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
                                            std::span<std::byte> pixels);
@@ -40,12 +45,14 @@ private:
     const vk::raii::Device& device_;
     vk::raii::Queue queue_;
     vk::raii::CommandPool pool_;
+    std::uint32_t queue_family_;
+    std::unique_ptr<DrawQueue> draw_queue_;
 };
 
-// Surface-only backend. No device/swapchain is created here. An injected
+// No device/swapchain is created here. An injected
 // scheduler supplies recording and retains submitted work through completion.
 // Keep the physical and logical Vulkan devices alive through pending work.
-class VulkanD3d9Surfaces final : public Win32D3d9Backend {
+class VulkanD3d9Surfaces final : public Win32D3d9Backend, public Win32D3d9DrawBackend {
 public:
     using Schedule = std::function<std::uint32_t(VulkanD3d9Blit)>;
 
@@ -68,6 +75,8 @@ public:
     std::optional<std::uint32_t> capture_frame(const Win32D3d9Surface& color, Win32D3d9Frame& frame) override;
     [[nodiscard]] bool supports_lockable_backbuffer(std::uint32_t format) const override;
     std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface& color, std::span<const std::byte> bgra) override;
+    std::uint32_t draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) override;
     // Acquire an image created by this backend. Keep its device alive through the lease.
     [[nodiscard]] VulkanSurfaceLease acquire_surface(const Win32D3d9Surface& surface) const;
 

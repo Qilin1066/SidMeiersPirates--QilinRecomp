@@ -1,5 +1,7 @@
 #include "vulkan_d3d9_surfaces.hpp"
 
+#include "vulkan_geometry_staging.hpp"
+#include "vulkan_graphics_pipeline_cache.hpp"
 #include "vulkan_smoke.hpp"
 
 #include <windows.h>
@@ -262,10 +264,224 @@ struct PixelStaging {
 
 } // namespace
 
+namespace {
+
+// Original portable shaders. The host supplies clip coordinates and normalized RGBA.
+// VS: gl_Position = position; diffuse = color. FS: target = diffuse.
+constexpr std::uint32_t up_vertex_spirv[]{
+    0x07230203, 0x00010000, 0, 15, 0,
+    0x00020011, 1, // OpCapability Shader
+    0x0003000e, 0, 1, // OpMemoryModel Logical GLSL450
+    0x0009000f, 0, 11, 0x6e69616d, 0, 7, 8, 9, 10, // OpEntryPoint Vertex
+    0x00040047, 7, 30, 0, // position input, Location 0
+    0x00040047, 8, 30, 1, // color input, Location 1
+    0x00040047, 9, 11, 0, // BuiltIn Position
+    0x00040047, 10, 30, 0, // diffuse output, Location 0
+    0x00020013, 1, // void
+    0x00030016, 2, 32, // float
+    0x00040017, 3, 2, 4, // vec4
+    0x00030021, 4, 1, // void()
+    0x00040020, 5, 1, 3, // input vec4 pointer
+    0x00040020, 6, 3, 3, // output vec4 pointer
+    0x0004003b, 5, 7, 1,
+    0x0004003b, 5, 8, 1,
+    0x0004003b, 6, 9, 3,
+    0x0004003b, 6, 10, 3,
+    0x00050036, 1, 11, 0, 4,
+    0x000200f8, 12,
+    0x0004003d, 3, 13, 7,
+    0x0004003d, 3, 14, 8,
+    0x0003003e, 9, 13,
+    0x0003003e, 10, 14,
+    0x000100fd,
+    0x00010038,
+};
+
+constexpr std::uint32_t up_fragment_spirv[]{
+    0x07230203, 0x00010000, 0, 12, 0,
+    0x00020011, 1, // OpCapability Shader
+    0x0003000e, 0, 1, // OpMemoryModel Logical GLSL450
+    0x0007000f, 4, 9, 0x6e69616d, 0, 7, 8, // OpEntryPoint Fragment
+    0x00030010, 9, 7, // OriginUpperLeft
+    0x00040047, 7, 30, 0, // diffuse input, Location 0
+    0x00040047, 8, 30, 0, // target output, Location 0
+    0x00020013, 1,
+    0x00030016, 2, 32,
+    0x00040017, 3, 2, 4,
+    0x00030021, 4, 1,
+    0x00040020, 5, 1, 3,
+    0x00040020, 6, 3, 3,
+    0x0004003b, 5, 7, 1,
+    0x0004003b, 6, 8, 3,
+    0x00050036, 1, 9, 0, 4,
+    0x000200f8, 10,
+    0x0004003d, 3, 11, 7,
+    0x0003003e, 8, 11,
+    0x000100fd,
+    0x00010038,
+};
+
+constexpr auto up_color_format = vk::Format::eB8G8R8A8Unorm;
+constexpr auto up_depth_format = vk::Format::eD24UnormS8Uint;
+constexpr auto up_color_layout = Layout::eColorAttachmentOptimal;
+constexpr auto up_depth_layout = Layout::eDepthStencilAttachmentOptimal;
+
+struct UpVertex {
+    std::array<float, 4> position;
+    std::array<float, 4> color;
+};
+
+vk::raii::RenderPass create_up_pass(const vk::raii::Device& device) {
+    const std::array attachments{
+        vk::AttachmentDescription{.format = up_color_format, .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = vk::AttachmentLoadOp::eLoad, .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+            .initialLayout = up_color_layout, .finalLayout = up_color_layout},
+        vk::AttachmentDescription{.format = up_depth_format, .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = vk::AttachmentLoadOp::eLoad, .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eLoad, .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+            .initialLayout = up_depth_layout, .finalLayout = up_depth_layout},
+    };
+    constexpr vk::AttachmentReference color{0, up_color_layout};
+    constexpr vk::AttachmentReference depth{1, up_depth_layout};
+    const vk::SubpassDescription subpass{.pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .colorAttachmentCount = 1, .pColorAttachments = &color, .pDepthStencilAttachment = &depth};
+    return device.createRenderPass({.attachmentCount = 2, .pAttachments = attachments.data(),
+        .subpassCount = 1, .pSubpasses = &subpass});
+}
+
+GraphicsPipelineCache create_up_pipeline_cache(const vk::raii::Device& device, vk::PipelineLayout layout,
+                                               vk::RenderPass pass) {
+    constexpr std::array bindings{vk::VertexInputBindingDescription{.stride = sizeof(UpVertex)}};
+    constexpr std::array attributes{
+        vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+            .offset = offsetof(UpVertex, position)},
+        vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32A32Sfloat,
+            .offset = offsetof(UpVertex, color)},
+    };
+    return GraphicsPipelineCache(device, create_shader_module(device, up_vertex_spirv),
+        create_shader_module(device, up_fragment_spirv),
+        GraphicsPipelineFamily{.layout = layout, .render_pass = pass, .bindings = bindings, .attributes = attributes}, 4);
+}
+
+} // namespace
+
+class VulkanD3d9TransferQueue::DrawQueue {
+public:
+    DrawQueue(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+              const vk::raii::Queue& queue, std::uint32_t family)
+        : device_(device), queue_(queue), pass_(create_up_pass(device)), layout_(device.createPipelineLayout({})),
+          pipelines_(create_up_pipeline_cache(device, *layout_, *pass_)),
+          staging_(physical, device, queue, family, 2, sizeof(UpVertex) * 6) {}
+
+    std::uint32_t draw(const VulkanSurface& color, const VulkanSurface& depth,
+        std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) {
+        constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+        const auto extent = color.description().extent;
+        const float width = static_cast<float>(extent.width);
+        const float height = static_cast<float>(extent.height);
+        std::vector<UpVertex> converted;
+        converted.reserve(vertices.size());
+        for (const auto& input : vertices) {
+            if (!(input.x >= -0.5f && input.x <= width - 0.5f && input.y >= -0.5f && input.y <= height - 0.5f &&
+                  input.z >= 0.0f && input.z <= 1.0f) || input.rhw != 1.0f) {
+                return invalid;
+            }
+            // D3D9 integer pixel centers map to Vulkan pixel centers at half-integers.
+            const std::array position{(input.x + 0.5f) * 2.0f / width - 1.0f,
+                                      (input.y + 0.5f) * 2.0f / height - 1.0f, input.z, 1.0f};
+            const auto channel = [&](unsigned shift) {
+                return static_cast<float>((input.diffuse >> shift) & 255u) / 255.0f;
+            };
+            converted.push_back({position, {channel(16), channel(8), channel(0), channel(24)}});
+        }
+        const auto pipeline = pipelines_.acquire({
+            .depth_test = true, .depth_write = true,
+            .depth_compare = state.depth_compare == D3DCMP_LESS ? vk::CompareOp::eLess : vk::CompareOp::eLessOrEqual,
+            .cull = state.cull == D3DCULL_NONE ? vk::CullModeFlags{} : vk::CullModeFlagBits::eBack,
+            .front_face = vk::FrontFace::eClockwise,
+        });
+        const std::array views{color.view(), depth.view()};
+        const auto framebuffer = device_.createFramebuffer({.renderPass = *pass_, .attachmentCount = 2,
+            .pAttachments = views.data(), .width = extent.width, .height = extent.height, .layers = 1});
+        const auto bytes = std::as_bytes(std::span(converted));
+        const auto slot = staging_.begin_frame(bytes.size());
+        if (!slot) {
+            return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+        }
+        try {
+            const auto geometry = staging_.upload(bytes);
+            const auto& command = staging_.command();
+            const auto transition = [&](bool entering) {
+                const std::array barriers{
+                    surface_barrier(color, up_color_layout, Stage::eColorAttachmentOutput,
+                        Access::eColorAttachmentRead | Access::eColorAttachmentWrite, true, entering),
+                    surface_barrier(depth, up_depth_layout, Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                        Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite, true, entering),
+                };
+                command.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers.data()});
+            };
+            transition(true);
+            command.beginRenderPass({.renderPass = *pass_, .framebuffer = *framebuffer, .renderArea = {.extent = extent}},
+                                    vk::SubpassContents::eInline);
+            command.bindPipeline(vk::PipelineBindPoint::eGraphics, **pipeline);
+            command.setViewport(0, vk::Viewport{.width = width, .height = height, .maxDepth = 1.0f});
+            command.setScissor(0, vk::Rect2D{.extent = extent});
+            command.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, 0);
+            constexpr std::array blend_constants{0.0f, 0.0f, 0.0f, 0.0f};
+            command.setBlendConstants(blend_constants.data());
+            command.bindVertexBuffers(0, geometry.buffer, geometry.vertex_offset);
+            command.draw(static_cast<std::uint32_t>(converted.size()), 1, 0, 0);
+            command.endRenderPass();
+            transition(false);
+            staging_.submit();
+        } catch (...) {
+            staging_.discard_frame();
+            throw;
+        }
+        // Keep the framebuffer, pipeline and input image leases alive if a wait needs retrying.
+        for (;;) {
+            try {
+                if (staging_.wait_for_frame(*slot, std::numeric_limits<std::uint64_t>::max())) {
+                    return S_OK;
+                }
+            } catch (const vk::OutOfHostMemoryError&) {
+            } catch (const vk::OutOfDeviceMemoryError&) {
+            }
+            try {
+                queue_.waitIdle();
+                return S_OK;
+            } catch (const vk::OutOfHostMemoryError&) {
+            } catch (const vk::OutOfDeviceMemoryError&) {
+            }
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    const vk::raii::Device& device_;
+    const vk::raii::Queue& queue_;
+    vk::raii::RenderPass pass_;
+    vk::raii::PipelineLayout layout_;
+    GraphicsPipelineCache pipelines_;
+    DynamicGeometryStaging staging_;
+};
+
 VulkanD3d9TransferQueue::VulkanD3d9TransferQueue(const vk::raii::Device& device, std::uint32_t queue_family)
     : device_(device), queue_(device.getQueue(queue_family, 0)),
       pool_(device.createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eTransient,
-                                      .queueFamilyIndex = queue_family})) {}
+                                      .queueFamilyIndex = queue_family})), queue_family_(queue_family) {}
+
+VulkanD3d9TransferQueue::~VulkanD3d9TransferQueue() = default;
+
+std::uint32_t VulkanD3d9TransferQueue::draw_primitive_up(const vk::raii::PhysicalDevice& physical,
+    const VulkanSurface& color, const VulkanSurface& depth,
+    std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) {
+    if (!draw_queue_) {
+        draw_queue_ = std::make_unique<DrawQueue>(physical, device_, queue_, queue_family_);
+    }
+    return draw_queue_->draw(color, depth, vertices, state);
+}
 
 std::uint32_t VulkanD3d9TransferQueue::initialize_opaque_color(const VulkanSurface& surface) {
     return submit_surface_work(device_, queue_, *pool_, [&](const vk::raii::CommandBuffer& command) {
@@ -573,6 +789,45 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9
     return static_cast<std::uint32_t>(E_OUTOFMEMORY);
 } catch (const vk::OutOfHostMemoryError&) {
     return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+}
+
+std::uint32_t VulkanD3d9Surfaces::draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
+    std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) try {
+    if (!transfer_queue_) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    }
+    constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    if (vertices.empty() || vertices.size() % 3 || vertices.size() > 3u * 4096u ||
+        !state.depth_test || !state.depth_write ||
+        (state.depth_compare != D3DCMP_LESS && state.depth_compare != D3DCMP_LESSEQUAL) ||
+        (state.cull != D3DCULL_NONE && state.cull != D3DCULL_CCW)) {
+        return invalid;
+    }
+    const auto color_lease = acquire_surface(color);
+    const auto depth_lease = acquire_surface(depth);
+    if (!color_lease || !depth_lease) {
+        return invalid;
+    }
+    const auto& color_surface = static_cast<const OwnedSurface&>(color);
+    const auto& depth_surface = static_cast<const OwnedSurface&>(depth);
+    const auto& color_desc = color_lease->description();
+    const auto& depth_desc = depth_lease->description();
+    if (!color_surface.implicit_color || color_surface.guest_format != D3DFMT_A8R8G8B8 ||
+        depth_surface.guest_format != D3DFMT_D24S8 || !color_surface.initialized || !depth_surface.initialized ||
+        color_desc.format != up_color_format || depth_desc.format != up_depth_format ||
+        color_desc.extent != depth_desc.extent || !(color_desc.usage & Usage::eColorAttachment) ||
+        !(depth_desc.usage & Usage::eDepthStencilAttachment)) {
+        return invalid;
+    }
+    return transfer_queue_->draw_primitive_up(physical_, *color_lease, *depth_lease, vertices, state);
+} catch (const vk::DeviceLostError&) {
+    return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+} catch (const vk::OutOfDeviceMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::OutOfHostMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::SystemError&) {
+    return static_cast<std::uint32_t>(E_FAIL);
 }
 
 std::optional<std::uint32_t> VulkanD3d9Surfaces::capture_frame(const Win32D3d9Surface& color,
