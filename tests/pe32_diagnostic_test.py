@@ -4351,7 +4351,7 @@ def d3d9_create_device_fixture(path, mode):
     parameter(0, 709)
     parameter(4, 363)
     parameter(40, 75)  # D3DFMT_D24S8.
-    for windowed in (1, 0):
+    for windowed in ((1,) if mode == "texture_trace" else (1, 0)):
         parameter(8, 21 if windowed else 22)  # A8R8G8B8 or X8R8G8B8.
         parameter(16, 0 if windowed else 2)
         parameter(20, 0 if windowed else 3)
@@ -4408,6 +4408,38 @@ def d3d9_create_device_fixture(path, mode):
         code.extend(bytes.fromhex("81c4300100008b463c8b1050ff52088b1353ff520883c440"))
         expect(bytes.fromhex("39ec"))
         code.extend(bytes.fromhex("31c0c3"))
+    elif mode == "texture_trace":
+        # A backend can supply surfaces without the opt-in texture profile.
+        for argument in (21, 3, 0, 22, 1, 0):
+            code.extend(bytes((0x6A, argument)))
+        code.extend(bytes.fromhex("538b13ff5228"))
+        code.extend(b"\x3d" + struct.pack("<I", 0x8876086A) + bytes.fromhex("0f84"))
+        skip_texture = len(code)
+        code.extend(bytes(4))
+        expect(bytes.fromhex("85c0"))
+
+        def device_call(slot, arguments, result):
+            for value in reversed(arguments):
+                if value is None:
+                    code.extend(b"\x57")  # Writable result slot at EDI.
+                elif value <= 0x7F:
+                    code.extend(bytes((0x6A, value)))
+                else:
+                    code.extend(b"\x68" + struct.pack("<I", value))
+            code.extend(bytes.fromhex("8b463c8b1050ff92") + struct.pack("<I", slot * 4))
+            expect(b"\x3d" + struct.pack("<I", result))
+
+        device_call(23, (2, 2, 2, 0, 21, 1, None, 0), 0x8876086C)
+        device_call(65, (1, 0xFFFFFFFF), 0x8876086C)
+        device_call(67, (0, 1, 2), 0)
+        device_call(69, (0, 5, 2), 0x8876086C)
+        device_call(89, (0x144,), 0)
+        device_call(83, (4, 2, 0xFFFFFFFF, 29), 0x8876086C)
+        struct.pack_into("<i", code, skip_texture, len(code) - skip_texture - 4)
+        code.extend(bytes.fromhex("8b463c8b1050ff52088b1353ff520883c440"))
+        expect(bytes.fromhex("39ec"))
+        code.extend(bytes.fromhex("31c0c3"))
+        assert len(code) <= IDATA_RAW - TEXT_RAW
     elif mode == "invalid_return":
         # Set up a normally supported GetAdapterCount with its return in the mapped, non-executable IAT.
         code.extend(bytes.fromhex("538b1368"))
@@ -4937,6 +4969,36 @@ def test_vulkan_d3d9(exe):
                              "symbol": method, "eip": event["eip"], "guest_return": event["guest_return"],
                              "result_eax": eax, key: selectors}, event
         print("PASS: exact D3D9 adapter and format selectors for mode counts and indexed enumeration")
+
+        d3d9_create_device_fixture(target, "texture_trace")
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        capability, = [event for event in events if event.get("symbol") == "CheckDeviceFormat"]
+        expected_texture = (
+            ("CreateTexture", "0x8876086c", "create_texture_inputs",
+             {"width": 2, "height": 2, "levels": 2, "usage": 0, "format": 21, "pool": 1,
+              "output_present": True, "shared_handle_present": False}),
+            ("SetTexture", "0x8876086c", "set_texture_inputs", {"stage": 1, "texture_present": True}),
+            ("SetTextureStageState", "0x00000000", "set_texture_stage_state_inputs",
+             {"stage": 0, "state": 1, "value": 2}),
+            ("SetSamplerState", "0x8876086c", "set_sampler_state_inputs", {"sampler": 0, "state": 5, "value": 2}),
+            ("SetFVF", "0x00000000", "set_fvf_inputs", {"fvf": 0x144}),
+            ("DrawPrimitiveUP", "0x8876086c", "draw_primitive_up_inputs",
+             {"primitive_type": 4, "primitive_count": 2, "vertices_present": True, "vertex_stride": 29}),
+        )
+        methods = {expected[0] for expected in expected_texture}
+        texture_calls = [event for event in events if event.get("symbol") in methods]
+        if capability["result_eax"] == "0x00000000":
+            assert len(texture_calls) == len(expected_texture), events
+            for event, (method, eax, field, inputs) in zip(texture_calls, expected_texture):
+                assert event == {"event": "d3d9_call_return", "module": "d3d9.dll", "interface": "IDirect3DDevice9",
+                                 "symbol": method, "eip": event["eip"], "guest_return": event["guest_return"],
+                                 "result_eax": eax, field: inputs}, event
+            print("PASS: exact scalar texture, sampler and user draw returns through optional D3D9 slots")
+        else:
+            assert capability["result_eax"] == "0x8876086a" and not texture_calls, events
+            print("SKIP: Vulkan device does not expose the optional guest texture profile")
 
         d3d9_create_device_fixture(target, "caps_trace")
         for profile in (("--vulkan-d3d9",), ("--vulkan-d3d9-headless-fullscreen", "800", "600", "60")):

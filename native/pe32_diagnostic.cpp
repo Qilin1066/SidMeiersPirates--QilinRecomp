@@ -836,6 +836,55 @@ private:
         return std::nullopt;
     }
 
+    static std::string_view optional_device_method(std::uint16_t slot) noexcept {
+        // IDirect3DDevice9 guest vtable slots; the thunk keeps optional methods ordinal until dispatch.
+        switch (slot) {
+        case 23: return "CreateTexture";
+        case 65: return "SetTexture";
+        case 67: return "SetTextureStageState";
+        case 69: return "SetSamplerState";
+        case 83: return "DrawPrimitiveUP";
+        case 89: return "SetFVF";
+        default: return {};
+        }
+    }
+
+    static std::optional<D3d9Inputs> device_inputs(std::string_view symbol, const X86ThreadState& thread,
+                                                   const X86Memory& memory) {
+        using pirates::x86_abi::read32;
+        if (symbol == "CreateTexture") {
+            const auto stack = memory.read(thread.esp, 10 * sizeof(std::uint32_t));
+            return D3d9Inputs{"create_texture_inputs", {
+                {"width", read32(stack, 8)}, {"height", read32(stack, 12)}, {"levels", read32(stack, 16)},
+                {"usage", read32(stack, 20)}, {"format", read32(stack, 24)}, {"pool", read32(stack, 28)},
+                {"output_present", read32(stack, 32) != 0}, {"shared_handle_present", read32(stack, 36) != 0},
+            }};
+        }
+        if (symbol == "SetTexture") {
+            const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
+            return D3d9Inputs{"set_texture_inputs",
+                {{"stage", read32(stack, 8)}, {"texture_present", read32(stack, 12) != 0}}};
+        }
+        if (symbol == "SetTextureStageState" || symbol == "SetSamplerState") {
+            const auto stack = memory.read(thread.esp, 5 * sizeof(std::uint32_t));
+            const bool sampler = symbol == "SetSamplerState";
+            return D3d9Inputs{sampler ? "set_sampler_state_inputs" : "set_texture_stage_state_inputs",
+                {{sampler ? "sampler" : "stage", read32(stack, 8)},
+                 {"state", read32(stack, 12)}, {"value", read32(stack, 16)}}};
+        }
+        if (symbol == "SetFVF") {
+            const auto stack = memory.read(thread.esp, 3 * sizeof(std::uint32_t));
+            return D3d9Inputs{"set_fvf_inputs", {{"fvf", read32(stack, 8)}}};
+        }
+        if (symbol == "DrawPrimitiveUP") {
+            const auto stack = memory.read(thread.esp, 6 * sizeof(std::uint32_t));
+            return D3d9Inputs{"draw_primitive_up_inputs",
+                {{"primitive_type", read32(stack, 8)}, {"primitive_count", read32(stack, 12)},
+                 {"vertices_present", read32(stack, 16) != 0}, {"vertex_stride", read32(stack, 20)}}};
+        }
+        return std::nullopt;
+    }
+
     static void remember_caps(D3d9Return& call, const X86ThreadState& thread, const X86Memory& memory) {
         using pirates::x86_abi::read32;
         if (call.interface_name == "IDirect3D9") {
@@ -871,17 +920,21 @@ private:
         if (!identity || identity->module != "d3d9.dll") {
             return;
         }
-        const auto* symbol = std::get_if<std::string_view>(&identity->symbol);
-        if (!symbol) {
+        const auto* named = std::get_if<std::string_view>(&identity->symbol);
+        const auto symbol = named ? *named : identity->interface_name == "IDirect3DDevice9"
+            ? optional_device_method(std::get<std::uint16_t>(identity->symbol)) : std::string_view{};
+        if (symbol.empty()) {
             return;
         }
         try {
             if (const auto continuation = checked_image_return(image, thread, memory)) {
-                pending = D3d9Return{*symbol, identity->interface_name, thread.eip, *continuation};
-                if (*symbol == "GetDeviceCaps") {
+                pending = D3d9Return{symbol, identity->interface_name, thread.eip, *continuation};
+                if (symbol == "GetDeviceCaps") {
                     remember_caps(*pending, thread, memory);
                 } else if (identity->interface_name == "IDirect3D9") {
-                    pending->inputs = factory_inputs(*symbol, thread, memory);
+                    pending->inputs = factory_inputs(symbol, thread, memory);
+                } else if (identity->interface_name == "IDirect3DDevice9") {
+                    pending->inputs = device_inputs(symbol, thread, memory);
                 }
             }
         } catch (...) {
