@@ -1348,6 +1348,7 @@ constexpr Pe32ImportThunk variant_init{"oleaut32.dll", std::uint16_t{8}, 0xf1100
 constexpr Pe32ImportThunk variant_clear{"oleaut32.dll", std::uint16_t{9}, 0xf11002f0};
 constexpr Pe32ImportThunk sys_string_len{"oleaut32.dll", std::uint16_t{7}, 0xf1100300};
 constexpr Pe32ImportThunk wide_char_to_multi_byte{"kernel32.dll", std::string_view("WideCharToMultiByte"), 0xf1100310};
+constexpr Pe32ImportThunk crt_strncpy{"msvcr71.dll", std::string_view("strncpy"), 0xf1100320};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1378,6 +1379,37 @@ std::uint32_t compare_guest_prefix(const X86Memory& memory, std::uint32_t left, 
         }
     }
     return 0;
+}
+
+std::uint32_t copy_guest_prefix(const X86Memory& memory, std::uint32_t destination, std::uint32_t source,
+                                std::uint32_t count) {
+    constexpr std::uint32_t max_count = 64 * 1024;
+    if (!count) {
+        return destination;
+    }
+    if (count > max_count) {
+        throw std::runtime_error("Diagnostic strncpy exceeds the checked byte limit");
+    }
+    const auto output = memory.write(destination, count);
+    std::vector<std::byte> prefix;
+    prefix.reserve(count);
+    for (std::uint32_t offset = 0; offset < count; ++offset) {
+        if (offset > UINT32_MAX - source) {
+            throw X86MemoryFault("Guest strncpy input crosses the x86 address limit",
+                                 {X86MemoryAccess::read, source, std::size_t{offset} + 1});
+        }
+        const auto byte = memory.read(source + offset, 1).front();
+        prefix.push_back(byte);
+        if (byte == std::byte{}) {
+            break;
+        }
+    }
+    if (std::uint64_t{destination} + count > source && std::uint64_t{source} + prefix.size() > destination) {
+        throw std::runtime_error("Diagnostic strncpy requires nonoverlapping buffers");
+    }
+    std::ranges::copy(prefix, output.begin());
+    std::ranges::fill(output.subspan(prefix.size()), std::byte{});
+    return destination;
 }
 
 std::wstring diagnostic_ansi_name(std::string_view name) {
@@ -2130,6 +2162,7 @@ int wmain(int argc, wchar_t** argv) {
             variant_clear,
             sys_string_len,
             wide_char_to_multi_byte,
+            crt_strncpy,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -2453,6 +2486,12 @@ int wmain(int argc, wchar_t** argv) {
                 if (current.eip == crt_strncmp.guest_address) {
                     pirates::x86_abi::cdecl_call(current, guest, 3, [&](auto args) {
                         return compare_guest_prefix(guest, args[0], args[1], args[2]);
+                    });
+                    return true;
+                }
+                if (current.eip == crt_strncpy.guest_address) {
+                    pirates::x86_abi::cdecl_call(current, guest, 3, [&](auto args) {
+                        return copy_guest_prefix(guest, args[0], args[1], args[2]);
                     });
                     return true;
                 }

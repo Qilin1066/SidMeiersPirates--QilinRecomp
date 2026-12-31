@@ -1095,6 +1095,79 @@ def strncmp_fixture(path, mode):
     path.write_bytes(image)
 
 
+def strncpy_fixture(path, mode):
+    atoi_fixture(path, invalid=0)
+    image = bytearray(path.read_bytes())
+    symbol = b"\0\0strncpy\0"
+    image[IDATA_RAW + 0xD0:IDATA_RAW + 0xD0 + len(symbol)] = symbol
+    for table in (0x40, 0x80):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0)
+    # The source ends at the last mapped image bytes with no trailing readable padding.
+    reloc_header = 0x80 + 24 + 224 + 2 * 40
+    image.extend(bytes(RELOC_RAW + 0x1000 - len(image)))
+    struct.pack_into("<I", image, reloc_header + 8, 0x1000)
+    struct.pack_into("<I", image, reloc_header + 16, 0x1000)
+    code = bytearray(bytes.fromhex("89e581ec2010000089e3"))  # mov ebp,esp / sub esp,4128 / mov ebx,esp
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def imm(opcode, value):
+        code.extend(opcode + struct.pack("<I", value))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    imm(b"\x68", 0)
+    address(bytes.fromhex("ff15"), KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError=6.
+    count = {"padding": 4095, "zero": 0, "short-source": 3, "limit": 65537}.get(mode, 2)
+    if mode in ("padding", "truncation", "overlap"):
+        code.extend(bytes.fromhex("89dfb0a5fc"))  # mov edi,ebx / mov al,0xa5 / cld
+        imm(b"\xb9", count + 2)
+        code.extend(bytes.fromhex("f3aa"))  # Fill destination and both guards.
+    imm(b"\x68", count)
+    if mode in ("zero", "unmapped-source"):
+        imm(b"\x68", 0x10000)
+    elif mode == "overlap":
+        code.extend(bytes.fromhex("8d430250"))  # Source starts inside the destination.
+    else:
+        address(b"\x68", RELOC_RVA + 0xFFE)
+    if mode == "readonly-dest":
+        address(b"\x68", IDATA_RVA + 0x170)
+    elif mode in ("zero", "wrapped-dest"):
+        imm(b"\x68", 0x10004 if mode == "zero" else 0xFFFFFFFF)
+    else:
+        code.extend(bytes.fromhex("8d430150"))  # Destination starts one byte after the first guard.
+    address(bytes.fromhex("ff15"), FIXTURE_IAT)
+    if mode == "zero":
+        expect(b"\x3d" + struct.pack("<I", 0x10004))
+    else:
+        expect(bytes.fromhex("8d530139d0"))  # cmp eax,ebx+1
+    expect(bytes.fromhex("8d54240c39da"))  # cdecl leaves the three original arguments on stack.
+    code.extend(bytes.fromhex("83c40c"))
+    if mode in ("padding", "truncation"):
+        expect(bytes.fromhex("803ba5"))
+        expect(bytes.fromhex("80bb") + struct.pack("<IB", count + 1, 0xA5))
+        if mode == "padding":
+            expect(bytes.fromhex("807b0178"))  # Copied leading 'x'.
+            code.extend(bytes.fromhex("8d7b0231c0"))
+            imm(b"\xb9", count - 1)
+            expect(bytes.fromhex("f3ae"))  # All remaining 4094 bytes are zero.
+        else:
+            expect(bytes.fromhex("66817b01415a"))  # Exact 'AZ', no NUL or extra write.
+    address(bytes.fromhex("ff15"), KERNEL_IAT)
+    expect(bytes.fromhex("83f806"))
+    expect(bytes.fromhex("39dc"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    image[-2:] = b"x\0" if mode == "padding" else b"AZ"
+    path.write_bytes(image)
+
+
 def file_mapping_fixture(path, mode):
     names = ("CreateFileA", "CreateFileMappingA", "MapViewOfFile", "UnmapViewOfFile", "CloseHandle",
              "GetLastError", "ReadFile")
@@ -4289,6 +4362,31 @@ def main():
             assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
             assert event["guest_address"] == f"0x{address:08x}" and event["access"] == "read", event
         print("PASS: diagnostic CRT strncmp normalized unsigned ordering, bounded reads, locale and cdecl stack")
+
+        strncpy_target = root / "strncpy.exe"
+        strncpy_report = root / "strncpy-stubs.hpp"
+        for mode in ("padding", "truncation", "zero"):
+            strncpy_fixture(strncpy_target, mode)
+            result = invoke(exe, strncpy_target, strncpy_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(strncpy_report) == [], (mode, result.stderr)
+        for mode, access, address, size in (("short-source", "read", IMAGE_BASE + RELOC_RVA + 0x1000, 1),
+                                             ("unmapped-source", "read", 0x10000, 1),
+                                             ("readonly-dest", "write", IMAGE_BASE + IDATA_RVA + 0x170, 2),
+                                             ("wrapped-dest", "write", 0xFFFFFFFF, 2)):
+            strncpy_fixture(strncpy_target, mode)
+            result = invoke(exe, strncpy_target, strncpy_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(strncpy_report) == [], (mode, event)
+            assert event["event"] == "invalid_guest_memory" and event["access"] == access, event
+            assert int(event["guest_address"], 16) == address and event["size"] == size, event
+        for mode, detail in (("limit", "Diagnostic strncpy exceeds the checked byte limit"),
+                             ("overlap", "Diagnostic strncpy requires nonoverlapping buffers")):
+            strncpy_fixture(strncpy_target, mode)
+            result = invoke(exe, strncpy_target, strncpy_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(strncpy_report) == [], (mode, event)
+            assert event["event"] == "runtime_error" and event["detail"] == detail, event
+        print("PASS: diagnostic CRT strncpy guarded source, 4095-byte padding, truncation and cdecl")
 
         atoi_target = root / "atoi.exe"
         atoi_report = root / "atoi-stubs.hpp"
