@@ -532,7 +532,7 @@ def command_line_fixture(path, arguments):
     write_kernel_fixture(path, image, code, relocations)
 
 
-def crt_heap_fixture(path, failure=None):
+def crt_heap_fixture(path, failure=None, *, arena_mib=4):
     image = single_module_fixture(path, ("malloc", "free"), b"MSVCR71.dll")
     kernel_lookup, kernel_iat = 0x60, 0xB0
     kernel_name = b"kernel32.dll\0"
@@ -626,9 +626,16 @@ def crt_heap_fixture(path, failure=None):
         code.extend(b"\x39\xd8")
         expect(0x74)  # the freed CRT block was reclaimed
         free(b"\x50")
-        malloc(b"\x68" + struct.pack("<I", 4 * 1024 * 1024 - 16))  # fill the bounded CRT arena between both guards
+        if arena_mib > 4:
+            # Enlarging the CRT arena does not increase the separate Win32 heap.
+            call(IDATA_RVA + kernel_iat + 4, b"\x68" + struct.pack("<I", 5 * 1024 * 1024) + b"\x6a\x00\x55")
+            code.extend(b"\x85\xc0")
+            expect(0x74)
+        payload_bytes = arena_mib * 1024 * 1024 - 16
+        malloc(b"\x68" + struct.pack("<I", payload_bytes))  # fill the CRT arena between both guards
         nonzero()
         code.extend(b"\x89\xc3")
+        code.extend(b"\xc6\x83" + struct.pack("<I", payload_bytes - 1) + b"\x92")
         malloc(b"\x6a\x01")
         code.extend(b"\x85\xc0")
         expect(0x74)
@@ -6135,6 +6142,15 @@ def test_diagnostic_win32(exe):
         crt_heap_fixture(malloc_target)
         result = invoke(exe, malloc_target, malloc_report, "--strict-stubs")
         assert result.returncode == 0 and report_rows(malloc_report) == [], result.stderr
+        crt_heap_fixture(malloc_target, arena_mib=8)
+        result = invoke(exe, malloc_target, malloc_report, "--strict-stubs", "--crt-heap-mib", "8")
+        assert result.returncode == 0 and report_rows(malloc_report) == [], result.stderr
+        for invalid in ("-1", "0", "3", "65", "8.5"):
+            result = invoke(exe, malloc_target, malloc_report, "--crt-heap-mib", invalid)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 2 and event["event"] == "diagnostic_error", result.stderr
+            assert "CRT heap size" in event["detail"], result.stderr
+        print("PASS: diagnostic opt-in CRT heap capacity, fixed Win32 heap and checked option bounds")
         for case, detail in (("foreign", "invalid allocation pointer"), ("double", "invalid allocation pointer"),
                              ("guard", "corrupted allocation guard")):
             crt_heap_fixture(malloc_target, failure=case)

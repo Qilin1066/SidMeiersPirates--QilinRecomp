@@ -25,7 +25,8 @@ public:
     };
 
     DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
-                  bool vulkan_d3d9 = false, bool instruction_budget_only = false);
+                  bool vulkan_d3d9 = false, bool instruction_budget_only = false,
+                  std::uint32_t crt_heap_capacity = crt_heap_size);
     ~DiagnosticCpu();
 
     [[nodiscard]] X86Memory memory() const;
@@ -53,12 +54,14 @@ public:
     static constexpr std::uint32_t media_size = 8 * 1024 * 1024;
     static constexpr std::uint32_t heap_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t crt_heap_size = 4 * 1024 * 1024;
+    static constexpr std::uint32_t max_crt_heap_size = 64 * 1024 * 1024;
     static constexpr std::uint32_t crt_arguments_size = 64 * 1024;
     // Reserve room for two 800x600 BGRA buffers plus COM objects.
     static constexpr std::uint32_t graphics_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t com_size = 4 * 1024;
     [[nodiscard]] std::uint32_t heap_address() const noexcept { return media_address() + media_size; }
     [[nodiscard]] std::uint32_t crt_heap_address() const noexcept { return heap_address() + heap_size; }
+    [[nodiscard]] std::uint32_t crt_heap_capacity() const noexcept;
 
 private:
     class Impl;

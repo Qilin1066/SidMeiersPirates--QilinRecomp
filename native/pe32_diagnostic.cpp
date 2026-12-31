@@ -66,6 +66,7 @@ struct Options {
     std::vector<std::uint32_t> trace_addresses;
     std::optional<pirates::Win32D3d9DisplayMode> fullscreen_mode;
     std::uint64_t instruction_limit = 1'000'000;
+    std::uint32_t crt_heap_capacity = DiagnosticCpu::crt_heap_size;
     bool strict{};
     bool vulkan_d3d9{};
     bool trace_thunk_entry{};
@@ -161,6 +162,18 @@ Options parse_args(int argc, wchar_t** argv) {
             if (!options.instruction_limit) {
                 throw std::invalid_argument("Instruction budget must be positive");
             }
+        } else if (argument == L"--crt-heap-mib") {
+            const auto value = next();
+            if (value.empty() || value.size() > 2 ||
+                !std::ranges::all_of(value, [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+                throw std::invalid_argument("CRT heap size must be a decimal number of MiB");
+            }
+            constexpr std::uint32_t mebibyte = 1024 * 1024;
+            const auto capacity = static_cast<std::uint32_t>(std::stoul(std::wstring(value))) * mebibyte;
+            if (capacity < DiagnosticCpu::crt_heap_size || capacity > DiagnosticCpu::max_crt_heap_size) {
+                throw std::invalid_argument("CRT heap size must be between 4 and 64 MiB");
+            }
+            options.crt_heap_capacity = capacity;
         } else if (argument == L"--help" || argument == L"-h") {
             options.help = true;
         } else if (argument.starts_with(L"-") || !options.target.empty()) {
@@ -2433,7 +2446,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto options = parse_args(argc, argv);
         if (options.help || options.target.empty()) {
             std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
-                         "                            [--data-dir DIR] [--max-instructions N]\n"
+                         "                            [--data-dir DIR] [--max-instructions N] [--crt-heap-mib 4-64]\n"
                          "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
                          "                            [--instruction-budget-only] [--vulkan-d3d9]\n"
                          "                            [--vulkan-d3d9-headless-fullscreen WIDTH HEIGHT HZ]\n"
@@ -2522,7 +2535,7 @@ int wmain(int argc, wchar_t** argv) {
         imports.push_back({"msvcr71.dll", std::string_view("_acmdln"), pirates::diagnostic_crt_data_exports});
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
         DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit,
-                          options.vulkan_d3d9, options.instruction_budget_only);
+                          options.vulkan_d3d9, options.instruction_budget_only, options.crt_heap_capacity);
         DiagnosticResources resources(image);
         DiagnosticModules modules(std::span(imports).first(callable_import_count), options.vulkan_d3d9);
         auto thread = cpu.initial_state();
@@ -2574,7 +2587,7 @@ int wmain(int argc, wchar_t** argv) {
             [&](std::span<const std::byte> contents) { return cpu.map_read_only_file(contents); },
             [&](std::uint32_t address) { return cpu.unmap_file_view(address); });
         thunks->configure_main_module(image.base(), target.native());
-        pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), DiagnosticCpu::crt_heap_size),
+        pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), cpu.crt_heap_capacity()),
                                     cpu.crt_heap_address());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         ThunkEntryTrace thunk_entry{cpu, *thunks, image, std::span(imports).first(callable_import_count),

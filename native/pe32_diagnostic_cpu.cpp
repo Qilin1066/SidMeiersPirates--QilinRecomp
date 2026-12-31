@@ -232,7 +232,7 @@ std::uint64_t segment(std::uint32_t base, std::uint8_t access) {
 class DiagnosticCpu::Impl {
 public:
     Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
-         bool vulkan_d3d9, bool instruction_budget_only);
+         bool vulkan_d3d9, bool instruction_budget_only, std::uint32_t crt_heap_capacity);
 
     X86Memory memory() const { return X86Memory(regions_, file_views_); }
     std::uint32_t map_read_only_file(std::span<const std::byte> contents);
@@ -240,6 +240,7 @@ public:
     X86ThreadState initial_state() const noexcept { return initial_; }
     std::uint32_t media_address() const noexcept { return media_address_; }
     std::uint32_t graphics_address() const noexcept { return graphics_address_; }
+    std::uint32_t crt_heap_capacity() const noexcept { return crt_heap_capacity_; }
     std::uint32_t com_address() const noexcept { return stack_base_ + 0x180000; }
     std::uint32_t exit_code() const noexcept { return exit_code_; }
     std::optional<ExecutionStop> execution_stop() const noexcept { return execution_stop_; }
@@ -287,6 +288,7 @@ private:
     X86ThreadState initial_{};
     std::uint64_t remaining_;
     const std::uint64_t slice_timeout_us_;
+    const std::uint32_t crt_heap_capacity_;
     std::uint32_t stack_base_{};
     std::uint32_t media_address_{};
     std::uint32_t graphics_address_{};
@@ -324,10 +326,16 @@ private:
 };
 
 DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
-                          std::uint64_t instruction_limit, bool vulkan_d3d9, bool instruction_budget_only)
-    : remaining_(instruction_limit), slice_timeout_us_(instruction_budget_only ? 0 : default_slice_timeout_us) {
+                          std::uint64_t instruction_limit, bool vulkan_d3d9, bool instruction_budget_only,
+                          std::uint32_t crt_heap_capacity)
+    : remaining_(instruction_limit), slice_timeout_us_(instruction_budget_only ? 0 : default_slice_timeout_us),
+      crt_heap_capacity_(crt_heap_capacity) {
     if (!remaining_) {
         throw std::invalid_argument("Instruction budget must be positive");
+    }
+    if (crt_heap_capacity_ < crt_heap_size || crt_heap_capacity_ > max_crt_heap_size ||
+        crt_heap_capacity_ % page_size) {
+        throw std::invalid_argument("CRT heap capacity must be page-aligned and between 4 and 64 MiB");
     }
     uc_engine* raw{};
     checked(uc_open(UC_ARCH_X86, UC_MODE_32, &raw), "Open x86 emulator");
@@ -446,11 +454,12 @@ void DiagnosticCpu::Impl::map_image(const Pe32Image& image) {
 }
 
 void DiagnosticCpu::Impl::map_environment(const Pe32Image& image, bool vulkan_d3d9) {
-    constexpr std::uint32_t standard_size = 0x200000 + media_size + heap_size + crt_heap_size;
+    const auto standard_size = 0x200000u + media_size + heap_size + crt_heap_capacity_;
     const auto environment_size = standard_size + (vulkan_d3d9 ? graphics_size : 0);
     constexpr std::array candidates{0x70000000u, 0x60000000u, 0x50000000u, 0x30000000u};
     const auto candidate = std::ranges::find_if(candidates, [&](auto base) {
-        return base + environment_size <= image.base() || base >= std::uint64_t{image.base()} + image.size();
+        return std::uint64_t{base} + environment_size <= image.base() ||
+               base >= std::uint64_t{image.base()} + image.size();
     });
     if (candidate == candidates.end()) {
         throw std::runtime_error("No address range is available for the diagnostic stack and arena");
@@ -471,7 +480,7 @@ void DiagnosticCpu::Impl::map_environment(const Pe32Image& image, bool vulkan_d3
     map(com_address(), com_size, rw);
     map(media_address_, media_size, rw);
     map(media_address_ + media_size, heap_size, rw);
-    map(media_address_ + media_size + heap_size, crt_heap_size, rw);
+    map(media_address_ + media_size + heap_size, crt_heap_capacity_, rw);
     if (vulkan_d3d9) {
         graphics_address_ = stack_base_ + standard_size;
         map(graphics_address_, graphics_size, rw);
@@ -978,8 +987,10 @@ Json DiagnosticCpu::Impl::snapshot() const {
 }
 
 DiagnosticCpu::DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
-                             std::uint64_t instruction_limit, bool vulkan_d3d9, bool instruction_budget_only)
-    : impl_(std::make_unique<Impl>(image, imports, instruction_limit, vulkan_d3d9, instruction_budget_only)) {}
+                             std::uint64_t instruction_limit, bool vulkan_d3d9, bool instruction_budget_only,
+                             std::uint32_t crt_heap_capacity)
+    : impl_(std::make_unique<Impl>(image, imports, instruction_limit, vulkan_d3d9, instruction_budget_only,
+                                   crt_heap_capacity)) {}
 
 DiagnosticCpu::~DiagnosticCpu() = default;
 X86Memory DiagnosticCpu::memory() const { return impl_->memory(); }
@@ -992,6 +1003,7 @@ bool DiagnosticCpu::unmap_file_view(std::uint32_t address) { return impl_->unmap
 X86ThreadState DiagnosticCpu::initial_state() const noexcept { return impl_->initial_state(); }
 std::uint32_t DiagnosticCpu::media_address() const noexcept { return impl_->media_address(); }
 std::uint32_t DiagnosticCpu::graphics_address() const noexcept { return impl_->graphics_address(); }
+std::uint32_t DiagnosticCpu::crt_heap_capacity() const noexcept { return impl_->crt_heap_capacity(); }
 std::uint32_t DiagnosticCpu::com_address() const noexcept { return impl_->com_address(); }
 std::uint32_t DiagnosticCpu::exit_code() const noexcept { return impl_->exit_code(); }
 
