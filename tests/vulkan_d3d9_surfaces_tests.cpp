@@ -4,6 +4,7 @@
 
 #include <d3d9.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -696,6 +697,12 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             };
             constexpr Rect seed{1, 1, 5, 7};
             constexpr Rect near_box{3, 2, 7, 6};
+            constexpr Rect full{0, 0, side, side};
+            constexpr Rect clip{2, 1, 6, 6};
+            constexpr Rect overhang{3, 0, 7, 5};
+            constexpr std::size_t viewport_seed = 8;
+            constexpr std::size_t viewport_clip = viewport_seed + 1;
+            constexpr std::size_t viewport_restore = viewport_seed + 4;
             constexpr std::array draws{
                 UpDraw{seed, 0.375f, seed_color, false, true},
                 UpDraw{seed, 0.375f, near_color, false, true},
@@ -705,6 +712,11 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 UpDraw{seed, 0.75f, rejected_color, false, false},
                 UpDraw{near_box, 0.125f, near_color, true, true},
                 UpDraw{near_box, 0.25f, rejected_color, false, false},
+                UpDraw{full, 0.2f, background, false, true},
+                UpDraw{full, 0.1f, seed_color, false, true},
+                UpDraw{full, 0.9f, rejected_color, false, false},
+                UpDraw{overhang, 0.08f, near_color, false, true},
+                UpDraw{full, 0.05f, near_color, false, true},
             };
             const std::array<std::uint32_t, 14> up_parameters{
                 side, side, color_format, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
@@ -735,6 +747,21 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 return up_device;
             };
             auto up_device = create_up_device();
+            const auto set_viewport = [&](Rect rect, float min_z, float max_z) {
+                const std::array words{rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                                       std::bit_cast<std::uint32_t>(min_z), std::bit_cast<std::uint32_t>(max_z)};
+                for (std::uint32_t index = 0; index < words.size(); ++index) {
+                    put(description_out + index * 4, words[index]);
+                }
+                require(call(method(up_device, 47), {up_device, description_out}) == S_OK,
+                        "Guest SetViewport rejected a valid XYZRHW clip rectangle");
+                std::memset(memory.write(description_out, sizeof(words)).data(), 0xcd, sizeof(words));
+                require(call(method(up_device, 48), {up_device, description_out}) == S_OK,
+                        "Guest GetViewport could not read the configured clip rectangle");
+                for (std::uint32_t index = 0; index < words.size(); ++index) {
+                    require(get(description_out + index * 4) == words[index], "Guest viewport changed on round-trip");
+                }
+            };
             std::array<std::uint32_t, side * side> expected{};
             expected.fill(background | alpha_mask);
             const auto first_frame = frames.size();
@@ -774,6 +801,15 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                                 call(method(up_device, 57), {up_device, D3DRS_ZFUNC, D3DCMP_LESS}) == S_OK,
                             "Could not set explicit guest UP depth and cull state");
                 }
+                if (index == viewport_seed) {
+                    require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the second UP device");
+                    up_device = create_up_device();
+                    expected.fill(background | alpha_mask);
+                } else if (index == viewport_clip) {
+                    set_viewport(clip, 0.25f, 0.75f);
+                } else if (index == viewport_restore) {
+                    set_viewport(full, 0.0f, 1.0f);
+                }
                 const auto& [box, z, color, reverse, accepted] = draws[index];
                 const std::array points{
                     std::pair{box.left, box.top}, std::pair{box.right, box.top},
@@ -796,8 +832,12 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                             call(method(up_device, 17), {up_device, 0, 0, 0, 0}) == S_OK &&
                             frames.size() == first_frame + index + 1, "UP draw did not present one guest frame");
                 if (accepted) {
-                    for (auto y = box.top; y < box.bottom; ++y) {
-                        for (auto x = box.left; x < box.right; ++x) {
+                    const auto visible = index >= viewport_clip && index < viewport_restore
+                        ? Rect{std::max(box.left, clip.left), std::max(box.top, clip.top),
+                               std::min(box.right, clip.right), std::min(box.bottom, clip.bottom)}
+                        : box;
+                    for (auto y = visible.top; y < visible.bottom; ++y) {
+                        for (auto x = visible.left; x < visible.right; ++x) {
                             expected[y * side + x] = color | alpha_mask;
                         }
                     }
@@ -808,10 +848,12 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                             std::memcmp(frame.bgra.data(), expected.data(), sizeof(expected)) == 0,
                         "UP frame differed from native x86 BGRA pixels");
             }
-            require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the second UP device");
+            require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the last UP device");
             std::printf("PASS: eight guest DrawPrimitiveUP frames matched native RGB, %s alpha, half-pixel, cull and depth behavior\n",
                         alpha_mask ? "opaque X8" : "guest A8");
             std::printf("PASS: five guest XYZRHW %s frames ignored nonidentity world, view and projection matrices\n",
+                        alpha_mask ? "X8" : "A8");
+            std::printf("PASS: guest XYZRHW %s viewport clipped 20 and 12 pixels, preserved raw depth and restored full coverage\n",
                         alpha_mask ? "X8" : "A8");
         }
         if (call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE,

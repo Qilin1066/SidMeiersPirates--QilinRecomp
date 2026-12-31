@@ -708,6 +708,17 @@ public:
         constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
         const std::uint32_t texture_count = textures[1] ? 2u : textures[0] ? 1u : 0u;
         const auto extent = color.description().extent;
+        vk::Rect2D scissor{.extent = extent};
+        if (state.viewport_clip) {
+            const auto& clip = *state.viewport_clip;
+            if (clip.left < 0 || clip.top < 0 || clip.right <= clip.left || clip.bottom <= clip.top ||
+                static_cast<std::uint32_t>(clip.right) > extent.width || static_cast<std::uint32_t>(clip.bottom) > extent.height) {
+                return invalid;
+            }
+            scissor.offset = vk::Offset2D{clip.left, clip.top};
+            scissor.extent = vk::Extent2D{static_cast<std::uint32_t>(clip.right - clip.left),
+                                          static_cast<std::uint32_t>(clip.bottom - clip.top)};
+        }
         const float width = static_cast<float>(extent.width);
         const float height = static_cast<float>(extent.height);
         std::vector<UpVertex> converted;
@@ -796,7 +807,8 @@ public:
                 texture_pipeline->bind_draw(command, combiners);
             }
             command.setViewport(0, vk::Viewport{.width = width, .height = height, .maxDepth = 1.0f});
-            command.setScissor(0, vk::Rect2D{.extent = extent});
+            // Pretransformed positions and depth use the full attachment coordinate system.
+            command.setScissor(0, scissor);
             command.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, 0);
             constexpr std::array blend_constants{0.0f, 0.0f, 0.0f, 0.0f};
             command.setBlendConstants(blend_constants.data());

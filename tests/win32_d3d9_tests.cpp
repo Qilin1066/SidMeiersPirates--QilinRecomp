@@ -1235,6 +1235,15 @@ void verify_explicit_alpha_depth_clear(std::uint32_t depth_format) {
         check((depth_first ? depth_set(depth) : color_set(color)) == S_OK && clear() == invalid_call &&
                   (depth_first ? color_set(color) : depth_set(depth)) == S_OK,
               "Independent setters did not preserve a temporary unsupported pairing");
+        constexpr std::array<std::uint32_t, 6> partial_view{1, 1, 2, 2, 0x3e800000, 0x3f400000};
+        for (std::uint32_t index = 0; index < partial_view.size(); ++index) {
+            guest.put(guest.scratch + index * 4, partial_view[index]);
+        }
+        check(guest.method(device, 47, {guest.scratch}) == S_OK && depth_set(depth) == S_OK &&
+                  guest.method(device, 48, {guest.out}) == S_OK && guest.get(guest.out) == 1 &&
+                  clear() == invalid_call && color_set(color) == S_OK && guest.method(device, 48, {guest.out}) == S_OK &&
+                  guest.get(guest.out) == 0 && guest.get(guest.out + 8) == 4 && guest.get(guest.out + 20) == 0x3f800000,
+              "Depth binding changed the viewport, or binding RT0 again did not restore full bounds and depth");
         check(guest.method(color, 2, {}) == 0 && guest.method(depth, 2, {}) == 0 && backend->live == 4 &&
                   color_get() == S_OK && guest.get(guest.out) == color &&
                   guest.method(color, 2, {}) == 0 && depth_get() == S_OK && guest.get(guest.out) == depth &&
@@ -1625,6 +1634,40 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     check(guest.method(device, 44, {D3DTS_VIEW, guest.out}) == S_OK &&
               guest.method(device, 44, {D3DTS_PROJECTION, guest.out}) == S_OK,
           "Draw fixture could not set transforms independent of pretransformed vertices");
+    static constexpr auto viewport_input = Fixture::out + 1;
+    static constexpr auto viewport_output = Fixture::out + 0x41;
+    constexpr std::array<std::uint32_t, 6> full_view{0, 0, 4, 4, 0, 0x3f800000};
+    constexpr std::array<std::uint32_t, 6> partial_view{1, 1, 2, 3, 0x3e800000, 0x3f400000};
+    constexpr auto viewport_canary = 0x13579bdfu;
+    guest.put(viewport_output - 4, viewport_canary);
+    guest.put(viewport_output + sizeof(D3DVIEWPORT9), viewport_canary);
+    const auto verify_viewport = [&](const std::array<std::uint32_t, 6>& view) {
+        check(guest.method(device, 48, {viewport_output}) == S_OK &&
+                  guest.get(viewport_output - 4) == viewport_canary &&
+                  guest.get(viewport_output + sizeof(D3DVIEWPORT9)) == viewport_canary,
+              "GetViewport failed or changed neighboring guest bytes");
+        for (std::uint32_t index = 0; index < view.size(); ++index) {
+            check(guest.get(viewport_output + index * 4) == view[index], "GetViewport changed the stored record");
+        }
+    };
+    const auto configure_viewport = [&](const std::array<std::uint32_t, 6>& view) {
+        for (std::uint32_t index = 0; index < view.size(); ++index) {
+            guest.put(viewport_input + index * 4, view[index]);
+        }
+        return guest.method(device, 47, {viewport_input});
+    };
+    verify_viewport(full_view);
+    check(configure_viewport(partial_view) == S_OK &&
+              configure_viewport({UINT32_MAX, 0, 2, 1, 0, 0x3f800000}) == invalid_call &&
+              configure_viewport({1, 1, 0, 1, 0, 0x3f800000}) == invalid_call &&
+              configure_viewport({1, 1, 4, 1, 0, 0x3f800000}) == invalid_call &&
+              configure_viewport({1, 1, 2, 3, 0x7fc00000, 0x3f800000}) == invalid_call &&
+              configure_viewport({1, 1, 2, 3, 0x3f400000, 0x3e800000}) == invalid_call &&
+              guest.method(device, 47, {Fixture::scratch + 0xfe}) == bad_pointer &&
+              guest.method(device, 48, {guest.read_only}) == bad_pointer &&
+              guest.method(device, 47, {0}) == invalid_call && guest.method(device, 48, {0}) == invalid_call,
+          "Viewport accepted an invalid rectangle, depth range or guest buffer");
+    verify_viewport(partial_view);
     static constexpr auto data = Fixture::scratch + 1;
     static constexpr std::uint32_t stride = 20;
     constexpr std::array<Win32D3d9XyzrhwDiffuseVertex, 3> expected{{
@@ -1669,7 +1712,8 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
               state(D3DRS_ZFUNC, D3DCMP_ALWAYS) == invalid_call && state(D3DRS_CULLMODE, D3DCULL_CW) == invalid_call &&
               state(D3DRS_ALPHABLENDENABLE, 1) == invalid_call && draw() == S_OK && backend->draws == 1 &&
               backend->draw_state.depth_test && backend->draw_state.depth_write &&
-              backend->draw_state.depth_compare == D3DCMP_LESSEQUAL && backend->draw_state.cull == D3DCULL_CCW,
+              backend->draw_state.depth_compare == D3DCMP_LESSEQUAL && backend->draw_state.cull == D3DCULL_CCW &&
+              backend->draw_state.viewport_clip == Win32D3d9Rect{1, 1, 3, 4},
           "Rejected render state mutated the default DrawPrimitiveUP state");
     check(backend->last_vertices.size() == expected.size(), "DrawPrimitiveUP changed the vertex count");
     for (std::size_t index = 0; index < expected.size(); ++index) {
@@ -1680,10 +1724,12 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
               "DrawPrimitiveUP changed an unaligned guest vertex or ARGB color");
     }
     backend->draw_result = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
-    check(state(D3DRS_ZENABLE, D3DZB_TRUE) == S_OK && state(D3DRS_ZWRITEENABLE, 1) == S_OK &&
+    check(configure_viewport(full_view) == S_OK &&
+              state(D3DRS_ZENABLE, D3DZB_TRUE) == S_OK && state(D3DRS_ZWRITEENABLE, 1) == S_OK &&
               state(D3DRS_ZFUNC, D3DCMP_LESS) == S_OK && state(D3DRS_CULLMODE, D3DCULL_NONE) == S_OK &&
               draw() == backend->draw_result && backend->draws == 2 &&
               backend->draw_state.depth_compare == D3DCMP_LESS && backend->draw_state.cull == D3DCULL_NONE &&
+              !backend->draw_state.viewport_clip &&
               guest.method(device, 42, {}) == S_OK && draw() == invalid_call && backend->draws == 2,
           "DrawPrimitiveUP did not forward its exact render state or backend HRESULT");
     check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !backend->live,

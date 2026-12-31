@@ -133,6 +133,7 @@ struct Win32D3d9DrawState {
     bool depth_write{true};
     std::uint32_t depth_compare{4}; // D3DCMP_LESSEQUAL
     std::uint32_t cull{3}; // D3DCULL_CCW
+    std::optional<Win32D3d9Rect> viewport_clip{}; // Half-open XYZRHW scissor; null uses the full target.
 };
 
 // Optional companion interface implemented by a surface backend with a real

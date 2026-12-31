@@ -96,6 +96,8 @@ constexpr auto begin_scene = offsetof(IDirect3DDevice9Vtbl, BeginScene) / sizeof
 constexpr auto end_scene = offsetof(IDirect3DDevice9Vtbl, EndScene) / sizeof(void*);
 constexpr auto set_transform = offsetof(IDirect3DDevice9Vtbl, SetTransform) / sizeof(void*);
 constexpr auto get_transform = offsetof(IDirect3DDevice9Vtbl, GetTransform) / sizeof(void*);
+constexpr auto set_viewport = offsetof(IDirect3DDevice9Vtbl, SetViewport) / sizeof(void*);
+constexpr auto get_viewport = offsetof(IDirect3DDevice9Vtbl, GetViewport) / sizeof(void*);
 constexpr auto set_indices = offsetof(IDirect3DDevice9Vtbl, SetIndices) / sizeof(void*);
 constexpr auto get_indices = offsetof(IDirect3DDevice9Vtbl, GetIndices) / sizeof(void*);
 constexpr auto set_fvf = offsetof(IDirect3DDevice9Vtbl, SetFVF) / sizeof(void*);
@@ -157,6 +159,7 @@ static_assert(sizeof(D3DVERTEXBUFFER_DESC) == 24);
 static_assert(set_indices == 104 && get_indices == 105);
 static_assert(test_cooperative_level == 3);
 static_assert(set_transform == 44 && get_transform == 45 && sizeof(D3DMATRIX) == sizeof(MatrixWords));
+static_assert(set_viewport == 47 && get_viewport == 48 && sizeof(D3DVIEWPORT9) == 24);
 static_assert(set_fvf == 89 && set_render_state == 57 && draw_primitive_up == 83);
 static_assert(set_render_target == 37 && set_depth_stencil == 39 && clear_attachments == 43);
 
@@ -187,6 +190,7 @@ constexpr std::array device_methods{
     Method{get_depth, 2, "GetDepthStencilSurface"},
     Method{begin_scene, 1, "BeginScene"}, Method{end_scene, 1, "EndScene"},
     Method{set_transform, 3, "SetTransform"}, Method{get_transform, 3, "GetTransform"},
+    Method{set_viewport, 2, "SetViewport"}, Method{get_viewport, 2, "GetViewport"},
     Method{set_indices, 2, "SetIndices"}, Method{get_indices, 2, "GetIndices"},
 };
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
@@ -477,6 +481,7 @@ struct Object {
         std::vector<std::byte> bytes{};
     } vertex_buffer{};
     Win32D3d9DrawState draw_state{};
+    D3DVIEWPORT9 viewport{};
     std::array<std::uint32_t, 3> attachments{}; // Color 0, depth/stencil, color 1.
     std::array<std::uint32_t, 2> current{}; // Render target zero and depth/stencil.
     Win32D3d9SurfaceDesc description{};
@@ -484,6 +489,11 @@ struct Object {
     std::unique_ptr<Win32D3d9Surface> discard_spare{};
     std::vector<std::byte> managed_bgra{};
 };
+
+void reset_viewport(Object& device, const Win32D3d9SurfaceDesc& target) noexcept {
+    device.viewport = {0, 0, target.width, target.height, 0.0f, 1.0f};
+    device.draw_state.viewport_clip.reset();
+}
 
 std::uint32_t set_draw_state(Win32D3d9DrawState& state, std::uint32_t selector, std::uint32_t value) noexcept {
     switch (selector) {
@@ -595,6 +605,7 @@ private:
     std::uint32_t query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory);
     std::uint32_t make_device(Args args, const X86Memory& memory);
     std::uint32_t transform(Object& device, Args args, bool set, const X86Memory& memory);
+    std::uint32_t viewport(Object& device, std::uint32_t address, bool set, const X86Memory& memory);
     std::uint32_t draw_up(Object& device, Args args, const X86Memory& memory);
     std::uint32_t draw_stream(const Object& device, Args args);
     template<typename VertexBytes>
@@ -813,6 +824,35 @@ std::uint32_t Win32D3d9::Impl::transform(Object& device, Args args, bool set, co
     return S_OK;
 }
 
+std::uint32_t Win32D3d9::Impl::viewport(Object& device, std::uint32_t address, bool set, const X86Memory& memory) {
+    if (!address || !device.current[0]) {
+        return invalid_call;
+    }
+    if (!set) {
+        const auto result = output(memory, address, sizeof(D3DVIEWPORT9));
+        std::memcpy(result.data(), &device.viewport, result.size());
+        return S_OK;
+    }
+    D3DVIEWPORT9 value{};
+    const auto input = memory.read(address, sizeof(value));
+    std::memcpy(&value, input.data(), input.size());
+    const auto& target = objects_.at(device.current[0]).description;
+    const auto right = std::uint64_t{value.X} + value.Width;
+    const auto bottom = std::uint64_t{value.Y} + value.Height;
+    if (!value.Width || !value.Height || right > target.width || bottom > target.height ||
+        !(value.MinZ >= 0.0f && value.MinZ < value.MaxZ && value.MaxZ <= 1.0f)) {
+        return invalid_call;
+    }
+    device.viewport = value;
+    if (value.X || value.Y || right != target.width || bottom != target.height) {
+        device.draw_state.viewport_clip = Win32D3d9Rect{static_cast<std::int32_t>(value.X),
+            static_cast<std::int32_t>(value.Y), static_cast<std::int32_t>(right), static_cast<std::int32_t>(bottom)};
+    } else {
+        device.draw_state.viewport_clip.reset();
+    }
+    return S_OK;
+}
+
 std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     const auto result = output(memory, args[6], 4);
     write32(result, 0, 0);
@@ -931,6 +971,7 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     }
     auto& published = objects_.at(device);
     published.current = {published.attachments[0], published.attachments[1]};
+    reset_viewport(published, color);
     write32(result, 0, device);
     return S_OK;
 }
@@ -1197,6 +1238,9 @@ std::uint32_t Win32D3d9::Impl::set_attachment(Object& device, std::size_t index,
         if (!surface.implicit_surface) {
             surface.bound_standalone = true;
         }
+        if (index == 0) {
+            reset_viewport(device, desc);
+        }
     }
     const auto previous = std::exchange(device.current[index], address);
     if (previous != address) {
@@ -1217,7 +1261,7 @@ std::uint32_t Win32D3d9::Impl::clear_explicit_pair(const Object& device, Args ar
     const auto z = std::bit_cast<float>(args[5]);
     if (!explicit_clear_backend_ || args[1] || args[2] || (args[3] != color_and_depth && !clears_stencil) ||
         (clears_stencil ? args[6] > std::numeric_limits<std::uint8_t>::max() : args[6] != 0) ||
-        !(z >= 0.0f && z <= 1.0f) || !device.current[0] || !device.current[1] ||
+        !(z >= 0.0f && z <= 1.0f) || !device.current[0] || !device.current[1] || device.draw_state.viewport_clip ||
         is_locked(device.attachments[0]) || presenting_device_ == args[0]) {
         return invalid_call;
     }
@@ -1888,6 +1932,8 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         case get_factory: return get_parent(object, args[1], memory);
         case set_transform:
         case get_transform: return transform(object, args, thunk.slot == set_transform, memory);
+        case set_viewport:
+        case get_viewport: return viewport(object, args[1], thunk.slot == set_viewport, memory);
         case device_caps: return write_device_caps(D3DDEVTYPE_HAL, args[1], memory);
         case create_texture_slot: return create_texture(args, memory);
         case create_vertex_buffer: return make_vertex_buffer(args, memory);
