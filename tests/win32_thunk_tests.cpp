@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -68,6 +69,9 @@ public:
         std::filesystem::remove(path / L"MiXeD" / L"new.bin", error);
         std::filesystem::remove(path / L"MiXeD" / L"\u00c9crit.BIN", error);
         std::filesystem::remove(path / L"MiXeD" / L"Link.BIN", error);
+        std::filesystem::remove(path / L"MiXeD" / L"Authored.CUR", error);
+        std::filesystem::remove(path / L"MiXeD" / L"Malformed.CUR", error);
+        std::filesystem::remove(path / L"MiXeD" / L"CursorLink.CUR", error);
         std::filesystem::remove(path / L"MiXeD", error);
         std::filesystem::remove(path / L"cwd-launch.exe", error);
         std::filesystem::remove(path / L"Documents", error);
@@ -1787,6 +1791,130 @@ void stock_cursor_calls(Win32Thunks& runtime) {
           guest.cpu.last_error == ERROR_NOT_SUPPORTED, "A named or application cursor unexpectedly returned a stock token");
 }
 
+void file_cursor_calls(const std::filesystem::path& root) {
+    constexpr auto initial_error = ERROR_BUSY;
+    constexpr auto token_base = 0xf2f00000u;
+    constexpr auto side = 16;
+    constexpr auto image_offset = 22;
+    constexpr auto dib_header = 40;
+    constexpr auto pixel_bytes = side * side * 4;
+    constexpr auto mask_bytes = side * 4;
+    constexpr auto image_bytes = dib_header + pixel_bytes + mask_bytes;
+    std::array<std::byte, image_offset + image_bytes> bytes{};
+    const auto put16 = [&](std::size_t offset, std::uint16_t value) {
+        bytes[offset] = static_cast<std::byte>(value & 0xffu);
+        bytes[offset + 1] = static_cast<std::byte>(value >> 8);
+    };
+    const auto put32 = [&](std::size_t offset, std::uint32_t value) {
+        put16(offset, static_cast<std::uint16_t>(value));
+        put16(offset + 2, static_cast<std::uint16_t>(value >> 16));
+    };
+    put16(2, 2); // CUR file, one image with an authored diamond and hotspot.
+    put16(4, 1);
+    bytes[6] = bytes[7] = std::byte{side};
+    put16(10, 6);
+    put16(12, 8);
+    put32(14, image_bytes);
+    put32(18, image_offset);
+    put32(image_offset, dib_header);
+    put32(image_offset + 4, side);
+    put32(image_offset + 8, side * 2);
+    put16(image_offset + 12, 1);
+    put16(image_offset + 14, 32);
+    put32(image_offset + 20, pixel_bytes + mask_bytes);
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            if (std::abs(x - 6) + std::abs(y - 8) < 5) {
+                const auto offset = image_offset + dib_header + static_cast<std::size_t>(y * side + x) * 4;
+                put32(offset, 0xffd09122u);
+            }
+        }
+    }
+    const auto cursor_file = root / L"MiXeD" / L"Authored.CUR";
+    const auto malformed = root / L"MiXeD" / L"Malformed.CUR";
+    {
+        std::ofstream fixture(cursor_file, std::ios::binary);
+        fixture.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        check(fixture.good(), "Could not write the authored cursor fixture");
+        std::ofstream bad(malformed, std::ios::binary);
+        bad << "not a cursor";
+        check(bad.good(), "Could not write the malformed cursor fixture");
+    }
+    SetLastError(initial_error);
+    const auto native = ::LoadCursorFromFileW(cursor_file.c_str());
+    const auto native_error = GetLastError();
+    check(native && ::DestroyCursor(native), "Windows did not accept or destroy the authored fixture cursor");
+    SetLastError(initial_error);
+    const auto bad_native = ::LoadCursorFromFileW(malformed.c_str());
+    const auto malformed_error = GetLastError();
+    check(!bad_native, "Windows unexpectedly accepted the malformed cursor fixture");
+
+    Win32Thunks runtime(root, {}, {}, {.headless_diagnostics = true});
+    Guest guest;
+    const auto imports = Win32Thunks::imports();
+    const auto mappings = Win32Thunks::file_mapping_imports();
+    const auto& cursor_import = imports.back();
+    check(mappings.size() == 3 && mappings[0].symbol == pirates::Pe32ImportSymbol{std::string_view{"CreateFileMappingA"}} &&
+          mappings[1].symbol == pirates::Pe32ImportSymbol{std::string_view{"MapViewOfFile"}} &&
+          mappings[2].symbol == pirates::Pe32ImportSymbol{std::string_view{"UnmapViewOfFile"}} &&
+          imports[imports.size() - 2].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetFileSize"}} &&
+          cursor_import.symbol == pirates::Pe32ImportSymbol{std::string_view{"LoadCursorFromFileA"}} &&
+          cursor_import.guest_address - mappings[2].guest_address == mappings[1].guest_address - mappings[0].guest_address,
+          "The cursor import changed the fixed Win32 mapping range");
+    const auto load = [&](std::string_view name) {
+        guest.string(Guest::data, name);
+        guest.cpu.last_error = initial_error;
+        return guest.call(runtime, "LoadCursorFromFileA", {Guest::data});
+    };
+    const auto first = load("D:\\mixed/AUTHORED.cur");
+    check(first == token_base && guest.cpu.last_error == native_error,
+          "Rooted guest cursor load did not match the native result");
+    guest.string(Guest::data, "mixed");
+    check(guest.call(runtime, "SetCurrentDirectoryA", {Guest::data}) == TRUE, "Could not set the guest cursor directory");
+    const auto second = load("authored.CUR");
+    check(second == first + 1 && guest.cpu.last_error == native_error &&
+          guest.call(runtime, "CloseHandle", {first}) == FALSE && guest.cpu.last_error == ERROR_INVALID_HANDLE,
+          "File cursors did not receive distinct virtual tokens outside the kernel handle table");
+    check(load("Malformed.CUR") == 0 && guest.cpu.last_error == malformed_error,
+          "Malformed guest cursor did not match native LastError");
+    check(load("Missing.CUR") == 0 && guest.cpu.last_error == ERROR_FILE_NOT_FOUND &&
+          load("AbsentFolder\\missing.cur") == 0 && guest.cpu.last_error == ERROR_PATH_NOT_FOUND &&
+          load("") == 0 && guest.cpu.last_error == ERROR_FILE_NOT_FOUND,
+          "Missing cursor input did not report the expected ANSI error");
+    check(load("..\\Authored.CUR") == 0 && guest.cpu.last_error == ERROR_INVALID_NAME &&
+          load("\\\\server\\share\\Authored.CUR") == 0 && guest.cpu.last_error == ERROR_INVALID_NAME,
+          "Guest file cursor escaped its data directory");
+    DataDirectory outside;
+    const auto outside_cursor = outside.path / L"MiXeD" / L"Authored.CUR";
+    std::filesystem::copy_file(cursor_file, outside_cursor);
+    const auto link = root / L"MiXeD" / L"CursorLink.CUR";
+    make_directory_junction(link, outside_cursor.parent_path());
+    check(load("CursorLink.CUR") == 0 && guest.cpu.last_error == ERROR_ACCESS_DENIED &&
+          load("CursorLink.CUR\\Authored.CUR") == 0 && guest.cpu.last_error == ERROR_ACCESS_DENIED,
+          "Guest cursor validation followed a junction outside the data root");
+    guest.cpu.last_error = initial_error;
+    check(guest.call(runtime, "LoadCursorFromFileA", {0}) == 0 && guest.cpu.last_error == initial_error &&
+          guest.call(runtime, "LoadCursorFromFileA", {0x70000000u}) == 0 && guest.cpu.last_error == ERROR_NOACCESS,
+          "Invalid ANSI cursor addresses were not handled safely");
+
+    // Deny replacement while the native file parser reads the pinned cursor.
+    const auto writer = CreateFileW(cursor_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(writer != INVALID_HANDLE_VALUE, "Could not pin an authored cursor writer");
+    const auto shared = load("authored.CUR");
+    const auto shared_error = guest.cpu.last_error;
+    CloseHandle(writer);
+    check(shared == 0 && shared_error == ERROR_SHARING_VIOLATION,
+          "Cursor validation bypassed the read-only leaf pin");
+
+    constexpr auto record = Guest::data + 0x100;
+    guest.put(record, 48);
+    guest.put(record + 28, first);
+    guest.put(record + 40, 0x1235);
+    check(guest.call(runtime, "RegisterClassExA", {record}) == 0x1235,
+          "Guest class registration rejected a virtual file cursor");
+    std::puts("PASS: sandboxed ANSI file cursors, native validation and virtual class identity");
+}
+
 void stock_gdi_calls(Win32Thunks& runtime) {
     Guest guest;
     constexpr std::uint32_t token_base = 0xf2d00000u;
@@ -2981,6 +3109,7 @@ int main(int argc, char** argv) {
         window_calls(runtime, dispatched);
         session_notification_calls(data.path);
         stock_cursor_calls(runtime);
+        file_cursor_calls(data.path);
         stock_gdi_calls(runtime);
         adjust_window_rectangle_calls(runtime);
         window_class_calls(data.path);

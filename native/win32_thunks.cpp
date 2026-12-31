@@ -83,7 +83,7 @@ enum class Api : std::uint32_t {
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
     RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
-    CreateFileMappingAnsi, MapFileView, UnmapFileView
+    CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi
 };
 
 struct Definition {
@@ -179,9 +179,18 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "CreateFileMappingA", 6, 0},
     Definition{"kernel32.dll", "MapViewOfFile", 5, 0},
     Definition{"kernel32.dll", "UnmapViewOfFile", 1, FALSE},
+    Definition{"user32.dll", "LoadCursorFromFileA", 1, 0},
 };
 constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
-static_assert(definitions.size() == static_cast<std::size_t>(Api::UnmapFileView) + 1);
+constexpr auto end_mapping_api = static_cast<std::size_t>(Api::UnmapFileView) + 1;
+static_assert(definitions.size() == static_cast<std::size_t>(Api::LoadCursorFromFileAnsi) + 1);
+
+bool is_mapping_api(std::size_t index) noexcept {
+    return index >= first_mapping_api && index < end_mapping_api;
+}
+
+constexpr std::uint32_t first_file_cursor = 0xf2f00000u;
+constexpr std::uint32_t end_file_cursor = 0xf3000000u;
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -941,6 +950,7 @@ private:
     std::mutex paths_;
     std::wstring current_directory_; // Relative to root_ and shared by this guest's threads.
     std::uint32_t next_token_ = 1;
+    std::uint32_t next_file_cursor_ = first_file_cursor;
     std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
     std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
     std::unordered_map<std::wstring, std::weak_ptr<Object>> named_waitables_;
@@ -2282,6 +2292,40 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         constexpr std::uint32_t stock_cursor_token_base = 0xf2c00000u;
         return stock_cursor_token_base + args[1];
     }
+    case Api::LoadCursorFromFileAnsi: {
+        if (args[0] <= UINT16_MAX) {
+            return 0;
+        }
+        const auto name = memory.string(args[0]);
+        if (name.empty()) {
+            api_error(ERROR_FILE_NOT_FOUND);
+        }
+        const std::lock_guard paths_lock(paths_);
+        const auto target = virtual_path(root_, widen(name), current_directory_);
+        const auto file = checked_handle(CreateFileW(target.path.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        FILE_ATTRIBUTE_TAG_INFO info{};
+        if (!GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &info, sizeof(info))) {
+            api_error(GetLastError());
+        }
+        if (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+            api_error(ERROR_ACCESS_DENIED);
+        }
+        // Keep the file and every parent pinned while the native loader validates the cursor data.
+        SetLastError(thread.last_error);
+        const auto cursor = ::LoadCursorFromFileW(target.path.c_str());
+        const auto error = GetLastError();
+        if (!cursor) {
+            api_error(error);
+        }
+        ::DestroyCursor(cursor);
+        const std::lock_guard lock(mutex_);
+        if (next_file_cursor_ == end_file_cursor) {
+            api_error(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        thread.last_error = error;
+        return next_file_cursor_++;
+    }
     case Api::GetStockObject: {
         const auto index = std::bit_cast<std::int32_t>(args[0]);
         if (index < WHITE_BRUSH || index > DC_PEN || (index > NULL_PEN && index < OEM_FIXED_FONT)) {
@@ -2478,7 +2522,7 @@ Win32Thunks::~Win32Thunks() {
 }
 
 std::span<const Pe32ImportThunk> Win32Thunks::file_mapping_imports() noexcept {
-    return std::span(import_table).subspan(first_mapping_api);
+    return std::span(import_table).subspan(first_mapping_api, end_mapping_api - first_mapping_api);
 }
 
 void Win32Thunks::configure_file_mappings(ReadOnlyFileMapper map, FileViewUnmapper unmap) {
@@ -2523,12 +2567,14 @@ void Win32Thunks::post_primary_host_window_message(const HostWindowMessage& mess
 
 std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {
     static const auto entries = [] {
-        std::array<Pe32ImportThunk, first_mapping_api + Win32Media::import_count> result{};
+        std::array<Pe32ImportThunk, import_table.size() - (end_mapping_api - first_mapping_api) +
+                                    Win32Media::import_count> result{};
         // Keep the original public core/WinMM order and append newer core exports after it.
         constexpr auto appended = import_table.begin() + static_cast<std::size_t>(Api::GetSystemTimeAsFileTime);
         const auto media = std::copy(import_table.begin(), appended, result.begin());
         const auto next = std::ranges::copy(Win32Media::imports(), media).out;
-        std::copy(appended, import_table.begin() + first_mapping_api, next);
+        const auto appended_core = std::copy(appended, import_table.begin() + first_mapping_api, next);
+        std::copy(import_table.begin() + end_mapping_api, import_table.end(), appended_core);
         return result;
     }();
     return entries;
@@ -2536,7 +2582,7 @@ std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {
 
 std::optional<Win32ThunkDescription> Win32Thunks::describe(std::uint32_t guest_address) const noexcept {
     if (const auto index = api_index(guest_address);
-        index && (*index < first_mapping_api || impl_->file_mappings_configured())) {
+        index && (!is_mapping_api(*index) || impl_->file_mappings_configured())) {
         const auto& entry = import_table[*index];
         return Win32ThunkDescription{entry.module, entry.symbol};
     }
@@ -2548,7 +2594,7 @@ bool Win32Thunks::invoke(X86ThreadState& thread, const X86Memory& memory, bool* 
         *unimplemented = false;
     }
     const auto index = api_index(thread.eip);
-    if (!index || (*index >= first_mapping_api && !impl_->file_mappings_configured())) {
+    if (!index || (is_mapping_api(*index) && !impl_->file_mappings_configured())) {
         return impl_->invoke_extension(thread, memory, unimplemented);
     }
 
