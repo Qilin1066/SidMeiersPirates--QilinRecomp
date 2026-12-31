@@ -472,7 +472,9 @@ if(DEFINED X86RECOMP_ORIGIN_SDK AND EXISTS "${X86RECOMP_ORIGIN_BUILD}/CMakeCache
         set(_refresh_script "${CMAKE_CURRENT_BINARY_DIR}/refresh-recomp-sdk.cmake")
         file(CONFIGURE OUTPUT "${_refresh_script}" CONTENT [=[
 file(LOCK "${origin_build}/x86recomp-sdk-refresh.lock" GUARD PROCESS TIMEOUT 240)
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${origin_build}"
+# Keep the nested build's MSBuild workers within the lifetime of the origin lock.
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "MSBUILDDISABLENODEREUSE=1"
+    "${CMAKE_COMMAND}" --build "${origin_build}"
     --config "${origin_config}" --target PiratesX86RecompSdk COMMAND_ERROR_IS_FATAL ANY)
 ]=] @ONLY)
         add_custom_command(OUTPUT "${_refresh_stamp}"

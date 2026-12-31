@@ -1,6 +1,7 @@
 """Exercise patch manifests and selective MSVC rebuilds on an original PE32 fixture."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -111,10 +112,25 @@ def verify_private_header_refresh(root, sdk, generated, binary):
     headers = [origin_source / name for name in abi_headers]
     for header in headers:
         header.write_text("// Original fixture for an internal SDK ABI header.\n", encoding="utf-8")
+    refresh_log = origin_build / "refreshes.txt"
+    (origin_source / "record-refresh.cmake").write_text(
+        'if(NOT "$ENV{MSBUILDDISABLENODEREUSE}" STREQUAL "1")\n'
+        '    message(FATAL_ERROR "The nested SDK build did not disable MSBuild node reuse")\n'
+        'endif()\n'
+        'file(LOCK "${log}.active" GUARD PROCESS TIMEOUT 0 RESULT_VARIABLE entered)\n'
+        'if(NOT entered STREQUAL "0")\n'
+        '    message(FATAL_ERROR "Two SDK refreshes entered the origin concurrently")\n'
+        'endif()\n'
+        'execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 0.25 COMMAND_ERROR_IS_FATAL ANY)\n'
+        'file(APPEND "${log}" "refresh\\n")\n',
+        encoding="utf-8",
+    )
     (origin_source / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.25)\n"
         "project(FakeSdk LANGUAGES NONE)\n"
-        "add_custom_target(PiratesX86RecompSdk)\n",
+        "add_custom_target(PiratesX86RecompSdk\n"
+        f'    COMMAND "${{CMAKE_COMMAND}}" "-Dlog={refresh_log.as_posix()}"\n'
+        '        -P "${CMAKE_CURRENT_SOURCE_DIR}/record-refresh.cmake" VERBATIM)\n',
         encoding="utf-8",
     )
     (sdk / "origin.cmake").write_text(
@@ -123,19 +139,29 @@ def verify_private_header_refresh(root, sdk, generated, binary):
         f'set(X86RECOMP_ORIGIN_SDK "{sdk.as_posix()}")\n',
         encoding="utf-8",
     )
-    subprocess.run(["cmake", "-S", origin_source, "-B", origin_build], check=True, timeout=60)
-    subprocess.run(["cmake", "-S", generated, "-B", binary], check=True, timeout=60)
-    refresh = ["cmake", "--build", binary, "--config", "Release", "--target", "refresh_recomp_sdk"]
-    stamp = binary / "x86recomp-sdk-refresh.stamp"
-    subprocess.run(refresh, check=True, timeout=60)
-    before = stamp.stat().st_mtime_ns
-    subprocess.run(refresh, check=True, timeout=60)
-    assert stamp.stat().st_mtime_ns == before, "No-op generated build refreshed the SDK"
+    generator = ["-G", "Visual Studio 17 2022", "-A", "x64"]
+    subprocess.run(["cmake", "-S", origin_source, "-B", origin_build, *generator], check=True, timeout=60)
+    consumers = [binary, root / "parallel SDK consumer"]
+    for consumer in consumers:
+        subprocess.run(["cmake", "-S", generated, "-B", consumer, *generator], check=True, timeout=60)
+    outer_env = dict(os.environ)
+    outer_env.pop("MSBUILDDISABLENODEREUSE", None)
+
+    def refresh(consumer):
+        subprocess.run(["cmake", "--build", consumer, "--config", "Release", "--target", "refresh_recomp_sdk"],
+                       env=outer_env, check=True, timeout=60)
+        return (consumer / "x86recomp-sdk-refresh.stamp").stat().st_mtime_ns
+
+    with ThreadPoolExecutor(max_workers=len(consumers)) as workers:
+        before, parallel_stamp = workers.map(refresh, consumers)
+    assert refresh_log.read_text(encoding="utf-8").splitlines() == ["refresh", "refresh"]
+    assert refresh(binary) == before and refresh(consumers[1]) == parallel_stamp, "No-op builds refreshed the SDK"
+    assert refresh_log.read_text(encoding="utf-8").splitlines() == ["refresh", "refresh"]
+    print("PASS: parallel generated SDK refreshes serialized with node reuse disabled only for nested builds")
     for header in headers:
         with header.open("a", encoding="utf-8") as out:
             out.write("// Changed internal ABI header.\n")
-        subprocess.run(refresh, check=True, timeout=60)
-        after = stamp.stat().st_mtime_ns
+        after = refresh(binary)
         assert after > before, f"{header.name} did not refresh the SDK"
         before = after
     print("PASS: in-tree thunk, D3D9 and presenter ABI header edits refreshed the generated SDK")
