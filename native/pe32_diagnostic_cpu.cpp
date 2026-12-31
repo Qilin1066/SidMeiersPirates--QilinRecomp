@@ -42,6 +42,9 @@ constexpr std::uint32_t media_thunk_base = 0xf2000000;
 constexpr std::uint32_t callback_return = 0xf1100070;
 constexpr std::size_t max_callback_depth = 64;
 constexpr std::size_t max_callback_entries = 65536;
+constexpr std::uint32_t max_sort_records = 1024;
+constexpr std::uint32_t max_sort_bytes = 1024 * 1024;
+constexpr std::uint32_t comparator_frame_size = 3 * sizeof(std::uint32_t);
 
 struct FreePages {
     void operator()(std::byte* address) const noexcept { VirtualFree(address, 0, MEM_RELEASE); }
@@ -108,10 +111,12 @@ public:
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     std::uint32_t register_exit_callback(std::uint32_t target);
     void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory);
+    void begin_qsort(X86ThreadState& thread, const X86Memory& memory);
     Json snapshot() const;
     GuestStep step(X86ThreadState& thread, const X86Memory& memory);
 
 private:
+    struct CallbackFrame;
     static void instruction(uc_engine* engine, std::uint64_t address, std::uint32_t size, void* opaque) noexcept;
     static bool bad_access(uc_engine*, uc_mem_type type, std::uint64_t address, int size,
                            std::int64_t, void* opaque) noexcept;
@@ -120,6 +125,8 @@ private:
     void map_environment(const Pe32Image& image, bool vulkan_d3d9);
     void map_traps(std::span<const Pe32ImportThunk> imports, std::span<const Pe32UnimplementedImport> unresolved);
     void advance_callbacks(X86ThreadState& thread, const X86Memory& memory);
+    void advance_qsort(CallbackFrame& frame, X86ThreadState& thread, const X86Memory& memory);
+    void finish_callback(X86ThreadState& thread);
     void require_executable_callback(std::uint32_t target) const;
     std::uint32_t reg(int id) const;
     void reg(int id, std::uint32_t value);
@@ -149,6 +156,14 @@ private:
     bool exhausted_{};
     std::optional<X86FaultAccess> memory_fault_;
     std::optional<ExecutionStop> execution_stop_;
+    struct SortState {
+        std::uint32_t base;
+        std::uint32_t width;
+        std::uint32_t count;
+        std::uint32_t comparator;
+        std::uint32_t index{1};
+        std::uint32_t position{1};
+    };
     struct CallbackFrame {
         std::uint32_t cursor{};
         std::uint32_t end{};
@@ -157,6 +172,7 @@ private:
         std::uint32_t entry_eax;
         std::uint32_t active_target{};
         bool exit_callbacks{};
+        std::optional<SortState> sort{};
     };
     std::vector<CallbackFrame> callback_frames_;
     std::vector<std::uint32_t> exit_callbacks_;
@@ -521,6 +537,48 @@ void DiagnosticCpu::Impl::begin_exit_callbacks(X86ThreadState& thread, const X86
     advance_callbacks(thread, memory);
 }
 
+void DiagnosticCpu::Impl::begin_qsort(X86ThreadState& thread, const X86Memory& memory) {
+    constexpr std::uint32_t entry_size = 5 * sizeof(std::uint32_t);
+    const auto entry_end = std::uint64_t{thread.esp} + entry_size;
+    if (entry_end > x86_abi::address_limit) {
+        throw X86MemoryFault("Guest qsort frame wraps the address space",
+                             {X86MemoryAccess::read, thread.esp, entry_size});
+    }
+    const auto entry = memory.read(thread.esp, entry_size);
+    const auto continuation = read32(entry);
+    const auto base = read32(entry, 4);
+    const auto count = read32(entry, 8);
+    const auto width = read32(entry, 12);
+    const auto comparator = read32(entry, 16);
+    if (count < 2 || !width) {
+        thread.eip = continuation;
+        thread.esp += 4;
+        return;
+    }
+    const auto bytes = std::uint64_t{count} * width;
+    if (bytes > x86_abi::address_limit - base) {
+        throw X86MemoryFault("Guest qsort record range wraps the address space",
+                             {X86MemoryAccess::write, base, static_cast<std::size_t>(bytes)});
+    }
+    if (count > max_sort_records || bytes > max_sort_bytes) {
+        throw std::runtime_error("Diagnostic qsort exceeds record count or byte limit");
+    }
+    if (callback_frames_.size() == max_callback_depth) {
+        throw std::runtime_error("Diagnostic qsort nesting limit exceeded");
+    }
+    if (thread.esp < comparator_frame_size) {
+        throw X86MemoryFault("Guest qsort comparator frame wraps the address space",
+                             {X86MemoryAccess::write, thread.esp, comparator_frame_size});
+    }
+    if (base < entry_end && std::uint64_t{base} + bytes > thread.esp - comparator_frame_size) {
+        throw std::runtime_error("Diagnostic qsort record range overlaps its call frame");
+    }
+    static_cast<void>(memory.write(base, static_cast<std::size_t>(bytes)));
+    callback_frames_.push_back({.return_address = continuation, .entry_esp = thread.esp, .entry_eax = thread.eax,
+                                .sort = SortState{base, width, count, comparator}});
+    advance_callbacks(thread, memory);
+}
+
 void DiagnosticCpu::Impl::require_executable_callback(std::uint32_t target) const {
     if (std::ranges::none_of(executable_image_, [target](const auto& range) {
             return target >= range.base && target - range.base < range.size;
@@ -531,10 +589,17 @@ void DiagnosticCpu::Impl::require_executable_callback(std::uint32_t target) cons
 }
 
 void DiagnosticCpu::Impl::advance_callbacks(X86ThreadState& thread, const X86Memory& memory) {
-    if (callback_frames_.empty() || callback_frames_.back().entry_esp != thread.esp) {
+    if (callback_frames_.empty()) {
         throw std::runtime_error("Invalid diagnostic CRT callback stack");
     }
     auto& frame = callback_frames_.back();
+    if (frame.sort) {
+        advance_qsort(frame, thread, memory);
+        return;
+    }
+    if (frame.entry_esp != thread.esp) {
+        throw std::runtime_error("Invalid diagnostic CRT callback stack");
+    }
     while (frame.exit_callbacks ? !exit_callbacks_.empty() : frame.cursor < frame.end) {
         std::uint32_t target{};
         if (frame.exit_callbacks) {
@@ -562,7 +627,46 @@ void DiagnosticCpu::Impl::advance_callbacks(X86ThreadState& thread, const X86Mem
     if (frame.exit_callbacks) {
         exit_callbacks_drained_ = true;
     }
-    thread.esp += 4;
+    finish_callback(thread);
+}
+
+void DiagnosticCpu::Impl::advance_qsort(CallbackFrame& frame, X86ThreadState& thread, const X86Memory& memory) {
+    auto& sort = *frame.sort;
+    const auto record = [&](std::uint32_t index) { return sort.base + index * sort.width; };
+    const auto comparator_esp = frame.entry_esp - comparator_frame_size;
+    if (frame.active_target) {
+        if (thread.esp != comparator_esp + sizeof(std::uint32_t)) {
+            throw std::runtime_error("Diagnostic qsort comparator did not return with cdecl stack balance");
+        }
+        // Incremental insertion sort compares adjacent records. Equal records stay in their current order.
+        // The qsort contract leaves comparator call order and the ordering of equal elements unspecified.
+        const bool swap = std::bit_cast<std::int32_t>(thread.eax) > 0;
+        if (swap) {
+            std::ranges::swap_ranges(memory.write(record(sort.position - 1), sort.width),
+                                     memory.write(record(sort.position), sort.width));
+            --sort.position;
+        }
+        if (!swap || !sort.position) {
+            sort.position = ++sort.index;
+        }
+    }
+    if (sort.index == sort.count) {
+        finish_callback(thread);
+        return;
+    }
+    require_executable_callback(sort.comparator);
+    const auto stack = memory.write(comparator_esp, comparator_frame_size);
+    write32(stack, 0, callback_return);
+    write32(stack, 4, record(sort.position - 1));
+    write32(stack, 8, record(sort.position));
+    frame.active_target = sort.comparator;
+    thread.esp = comparator_esp;
+    thread.eip = sort.comparator;
+}
+
+void DiagnosticCpu::Impl::finish_callback(X86ThreadState& thread) {
+    const auto& frame = callback_frames_.back();
+    thread.esp = frame.entry_esp + 4;
     thread.eip = frame.return_address;
     thread.eax = frame.entry_eax;
     callback_frames_.pop_back();
@@ -651,7 +755,9 @@ Json DiagnosticCpu::Impl::snapshot() const {
     };
     Json result = Json::object();
     for (const auto& frame : callback_frames_) {
-        auto& callbacks = result[frame.exit_callbacks ? "crt_exit_callbacks" : "crt_initializers"];
+        const auto category = frame.sort ? "crt_qsort_callbacks" :
+                              frame.exit_callbacks ? "crt_exit_callbacks" : "crt_initializers";
+        auto& callbacks = result[category];
         callbacks.push_back({{"target", hex32(frame.active_target)}, {"caller_return", hex32(frame.return_address)}});
     }
     auto& values = result["registers"] = Json::object();
@@ -728,6 +834,10 @@ std::uint32_t DiagnosticCpu::register_exit_callback(std::uint32_t target) {
 
 void DiagnosticCpu::begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory) {
     impl_->begin_exit_callbacks(thread, memory);
+}
+
+void DiagnosticCpu::begin_qsort(X86ThreadState& thread, const X86Memory& memory) {
+    impl_->begin_qsort(thread, memory);
 }
 
 GuestStep DiagnosticCpu::step(void* instance, X86ThreadState& thread, const X86Memory& memory) {

@@ -43,6 +43,7 @@ public:
     void begin_initializers(X86ThreadState& thread, const X86Memory& memory);
     [[nodiscard]] std::uint32_t register_exit_callback(std::uint32_t target);
     void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory);
+    void begin_qsort(X86ThreadState& thread, const X86Memory& memory);
     [[nodiscard]] nlohmann::json snapshot() const;
     static GuestStep step(void* instance, X86ThreadState& thread, const X86Memory& memory);
     static constexpr std::uint32_t media_size = 8 * 1024 * 1024;

@@ -1430,6 +1430,141 @@ def atof_fixture(path, mode):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def qsort_fixture(path, mode):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    module = b"MSVCR71.dll\0"
+    name = b"\0\0qsort\0"
+    close = b"\0\0CloseHandle\0"
+    image[IDATA_RAW + 0xB0:IDATA_RAW + 0xB0 + len(module)] = module
+    image[IDATA_RAW + 0xD0:IDATA_RAW + 0xD0 + len(name)] = name
+    image[IDATA_RAW + 0x110:IDATA_RAW + 0x110 + len(close)] = close
+    for table in (0x40, 0x80):
+        struct.pack_into("<4I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0, 0)
+    for table in (0x60, 0xA0):
+        struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xF0, IDATA_RVA + 0x110, 0)
+    sections = 0x80 + 24 + 224
+    struct.pack_into("<I", image, sections + 40 + 36, 0xC0000040)  # Writable call counter in .idata.
+
+    source = RELOC_RVA + 0x100
+    counter = IDATA_RVA + 0x140
+    width = 3 if mode == "odd-width" else 4
+    count = 9 if mode == "odd-width" else 72
+    records = [
+        bytes(((row * 23 + 7) % 13, row, row ^ 0x55, row ^ 0xA3))[:width]
+        for row in range(count)
+    ]
+    records[-1] = records[0]  # Exact repeated record exercises a true equal comparison.
+    original = b"".join(records)
+    expected = b"".join(sorted(records))
+    size = len(original)
+    positive = mode in ("ordinary", "odd-width")
+    noop = mode in ("empty", "singleton", "zero-width")
+    code = bytearray(bytes.fromhex("89e581ec8001000089e3"))  # mov ebp,esp / sub esp,384 / mov ebx,esp
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def immediate(opcode, value):
+        code.extend(opcode + struct.pack("<I", value))
+
+    def expect(comparison, branch=b"\x74"):
+        code.extend(comparison + branch + b"\x02\x0f\x0b")
+
+    if positive or noop:
+        code.extend(bytes.fromhex("6a00"))
+        address(bytes.fromhex("ff15"), KERNEL_IAT + 4)  # CloseHandle(NULL), sets LastError=6.
+    if positive:
+        code.extend(bytes.fromhex("8d4301"))  # lea eax,[ebx+1]
+        address(b"\xa3", counter + 4)  # mov [record_begin],eax
+        immediate(b"\x05", size)  # add eax,byte_count
+        address(b"\xa3", counter + 8)  # mov [record_end],eax
+        code.extend(bytes.fromhex("c603a5"))
+        code.extend(bytes.fromhex("c683") + struct.pack("<IB", 1 + size, 0x5A))
+        address(b"\xbe", source)  # mov esi,source
+        code.extend(bytes.fromhex("8d7b01fc"))  # lea edi,[ebx+1] / cld
+        immediate(b"\xb9", size)
+        code.extend(bytes.fromhex("f3a4"))  # rep movsb
+
+    # qsort's comparator pointer must refer to code in this image.
+    comparator_fixup = None
+    if noop:
+        immediate(b"\x68", 0)
+        count = {"empty": 0, "singleton": 1, "zero-width": 2}[mode]
+    elif mode == "nx-comparator":
+        address(b"\x68", counter)
+        count = 2
+    else:
+        comparator_fixup = len(code) + 1
+        address(b"\x68", TEXT_RVA)
+        if mode not in ("ordinary", "odd-width"):
+            count = {"overflow-count": 1025}.get(mode, 2)
+    if mode == "zero-width":
+        width = 0
+    elif mode == "overflow-size":
+        width = 0x80001
+    immediate(b"\x68", width)
+    immediate(b"\x68", count)
+    if mode == "read-only":
+        address(b"\x68", source)
+    elif mode == "wrapped":
+        immediate(b"\x68", 0xFFFFFFFC)
+    elif noop:
+        immediate(b"\x68", 0)
+    else:
+        code.extend(bytes.fromhex("8d430150"))  # lea eax,[ebx+1] / push eax
+    immediate(b"\xb8", REGISTER_MARKER)
+    address(bytes.fromhex("ff15"), FIXTURE_IAT)
+    expect(b"\x3d" + struct.pack("<I", REGISTER_MARKER))
+    expect(bytes.fromhex("8d54241039da"))  # lea edx,[esp+16] / cmp edx,ebx
+    code.extend(bytes.fromhex("83c410"))
+    expect(bytes.fromhex("39dc"))  # cmp esp,ebx
+    if positive:
+        expect(bytes.fromhex("803ba5"))
+        expect(bytes.fromhex("80bb") + struct.pack("<IB", 1 + size, 0x5A))
+        address(bytes.fromhex("833d"), counter)  # cmp dword [counter],0 / jne
+        code.extend(bytes.fromhex("0075020f0b"))
+        address(b"\xbe", source + size)  # mov esi,expected
+        code.extend(bytes.fromhex("8d7b01fc"))
+        immediate(b"\xb9", size)
+        expect(bytes.fromhex("f3a6"))  # repe cmpsb
+    if positive or noop:
+        address(bytes.fromhex("ff15"), KERNEL_IAT)
+        expect(b"\x3d" + struct.pack("<I", 6))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+
+    if comparator_fixup is not None:
+        struct.pack_into("<I", code, comparator_fixup, IMAGE_BASE + TEXT_RVA + len(code))
+        if mode == "wrong-cleanup":
+            code.extend(bytes.fromhex("31c0c20800"))  # Wrong stdcall-style ret 8.
+        else:
+            address(bytes.fromhex("ff15"), KERNEL_IAT)  # Nested import while the comparator is active.
+            if positive:
+                expect(b"\x3d" + struct.pack("<I", 6))
+            address(bytes.fromhex("ff05"), counter)  # inc dword [counter]
+            code.extend(bytes.fromhex("8b4c24048b542408"))  # mov ecx,[esp+4] / mov edx,[esp+8]
+            if positive:
+                for comparison in (bytes.fromhex("3b0d"), bytes.fromhex("3b15")):
+                    address(comparison, counter + 4)
+                    code.extend(bytes.fromhex("73020f0b"))  # jae lower bound / ud2
+                    address(comparison, counter + 8)
+                    code.extend(bytes.fromhex("72020f0b"))  # jb upper bound / ud2
+            code.extend(bytes.fromhex("0fb6013a0275070fb641013a4201"))
+            # Compare key and then row byte, return sign in EAX while preserving nonvolatile registers.
+            code.extend(bytes.fromhex("0f97c10f92c20fb6c10fb6d229d0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    image.extend(bytes(RELOC_RAW + 0x400 - len(image)))
+    struct.pack_into("<I", image, sections + 80 + 8, 0x400)
+    struct.pack_into("<I", image, sections + 80 + 16, 0x400)
+    image[RELOC_RAW + 0x100:RELOC_RAW + 0x100 + 2 * size] = original + expected
+    path.write_bytes(image)
+
+
 def ctype_fixture(path, symbol, *, outside_domain=None):
     atoi_fixture(path, invalid=0)
     image = bytearray(path.read_bytes())
@@ -3202,6 +3337,32 @@ def main():
         assert result.returncode == 1 and event["event"] == "invalid_guest_memory", event
         assert event["guest_address"] == "0x00010000" and event["access"] == "read_string", event
         print("PASS: diagnostic CRT atof decimal/locale parsing, x87 return/state, cdecl and typed guards")
+
+        qsort_target = root / "qsort.exe"
+        qsort_report = root / "qsort-stubs.hpp"
+        for mode in ("ordinary", "odd-width", "empty", "singleton", "zero-width"):
+            qsort_fixture(qsort_target, mode)
+            result = invoke(exe, qsort_target, qsort_report, "--strict-stubs")
+            assert result.returncode == 0 and report_rows(qsort_report) == [], (mode, result.stderr)
+        for mode, access, address in (("read-only", "write", IMAGE_BASE + RELOC_RVA + 0x100),
+                                      ("wrapped", "write", 0xFFFFFFFC),
+                                      ("nx-comparator", "execute", IMAGE_BASE + IDATA_RVA + 0x140)):
+            qsort_fixture(qsort_target, mode)
+            result = invoke(exe, qsort_target, qsort_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(qsort_report) == [], (mode, event)
+            assert event["event"] == "invalid_guest_memory" and event["access"] == access, event
+            assert event["guest_address"] == f"0x{address:08x}" and event["size"] == (1 if access == "execute" else 8), event
+            assert event["symbol"] == "qsort" and int(event["eax"], 16) == REGISTER_MARKER, event
+        for mode, detail in (("overflow-count", "Diagnostic qsort exceeds record count or byte limit"),
+                             ("overflow-size", "Diagnostic qsort exceeds record count or byte limit"),
+                             ("wrong-cleanup", "Diagnostic qsort comparator did not return with cdecl stack balance")):
+            qsort_fixture(qsort_target, mode)
+            result = invoke(exe, qsort_target, qsort_report, "--strict-stubs")
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(qsort_report) == [], (mode, event)
+            assert event["event"] == "runtime_error" and event["detail"] == detail, event
+        print("PASS: diagnostic CRT qsort complete records, guest comparators with nested imports, cdecl and bounds")
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"
