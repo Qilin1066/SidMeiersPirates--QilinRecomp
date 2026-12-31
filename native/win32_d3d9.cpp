@@ -896,9 +896,17 @@ std::uint32_t Win32D3d9::Impl::write_device_caps(std::uint32_t type, std::uint32
     std::ranges::fill(caps, std::byte{});
     switch (type) {
     case D3DDEVTYPE_HAL:
-        // Leave broad texture and shader caps unset for the bounded guest profiles.
         write32(caps, offsetof(D3DCAPS9, DeviceType), D3DDEVTYPE_HAL);
         write32(caps, offsetof(D3DCAPS9, AdapterOrdinal), D3DADAPTER_DEFAULT);
+        if (has_texture_backend() && has_draw_backend()) {
+            write32(caps, offsetof(D3DCAPS9, MaxTextureWidth), win32_d3d9_stage0_texture_max_extent);
+            write32(caps, offsetof(D3DCAPS9, MaxTextureHeight), win32_d3d9_stage0_texture_max_extent);
+            write32(caps, offsetof(D3DCAPS9, MaxTextureBlendStages), 1);
+            write32(caps, offsetof(D3DCAPS9, MaxSimultaneousTextures), 1);
+            write32(caps, offsetof(D3DCAPS9, TextureCaps), D3DPTEXTURECAPS_ALPHA);
+            write32(caps, offsetof(D3DCAPS9, TextureFilterCaps), D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT);
+            write32(caps, offsetof(D3DCAPS9, TextureAddressCaps), D3DPTADDRESSCAPS_CLAMP);
+        }
         if (supports_headless_fullscreen()) {
             const auto intervals = D3DPRESENT_INTERVAL_IMMEDIATE |
                 (headless_fullscreen_->scheduler ? D3DPRESENT_INTERVAL_ONE : 0u);

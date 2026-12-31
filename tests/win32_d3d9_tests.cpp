@@ -994,6 +994,65 @@ void verify_factory_caps() {
     std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
 }
 
+void verify_texture_caps() {
+    constexpr auto output = Fixture::out;
+    constexpr std::uint32_t canary = 0xa5a5a5a5;
+    constexpr std::size_t words = sizeof(D3DCAPS9) / sizeof(std::uint32_t);
+    using Caps = std::array<std::uint32_t, words>;
+    constexpr auto expected = [] {
+        Caps caps{};
+        caps[offsetof(D3DCAPS9, DeviceType) / 4] = D3DDEVTYPE_HAL;
+        caps[offsetof(D3DCAPS9, MaxTextureWidth) / 4] = win32_d3d9_stage0_texture_max_extent;
+        caps[offsetof(D3DCAPS9, MaxTextureHeight) / 4] = win32_d3d9_stage0_texture_max_extent;
+        caps[offsetof(D3DCAPS9, MaxTextureBlendStages) / 4] = 1;
+        caps[offsetof(D3DCAPS9, MaxSimultaneousTextures) / 4] = 1;
+        caps[offsetof(D3DCAPS9, TextureCaps) / 4] = D3DPTEXTURECAPS_ALPHA;
+        caps[offsetof(D3DCAPS9, TextureFilterCaps) / 4] = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT;
+        caps[offsetof(D3DCAPS9, TextureAddressCaps) / 4] = D3DPTADDRESSCAPS_CLAMP;
+        return caps;
+    }();
+    constexpr Caps surface_only{D3DDEVTYPE_HAL};
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
+    for (const auto& [textured, draws] : {std::pair{true, true}, std::pair{false, true}, std::pair{true, false}}) {
+        auto backend = std::make_shared<TextureProbeBackend>();
+        backend->enabled = textured;
+        backend->offer_pair = draws;
+        Fixture guest(desktop, backend);
+        const auto factory = guest.factory();
+        const auto device = guest.device(factory);
+        const auto fill = [&] {
+            for (std::uint32_t offset = 0; offset < sizeof(D3DCAPS9); offset += 4) {
+                guest.put(output + offset, canary);
+            }
+        };
+        const auto verify = [&](const Caps& caps) {
+            check(guest.get(output - 4) == canary && guest.get(output + sizeof(D3DCAPS9)) == canary,
+                  "Texture GetDeviceCaps overwrote guard bytes");
+            for (std::uint32_t index = 0; index < caps.size(); ++index) {
+                check(guest.get(output + 4 * index) == caps[index],
+                      "Texture GetDeviceCaps published missing or unsupported capability bits");
+            }
+        };
+        guest.put(output - 4, canary);
+        guest.put(output + sizeof(D3DCAPS9), canary);
+        const auto& hal = textured && draws ? expected : surface_only;
+        fill();
+        check(guest.method(factory, 14, {0, D3DDEVTYPE_HAL, output}) == S_OK, "Texture factory caps query failed");
+        verify(hal);
+        fill();
+        check(guest.method(device, 7, {output}) == S_OK, "Texture device caps query failed");
+        verify(hal);
+        fill();
+        check(guest.method(factory, 14, {0, D3DDEVTYPE_REF, output}) == not_available,
+              "Texture companion changed the unsupported REF result");
+        verify(Caps{});
+        check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 &&
+                  !backend->texture_creations && !backend->texture_draws && !backend->creations,
+              "Texture caps query allocated resources, dispatched a draw or kept guest objects alive");
+    }
+    std::puts("PASS: factory and device advertise exactly one checked point-clamp A8 stage only with texture and draw support");
+}
+
 void verify_standalone_copy_targets(std::uint32_t color) {
     constexpr std::uint32_t display = D3DFMT_X8R8G8B8;
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
@@ -2668,6 +2727,7 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
+        verify_texture_caps();
         verify_explicit_alpha_depth_clear(D3DFMT_D16);
         verify_explicit_alpha_depth_clear(D3DFMT_D24S8);
         verify_explicit_alpha_depth_clear(D3DFMT_D24X8);
