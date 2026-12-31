@@ -1211,7 +1211,7 @@ void guest_thread_calls(const std::filesystem::path& root) {
     constexpr auto process_api = "GetCurrentProcessId";
     constexpr auto thread_api = "GetCurrentThreadId";
     struct Probe {
-        std::promise<std::array<std::uint32_t, 13>> started;
+        std::promise<std::array<std::uint32_t, 16>> started;
         std::promise<bool> finished;
         std::mutex mutex;
         std::condition_variable_any changed;
@@ -1266,6 +1266,7 @@ void guest_thread_calls(const std::filesystem::path& root) {
     const auto main_cursor = guest.call(runtime, "LoadCursorA", {0, 32514});
     check(worker_cursor && main_cursor && guest.call(runtime, "SetCursor", {main_cursor}) == 0,
           "Could not select the main guest thread cursor");
+    check(guest.call(runtime, "CoInitialize", {0}) == S_OK, "Could not initialize the main guest COM apartment");
 
     auto first_started = probes[0].started.get_future();
     auto first_finished = probes[0].finished.get_future();
@@ -1279,11 +1280,15 @@ void guest_thread_calls(const std::filesystem::path& root) {
         const auto written_tls = worker.call(runtime, "TlsSetValue", {tls_slot, worker_tls_value + parameter});
         const auto initial_cursor = worker.call(runtime, "GetCursor", {});
         const auto previous_cursor = worker.call(runtime, "SetCursor", {worker_cursor});
+        const auto initialize = worker.call(runtime, "CoInitialize", {0});
+        const auto repeat_initialize = worker.call(runtime, "CoInitialize", {0});
+        const auto uninitialize = worker.call(runtime, "CoUninitialize", {});
         probe.started.set_value({address, parameter, id, worker.call(runtime, process_api, {}),
                                  worker.call(runtime, thread_api, {}), worker.call(unrelated, thread_api, {}),
                                  initial_tls, written_tls, worker.call(runtime, "TlsGetValue", {tls_slot}),
                                  worker.call(unrelated, "TlsGetValue", {other_slot}), initial_cursor,
-                                 previous_cursor, worker.call(runtime, "GetCursor", {})});
+                                 previous_cursor, worker.call(runtime, "GetCursor", {}),
+                                 initialize, repeat_initialize, uninitialize});
         {
             std::unique_lock lock(probe.mutex);
             probe.changed.wait(lock, stop, [&] { return probe.released; });
@@ -1332,11 +1337,12 @@ void guest_thread_calls(const std::filesystem::path& root) {
           "GetExitCodeThread did not write only STILL_ACTIVE or changed last error on success");
 
     const auto first_args = first_started.get();
-    check(first_args == std::array<std::uint32_t, 13>{entry, 0, 1, process_id, guest.get(id_address), main_thread_id,
-                                                     0, TRUE, worker_tls_value, other_tls_value, 0, 0, worker_cursor} &&
+    check(first_args == std::array<std::uint32_t, 16>{entry, 0, 1, process_id, guest.get(id_address), main_thread_id,
+                                                     0, TRUE, worker_tls_value, other_tls_value, 0, 0, worker_cursor,
+                                                     S_OK, S_FALSE, 0} &&
           first_args[2] == first_args[4] && first_args[2] != main_thread_id && first_args[2] != process_id &&
           guest.get(id_address + 4) == sentinel,
-          "Guest worker arguments, IDs, TLS or initial cursor state were incorrect");
+          "Guest worker arguments, IDs, TLS, cursor or COM initialization were incorrect");
     check(guest.call(runtime, "GetCursor", {}) == main_cursor && guest.call(unrelated, "GetCursor", {}) == 0,
           "Worker cursor changes leaked to its main thread or an unrelated guest runtime");
     check(guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_TIMEOUT,
@@ -1368,10 +1374,11 @@ void guest_thread_calls(const std::filesystem::path& root) {
     check(second != 0 && second_started.wait_for(5s) == std::future_status::ready,
           "Completed worker was not reaped from the limit or null ID output was rejected");
     const auto second_args = second_started.get();
-    check(second_args == std::array<std::uint32_t, 13>{entry, 1, 2, process_id, 2, main_thread_id,
-                                                      0, TRUE, worker_tls_value + 1, other_tls_value, 0, 0, worker_cursor} &&
+    check(second_args == std::array<std::uint32_t, 16>{entry, 1, 2, process_id, 2, main_thread_id,
+                                                      0, TRUE, worker_tls_value + 1, other_tls_value, 0, 0, worker_cursor,
+                                                      S_OK, S_FALSE, 0} &&
           second_args[2] != main_thread_id && second_args[2] != process_id,
-          "Second worker received an incorrect guest ID or reused TLS or cursor state");
+          "Second worker received an incorrect guest ID or inherited TLS, cursor or COM state");
     check(guest.call(runtime, "CloseHandle", {second}) == TRUE &&
           guest.call(runtime, "WaitForSingleObject", {second, 0}) == WAIT_FAILED &&
           guest.cpu.last_error == ERROR_INVALID_HANDLE && second_finished.wait_for(0ms) == std::future_status::timeout,
@@ -1393,6 +1400,9 @@ void guest_thread_calls(const std::filesystem::path& root) {
           "Guest thread shutdown allowed another worker");
     check(guest.call(runtime, "CloseHandle", {first}) == TRUE && guest.call(runtime, "CloseHandle", {event}) == TRUE,
           "Guest thread fixture handle cleanup failed");
+    check(guest.call(runtime, "CoInitialize", {0}) == S_FALSE && guest.call(runtime, "CoUninitialize", {}) == 0 &&
+          guest.call(runtime, "CoUninitialize", {}) == 0 && guest.call(runtime, "CoInitialize", {0}) == S_OK &&
+          guest.call(runtime, "CoUninitialize", {}) == 0, "Guest workers changed the main COM initialization depth");
 
     std::atomic<unsigned> diagnostic_calls{};
     Win32Thunks diagnostics(root, {}, {}, {.headless_diagnostics = true});
@@ -1575,6 +1585,40 @@ void user_language_calls(Win32Thunks& runtime) {
           guest.get(Guest::stack - 4) == guard && guest.get(Guest::stack + 4) == guard && guest.get(Guest::data) == guard,
           "GetUserDefaultLangID did not return the native LANGID as an unsigned EAX or preserve guest state");
     std::printf("PASS: native user default LANGID 0x%04x with guest LastError and stack preserved\n", native);
+}
+
+void com_lifetime_calls(Win32Thunks& runtime, const std::filesystem::path& root) {
+    constexpr auto invalid_argument = static_cast<std::uint32_t>(E_INVALIDARG);
+    constexpr auto last_error = ERROR_BUSY;
+    const auto imports = Win32Thunks::imports();
+    const auto entry = std::ranges::find(imports, pirates::Pe32ImportSymbol{std::string_view{"CoInitialize"}},
+                                          &pirates::Pe32ImportThunk::symbol);
+    check(entry != imports.begin() && imports.end() - entry >= 2 && entry->module == "ole32.dll" &&
+          (entry - 1)->symbol == pirates::Pe32ImportSymbol{std::string_view{"GetLocalTime"}} &&
+          entry->guest_address == (entry - 1)->guest_address + 16 && entry[1].module == "ole32.dll" &&
+          entry[1].symbol == pirates::Pe32ImportSymbol{std::string_view{"CoUninitialize"}} &&
+          entry[1].guest_address == entry->guest_address + 16, "Guest COM imports changed the existing thunk range");
+
+    Guest guest;
+    constexpr auto canary = 0x12345678u;
+    guest.put(Guest::data, canary);
+    guest.cpu.last_error = last_error;
+    const auto initialize = [&](std::uint32_t reserved) { return guest.call(runtime, "CoInitialize", {reserved}); };
+    const auto uninitialize = [&] { return guest.call(runtime, "CoUninitialize", {}); };
+    check(uninitialize() == 0 && initialize(Guest::data) == invalid_argument && initialize(0x70000000) == invalid_argument &&
+          guest.cpu.last_error == last_error && guest.get(Guest::data) == canary && initialize(0) == S_OK,
+          "An empty uninitialize or reserved-pointer error changed guest COM state or touched the pointer");
+    check(initialize(0) == S_FALSE && initialize(Guest::data) == invalid_argument && guest.cpu.last_error == last_error &&
+          uninitialize() == 0 && initialize(0) == S_FALSE,
+          "Repeated initialization or invalid reserved argument changed the outstanding COM count");
+
+    Win32Thunks other(root);
+    check(guest.call(other, "CoInitialize", {0}) == S_OK && guest.call(other, "CoUninitialize", {}) == 0,
+          "Guest COM initialization leaked across runtime instances");
+    check(uninitialize() == 0 && uninitialize() == 0 && uninitialize() == 0 && initialize(0) == S_OK &&
+          uninitialize() == 0 && guest.cpu.last_error == last_error,
+          "Balanced guest COM shutdown or an unbalanced call did not preserve state and LastError");
+    std::puts("PASS: guest COM first and repeated initialization, reserved rejection, balanced and empty teardown");
 }
 
 void critical_calls(Win32Thunks& runtime) {
@@ -3351,6 +3395,7 @@ int main(int argc, char** argv) {
         guest_thread_calls(data.path);
         interlocked_decrement_calls(runtime);
         user_language_calls(runtime);
+        com_lifetime_calls(runtime, data.path);
         critical_calls(runtime);
         window_calls(runtime, dispatched);
         session_notification_calls(data.path);

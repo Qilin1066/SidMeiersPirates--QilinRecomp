@@ -84,7 +84,7 @@ enum class Api : std::uint32_t {
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
     RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
     CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi, GetCursor, SetCursor,
-    InterlockedDecrement, GetUserDefaultLangId, GetLocalTime
+    InterlockedDecrement, GetUserDefaultLangId, GetLocalTime, CoInitialize, CoUninitialize
 };
 
 struct Definition {
@@ -186,10 +186,12 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "InterlockedDecrement", 1, 0},
     Definition{"kernel32.dll", "GetUserDefaultLangID", 0, 0},
     Definition{"kernel32.dll", "GetLocalTime", 1, ERROR_NOACCESS},
+    Definition{"ole32.dll", "CoInitialize", 1, static_cast<std::uint32_t>(E_INVALIDARG)},
+    Definition{"ole32.dll", "CoUninitialize", 0, 0},
 };
 constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
 constexpr auto end_mapping_api = static_cast<std::size_t>(Api::UnmapFileView) + 1;
-static_assert(definitions.size() == static_cast<std::size_t>(Api::GetLocalTime) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::CoUninitialize) + 1);
 
 bool is_mapping_api(std::size_t index) noexcept {
     return index >= first_mapping_api && index < end_mapping_api;
@@ -633,6 +635,7 @@ struct GuestThreadStart {
     GuestTlsValues tls_values{};
     std::uint32_t crt71_random_state = 1;
     std::uint32_t cursor_handle{};
+    std::uint32_t com_initializations{};
 };
 
 thread_local GuestThreadStart* active_guest_thread = nullptr;
@@ -981,6 +984,7 @@ private:
     std::uint32_t next_file_cursor_ = first_file_cursor;
     std::array<bool, stock_cursors.size()> issued_stock_cursors_{};
     std::uint32_t main_cursor_handle_{};
+    std::uint32_t main_com_initializations_{};
     std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
     std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
     std::unordered_map<std::wstring, std::weak_ptr<Object>> named_waitables_;
@@ -2437,6 +2441,26 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
     case Api::GetUserDefaultLangId:
         return static_cast<std::uint32_t>(::GetUserDefaultLangID());
+    case Api::CoInitialize:
+    case Api::CoUninitialize: {
+        const std::lock_guard lock(mutex_);
+        // Track apartment setup for the active guest thread without initializing native COM.
+        auto& count = active_guest_thread && active_guest_thread->owner == this ?
+            active_guest_thread->com_initializations : main_com_initializations_;
+        if (api == Api::CoUninitialize) {
+            if (count) {
+                --count;
+            }
+            return 0;
+        }
+        if (args[0]) {
+            return static_cast<std::uint32_t>(E_INVALIDARG);
+        }
+        if (count == std::numeric_limits<std::uint32_t>::max()) {
+            return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+        }
+        return count++ == 0 ? S_OK : S_FALSE;
+    }
     case Api::TlsAlloc:
     case Api::TlsGetValue:
     case Api::TlsSetValue:
