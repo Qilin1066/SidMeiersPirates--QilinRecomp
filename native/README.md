@@ -409,6 +409,24 @@ ctest --test-dir out/native-x64 -C Release -R '^pirates-(pcm-resampling|win32-me
 .\out\native-x64\native\Release\PiratesWin32MediaTests.exe --wasapi
 ```
 
+### WASAPI endpoint recovery lab
+
+Build the optional Windows x64 lab target and run its deterministic cursor control and live over-capacity probe.
+
+```powershell
+cmake --preset windows-x64 -DPIRATES_ENABLE_WASAPI_HARDWARE_TEST=ON
+cmake --build out/native-x64 --config Release --target PiratesWasapiHardwareProbe
+ctest --test-dir out/native-x64 -C Release -R '^pirates-wasapi-(hardware|handoff-control)$' --output-on-failure
+.\out\native-x64\native\Release\PiratesWasapiHardwareProbe.exe --watch-handoff=30 | Tee-Object wasapi-handoff.log
+```
+
+The passive watch accepts 1 to 120 seconds and submits silent PCM through the production WASAPI worker. It uses read-only queries for the default console render endpoint.
+
+1. Record the endpoint count and initial generation from `hardware_inventory` and `opened_generation`.
+2. Capture the log during a separately arranged default switch or disconnect and reconnect. Look for `external_default_observed` or `external_default_unavailable`.
+3. Verify `confirmed_after_external_transition` reports retirement in a newer generation on the observed endpoint. The watcher compares the production worker's selected endpoint with the default observed by the lab probe and omits both endpoint IDs from the log. The cumulative confirmed cursor must advance monotonically and `worker_joined` marks completed teardown.
+4. Record exit status 77 as a skipped hardware transition when the default endpoint is unavailable or stays unchanged during the watch. Record the lab action separately to document a physical disconnect.
+
 ## Guest execution traces
 
 `GuestHarness` writes one JSON object per line to a supplied stream. Faults record the guest EIP, EAX and ESP, the module and symbol when known, and the access details for memory faults. Windows exceptions include a separate host instruction address and exception code. Set `GuestTraceOptions::trace_import_calls` to include successful thunk calls and their return values.

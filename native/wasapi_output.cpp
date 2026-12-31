@@ -91,8 +91,9 @@ OpenStatus classify_open(HRESULT result) {
 }
 
 struct RenderStream {
-    RenderStream(std::uint64_t& generation, const WasapiOutput::ObservePadding& observe)
-        : generation_source(generation), observe_padding(observe) {
+    RenderStream(std::uint64_t& generation, const WasapiOutput::ObservePadding& observe,
+                 const WasapiOutput::ObserveEndpointOpen& on_open)
+        : generation_source(generation), observe_padding(observe), observe_open(on_open) {
         notice.Attach(new (std::nothrow) DefaultEndpointNotification);
     }
 
@@ -103,6 +104,7 @@ struct RenderStream {
     wasapi::RenderPackets packets;
     std::uint64_t& generation_source;
     const WasapiOutput::ObservePadding& observe_padding;
+    const WasapiOutput::ObserveEndpointOpen& observe_open;
     UINT32 capacity{};
     EndpointId selected_id{nullptr, &CoTaskMemFree};
     bool started{};
@@ -111,7 +113,16 @@ struct RenderStream {
     OpenStatus open() {
         const auto status = connect();
         started = status == OpenStatus::opened;
-        if (started) { packets.begin_stream(++generation_source); }
+        if (started) {
+            packets.begin_stream(++generation_source);
+            if (observe_open) {
+                try {
+                    observe_open(generation_source, selected_id ? std::wstring_view(selected_id.get()) : std::wstring_view{});
+                } catch (...) {
+                    return OpenStatus::failed;
+                }
+            }
+        }
         return status;
     }
 
@@ -200,7 +211,7 @@ private:
         result = enumerator->GetDefaultAudioEndpoint(render_flow, render_role, &endpoint);
         if (result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) { return OpenStatus::retry; }
         if (FAILED(result)) { return classify_open(result); }
-        if (watching) { selected_id = endpoint_id(*endpoint.Get()); }
+        if (watching || observe_open) { selected_id = endpoint_id(*endpoint.Get()); }
         result = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
                                     reinterpret_cast<void**>(client.GetAddressOf()));
         if (FAILED(result)) { return classify_open(result); }
@@ -231,7 +242,8 @@ private:
 
 class WasapiOutput::Impl final : public PcmOutput {
 public:
-    Impl(RenderAndSubmit render, ObservePadding observe) : render_(std::move(render)), observe_(std::move(observe)) {}
+    Impl(RenderAndSubmit render, ObservePadding observe, ObserveEndpointOpen observe_open = {})
+        : render_(std::move(render)), observe_(std::move(observe)), observe_open_(std::move(observe_open)) {}
 
     bool start() override {
         const std::lock_guard lock(start_mutex_);
@@ -250,7 +262,7 @@ public:
                 return;
             }
 
-            RenderStream stream(generation_, observe_);
+            RenderStream stream(generation_, observe_, observe_open_);
             bool reported = false;
             const auto publish = [&](StreamState state) {
                 state_ = state;
@@ -274,6 +286,7 @@ public:
 private:
     RenderAndSubmit render_;
     ObservePadding observe_;
+    ObserveEndpointOpen observe_open_;
     std::mutex start_mutex_;
     std::atomic<StreamState> state_{StreamState::stopped};
     // Only the current worker changes the generation. Start joins the old worker before creating another.
@@ -288,6 +301,10 @@ WasapiOutput WasapiOutput::with_submit(RenderAndSubmit render, ObservePadding ob
     return WasapiOutput(TransactionalTag{}, std::move(render), std::move(observe));
 }
 
+WasapiOutput WasapiOutput::with_submit(RenderAndSubmit render, ObservePadding observe, ObserveEndpointOpen observe_open) {
+    return WasapiOutput(TransactionalTag{}, std::move(render), std::move(observe), std::move(observe_open));
+}
+
 std::unique_ptr<PcmOutput> WasapiOutput::create_backend(PcmOutputCallbacks callbacks) {
     return std::make_unique<Impl>(
         [render = std::move(callbacks.render)](std::span<std::int16_t> samples, std::uint32_t padding, const Submit& submit) {
@@ -298,8 +315,8 @@ std::unique_ptr<PcmOutput> WasapiOutput::create_backend(PcmOutputCallbacks callb
         std::move(callbacks.observe_padding));
 }
 
-WasapiOutput::WasapiOutput(TransactionalTag, RenderAndSubmit render, ObservePadding observe)
-    : impl_(std::make_unique<Impl>(std::move(render), std::move(observe))) {}
+WasapiOutput::WasapiOutput(TransactionalTag, RenderAndSubmit render, ObservePadding observe, ObserveEndpointOpen observe_open)
+    : impl_(std::make_unique<Impl>(std::move(render), std::move(observe), std::move(observe_open))) {}
 WasapiOutput::~WasapiOutput() = default;
 bool WasapiOutput::start() { return impl_->start(); }
 

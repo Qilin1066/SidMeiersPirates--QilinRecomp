@@ -10,6 +10,8 @@
 #include <string_view>
 #include <thread>
 
+int run_wasapi_handoff_probe(std::string_view option);
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -133,7 +135,8 @@ void probe_default_endpoint() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc != 1) { return run_wasapi_handoff_probe(argc == 2 ? std::string_view(argv[1]) : std::string_view{}); }
     try {
         probe_default_endpoint();
         std::puts("PASS: silent WASAPI packet recovery and post-Stop padding on the default render endpoint");

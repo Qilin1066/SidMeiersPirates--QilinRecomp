@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string_view>
 
 namespace pirates {
 
@@ -21,9 +22,14 @@ public:
     using RenderAndSubmit = std::function<void(std::span<std::int16_t>, std::uint32_t padding_frames, const Submit&)>;
     // Delivers valid padding during endpoint recovery or after a failed buffer acquisition.
     using ObservePadding = PcmOutputCallbacks::ObservePadding;
+    // Runs on the worker after a successful open, before rendering that generation.
+    // The endpoint ID view lasts for the callback and is empty when identification is unavailable.
+    using ObserveEndpointOpen = std::function<void(std::uint64_t generation, std::wstring_view endpoint_id)>;
 
     explicit WasapiOutput(Render render);
     [[nodiscard]] static WasapiOutput with_submit(RenderAndSubmit render, ObservePadding observe = {});
+    [[nodiscard]] static WasapiOutput with_submit(RenderAndSubmit render, ObservePadding observe,
+                                                  ObserveEndpointOpen observe_open);
     [[nodiscard]] static std::unique_ptr<PcmOutput> create_backend(PcmOutputCallbacks callbacks);
     ~WasapiOutput();
     // Wait for the first endpoint. An established stream can accept playback while it reconnects.
@@ -31,7 +37,8 @@ public:
 
 private:
     struct TransactionalTag {};
-    WasapiOutput(TransactionalTag, RenderAndSubmit render, ObservePadding observe);
+    WasapiOutput(TransactionalTag, RenderAndSubmit render, ObservePadding observe,
+                 ObserveEndpointOpen observe_open = {});
     class Impl;
     std::unique_ptr<Impl> impl_;
 };
