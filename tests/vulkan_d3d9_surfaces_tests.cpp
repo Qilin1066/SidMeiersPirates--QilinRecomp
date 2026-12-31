@@ -146,6 +146,38 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             return call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, D3DRTYPE_SURFACE,
                                              format}) == S_OK;
         };
+        if (!fullscreen_queue && supports(D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8) &&
+            supports(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D16)) {
+            constexpr std::array<std::uint32_t, 14> depth_only{
+                4, 4, D3DFMT_A8R8G8B8, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D16, 0, 0, 0,
+            };
+            for (std::uint32_t index = 0; index < depth_only.size(); ++index) {
+                put(parameters + 4 * index, depth_only[index]);
+            }
+            require(call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8,
+                                               D3DFMT_D16}) == S_OK &&
+                        call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8,
+                                                  D3DFMT_D16}) == static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) &&
+                        call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                                   parameters, device_out}) == S_OK,
+                    "Owned Vulkan did not create its advertised windowed A8/D16 pair");
+            const auto device16 = get(device_out);
+            require(call(method(device16, 40), {device16, destination_out}) == S_OK,
+                    "Guest could not obtain its D16 attachment");
+            const auto depth16 = get(destination_out);
+            constexpr Pixels transparent{};
+            require(call(method(depth16, 12), {depth16, description_out}) == S_OK &&
+                        get(description_out) == D3DFMT_D16 && get(description_out + 8) == D3DUSAGE_DEPTHSTENCIL &&
+                        call(method(device16, 17), {device16, 0, 0, 0, 0}) == S_OK && frames.size() == 1 &&
+                        frames.back().bgra.size() == sizeof(transparent) &&
+                        std::memcmp(frames.back().bgra.data(), transparent.data(), sizeof(transparent)) == 0 &&
+                        call(method(depth16, 2), {depth16}) == 0 && call(method(device16, 2), {device16}) == 0,
+                    "Windowed guest A8/D16 lost its depth descriptor, attachment ownership or cleared frame");
+            std::puts("PASS: guest created the advertised Vulkan A8/D16 pair and presented its exact clear");
+            for (std::uint32_t index = 0; index < depth_only.size(); ++index) {
+                put(parameters + 4 * index, 0);
+            }
+        }
         if (supports(D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8) && supports(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D24S8)) {
             constexpr std::array<std::uint32_t, 2> color_formats{D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8};
             for (const auto format : color_formats) {
@@ -500,16 +532,17 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
 }
 
 void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
-                         std::uint32_t family) {
+                         std::uint32_t family, vk::Format depth_format) {
     using Usage = vk::ImageUsageFlagBits;
     using Aspect = vk::ImageAspectFlagBits;
     constexpr auto transfer = Usage::eTransferSrc | Usage::eTransferDst;
     constexpr VulkanSurfaceDesc color_desc{vk::Format::eB8G8R8A8Unorm, output_size, transfer | Usage::eColorAttachment};
-    constexpr VulkanSurfaceDesc depth_desc{vk::Format::eD24UnormS8Uint, output_size,
-                                           transfer | Usage::eDepthStencilAttachment};
+    const VulkanSurfaceDesc depth_desc{depth_format, output_size, transfer | Usage::eDepthStencilAttachment};
+    const bool has_stencil = depth_format == vk::Format::eD24UnormS8Uint;
     VulkanSurfaceStore store(physical, device);
     if (!store.supports(color_desc) || !store.supports(depth_desc)) {
-        std::puts("SKIP: exact paired attachment readback requires BGRA8 and D24S8");
+        std::puts(has_stencil ? "SKIP: exact paired attachment readback requires BGRA8 and D24S8"
+                              : "SKIP: exact paired attachment readback requires BGRA8 and D16");
         return;
     }
     const auto color_id = store.create(color_desc);
@@ -528,14 +561,20 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
                 queue.clear_attachments(depth, color, false, false) == invalid &&
                 queue.clear_attachments(color, depth, false, false, {}, {2.0f, 0}) == invalid,
             "Paired clear accepted a mismatched extent, reversed roles or out-of-range depth");
+    if (!has_stencil) {
+        require(depth->range().aspectMask == Aspect::eDepth &&
+                    queue.clear_attachments(color, depth, false, false, {}, {1.0f, 1}) == invalid,
+                "Paired depth-only clear accepted a stencil aspect or value");
+    }
 
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
     constexpr auto stencil_bytes = output_size.width * output_size.height;
     constexpr auto stencil_offset = 2 * sizeof(Pixels);
-    constexpr auto total_bytes = stencil_offset + stencil_bytes;
+    const auto depth_stride = has_stencil ? sizeof(std::uint32_t) : sizeof(std::uint16_t);
+    const auto total_bytes = sizeof(Pixels) + stencil_bytes * depth_stride + (has_stencil ? stencil_bytes : 0);
     for (const bool repeated : {false, true}) {
         const auto clear_color = repeated ? std::array{0.0f, 1.0f, 0.0f, 1.0f} : std::array{1.0f, 0.0f, 0.0f, 1.0f};
-        const auto stencil = repeated ? 0xc3u : 0x5au;
+        const auto stencil = has_stencil ? (repeated ? 0xc3u : 0x5au) : 0u;
         require(queue.clear_attachments(color, depth, repeated, repeated, {.float32 = clear_color},
                                         {repeated ? 0.0f : 1.0f, stencil}) == S_OK,
                 "Production paired attachment clear failed");
@@ -555,7 +594,9 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
         };
         copy(*color, Aspect::eColor, 0);
         copy(*depth, Aspect::eDepth, sizeof(Pixels));
-        copy(*depth, Aspect::eStencil, stencil_offset);
+        if (has_stencil) {
+            copy(*depth, Aspect::eStencil, stencil_offset);
+        }
         for (const auto* surface : {color.get(), depth.get()}) {
             image_barrier(command, *surface, Layout::eTransferSrcOptimal, Layout::eGeneral,
                           Stage::eCopy, Access::eTransferRead, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
@@ -568,20 +609,21 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
         command.end();
         submit(device, family, command);
         const auto* mapped = static_cast<const std::byte*>(readback.storage.mapMemory(0, total_bytes));
-        Pixels color_pixels{}, depth_pixels{};
-        std::array<std::byte, stencil_bytes> stencils{};
-        std::memcpy(color_pixels.data(), mapped, sizeof(color_pixels));
-        std::memcpy(depth_pixels.data(), mapped + sizeof(Pixels), sizeof(depth_pixels));
-        std::memcpy(stencils.data(), mapped + stencil_offset, stencils.size());
+        std::array<std::byte, stencil_offset + stencil_bytes> pixels{};
+        std::memcpy(pixels.data(), mapped, total_bytes);
         readback.storage.unmapMemory();
-        for (std::size_t index = 0; index < color_pixels.size(); ++index) {
-            require(color_pixels[index] == (repeated ? 0xff00ff00u : 0xffff0000u) &&
-                        (depth_pixels[index] & 0x00ffffffu) == (repeated ? 0u : 0x00ffffffu) &&
-                        std::to_integer<std::uint32_t>(stencils[index]) == stencil,
-                    "Paired clear BGRA, D24 or S8 readback did not match");
+        const auto depth_mask = has_stencil ? 0x00ffffffu : 0xffffu;
+        for (std::size_t index = 0; index < stencil_bytes; ++index) {
+            std::uint32_t depth_word{};
+            std::memcpy(&depth_word, pixels.data() + sizeof(Pixels) + index * depth_stride, depth_stride);
+            require(x86_abi::read32(pixels, index * 4) == (repeated ? 0xff00ff00u : 0xffff0000u) &&
+                        (depth_word & depth_mask) == (repeated ? 0u : depth_mask) &&
+                        (!has_stencil || std::to_integer<std::uint32_t>(pixels[stencil_offset + index]) == stencil),
+                    "Paired clear color or depth/stencil readback did not match");
         }
     }
-    std::puts("PASS: exact 16 BGRA, D24 and S8 texels from first-use and repeated paired attachment clears");
+    std::puts(has_stencil ? "PASS: exact 16 BGRA, D24 and S8 texels from first-use and repeated paired attachment clears"
+                          : "PASS: exact 16 BGRA and D16 texels from first-use and repeated depth-only paired clears");
 }
 
 void verify_implicit_color_alpha(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
@@ -683,7 +725,8 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
         if (adapter && (features & required) == required) {
             const auto device = create_device(physical, adapter->queue_family);
             verify_gpu(physical, device, adapter->queue_family, validation);
-            verify_paired_clear(physical, device, adapter->queue_family);
+            verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD16Unorm);
+            verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD24UnormS8Uint);
             verify_implicit_color_alpha(physical, device, adapter->queue_family);
             return;
         }

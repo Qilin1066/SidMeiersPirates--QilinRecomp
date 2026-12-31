@@ -74,8 +74,9 @@ struct ProbeBackend final : Win32D3d9Backend {
     }
 
     bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override {
-        return offer_pair && (color == D3DFMT_A8R8G8B8 || (offer_opaque_pair && color == D3DFMT_X8R8G8B8)) &&
-               depth == D3DFMT_D24S8;
+        return (offer_depth_only_pair && color == D3DFMT_A8R8G8B8 && depth == D3DFMT_D16) ||
+               (offer_pair && (color == D3DFMT_A8R8G8B8 || (offer_opaque_pair && color == D3DFMT_X8R8G8B8)) &&
+                depth == D3DFMT_D24S8);
     }
 
     std::unique_ptr<Win32D3d9Surface> create_surface(const Win32D3d9SurfaceDesc& description) override {
@@ -161,6 +162,7 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t frame_captures{};
     std::size_t frame_uploads{};
     bool offer_pair{};
+    bool offer_depth_only_pair{};
     bool offer_opaque_pair{};
     bool offer_lock{};
     bool fail_depth{};
@@ -877,6 +879,57 @@ void verify_factory_caps() {
               guest.method(factory, 2, {}) == 0 && !guest.backend->creations,
           "GetDeviceCaps created surfaces, retained an object or accepted a released device");
     std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
+}
+
+void verify_windowed_d16_pair() {
+    constexpr auto display = D3DFMT_X8R8G8B8;
+    constexpr auto color = D3DFMT_A8R8G8B8;
+    constexpr auto depth = D3DFMT_D16;
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, display};
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 3, color, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, depth, 0, 0, 0,
+    };
+    Fixture guest({desktop}, desktop);
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + 4 * index, params[index]);
+    }
+    const auto factory = guest.factory();
+    const auto match = [&](std::uint32_t target, std::uint32_t depth_format) {
+        return guest.method(factory, 12, {0, D3DDEVTYPE_HAL, display, target, depth_format});
+    };
+    const auto create = [&] {
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                         guest.parameters, guest.out});
+    };
+    check(match(color, depth) == not_available && create() == not_available && !guest.backend->creations,
+          "D16 pairing ignored backend support");
+    guest.backend->offer_depth_only_pair = true;
+    check(match(color, depth) == S_OK && match(display, depth) == not_available &&
+              match(color, D3DFMT_D24S8) == not_available && !guest.backend->creations,
+          "D16 pair query crossed its color and depth profile or allocated resources");
+    guest.put(guest.parameters + 12, 2);
+    check(create() == not_available && !guest.get(guest.out) && !guest.backend->creations,
+          "D16 pairing accepted a dual-buffer profile");
+    guest.put(guest.parameters + 12, 1);
+    guest.put(guest.parameters + 32, 0);
+    check(create() == invalid_call && !guest.get(guest.out) && !guest.backend->creations,
+          "D16 pairing accepted a fullscreen profile");
+    guest.put(guest.parameters + 32, 1);
+    guest.backend->pair_result = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    check(create() == guest.backend->pair_result && !guest.get(guest.out) && !guest.backend->live,
+          "A failed D16 clear published a device or leaked its attachments");
+    guest.backend->pair_result = S_OK;
+    check(create() == S_OK && guest.backend->live == 2, "Windowed A8/D16 CreateDevice failed");
+    const auto device = guest.get(guest.out);
+    check(guest.method(device, 40, {guest.out}) == S_OK, "Created device did not expose its D16 attachment");
+    const auto surface = guest.get(guest.out);
+    check(guest.method(surface, 12, {guest.scratch}) == S_OK && guest.get(guest.scratch) == depth &&
+              guest.get(guest.scratch + 8) == D3DUSAGE_DEPTHSTENCIL &&
+              guest.get(guest.scratch + 24) == 4 && guest.get(guest.scratch + 28) == 3 &&
+              guest.method(surface, 2, {}) == 0 && guest.method(device, 2, {}) == 0 &&
+              guest.method(factory, 2, {}) == 0 && !guest.backend->live,
+          "D16 lost its exact guest descriptor or lifetime");
+    std::puts("PASS: windowed A8/D16 supports exact depth-only descriptors and rolls back failed paired creation");
 }
 
 void verify_standalone_x8_targets() {
@@ -1770,6 +1823,7 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
+        verify_windowed_d16_pair();
         verify_standalone_x8_targets();
         verify_unbound_indices();
         verify_color_and_ownership();
