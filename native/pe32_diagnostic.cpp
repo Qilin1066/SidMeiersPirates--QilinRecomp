@@ -154,14 +154,22 @@ class DiagnosticDxDiag {
         Container container{};
     };
 
+    struct VersionLetter {
+        static constexpr std::uint32_t max_bytes = 256;
+        std::array<std::byte, max_bytes> bytes{};
+        std::uint32_t size{};
+    };
+
     struct VersionResult {
         HRESULT status = E_FAIL;
         std::uint32_t value{};
+        std::optional<VersionLetter> letter{};
     };
 
     struct VersionProperty {
         std::string_view guest_name;
         const wchar_t* host_name;
+        VARTYPE type;
     };
 
     static constexpr GUID provider_class{0xa65b8071, 0x3bfe, 0x4213, {0x9a, 0x5b, 0x49, 0x1d, 0xa4, 0x46, 0x1c, 0xa7}};
@@ -181,16 +189,21 @@ class DiagnosticDxDiag {
     static constexpr std::uint32_t object_offset = 128;
     static constexpr std::uint32_t object_size = sizeof(std::uint32_t);
     static constexpr std::uint32_t max_objects = 128;
+    static constexpr std::uint32_t string_offset = object_offset + max_objects * object_size;
+    static constexpr std::uint32_t bstr_prefix_size = sizeof(std::uint32_t);
     static constexpr std::string_view system_info_name = "DxDiag_SystemInfo";
     static constexpr std::array version_properties{
-        VersionProperty{"dwDirectXVersionMajor", L"dwDirectXVersionMajor"},
-        VersionProperty{"dwDirectXVersionMinor", L"dwDirectXVersionMinor"},
+        VersionProperty{"dwDirectXVersionMajor", L"dwDirectXVersionMajor", VT_UI4},
+        VersionProperty{"dwDirectXVersionMinor", L"dwDirectXVersionMinor", VT_UI4},
+        VersionProperty{"szDirectXVersionLetter", L"szDirectXVersionLetter", VT_BSTR},
     };
     using VersionResults = std::array<VersionResult, version_properties.size()>;
-    static_assert(object_offset + max_objects * object_size <= DiagnosticCpu::com_size);
+    static_assert(string_offset < DiagnosticCpu::com_size && sizeof(wchar_t) == 2);
 
 public:
-    DiagnosticDxDiag(std::uint32_t base, const X86Memory& memory) : base_(base) {
+    DiagnosticDxDiag(std::uint32_t base, const X86Memory& memory)
+        : base_(base), strings_(memory.write(base + string_offset, DiagnosticCpu::com_size - string_offset),
+                                base + string_offset) {
         write_vtable(Interface::provider, provider_methods, memory);
         write_vtable(Interface::container, container_methods, memory);
     }
@@ -236,6 +249,19 @@ public:
             return pirates::Win32ThunkDescription{"dxdiagn.dll", thunk->method->name, interface_name(thunk->type)};
         }
         return std::nullopt;
+    }
+
+    std::uint32_t clear_bstr(X86ThreadState& thread, const X86Memory& memory, std::uint32_t address) {
+        const auto pointer = pirates::x86_abi::read32(memory.read(address, 12), 8);
+        const auto tag = checked_output(memory, address, sizeof(VARTYPE));
+        if (pointer) {
+            if (pointer < bstr_prefix_size || strings_.free(pointer - bstr_prefix_size) != pirates::GuestHeapStatus::ok) {
+                return static_cast<std::uint32_t>(E_INVALIDARG);
+            }
+            thread.last_error = ERROR_SUCCESS;
+        }
+        std::ranges::fill(tag, std::byte{});
+        return S_OK;
     }
 
     // Nullopt delegates unrelated tokens to the ordinary diagnostic dispatcher.
@@ -500,12 +526,26 @@ private:
         }
 
         for (std::size_t index = 0; index < version_properties.size(); ++index) {
+            const auto& property = version_properties[index];
             VARIANT value{};
-            status = system->GetProp(version_properties[index].host_name, &value);
-            if (SUCCEEDED(status) && V_VT(&value) != VT_UI4) {
-                status = DISP_E_TYPEMISMATCH;
+            auto& result = results[index];
+            result.status = system->GetProp(property.host_name, &value);
+            if (SUCCEEDED(result.status)) {
+                if (V_VT(&value) != property.type) {
+                    result.status = DISP_E_TYPEMISMATCH;
+                } else if (property.type == VT_UI4) {
+                    result.value = V_UI4(&value);
+                } else if (const auto bstr = V_BSTR(&value)) {
+                    const auto length = ::SysStringByteLen(bstr);
+                    if (length > VersionLetter::max_bytes || length % sizeof(wchar_t)) {
+                        result.status = E_UNEXPECTED;
+                    } else {
+                        auto& letter = result.letter.emplace();
+                        letter.size = length;
+                        std::memcpy(letter.bytes.data(), bstr, length);
+                    }
+                }
             }
-            results[index] = {status, SUCCEEDED(status) ? V_UI4(&value) : 0u};
             ::VariantClear(&value);
         }
         return results;
@@ -533,9 +573,23 @@ private:
         }
         const auto& version = (*versions_)[index];
         if (SUCCEEDED(version.status)) {
+            const auto type = version_properties[index].type;
+            auto value = version.value;
+            if (version.letter) {
+                const auto& letter = *version.letter;
+                constexpr std::uint32_t overhead = bstr_prefix_size + sizeof(wchar_t);
+                const auto allocation = strings_.allocate(letter.size + overhead, true);
+                if (allocation.status != pirates::GuestHeapStatus::ok) {
+                    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+                }
+                const auto storage = memory.write(allocation.address, letter.size + overhead);
+                pirates::x86_abi::write32(storage, 0, letter.size);
+                std::memcpy(storage.data() + bstr_prefix_size, letter.bytes.data(), letter.size);
+                value = allocation.address + bstr_prefix_size;
+            }
             std::ranges::fill(output, std::byte{});
-            pirates::x86_abi::write32(output, 0, VT_UI4);
-            pirates::x86_abi::write32(output, 8, version.value);
+            pirates::x86_abi::write32(output, 0, type);
+            pirates::x86_abi::write32(output, 8, value);
         }
         return static_cast<std::uint32_t>(version.status);
     }
@@ -564,6 +618,7 @@ private:
     }
 
     const std::uint32_t base_;
+    pirates::GuestHeap strings_;
     std::array<Object, max_objects> objects_{};
     std::optional<VersionResults> versions_;
 };
@@ -2248,6 +2303,8 @@ int wmain(int argc, wchar_t** argv) {
                         if (type == VT_UI4) {
                             // Only the type is cleared for this non-owning value.
                             std::ranges::fill(guest.write(args[0], sizeof(type)), std::byte{});
+                        } else if (type == VT_BSTR) {
+                            return dxdiag.clear_bstr(result, guest, args[0]);
                         } else if (type != VT_EMPTY) {
                             unsupported = type;
                         }

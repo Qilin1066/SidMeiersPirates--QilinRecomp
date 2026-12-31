@@ -2938,6 +2938,17 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                    expected_versions=None):
     fixture(path)
     image = bytearray(path.read_bytes())
+    letter_query = mode.startswith("system-letter")
+    oleaut_iat = IDATA_RVA + 0x90
+    oleaut_name_offset = 0x80
+    if letter_query:
+        struct.pack_into("<I", image, 0x80 + 24 + 108, 80)
+        struct.pack_into("<I", image, IDATA_RAW, IDATA_RVA + 0x50)
+        image[IDATA_RAW + 60:IDATA_RAW + 80] = bytes(20)
+        struct.pack_into("<5I", image, IDATA_RAW + 40, IDATA_RVA + 0x70, 0, 0,
+                         RELOC_RVA + oleaut_name_offset, oleaut_iat)
+        for table in (0x70, 0x90):
+            struct.pack_into("<2I", image, IDATA_RAW + table, 0x80000009, 0)
     names = {
         0xB0: b"ole32.dll\0",
         0xD0: b"\0\0CoInitialize\0",
@@ -2948,7 +2959,7 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
     }
     for offset, name in names.items():
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(name)] = name
-    for table in (0x40, 0x80):
+    for table in (0x50 if letter_query else 0x40, 0x80):
         struct.pack_into("<4I", image, IDATA_RAW + table, *(IDATA_RVA + value for value in (0xD0, 0xE8, 0x100)), 0)
     for table in (0x60, 0xA0):
         struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0x120, IDATA_RVA + 0x140, 0)
@@ -2976,11 +2987,13 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                          for value in request_names)
 
     # Hold interface pointers and out slots in a guest stack frame independent of stdcall cleanup.
-    code = bytearray(bytes.fromhex("89e583ec4089e3"))  # mov ebp,esp / sub esp,64 / mov ebx,esp
+    frame_size = 80 if letter_query else 64
+    code = bytearray(bytes.fromhex("89e583ec") + bytes((frame_size,)) + bytes.fromhex("89e3"))
     relocations = []
     provider, first_root, second_root, query, local_params = 0, 4, 8, 12, 32
     marker = REGISTER_MARKER
     unsupported_return = None
+    expected_last_error = 6
 
     def address(opcode, rva):
         code.extend(opcode)
@@ -3065,6 +3078,31 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
         else:
             address(b"\x68", RELOC_RVA + request_offset + sum(map(len, request_data[:index])))
 
+    def letter_variant(destination, *, full_layout=False):
+        values = (0xA5A50000, 0xA5A5A5A5, 0x5A5A5A5A, 0x5A5A5A5A)
+        for index, value in enumerate(values if full_layout else values[:1]):
+            set_local(destination + 4 * index, value)
+        local(destination)
+        push_request()
+        method(second_root, 8)
+        status, text = expected_versions[request_name]
+        expect_eax(status)
+        if text is not None:
+            present, _ = text
+            expect_local(destination, 8)
+            if full_layout:
+                expect_local(destination + 4, 0)
+                expect_local(destination + 8, 0, equal=not present)
+                expect_local(destination + 12, 0)
+        elif full_layout:
+            for index, value in enumerate(values):
+                expect_local(destination + 4 * index, value)
+
+    def clear_variant(destination, status=0):
+        local(destination)
+        call(oleaut_iat)
+        expect_eax(status)
+
     push(0)
     call(KERNEL_IAT + 4)  # CloseHandle(NULL) sets guest LastError=6.
     if mode == "activation":
@@ -3142,11 +3180,11 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                 expect(bytes.fromhex("833800"))  # Retired root vptr was cleared.
                 code.extend(bytes.fromhex("50ffd6"))  # A cached Release on retired this is safe.
                 expect_eax(0x80070057)
-            elif mode in ("system-info", "system-property") or version_query:
-                if not version_query:
+            elif mode in ("system-info", "system-property") or version_query or letter_query:
+                if not version_query and not letter_query:
                     get_child(first_root, second_root, wrong_child_name, 0x80070057)
                 get_child(first_root, second_root, child_name, 0)
-                if not version_query:
+                if not version_query and not letter_query:
                     code.extend(bytes.fromhex("8b4304"))
                     expect(bytes.fromhex("394308"), equal=False)
                 for receiver in (provider, first_root):
@@ -3188,6 +3226,53 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                             expect_local(offset, value)
                     method(second_root, 2)
                     expect_eax(0)
+                elif mode == "system-letter-readonly":
+                    address(b"\x68", params)
+                    push_request()
+                    method(second_root, 8)
+                    code.extend(bytes.fromhex("0f0b"))
+                elif letter_query:
+                    first_variant, second_variant = local_params, local_params + 16
+                    _, response = expected_versions[request_name]
+                    layout = mode == "system-letter-layout"
+                    if layout:
+                        set_local(first_variant - 4, 0x13579BDF)
+                        set_local(first_variant + 16, 0x2468ACE0)
+                    letter_variant(first_variant, full_layout=layout)
+                    if response is not None and response[0]:
+                        _, text = response
+                        code.extend(bytes.fromhex("8b73") + bytes((first_variant + 8,)))  # ESI = first BSTR.
+                        if layout:
+                            expect(bytes.fromhex("817efc") + struct.pack("<I", len(text)))
+                            for index, (unit,) in enumerate(struct.iter_unpack("<H", text + b"\0\0")):
+                                expect(bytes.fromhex("66817e") + struct.pack("<BH", index * 2, unit))
+                            clear_variant(first_variant)
+                            expect_local(first_variant, 0)
+                        else:
+                            letter_variant(second_variant)
+                            expect(bytes.fromhex("3973") + bytes((second_variant + 8,)), equal=False)
+                            set_local(first_variant, 0xA5A50008)
+                            set_local(first_variant + 4, 0xA5A5A5A5)
+                            set_local(first_variant + 12, 0x5A5A5A5A)
+                            clear_variant(first_variant)
+                            expect_local(first_variant, 0xA5A50000)
+                            expect_local(first_variant + 4, 0xA5A5A5A5)
+                            expect(bytes.fromhex("3973") + bytes((first_variant + 8,)))
+                            expect_local(first_variant + 12, 0x5A5A5A5A)
+                            set_local(first_variant, 0xA5A50008)
+                            clear_variant(first_variant, 0x80070057)
+                            expect_local(first_variant, 0xA5A50008)
+                            clear_variant(second_variant)
+                            expect_local(second_variant, 0)
+                        expected_last_error = 0
+                    elif response is not None:
+                        clear_variant(first_variant)
+                        expect_local(first_variant, 0)
+                    if layout:
+                        expect_local(first_variant - 4, 0x13579BDF)
+                        expect_local(first_variant + 16, 0x2468ACE0)
+                    method(second_root, 2)
+                    expect_eax(0)
                 else:
                     local(local_params)
                     push_request()
@@ -3208,17 +3293,21 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                 code.extend(bytes.fromhex("0f0b"))  # No successful continuation for unsupported queries.
     call(FIXTURE_IAT + 4)
     call(KERNEL_IAT)
-    expect_eax(6)
+    expect_eax(expected_last_error)
     expect(bytes.fromhex("39dc"))  # All COM calls left stdcall stack balance.
     code.extend(bytes.fromhex("89ec31c0c3"))
     assert len(code) <= IDATA_RAW - TEXT_RAW, len(code)
     write_kernel_fixture(path, image, code, relocations)
-    if (mode in ("unsupported", "system-property") or version_query) and not isinstance(request_name, int):
+    if (mode in ("unsupported", "system-property") or version_query or letter_query) and not isinstance(request_name, int):
         data = b"".join(request_data)
         image = bytearray(path.read_bytes())
         offset = RELOC_RAW + request_offset
         assert offset + len(data) <= len(image)
         image[offset:offset + len(data)] = data
+        if letter_query:
+            name = b"oleaut32.dll\0"
+            offset = RELOC_RAW + oleaut_name_offset
+            image[offset:offset + len(name)] = name
         path.write_bytes(image)
     return unsupported_return
 
@@ -3256,14 +3345,14 @@ def test_dxdiag(exe, root):
                 assert "requested_name" not in event, event
             else:
                 assert event["requested_name"] == expected, event
-    continuation = dxdiag_fixture(target, "system-property", request_name="szDirectXVersionLetter")
+    continuation = dxdiag_fixture(target, "system-property", request_name="szDirectXVersionEnglish")
     for options in (("--strict-stubs",), ()):
         result = invoke(exe, target, report, *options)
         event, = map(json.loads, result.stderr.splitlines())
         assert result.returncode == 1 and report_rows(report) == [], event
         assert event["event"] == "unsupported_dxdiag_method" and event["symbol"] == "GetProp", event
         assert int(event["guest_return"], 16) == continuation, event
-        assert (event["container_name"], event["requested_name"]) == ("DxDiag_SystemInfo", "szDirectXVersionLetter"), event
+        assert (event["container_name"], event["requested_name"]) == ("DxDiag_SystemInfo", "szDirectXVersionEnglish"), event
     print("PASS: diagnostic DxDiag COM lifetime, exact SystemInfo child and bounded named-query stops")
 
 
@@ -3282,6 +3371,8 @@ def native_dxdiag_versions(properties):
     ole32.CoCreateInstance.argtypes = [ptr, ptr, ctypes.c_uint32, ptr, ctypes.POINTER(ptr)]
     ole32.CoCreateInstance.restype = hresult
     oleaut32.VariantClear.argtypes = [ptr]
+    oleaut32.SysStringByteLen.argtypes = [ptr]
+    oleaut32.SysStringByteLen.restype = ctypes.c_uint32
     provider_id = (ctypes.c_ubyte * 16).from_buffer_copy(bytes.fromhex("b04c6b9cf823cc49a3ed45a55000a6d2"))
     class_id = (ctypes.c_ubyte * 16).from_buffer_copy(bytes.fromhex("71805ba6fe3b13429a5b491da4461ca7"))
 
@@ -3316,8 +3407,17 @@ def native_dxdiag_versions(properties):
         for property_name in properties:
             status = method(system, 8, hresult, (ctypes.c_wchar_p, ptr), property_name, value)
             tag, scalar = struct.unpack_from("<H6xI", value)
-            results[property_name] = ((status & 0xFFFFFFFF, None) if status < 0 else
-                                      (status, scalar) if tag == 19 else (0x80020005, None))
+            if status < 0:
+                results[property_name] = status & 0xFFFFFFFF, None
+            elif property_name == "szDirectXVersionLetter":
+                if tag == 8:
+                    pointer = struct.unpack_from("P", value, 8)[0]
+                    text = ctypes.string_at(pointer, oleaut32.SysStringByteLen(pointer)) if pointer else b""
+                    results[property_name] = status, (bool(pointer), text)
+                else:
+                    results[property_name] = 0x80020005, None
+            else:
+                results[property_name] = (status, scalar) if tag == 19 else (0x80020005, None)
             oleaut32.VariantClear(value)
         return results
     finally:
@@ -3344,6 +3444,24 @@ def test_dxdiag_versions(exe, root):
         else:
             assert event == {"event": "execution_complete", "guest_exit_code": 0}, event
     print(f"PASS: diagnostic DxDiag DirectX major and minor variants match native HRESULT and values {expected}")
+
+
+
+def test_dxdiag_letter(exe, root):
+    target = root / "dxdiag-letter.exe"
+    report = root / "dxdiag-letter-stubs.hpp"
+    request = "szDirectXVersionLetter"
+    expected = native_dxdiag_versions((request,))
+    for mode in ("system-letter-layout", "system-letter-lifetime"):
+        dxdiag_fixture(target, mode, request_name=request, expected_versions=expected)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
+    dxdiag_fixture(target, "system-letter-readonly", request_name=request, expected_versions=expected)
+    result = invoke(exe, target, report, "--strict-stubs")
+    event, = map(json.loads, result.stderr.splitlines())
+    assert result.returncode == 1 and report_rows(report) == [], event
+    assert event["event"] == "invalid_guest_memory" and event["access"] == "write" and event["size"] == 16, event
+    print(f"PASS: diagnostic DxDiag version letter BSTR wire, native text and owned lifetime {expected}")
 
 
 def variant_init_fixture(path, mode):
@@ -3425,7 +3543,7 @@ def test_variant_init(exe, root):
 
 
 
-def variant_clear_fixture(path, mode, tag):
+def variant_clear_fixture(path, mode, tag, *, bstr_pointer=None, expected_status=0):
     variant_init_fixture(path, "ordinary")
     image = bytearray(path.read_bytes())
     for table in (0x40, 0x80):
@@ -3447,7 +3565,8 @@ def variant_clear_fixture(path, mode, tag):
     address(bytes.fromhex("ff15"), KERNEL_IAT + 4)  # Set LastError only in the guest.
     if mode == "ordinary":
         guards = {1: 0x13579BDF, 21: 0x2468ACE0}
-        fills = {5: 0xA5A50000 | tag, 9: 0x5A5A5A5A, 13: 0xBB223344, 17: 0xCCDDFF11}
+        pointer = 0xBB223344 if bstr_pointer is None else bstr_pointer
+        fills = {5: 0xA5A50000 | tag, 9: 0x5A5A5A5A, 13: pointer, 17: 0xCCDDFF11}
         for offset, value in (guards | fills).items():
             code.extend(bytes.fromhex("c74424") + struct.pack("<BI", offset, value))
         code.extend(bytes.fromhex("8d44240550"))  # Unaligned destination at [esp+5].
@@ -3463,9 +3582,10 @@ def variant_clear_fixture(path, mode, tag):
         code.extend(bytes.fromhex("6a00"))
     address(bytes.fromhex("ff15"), FIXTURE_IAT)
     continuation = IMAGE_BASE + TEXT_RVA + len(code)
-    expect(bytes.fromhex("85c0"))  # S_OK
+    expect(b"\x3d" + struct.pack("<I", expected_status))
     if mode == "ordinary":
-        fills[5] = 0xA5A50000
+        if expected_status == 0:
+            fills[5] = 0xA5A50000
         for offset, value in (guards | fills).items():
             expect(bytes.fromhex("817c24") + struct.pack("<BI", offset, value))
     elif mode == "boundary":
@@ -3497,7 +3617,11 @@ def test_variant_clear(exe, root):
         if address is None:
             address = int(event["esp"], 16) + 43  # 32 locals + argument and return + 3 bytes.
         assert int(event["guest_address"], 16) == address, event
-    for tag in (8, 13, 0x4013):
+    for pointer, status in ((0, 0), (IMAGE_BASE + IDATA_RVA + 0x160, 0x80070057), (0x10000, 0x80070057)):
+        variant_clear_fixture(target, "ordinary", 8, bstr_pointer=pointer, expected_status=status)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (pointer, result.stderr)
+    for tag in (13, 0x4013):
         continuation = variant_clear_fixture(target, "ordinary", tag)
         for options in (("--strict-stubs",), ()):
             result = invoke(exe, target, report, *options)
@@ -3793,6 +3917,7 @@ def main():
         test_com_creation_metadata(exe, root)
         test_dxdiag(exe, root)
         test_dxdiag_versions(exe, root)
+        test_dxdiag_letter(exe, root)
         test_variant_init(exe, root)
         test_variant_clear(exe, root)
 
