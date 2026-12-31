@@ -785,6 +785,7 @@ public:
                        const X86Memory& memory);
 
     bool post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
+    bool owns_live_top_level_window(std::uint32_t guest_window);
     void post_primary_host_window_message(const HostWindowMessage& message);
 
     Win32Trace* trace() const noexcept { return trace_; }
@@ -1529,6 +1530,12 @@ std::uint32_t Win32Thunks::Impl::cursor_call(Api api, std::uint32_t address, con
 bool Win32Thunks::Impl::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     const std::lock_guard lock(mutex_);
     return enqueue_host_window_message(guest_window, message);
+}
+
+bool Win32Thunks::Impl::owns_live_top_level_window(std::uint32_t guest_window) {
+    const std::lock_guard lock(mutex_);
+    const auto window = windows_.find(guest_window);
+    return window != windows_.end() && !window->second.parent && !window->second.destroying;
 }
 
 void Win32Thunks::Impl::post_primary_host_window_message(const HostWindowMessage& message) {
@@ -2653,6 +2660,10 @@ void Win32Thunks::shutdown_guest_threads() noexcept {
 
 bool Win32Thunks::post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message) {
     return impl_->post_host_window_message(guest_window, message);
+}
+
+bool Win32Thunks::owns_live_top_level_window(std::uint32_t guest_window) const {
+    return impl_->owns_live_top_level_window(guest_window);
 }
 
 void Win32Thunks::post_primary_host_window_message(const HostWindowMessage& message) {

@@ -1828,6 +1828,8 @@ void destroy_windows(const std::filesystem::path& root) {
     constexpr auto fields = Guest::data + 1;
     Win32Thunks runtime(root, [&](const X86WindowMessage& event) {
         order.emplace_back(event.window, event.message);
+        check(!thunks->owns_live_top_level_window(event.window),
+              "A window pending destruction remained eligible for presentation");
         check(callback_guest.call(*thunks, "GetClientRect", {event.window, fields}) == TRUE,
               "The window handle expired before its destruction handler returned");
         if (event.window == parent && event.message == WM_DESTROY) {
@@ -1852,15 +1854,23 @@ void destroy_windows(const std::filesystem::path& root) {
     const auto grandchild = create(child);
     const auto other = create(0);
     check(parent && child && grandchild && other, "DestroyWindow fixture creation failed");
+    const Win32Thunks foreign(root);
+    check(runtime.owns_live_top_level_window(parent) && runtime.owns_live_top_level_window(other) &&
+          !runtime.owns_live_top_level_window(child) && !runtime.owns_live_top_level_window(grandchild) &&
+          !runtime.owns_live_top_level_window(0) && !runtime.owns_live_top_level_window(0xffffffffu) &&
+          !foreign.owns_live_top_level_window(parent), "Guest top-level window ownership check accepted the wrong token");
 
     std::uint32_t result = TRUE, error = 0;
+    bool live_on_nonowner{};
     std::jthread nonowner([&] {
         Guest unrelated;
+        live_on_nonowner = runtime.owns_live_top_level_window(parent);
         result = unrelated.call(runtime, "DestroyWindow", {parent});
         error = unrelated.cpu.last_error;
     });
     nonowner.join();
-    check(result == FALSE && error == ERROR_ACCESS_DENIED && order.empty(), "Wrong thread destroyed a window");
+    check(live_on_nonowner && result == FALSE && error == ERROR_ACCESS_DENIED && order.empty(),
+          "Cross-thread membership and destruction permissions disagreed");
 
     check(guest.call(runtime, "GetClipCursor", {fields}) == TRUE, "Guest desktop bounds were unavailable");
     const auto desktop_left = guest.get(fields);
@@ -1875,6 +1885,8 @@ void destroy_windows(const std::filesystem::path& root) {
           guest.call(runtime, "PostMessageA", {other, WM_APP + 1u, 0, 0}) == TRUE,
           "Could not prepare window queue and cursor state");
     check(guest.call(runtime, "DestroyWindow", {parent}) == TRUE, "Owning thread could not destroy its window tree");
+    check(!runtime.owns_live_top_level_window(parent) && runtime.owns_live_top_level_window(other),
+          "Destruction left a stale presentation token or invalidated an unrelated top-level window");
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> expected{
         {parent, WM_DESTROY}, {child, WM_DESTROY}, {grandchild, WM_DESTROY},
         {grandchild, WM_NCDESTROY}, {child, WM_NCDESTROY}, {parent, WM_NCDESTROY}};

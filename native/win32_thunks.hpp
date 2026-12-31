@@ -103,6 +103,9 @@ public:
     // May be called on the presenter thread while this thunk table is alive.
     [[nodiscard]] bool post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
 
+    // Snapshot of this sandbox's live top-level guest windows, independent of caller thread and focus.
+    [[nodiscard]] bool owns_live_top_level_window(std::uint32_t guest_window) const;
+
     // Routes presenter input to the primary top-level guest window. A host close queues thread quit.
     void post_primary_host_window_message(const HostWindowMessage& message);
 
