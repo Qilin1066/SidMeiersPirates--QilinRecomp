@@ -2939,6 +2939,7 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
     fixture(path)
     image = bytearray(path.read_bytes())
     letter_query = mode.startswith("system-letter")
+    length_query = mode.startswith("system-letter-length")
     oleaut_iat = IDATA_RVA + 0x90
     oleaut_name_offset = 0x80
     if letter_query:
@@ -2948,7 +2949,7 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
         struct.pack_into("<5I", image, IDATA_RAW + 40, IDATA_RVA + 0x70, 0, 0,
                          RELOC_RVA + oleaut_name_offset, oleaut_iat)
         for table in (0x70, 0x90):
-            struct.pack_into("<2I", image, IDATA_RAW + table, 0x80000009, 0)
+            struct.pack_into("<3I", image, IDATA_RAW + table, 0x80000009, 0x80000007 if length_query else 0, 0)
     names = {
         0xB0: b"ole32.dll\0",
         0xD0: b"\0\0CoInitialize\0",
@@ -3224,6 +3225,48 @@ def dxdiag_fixture(path, mode, *, unsupported_slot=None, request_name="DxDiag_Di
                             expect_local(local_params + 4 * index, value)
                         for offset, value in guards.items():
                             expect_local(offset, value)
+                    method(second_root, 2)
+                    expect_eax(0)
+                elif length_query:
+                    _, response = expected_versions[request_name]
+                    length_iat = oleaut_iat + 4
+                    push(0)
+                    call(length_iat)
+                    expect_eax(0)
+                    letter_variant(local_params)
+                    if response is not None and response[0]:
+                        byte_count = len(response[1])
+                        code.extend(bytes.fromhex("8b73") + bytes((local_params + 8,)))
+                        if mode == "system-letter-length":
+                            expected_length = byte_count // 2
+                            code.extend(b"\x56")
+                            call(length_iat)
+                            expect_eax(expected_length)
+                            expect(bytes.fromhex("817efc") + struct.pack("<I", byte_count))
+                            if byte_count:
+                                code.extend(bytes.fromhex("66c7060000"))  # Blank first unit; the length is prefixed.
+                                code.extend(b"\x56")
+                                call(length_iat)
+                                expect_eax(expected_length)
+                                expect(bytes.fromhex("66833e00"))
+                            expect(bytes.fromhex("817efc") + struct.pack("<I", byte_count))
+                            expect(bytes.fromhex("3973") + bytes((local_params + 8,)))
+                            call(KERNEL_IAT)
+                            expect_eax(6)
+                            clear_variant(local_params)
+                            expected_last_error = 0
+                        else:
+                            if mode == "system-letter-length-stale":
+                                clear_variant(local_params)
+                            elif mode == "system-letter-length-interior":
+                                code.extend(bytes.fromhex("83c602"))
+                            else:
+                                assert mode == "system-letter-length-prefix"
+                                code.extend(bytes.fromhex("c746fc") + struct.pack("<I", byte_count + 2))
+                            code.extend(b"\x56")
+                            call(length_iat)
+                            unsupported_return = IMAGE_BASE + TEXT_RVA + len(code)
+                            code.extend(bytes.fromhex("0f0b"))
                     method(second_root, 2)
                     expect_eax(0)
                 elif mode == "system-letter-readonly":
@@ -3633,6 +3676,57 @@ def test_variant_clear(exe, root):
     print("PASS: diagnostic OleAut32 VariantClear scalar tag, read-only EMPTY, exact boundaries and typed ownership stops")
 
 
+def sys_string_len_fixture(path, *, foreign=None):
+    variant_init_fixture(path, "ordinary")
+    image = bytearray(path.read_bytes())
+    for table in (0x40, 0x80):
+        struct.pack_into("<I", image, IDATA_RAW + table, 0x80000007)
+    code = bytearray(bytes.fromhex("89e56a00ff15"))  # mov ebp,esp / CloseHandle(NULL)
+    relocations = [0x3000 | len(code)]
+    code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT + 4))
+    code.extend(b"\x68" + struct.pack("<I", foreign or 0) + bytes.fromhex("ff15"))
+    relocations.append(0x3000 | len(code))
+    code.extend(struct.pack("<I", IMAGE_BASE + FIXTURE_IAT))
+    continuation = IMAGE_BASE + TEXT_RVA + len(code)
+    code.extend(bytes.fromhex("85c074020f0bff15"))  # SysStringLen(NULL) == 0 / GetLastError()
+    relocations.append(0x3000 | len(code))
+    code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+    code.extend(bytes.fromhex("83f80674020f0b39ec74020f0b31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+    return continuation
+
+
+def test_sys_string_len(exe, root):
+    target = root / "sys-string-len.exe"
+    report = root / "sys-string-len-stubs.hpp"
+    request = "szDirectXVersionLetter"
+    expected = native_dxdiag_versions((request,))
+    sys_string_len_fixture(target)
+    result = invoke(exe, target, report, "--strict-stubs")
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+    dxdiag_fixture(target, "system-letter-length", request_name=request, expected_versions=expected)
+    result = invoke(exe, target, report, "--strict-stubs")
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+
+    def expect_rejected(continuation):
+        for options in (("--strict-stubs",), ()):
+            result = invoke(exe, target, report, *options)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(report) == [], event
+            assert event["event"] == "unsupported_bstr_pointer" and event["severity"] == "fatal", event
+            assert (event["module"], event["symbol"], event["ordinal"]) == ("oleaut32.dll", "SysStringLen", 7), event
+            assert int(event["guest_return"], 16) == continuation, event
+
+    for pointer in (IMAGE_BASE + IDATA_RVA + 0x160, 0x10000):
+        expect_rejected(sys_string_len_fixture(target, foreign=pointer))
+    if expected[request][1] is not None and expected[request][1][0]:
+        for failure in ("stale", "interior", "prefix"):
+            continuation = dxdiag_fixture(target, f"system-letter-length-{failure}",
+                                           request_name=request, expected_versions=expected)
+            expect_rejected(continuation)
+    print("PASS: diagnostic OleAut32 SysStringLen ordinal, native length, stable bytes and checked ownership")
+
+
 def test_thunk_entry_trace(exe, root):
     target = root / "trace-message.exe"
     report = root / "trace-message.hpp"
@@ -3920,6 +4014,7 @@ def main():
         test_dxdiag_letter(exe, root)
         test_variant_init(exe, root)
         test_variant_clear(exe, root)
+        test_sys_string_len(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)

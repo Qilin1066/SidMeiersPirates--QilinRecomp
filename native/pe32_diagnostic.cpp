@@ -160,6 +160,11 @@ class DiagnosticDxDiag {
         std::uint32_t size{};
     };
 
+    struct LiveString {
+        std::uint32_t pointer{};
+        std::uint32_t byte_length{};
+    };
+
     struct VersionResult {
         HRESULT status = E_FAIL;
         std::uint32_t value{};
@@ -191,6 +196,7 @@ class DiagnosticDxDiag {
     static constexpr std::uint32_t max_objects = 128;
     static constexpr std::uint32_t string_offset = object_offset + max_objects * object_size;
     static constexpr std::uint32_t bstr_prefix_size = sizeof(std::uint32_t);
+    static constexpr std::size_t max_strings = 128;
     static constexpr std::string_view system_info_name = "DxDiag_SystemInfo";
     static constexpr std::array version_properties{
         VersionProperty{"dwDirectXVersionMajor", L"dwDirectXVersionMajor", VT_UI4},
@@ -255,13 +261,31 @@ public:
         const auto pointer = pirates::x86_abi::read32(memory.read(address, 12), 8);
         const auto tag = checked_output(memory, address, sizeof(VARTYPE));
         if (pointer) {
-            if (pointer < bstr_prefix_size || strings_.free(pointer - bstr_prefix_size) != pirates::GuestHeapStatus::ok) {
+            const auto allocation = std::ranges::find(live_strings_, pointer, &LiveString::pointer);
+            if (allocation == live_strings_.end() ||
+                strings_.free(pointer - bstr_prefix_size) != pirates::GuestHeapStatus::ok) {
                 return static_cast<std::uint32_t>(E_INVALIDARG);
             }
+            *allocation = {};
             thread.last_error = ERROR_SUCCESS;
         }
         std::ranges::fill(tag, std::byte{});
         return S_OK;
+    }
+
+    std::optional<std::uint32_t> bstr_length(const X86Memory& memory, std::uint32_t pointer) const {
+        if (!pointer) {
+            return 0;
+        }
+        const auto allocation = std::ranges::find(live_strings_, pointer, &LiveString::pointer);
+        if (allocation == live_strings_.end()) {
+            return std::nullopt;
+        }
+        const auto prefix = memory.read(pointer - bstr_prefix_size, bstr_prefix_size);
+        if (pirates::x86_abi::read32(prefix) != allocation->byte_length) {
+            return std::nullopt;
+        }
+        return allocation->byte_length / static_cast<std::uint32_t>(sizeof(wchar_t));
     }
 
     // Nullopt delegates unrelated tokens to the ordinary diagnostic dispatcher.
@@ -577,6 +601,10 @@ private:
             auto value = version.value;
             if (version.letter) {
                 const auto& letter = *version.letter;
+                const auto live = std::ranges::find(live_strings_, 0u, &LiveString::pointer);
+                if (live == live_strings_.end()) {
+                    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+                }
                 constexpr std::uint32_t overhead = bstr_prefix_size + sizeof(wchar_t);
                 const auto allocation = strings_.allocate(letter.size + overhead, true);
                 if (allocation.status != pirates::GuestHeapStatus::ok) {
@@ -586,6 +614,7 @@ private:
                 pirates::x86_abi::write32(storage, 0, letter.size);
                 std::memcpy(storage.data() + bstr_prefix_size, letter.bytes.data(), letter.size);
                 value = allocation.address + bstr_prefix_size;
+                *live = {value, letter.size};
             }
             std::ranges::fill(output, std::byte{});
             pirates::x86_abi::write32(output, 0, type);
@@ -619,6 +648,7 @@ private:
 
     const std::uint32_t base_;
     pirates::GuestHeap strings_;
+    std::array<LiveString, max_strings> live_strings_{};
     std::array<Object, max_objects> objects_{};
     std::optional<VersionResults> versions_;
 };
@@ -1278,6 +1308,7 @@ constexpr Pe32ImportThunk crt_atof{"msvcr71.dll", std::string_view("atof"), 0xf1
 constexpr Pe32ImportThunk crt_qsort{"msvcr71.dll", std::string_view("qsort"), 0xf11002d0};
 constexpr Pe32ImportThunk variant_init{"oleaut32.dll", std::uint16_t{8}, 0xf11002e0};
 constexpr Pe32ImportThunk variant_clear{"oleaut32.dll", std::uint16_t{9}, 0xf11002f0};
+constexpr Pe32ImportThunk sys_string_len{"oleaut32.dll", std::uint16_t{7}, 0xf1100300};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2058,6 +2089,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_qsort,
             variant_init,
             variant_clear,
+            sys_string_len,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -2315,6 +2347,22 @@ int wmain(int argc, wchar_t** argv) {
                                          {"module", variant_clear.module}, {"symbol", "VariantClear"}, {"ordinal", 9},
                                          {"variant_type", *unsupported}, {"eip", hex32(current.eip)},
                                          {"guest_return", hex32(result.eip)}});
+                        return false;
+                    }
+                    current = result;
+                    return true;
+                }
+                if (current.eip == sys_string_len.guest_address) {
+                    auto result = current;
+                    std::optional<std::uint32_t> length;
+                    pirates::x86_abi::stdcall(result, guest, 1, [&](auto args) {
+                        length = dxdiag.bstr_length(guest, args[0]);
+                        return length.value_or(0);
+                    });
+                    if (!length) {
+                        print_trace(Json{{"event", "unsupported_bstr_pointer"}, {"severity", "fatal"},
+                                         {"module", sys_string_len.module}, {"symbol", "SysStringLen"}, {"ordinal", 7},
+                                         {"eip", hex32(current.eip)}, {"guest_return", hex32(result.eip)}});
                         return false;
                     }
                     current = result;
