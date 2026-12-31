@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
@@ -34,10 +35,51 @@ constexpr vk::ImageSubresourceRange range{
 constexpr vk::DeviceSize readback_bytes = vk::DeviceSize{display_size.width} * display_size.height * 4;
 constexpr vk::DeviceSize scene_bytes = vk::DeviceSize{render_size.width} * render_size.height * 4;
 
+using Rgb = std::array<std::uint8_t, 3>;
+
+#ifdef PIRATES_TEST_SOURCE_FSR3
+constexpr auto upload_bytes = 3 * scene_bytes;
+constexpr auto display_scale = display_size.width / render_size.width;
+static_assert(display_scale * render_size.height == display_size.height && sizeof(float) == 4);
+
+struct Foreground {
+    static constexpr std::uint32_t size = 32;
+    std::uint32_t x, y;
+    Rgb color;
+    std::array<std::uint16_t, 2> motion;
+
+    bool covers(std::uint32_t px, std::uint32_t py) const noexcept {
+        return px >= x && px - x < size && py >= y && py - y < size;
+    }
+
+    bool near_edge(std::uint32_t px, std::uint32_t py) const noexcept {
+        constexpr int margin = 8;
+        constexpr int extent = size * display_scale;
+        const auto dx = static_cast<int>(px) - static_cast<int>(x * display_scale);
+        const auto dy = static_cast<int>(py) - static_cast<int>(y * display_scale);
+        return dx >= -margin && dx < extent + margin && dy >= -margin && dy < extent + margin &&
+               (dx < margin || dx >= extent - margin || dy < margin || dy >= extent - margin);
+    }
+};
+
+struct PixelProbe {
+    std::uint32_t x, y; // Render-resolution coordinates.
+    Rgb expected;
+};
+#else
+constexpr auto upload_bytes = scene_bytes;
+#endif
+
 struct Scene {
-    std::array<std::uint8_t, 3> left, right;
+    Rgb left, right;
     std::uint32_t split;
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    std::array<std::uint16_t, 2> background_motion;
+    Foreground foreground;
+    std::array<PixelProbe, 2> probes;
+#else
     float motion_x;
+#endif
 };
 
 vk::raii::DeviceMemory allocate(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
@@ -97,6 +139,7 @@ void image_barrier(const vk::raii::CommandBuffer& command, vk::Image image, Layo
     command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
 }
 
+#ifndef PIRATES_TEST_SOURCE_FSR3
 void clear_input(const vk::raii::CommandBuffer& command, vk::Image image, vk::ClearColorValue color, bool first) {
     image_barrier(command, image, first ? Layout::eUndefined : Layout::eShaderReadOnlyOptimal,
                   Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eComputeShader,
@@ -105,12 +148,15 @@ void clear_input(const vk::raii::CommandBuffer& command, vk::Image image, vk::Cl
     image_barrier(command, image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
                   Stage::eClear, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
 }
+#endif
 
-void upload_scene(const vk::raii::CommandBuffer& command, vk::Image image, vk::Buffer staging, bool first) {
+void upload_input(const vk::raii::CommandBuffer& command, vk::Image image, vk::Buffer staging, bool first,
+                  vk::DeviceSize offset = 0) {
     image_barrier(command, image, first ? Layout::eUndefined : Layout::eShaderReadOnlyOptimal,
                   Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eComputeShader,
                   first ? Access::eNone : Access::eShaderSampledRead, Stage::eCopy, Access::eTransferWrite);
-    constexpr vk::BufferImageCopy2 region{
+    const vk::BufferImageCopy2 region{
+        .bufferOffset = offset,
         .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
         .imageExtent = {render_size.width, render_size.height, 1},
     };
@@ -234,7 +280,22 @@ vk::raii::Device create_fsr_device(const vk::raii::PhysicalDevice& physical, std
 #endif
 }
 
-void check_pixels(const vk::raii::DeviceMemory& memory, const Scene& scene) {
+bool matches_pixel(const std::uint8_t* pixels, std::uint32_t x, std::uint32_t y, const Rgb& expected) {
+    const auto* pixel = pixels + (y * display_size.width + x) * 4;
+    for (std::size_t channel = 0; channel < expected.size(); ++channel) {
+        if (std::abs(int{pixel[channel]} - int{expected[channel]}) > 8) {
+            std::fprintf(stderr, "FSR 3 at (%u, %u), channel %zu got %u, expected %u\n",
+                         x, y, channel, unsigned{pixel[channel]}, unsigned{expected[channel]});
+            return false;
+        }
+    }
+    return true;
+}
+
+void check_pixels(const vk::raii::DeviceMemory& memory, const Scene& scene, const Scene* previous) {
+#ifndef PIRATES_TEST_SOURCE_FSR3
+    static_cast<void>(previous);
+#endif
     const auto* pixels = static_cast<const std::uint8_t*>(memory.mapMemory(0, readback_bytes));
     const auto split = scene.split * display_size.width / render_size.width;
     bool matches = true;
@@ -244,18 +305,29 @@ void check_pixels(const vk::raii::DeviceMemory& memory, const Scene& scene) {
             if (x + 8 >= split && x <= split + 8) {
                 continue;
             }
-            const auto& expected = x < split ? scene.left : scene.right;
-            const auto* pixel = pixels + (y * display_size.width + x) * 4;
-            for (std::size_t channel = 0; channel < expected.size(); ++channel) {
-                if (std::abs(int{pixel[channel]} - int{expected[channel]}) > 8) {
-                    std::fprintf(stderr, "FSR 3 at (%u, %u), channel %zu got %u, expected %u\n",
-                                 x, y, channel, unsigned{pixel[channel]}, unsigned{expected[channel]});
-                    matches = false;
-                    break;
-                }
+            const auto& background = x < split ? scene.left : scene.right;
+#ifdef PIRATES_TEST_SOURCE_FSR3
+            if (scene.foreground.near_edge(x, y) || (previous && previous->foreground.near_edge(x, y))) {
+                continue;
+            }
+            const auto& expected = scene.foreground.covers(x / display_scale, y / display_scale)
+                ? scene.foreground.color : background;
+#else
+            const auto& expected = background;
+#endif
+            if (!matches_pixel(pixels, x, y, expected)) {
+                matches = false;
+                break;
             }
         }
     }
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    for (const auto& probe : scene.probes) {
+        if (!matches_pixel(pixels, probe.x * display_scale + 1, probe.y * display_scale + 1, probe.expected)) {
+            matches = false;
+        }
+    }
+#endif
     memory.unmapMemory();
     if (!matches) {
         throw std::runtime_error("FSR 3 readback did not reproduce the moving synthetic scene");
@@ -263,10 +335,26 @@ void check_pixels(const vk::raii::DeviceMemory& memory, const Scene& scene) {
 }
 
 void write_scene(const vk::raii::DeviceMemory& memory, const Scene& scene) {
-    auto* output = static_cast<std::uint8_t*>(memory.mapMemory(0, scene_bytes));
+    auto* output = static_cast<std::uint8_t*>(memory.mapMemory(0, upload_bytes));
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    auto* depth_output = output + scene_bytes;
+    auto* motion_output = depth_output + scene_bytes;
+#endif
     for (std::uint32_t y = 0; y < render_size.height; ++y) {
         for (std::uint32_t x = 0; x < render_size.width; ++x) {
-            const auto& color = x < scene.split ? scene.left : scene.right;
+            const auto& background = x < scene.split ? scene.left : scene.right;
+#ifdef PIRATES_TEST_SOURCE_FSR3
+            const auto foreground = scene.foreground.covers(x, y);
+            const auto& color = foreground ? scene.foreground.color : background;
+            const float depth = foreground ? 0.24f : 0.6f;
+            const auto& motion = foreground ? scene.foreground.motion : scene.background_motion;
+            std::memcpy(depth_output, &depth, sizeof(depth));
+            std::memcpy(motion_output, motion.data(), sizeof(motion));
+            depth_output += sizeof(depth);
+            motion_output += sizeof(motion);
+#else
+            const auto& color = background;
+#endif
             for (const auto component : color) {
                 *output++ = component;
             }
@@ -327,15 +415,31 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     const vk::Image output_handle{output.image};
 
     vk::raii::DeviceMemory upload_memory{nullptr};
-    const auto upload = device.createBuffer({.size = scene_bytes, .usage = vk::BufferUsageFlagBits::eTransferSrc});
+    const auto upload = device.createBuffer({.size = upload_bytes, .usage = vk::BufferUsageFlagBits::eTransferSrc});
     upload_memory = allocate(physical, device, upload.getMemoryRequirements(),
                              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
     upload.bindMemory(*upload_memory, 0);
+#ifdef PIRATES_TEST_SOURCE_FSR3
+    constexpr Rgb left{64, 128, 192}, right{192, 96, 32}, foreground{222, 38, 50};
+    constexpr Rgb cut_left{192, 64, 128}, cut_right{32, 80, 208}, cut_foreground{60, 222, 49};
+    // R16G16_SFLOAT stores current-to-previous offsets in render pixels.
+    constexpr std::array<std::uint16_t, 2> background_motion{0xc800, 0}; // (-8, 0)
+    constexpr std::array<std::uint16_t, 2> foreground_motion{0xce00, 0xc880}; // (-24, -9)
+    constexpr std::array scenes{
+        Scene{left, right, 56, {}, {26, 45, foreground, {}},
+              {PixelProbe{36, 59, foreground}, PixelProbe{72, 70, right}}},
+        Scene{left, right, 64, background_motion, {50, 54, foreground, foreground_motion},
+              {PixelProbe{36, 59, left}, PixelProbe{72, 70, foreground}}},
+        Scene{cut_left, cut_right, 72, {}, {86, 33, cut_foreground, {}},
+              {PixelProbe{60, 68, cut_left}, PixelProbe{102, 47, cut_foreground}}},
+    };
+#else
     constexpr std::array scenes{
         Scene{{64, 128, 192}, {192, 96, 32}, 56, 0.f},
         Scene{{64, 128, 192}, {192, 96, 32}, 64, -8.f},
         Scene{{192, 64, 128}, {32, 80, 208}, 72, 0.f},
     };
+#endif
     for (std::size_t frame = 0; frame < scenes.size(); ++frame) {
         const bool first = frame == 0;
         const bool cut = frame == 2;
@@ -355,9 +459,14 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
             upload_overlay(command, *overlay.image, *overlay_staging);
         }
 #endif
-        upload_scene(command, color_handle, *upload, first);
+        upload_input(command, color_handle, *upload, first);
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        upload_input(command, *depth.image, *upload, first, scene_bytes);
+        upload_input(command, *motion.image, *upload, first, 2 * scene_bytes);
+#else
         clear_input(command, *depth.image, vk::ClearColorValue{.float32 = std::array{0.6f, 0.f, 0.f, 0.f}}, first);
         clear_input(command, *motion.image, vk::ClearColorValue{.float32 = std::array{scene.motion_x, 0.f, 0.f, 0.f}}, first);
+#endif
         image_barrier(command, output_handle, first ? Layout::eUndefined : Layout::eTransferSrcOptimal,
                       Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eCopy,
                       first ? Access::eNone : Access::eTransferRead, Stage::eClear, Access::eTransferWrite);
@@ -405,7 +514,7 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
             device.waitIdle();
             throw std::runtime_error("FSR 3 readback timed out");
         }
-        check_pixels(memory, scene);
+        check_pixels(memory, scene, first ? nullptr : &scenes[frame - 1]);
 #ifdef PIRATES_TEST_SOURCE_FSR3
         check_overlay_pixels(memory);
 #endif
@@ -513,6 +622,7 @@ int main(int argc, char** argv) {
         std::puts("PASS: FSR 3.1.6 upscales a moving 128x128 scene to 256x256 and resets on a color cut");
 #ifdef PIRATES_TEST_SOURCE_FSR3
         std::puts("PASS: same-device scene and output leases survive ID retirement through all three FSR fences");
+        std::puts("PASS: independent foreground motion, old and new coverage, disocclusion and camera-cut reset");
         std::puts("PASS: post-upscale native-resolution overlay matches all 256x256 pixels on three frames");
 #endif
         return 0;
