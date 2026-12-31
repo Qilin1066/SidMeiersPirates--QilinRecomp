@@ -4359,6 +4359,88 @@ def d3d9_create_device_fixture(path, mode):
     return returns
 
 
+def d3d9_lockable_backbuffer_fixture(path):
+    image = single_module_fixture(path, ("Direct3DCreate9",), b"d3d9.dll")
+    width, height = 800, 600
+    pitch = width * 4
+    last_pixel = pitch * height - 4
+    code = bytearray(bytes.fromhex("89e583ec5089e731c0b914000000fcf3ab6a20ff15"))
+    relocations = [0x3000 | len(code)]
+    code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+
+    def expect(comparison, branch=0x74):
+        code.extend(comparison + bytes((branch, 2, 0x0F, 0x0B)))
+
+    def set_local(displacement, value):
+        code.extend(bytes.fromhex("c745") + struct.pack("<bI", displacement, value))
+
+    def expect_local(displacement, value):
+        expect(bytes.fromhex("817d") + struct.pack("<bI", displacement, value))
+
+    def create_device():
+        code.extend(bytes.fromhex("8d45e8508d45b0506a206a006a016a00538b13ff5240"))
+
+    def lock(flags):
+        code.extend(bytes((0x6A, flags)))
+        code.extend(bytes.fromhex("6a008d45f4508b1757ff5234"))
+        expect(bytes.fromhex("85c0"))
+        expect_local(-12, pitch)
+        code.extend(bytes.fromhex("8b75f8"))
+        expect(bytes.fromhex("39fe"), branch=0x77)  # The pixel buffer lies above the COM object.
+
+    def unlock():
+        code.extend(bytes.fromhex("8b1757ff5238"))
+        expect(bytes.fromhex("85c0"))
+
+    def pixel(offset, value):
+        expect(bytes.fromhex("81be") + struct.pack("<II", offset, value))
+
+    expect(bytes.fromhex("85c0"), branch=0x75)
+    code.extend(bytes.fromhex("89c3"))  # EBX is IDirect3D9.
+    for field, value in ((0, width), (4, height), (8, 22), (12, 1), (24, 1),
+                         (36, 1), (40, 75), (44, 1)):
+        set_local(-80 + field, value)
+    create_device()
+    expect(bytes.fromhex("3d6c087688"))  # The same profile is rejected in fullscreen.
+    expect_local(-24, 0)
+
+    set_local(-80 + 32, 1)
+    create_device()
+    expect(bytes.fromhex("85c0"))
+    code.extend(bytes.fromhex("8d45ec506a006a006a008b45e88b1050ff5248"))  # GetBackBuffer(0, 0, MONO).
+    expect(bytes.fromhex("85c0"))
+    code.extend(bytes.fromhex("8b7dec"))  # EDI is IDirect3DSurface9.
+    set_local(-16, 0x13579BDF)
+    set_local(-4, 0x2468ACE0)
+
+    lock(0)
+    pixel(0, 0xFF000000)
+    pixel(last_pixel, 0xFF000000)
+    pixels = ((0, 0x10563412), (pitch, 0x704C2A18), (last_pixel, 0x7F443322))
+    for offset, value in pixels:
+        code.extend(bytes.fromhex("c786") + struct.pack("<II", offset, value))
+    unlock()
+
+    # Destroy the first staging pixel before readback so a stale pointer cannot satisfy the test.
+    code.extend(bytes.fromhex("c706efbeadde"))
+    lock(0x10)  # D3DLOCK_READONLY.
+    for offset, value in pixels:
+        pixel(offset, value | 0xFF000000)
+    pixel(pitch - 4, 0xFF000000)
+    unlock()
+    expect_local(-16, 0x13579BDF)
+    expect_local(-4, 0x2468ACE0)
+
+    for release in ("8b1757ff5208", "8b45e88b1050ff5208", "8b1353ff5208"):
+        code.extend(bytes.fromhex(release))
+        expect(bytes.fromhex("85c0"))
+    code.extend(bytes.fromhex("83c450"))
+    expect(bytes.fromhex("39ec"))
+    code.extend(bytes.fromhex("31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW, len(code)
+    write_kernel_fixture(path, image, code, relocations)
+
+
 def test_vulkan_d3d9(exe):
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-d3d9-") as folder:
         root = Path(folder)
@@ -4444,6 +4526,23 @@ def test_vulkan_d3d9(exe):
                 }, events
         print("PASS: exact CreateDevice HRESULTs and no trace for an unsupported slot or non-executable return")
         print("PASS: exact scalar CreateDevice inputs, with fields omitted for an unreadable presentation record")
+
+        d3d9_lockable_backbuffer_fixture(target)
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        assert events[-1] == {"event": "execution_complete", "guest_exit_code": 0}, events
+        assert all(event["event"] == "d3d9_call_return" for event in events[:-1]), events
+        assert events[0]["symbol"] == "Direct3DCreate9" and int(events[0]["result_eax"], 16), events[0]
+        assert [(event["symbol"], event["result_eax"]) for event in events[1:-1]] == [
+            ("CreateDevice", "0x8876086c"),
+            ("CreateDevice", "0x00000000"), ("GetBackBuffer", "0x00000000"),
+            ("LockRect", "0x00000000"), ("UnlockRect", "0x00000000"),
+            ("LockRect", "0x00000000"), ("UnlockRect", "0x00000000"),
+            ("Release", "0x00000000"), ("Release", "0x00000000"), ("Release", "0x00000000"),
+        ], events
+        print("PASS: 800x600 Vulkan X8/D24S8 backbuffer upload, exact 3200-byte pitch and read-only replay")
+
         return 0
 
 
@@ -4915,6 +5014,21 @@ def test_diagnostic_win32(exe):
             {"event": "execution_complete", "guest_exit_code": 0},
         ], result.stderr
         print("PASS: diagnostic D3D9 dynamic module stays disabled by default")
+
+        # The ordinary diagnostic retains the same stack placement and leaves the optional arena unmapped.
+        arena_target = root / "graphics-arena-default.exe"
+        arena_report = root / "graphics-arena-default-stubs.hpp"
+        image = single_module_fixture(arena_target, ("GetLastError",))
+        graphics_base = 0x71200000
+        code = bytes.fromhex("64a1040000003d0000047074020f0b")  # FS:[4] remains the ordinary stack top.
+        code += b"\xa1" + struct.pack("<I", graphics_base) + bytes.fromhex("31c0c3")
+        write_kernel_fixture(arena_target, image, code, [])
+        result = invoke(exe, arena_target, arena_report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(arena_report) == [], event
+        assert event["event"] == "invalid_guest_memory" and event["access"] == "read", event
+        assert int(event["guest_address"], 16) == graphics_base and event["size"] == 4, event
+        print("PASS: default PE32 stack placement and unmapped opt-in D3D9 arena")
 
         filename_target = root / "module filename.exe"
         filename_report = root / "module-filename-stubs.hpp"

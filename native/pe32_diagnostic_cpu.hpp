@@ -51,7 +51,8 @@ public:
     static constexpr std::uint32_t heap_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t crt_heap_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t crt_arguments_size = 64 * 1024;
-    static constexpr std::uint32_t graphics_size = 256 * 1024;
+    // Reserve room for two 800x600 BGRA buffers plus COM objects.
+    static constexpr std::uint32_t graphics_size = 4 * 1024 * 1024;
     static constexpr std::uint32_t com_size = 4 * 1024;
     [[nodiscard]] std::uint32_t heap_address() const noexcept { return media_address() + media_size; }
     [[nodiscard]] std::uint32_t crt_heap_address() const noexcept { return heap_address() + heap_size; }
