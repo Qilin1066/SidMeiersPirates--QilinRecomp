@@ -838,7 +838,7 @@ std::uint32_t VulkanD3d9Surfaces::clear_explicit_alpha_depth(Win32D3d9Surface& c
     auto& depth_surface = static_cast<OwnedSurface&>(depth);
     const auto extent = color_lease->description().extent;
     const auto limits = physical_.getProperties().limits;
-    const auto expected_depth = surface_format({.format = depth_surface.guest_format, .depth_stencil = true});
+    const auto expected_depth = surface_format({extent.width, extent.height, depth_surface.guest_format, true});
     const bool has_stencil = expected_depth == vk::Format::eD24UnormS8Uint;
     const auto depth_aspects = has_stencil ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
                                            : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth};
