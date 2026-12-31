@@ -8,6 +8,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <vector>
 
 namespace pirates {
 
@@ -79,6 +80,9 @@ public:
     [[nodiscard]] std::optional<PcmFormat> miles_digital_driver_format(std::uint32_t handle) const;
     [[nodiscard]] std::uint32_t miles_fast_2d_provider_name(const X86Memory& memory);
     void set_miles_fast_2d_provider(std::uint32_t driver, std::uint32_t allocation);
+    [[nodiscard]] bool register_miles_listener(std::uint32_t driver, std::uint32_t allocation);
+    [[nodiscard]] bool release_miles_listener(std::uint32_t driver, std::uint32_t listener);
+    [[nodiscard]] std::vector<std::uint32_t> miles_listener_allocations(std::uint32_t driver) const;
     [[nodiscard]] std::uint32_t allocate_miles_2d_sample(std::uint32_t driver);
     [[nodiscard]] bool register_miles_3d_sample(std::uint32_t driver, std::uint32_t allocation);
     [[nodiscard]] bool release_miles_sample(std::uint32_t driver, std::uint32_t sample, Win32MilesSampleKind kind);

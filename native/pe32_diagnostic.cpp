@@ -1735,6 +1735,8 @@ constexpr Pe32ImportThunk miles_rate_2d{"mss32.dll", std::string_view("_AIL_samp
 constexpr Pe32ImportThunk miles_open_stream{"mss32.dll", std::string_view("_AIL_open_stream@12"), 0xf11006f0};
 constexpr Pe32ImportThunk miles_close_stream{"mss32.dll", std::string_view("_AIL_close_stream@4"), 0xf1100700};
 constexpr Pe32ImportThunk miles_stream_ms{"mss32.dll", std::string_view("_AIL_stream_ms_position@12"), 0xf1100710};
+constexpr Pe32ImportThunk miles_open_listener{"mss32.dll", std::string_view("_AIL_open_3D_listener@4"), 0xf1100720};
+constexpr Pe32ImportThunk miles_close_listener{"mss32.dll", std::string_view("_AIL_close_3D_listener@4"), 0xf1100730};
 constexpr std::size_t crt_string_object_size = 28;
 constexpr std::uint32_t crt_string_buffer_offset = 4;
 constexpr std::uint32_t crt_string_size_offset = 20;
@@ -2023,16 +2025,49 @@ public:
         });
     }
 
+    void open_listener(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        auto rejected = thread;
+        bool supported = false;
+        pirates::x86_abi::stdcall(rejected, memory, 1, [&](auto args) {
+            supported = args[0] == fast_2d_provider && provider_.address;
+            return 0u;
+        });
+        if (!supported) {
+            thread = rejected;
+            return;
+        }
+        begin(thread, memory, Operation::open_listener, {&pending_listener_});
+    }
+
+    void close_listener(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        auto rejected = thread;
+        std::uint32_t handle{};
+        pirates::x86_abi::stdcall(rejected, memory, 1, [&](auto args) {
+            handle = args[0];
+            return 1u;
+        });
+        const auto live = media_.miles_listener_allocations(driver_.address);
+        if (std::ranges::find(live, handle) == live.end()) {
+            thread = rejected;
+            return;
+        }
+        pending_listener_.address = handle;
+        begin(thread, memory, Operation::close_listener, {&pending_listener_});
+    }
+
 private:
     enum class Operation {
         none, startup, shutdown, open, close, open_provider, close_provider,
         allocate_sample, discard_sample, release_sample, open_stream_header, open_stream_buffers,
-        discard_stream, close_stream
+        discard_stream, close_stream, open_listener, close_listener
     };
+    enum class PoolKind { lifecycle, positional_sample, listener };
     struct Pool {
         std::uint32_t bytes;
         std::uint32_t address{};
-        bool positional_sample{};
+        PoolKind kind{PoolKind::lifecycle};
     };
     struct Stream {
         Pool handle{272};
@@ -2054,6 +2089,7 @@ private:
     static constexpr std::uint32_t positional_sample_bytes = 40;
     static constexpr std::uint32_t stream_buffer_bytes = 16384;
     static constexpr std::uint32_t stream_buffer_threshold = 61440;
+    static constexpr std::uint32_t listener_bytes = 40;
 
     void require_idle() const {
         if (operation_ != Operation::none) {
@@ -2074,8 +2110,9 @@ private:
     void retire_driver_resources(X86ThreadState& thread, const X86Memory& memory, Operation operation,
                                  const Sequence& driver_pools) {
         const auto samples = media_.miles_3d_sample_allocations(driver_.address);
+        const auto listeners = media_.miles_listener_allocations(driver_.address);
         Sequence release_order;
-        release_order.reserve(stream_order_.size() * 5 + samples.size() + driver_pools.size());
+        release_order.reserve(stream_order_.size() * 5 + samples.size() + listeners.size() + driver_pools.size());
         if (operation != Operation::close_provider) {
             for (auto stream = stream_order_.rbegin(); stream != stream_order_.rend(); ++stream) {
                 const auto pools = streams_.at(*stream)->release_order();
@@ -2085,9 +2122,15 @@ private:
         for (std::size_t slot = 0; slot < samples.size(); ++slot) {
             const auto address = samples[slot];
             if (address) {
-                retiring_samples_[slot] = {positional_sample_bytes, address, true};
+                retiring_samples_[slot] = {positional_sample_bytes, address, PoolKind::positional_sample};
                 release_order.push_back(&retiring_samples_[slot]);
             }
+        }
+        retiring_listeners_.clear();
+        retiring_listeners_.reserve(listeners.size());
+        for (const auto address : listeners) {
+            retiring_listeners_.push_back({listener_bytes, address, PoolKind::listener});
+            release_order.push_back(&retiring_listeners_.back());
         }
         release_order.insert(release_order.end(), driver_pools.begin(), driver_pools.end());
         if (operation != Operation::close_provider) {
@@ -2106,7 +2149,8 @@ private:
     void invoke_next(X86ThreadState& thread, const X86Memory& memory) {
         const bool allocate = operation_ == Operation::startup || operation_ == Operation::open ||
             operation_ == Operation::open_provider || operation_ == Operation::allocate_sample ||
-            operation_ == Operation::open_stream_header || operation_ == Operation::open_stream_buffers;
+            operation_ == Operation::open_stream_header || operation_ == Operation::open_stream_buffers ||
+            operation_ == Operation::open_listener;
         while (next_pool_ < sequence_.size()) {
             auto* pool = sequence_[next_pool_++];
             if (!pool || !pool->bytes || allocate == (pool->address != 0)) {
@@ -2119,10 +2163,14 @@ private:
                     if (allocate) {
                         record_allocation(*pool, returned.eax, guest);
                     } else {
-                        if (pool->positional_sample &&
+                        if (pool->kind == PoolKind::positional_sample &&
                             (operation_ == Operation::release_sample || operation_ == Operation::close_provider) &&
                             !media_.release_miles_sample(driver_.address, pool->address, SampleKind::positional)) {
                             throw std::logic_error("Miles 3D sample lost its live voice slot");
+                        }
+                        if (operation_ == Operation::close_listener &&
+                            !media_.release_miles_listener(driver_.address, pool->address)) {
+                            throw std::logic_error("Miles listener lost its live wrapper");
                         }
                         pool->address = 0;
                     }
@@ -2139,6 +2187,7 @@ private:
         if (!address) {
             const auto detail = operation_ == Operation::startup ? "Miles startup allocator returned null" :
                 operation_ == Operation::open_provider ? "Miles provider allocator returned null" :
+                operation_ == Operation::open_listener ? "Miles listener allocator returned null" :
                 is_stream ? "Miles stream allocator returned null" :
                 "Miles driver allocator returned null";
             throw X86MemoryFault(detail, access);
@@ -2161,9 +2210,13 @@ private:
             (pending_stream_ && overlaps_stream(*pending_stream_)) ||
             std::ranges::any_of(media_.miles_3d_sample_allocations(driver_.address), [&](std::uint32_t sample) {
                 return overlaps_range(sample, positional_sample_bytes);
+            }) ||
+            std::ranges::any_of(media_.miles_listener_allocations(driver_.address), [&](std::uint32_t listener) {
+                return overlaps_range(listener, listener_bytes);
             })) {
             const auto detail = operation_ == Operation::startup ? "Miles startup allocator returned overlapping pools" :
                 operation_ == Operation::open_provider ? "Miles provider allocator returned overlapping pools" :
+                operation_ == Operation::open_listener ? "Miles listener allocator returned overlapping pools" :
                 is_stream ? "Miles stream allocator returned overlapping pools" :
                 "Miles driver allocator returned overlapping pools";
             throw X86MemoryFault(detail, access);
@@ -2267,6 +2320,15 @@ private:
             std::erase(stream_order_, closing_stream_);
             complete(thread, memory, 1, 1);
             return;
+        case Operation::open_listener:
+            if (!media_.register_miles_listener(driver_.address, pending_listener_.address)) {
+                throw std::logic_error("Miles listener could not register its wrapper");
+            }
+            complete(thread, memory, 1, std::exchange(pending_listener_.address, 0u));
+            return;
+        case Operation::close_listener:
+            complete(thread, memory, 1, 1);
+            return;
         case Operation::none:
             throw std::logic_error("Missing Miles memory operation");
         }
@@ -2284,8 +2346,10 @@ private:
     Pool output_pool_{43520};
     Pool shared_driver_cache_{448};
     Pool provider_{252};
-    Pool pending_sample_{positional_sample_bytes, 0, true};
+    Pool pending_sample_{positional_sample_bytes, 0, PoolKind::positional_sample};
+    Pool pending_listener_{listener_bytes, 0, PoolKind::listener};
     std::array<Pool, voice_capacity> retiring_samples_{};
+    std::vector<Pool> retiring_listeners_;
     std::map<std::uint32_t, std::unique_ptr<Stream>> streams_;
     std::vector<std::uint32_t> stream_order_;
     std::unique_ptr<Stream> pending_stream_;
@@ -3136,6 +3200,8 @@ int wmain(int argc, wchar_t** argv) {
             miles_open_stream,
             miles_close_stream,
             miles_stream_ms,
+            miles_open_listener,
+            miles_close_listener,
             variant_init,
             variant_clear,
             sys_string_len,
@@ -3467,6 +3533,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == miles_stream_ms.guest_address) {
                     miles.stream_milliseconds(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_open_listener.guest_address) {
+                    miles.open_listener(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_close_listener.guest_address) {
+                    miles.close_listener(current, guest);
                     return true;
                 }
                 if (current.eip == variant_init.guest_address) {

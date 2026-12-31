@@ -286,6 +286,8 @@ struct WaveDevice {
 constexpr std::uint32_t miles_sample_slot_bytes = 680;
 constexpr std::uint32_t miles_sample_pool_bytes = miles_sample_slot_bytes * win32_miles_sample_capacity;
 constexpr std::uint32_t miles_positional_sample_bytes = 40;
+constexpr std::uint32_t miles_listener_bytes = 40;
+constexpr std::uint32_t miles_fast_2d_provider_bytes = 252;
 constexpr Win32MilesSampleState miles_ordinary_sample{2, 11025};
 constexpr Win32MilesSampleState miles_positional_sample{2, std::nullopt};
 
@@ -307,12 +309,19 @@ struct MilesPcmStream {
     std::size_t slot;
 };
 
+struct MilesFast2DProvider {
+    explicit MilesFast2DProvider(std::uint32_t address) : allocation(address) {}
+
+    std::uint32_t allocation;
+    std::vector<std::uint32_t> listeners;
+};
+
 struct MilesDigitalDriver {
     MilesDigitalDriver(PcmFormat format, std::uint32_t bytes, std::uint32_t pool) : pcm(format, bytes), output_pool(pool) {}
 
     PcmRing pcm;
     std::uint32_t output_pool;
-    std::uint32_t fast_2d_provider{};
+    std::optional<MilesFast2DProvider> fast_2d_provider;
     std::array<MilesSampleSlot, win32_miles_sample_capacity> samples{};
     std::unordered_map<std::uint32_t, MilesPcmStream> streams;
 };
@@ -741,7 +750,7 @@ public:
                                    std::uint32_t output_pool) {
         const std::lock_guard lock(mutex_);
         if (output_pool && (std::uint64_t{output_pool} + miles_sample_pool_bytes > x86_abi::address_limit ||
-                            miles_sample_addresses_overlap(output_pool, miles_sample_pool_bytes))) {
+                            miles_guest_addresses_overlap(output_pool, miles_sample_pool_bytes))) {
             throw std::invalid_argument("Invalid Miles digital driver sample pool");
         }
         if (!handle || ring_bytes > max_audio_bytes ||
@@ -778,10 +787,42 @@ public:
     void set_miles_fast_2d_provider(std::uint32_t handle, std::uint32_t allocation) {
         const std::lock_guard lock(mutex_);
         const auto driver = miles_drivers_.find(handle);
-        if (driver == miles_drivers_.end() || bool(driver->second.fast_2d_provider) == bool(allocation)) {
+        if (driver == miles_drivers_.end() || driver->second.fast_2d_provider.has_value() == bool(allocation)) {
             throw std::logic_error("Invalid Miles Fast 2D provider state transition");
         }
-        driver->second.fast_2d_provider = allocation;
+        auto& provider = driver->second.fast_2d_provider;
+        if (allocation) {
+            provider.emplace(allocation);
+        } else {
+            provider.reset();
+        }
+    }
+
+    bool register_miles_listener(std::uint32_t handle, std::uint32_t allocation) {
+        const std::lock_guard lock(mutex_);
+        const auto provider = find_miles_provider(handle);
+        if (!provider || !allocation || std::uint64_t{allocation} + miles_listener_bytes > x86_abi::address_limit ||
+            miles_guest_addresses_overlap(allocation, miles_listener_bytes)) {
+            return false;
+        }
+        provider->listeners.push_back(allocation);
+        return true;
+    }
+
+    bool release_miles_listener(std::uint32_t handle, std::uint32_t listener) {
+        const std::lock_guard lock(mutex_);
+        const auto provider = find_miles_provider(handle);
+        if (!provider) { return false; }
+        const auto found = std::ranges::find(provider->listeners, listener);
+        if (found == provider->listeners.end()) { return false; }
+        provider->listeners.erase(found);
+        return true;
+    }
+
+    std::vector<std::uint32_t> miles_listener_allocations(std::uint32_t handle) {
+        const std::lock_guard lock(mutex_);
+        const auto provider = find_miles_provider(handle);
+        return provider ? provider->listeners : std::vector<std::uint32_t>{};
     }
 
     std::uint32_t allocate_miles_2d_sample(std::uint32_t handle) {
@@ -802,7 +843,7 @@ public:
         const auto driver = miles_drivers_.find(handle);
         if (driver == miles_drivers_.end() || !driver->second.fast_2d_provider || !driver->second.output_pool ||
             !allocation || std::uint64_t{allocation} + miles_positional_sample_bytes > x86_abi::address_limit ||
-            miles_sample_addresses_overlap(allocation, miles_positional_sample_bytes)) {
+            miles_guest_addresses_overlap(allocation, miles_positional_sample_bytes)) {
             throw std::invalid_argument("Invalid Miles 3D sample allocation");
         }
         auto& samples = driver->second.samples;
@@ -861,7 +902,7 @@ public:
         const std::lock_guard lock(mutex_);
         const auto driver = miles_drivers_.find(handle);
         if (driver == miles_drivers_.end() || !driver->second.output_pool ||
-            miles_sample_addresses_overlap(stream, 1) || std::ranges::any_of(miles_drivers_, [&](const auto& owner) {
+            miles_guest_addresses_overlap(stream, 1) || std::ranges::any_of(miles_drivers_, [&](const auto& owner) {
                 return owner.second.streams.contains(stream);
             })) {
             return false;
@@ -957,6 +998,11 @@ public:
     }
 
 private:
+    MilesFast2DProvider* find_miles_provider(std::uint32_t driver) {
+        const auto found = miles_drivers_.find(driver);
+        return found != miles_drivers_.end() && found->second.fast_2d_provider ? &*found->second.fast_2d_provider : nullptr;
+    }
+
     template<class Apply>
     void for_each_miles_pcm(const Apply& apply) {
         for (auto& [handle, driver] : miles_drivers_) {
@@ -973,12 +1019,19 @@ private:
         return slot != samples.end() && slot->kind == kind && !slot->stream_owner ? &*slot : nullptr;
     }
 
-    bool miles_sample_addresses_overlap(std::uint32_t address, std::uint32_t size) const {
+    bool miles_guest_addresses_overlap(std::uint32_t address, std::uint32_t size) const {
         const auto overlaps = [&](std::uint32_t other, std::uint32_t other_size) {
             return other && std::uint64_t{address} + size > other && std::uint64_t{other} + other_size > address;
         };
         return std::ranges::any_of(miles_drivers_, [&](const auto& entry) {
             const auto& driver = entry.second;
+            const auto& provider = driver.fast_2d_provider;
+            if (provider && (overlaps(provider->allocation, miles_fast_2d_provider_bytes) ||
+                             std::ranges::any_of(provider->listeners, [&](std::uint32_t listener) {
+                                 return overlaps(listener, miles_listener_bytes);
+                             }))) {
+                return true;
+            }
             return overlaps(driver.output_pool, miles_sample_pool_bytes) ||
                 std::ranges::any_of(driver.samples, [&](const MilesSampleSlot& sample) {
                     return sample.kind == Win32MilesSampleKind::positional &&
@@ -1909,6 +1962,18 @@ std::uint32_t Win32Media::miles_fast_2d_provider_name(const X86Memory& memory) {
 
 void Win32Media::set_miles_fast_2d_provider(std::uint32_t driver, std::uint32_t allocation) {
     impl_->set_miles_fast_2d_provider(driver, allocation);
+}
+
+bool Win32Media::register_miles_listener(std::uint32_t driver, std::uint32_t allocation) {
+    return impl_->register_miles_listener(driver, allocation);
+}
+
+bool Win32Media::release_miles_listener(std::uint32_t driver, std::uint32_t listener) {
+    return impl_->release_miles_listener(driver, listener);
+}
+
+std::vector<std::uint32_t> Win32Media::miles_listener_allocations(std::uint32_t driver) const {
+    return impl_->miles_listener_allocations(driver);
 }
 
 std::uint32_t Win32Media::allocate_miles_2d_sample(std::uint32_t driver) {

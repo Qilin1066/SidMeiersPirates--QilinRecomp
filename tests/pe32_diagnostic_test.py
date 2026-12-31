@@ -3820,6 +3820,167 @@ def test_miles_pcm_streams(exe, root):
     print("PASS: Miles PCM stream callbacks, threshold, isolated close, sandbox failure and checked millisecond outputs")
 
 
+def miles_listener_fixture(path, *, explicit_close):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+    struct.pack_into("<I", image, 0x80 + 24 + 108, 80)
+    imported_strings = bytearray()
+    strings_offset = 0x80
+
+    def imported(value):
+        rva = RELOC_RVA + strings_offset + len(imported_strings)
+        imported_strings.extend(value + b"\0")
+        return rva
+
+    for index, (module, lookup, iat, names) in enumerate((
+        (b"mss32.dll", 0x50, 0x80, (
+            b"_AIL_mem_use_malloc@4", b"_AIL_mem_use_free@4", b"_AIL_startup@0", b"_AIL_shutdown@0",
+            b"_AIL_open_digital_driver@16", b"_AIL_open_3D_provider@4", b"_AIL_open_3D_listener@4",
+            b"_AIL_close_3D_listener@4", b"_AIL_allocate_sample_handle@4",
+        )),
+        (b"msvcr71.dll", 0xD0, 0xB0, (b"malloc", b"free")),
+        (b"kernel32.dll", 0xE0, 0xC0, (b"GetLastError", b"CloseHandle")),
+    )):
+        struct.pack_into("<5I", image, IDATA_RAW + index * 20, IDATA_RVA + lookup, 0, 0, imported(module),
+                         IDATA_RVA + iat)
+        for entry, name in enumerate(names):
+            name_rva = imported(b"\0\0" + name)
+            for table in (lookup, iat):
+                struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, name_rva)
+
+    sizes = [37888, 19200, 884, 1440, 58640, 43520, 448, 252, 40, 40]
+    releases = [7, 5, 3, 4, 2, 0, 1, 6]
+    if explicit_close:
+        sizes.append(40)
+        releases[:0] = [9, 8, 10]
+    else:
+        releases[:0] = [8, 9]
+    sizes_offset = 0x110
+    struct.pack_into(f"<{len(sizes)}I", image, IDATA_RAW + sizes_offset, *sizes)
+    frees_offset = 0x150
+    image[IDATA_RAW + frees_offset:IDATA_RAW + frees_offset + len(releases)] = bytes(releases)
+
+    # EBX holds two callback counters, followed by the addresses returned by the guest allocator.
+    code = bytearray(bytes.fromhex("89e583ec4889e331c08903894304"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        address(b"\xff\x15", FIXTURE_IAT + slot)
+
+    def expect(comparison, condition=0x74):
+        code.extend(comparison + bytes((condition, 2, 0x0F, 0x0B)))
+
+    def expect_eax(result):
+        expect(bytes((0x83, 0xF8, result)))
+
+    def expect_counter(offset, result):
+        expect(bytes((0x83, 0x7B, offset, result)))
+
+    def set_callback(slot):
+        code.append(0x68)
+        offset = len(code)
+        relocations.append(0x3000 | offset)
+        code.extend(bytes(4))
+        call(slot)
+        return offset
+
+    def open_listener(index):
+        code.extend(bytes.fromhex("6a15"))
+        call(24)
+        expect(bytes((0x3B, 0x43, 8 + index * 4)))
+        expect(bytes.fromhex("39dc"))
+
+    def close_listener(index):
+        code.extend(bytes((0xFF, 0x73, 8 + index * 4)))
+        call(28)
+        expect_eax(1)
+        expect(bytes.fromhex("39dc"))
+
+    alloc_callback = set_callback(0)
+    free_callback = set_callback(4)
+    call(8)
+    expect_eax(1)
+    code.extend(bytes.fromhex("6a006a026a106822560000"))
+    call(16)
+    expect(bytes.fromhex("3b4310"))
+    code.extend(bytes.fromhex("6a15"))
+    call(20)
+    expect_eax(0)
+    code.extend(b"\x6a\0")
+    address(b"\xff\x15", IDATA_RVA + 0xC4)  # CloseHandle(NULL) seeds guest LastError with 6.
+    code.extend(b"\x6a\0")
+    call(24)
+    expect_eax(0)
+    code.extend(b"\x6a\0")
+    call(28)
+    expect_eax(1)
+    expect_counter(0, 8)
+    expect_counter(4, 0)
+    open_listener(8)
+    open_listener(9)
+    expect(bytes.fromhex("3b4328"), condition=0x75)
+    expect_counter(0, 10)
+    code.extend(bytes.fromhex("ff7310"))
+    call(32)
+    expect(bytes.fromhex("3b431c"))  # Neither listener consumed ordinary voice slot zero.
+    if explicit_close:
+        close_listener(9)
+        close_listener(9)
+        expect_counter(4, 1)
+        close_listener(8)
+        open_listener(10)
+        close_listener(10)
+        expect_counter(0, 11)
+        expect_counter(4, 3)
+    address(b"\xff\x15", IDATA_RVA + 0xC0)
+    expect_eax(6)
+    call(12)
+    expect_eax(1)
+    expect_counter(4, len(releases))
+    expect(bytes.fromhex("39dc"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+
+    struct.pack_into("<I", code, alloc_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes((0x8B, 0x0B, 0x83, 0xF9, len(sizes))), condition=0x72)
+    address(b"\xba", IDATA_RVA + sizes_offset)
+    expect(bytes.fromhex("8b048a39442404"))
+    code.extend(bytes.fromhex("51ff742408"))
+    address(b"\xff\x15", IDATA_RVA + 0xB0)
+    code.extend(bytes.fromhex("83c4045989448b08ff03c20400"))
+
+    struct.pack_into("<I", code, free_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes((0x8B, 0x4B, 0x04, 0x83, 0xF9, len(releases))), condition=0x72)
+    address(b"\xba", IDATA_RVA + frees_offset)
+    expect(bytes.fromhex("0fb60c0a8b448b0839442404"))
+    code.append(0x50)
+    address(b"\xff\x15", IDATA_RVA + 0xB4)
+    code.extend(bytes.fromhex("83c404ff4304c20400"))
+
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    assert 8 + 2 * (len(relocations) + len(relocations) % 2) <= strings_offset
+    assert strings_offset + len(imported_strings) <= 0x200
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    start = RELOC_RAW + strings_offset
+    image[start:start + len(imported_strings)] = imported_strings
+    path.write_bytes(image)
+
+
+def test_miles_listeners(exe, root):
+    target, report = root / "miles-listener.exe", root / "miles-listener-stubs.hpp"
+    for explicit_close in (True, False):
+        miles_listener_fixture(target, explicit_close=explicit_close)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (explicit_close, result.stderr)
+    print("PASS: Miles listener identity, 40-byte guest ownership, close/reopen and shutdown cleanup")
+
+
 def legacy_string_import_fixture(path, length):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -7009,6 +7170,7 @@ def test_diagnostic_crt(exe):
         test_miles_provider(exe, root)
         test_miles_shared_voice_pool(exe, root)
         test_miles_pcm_streams(exe, root)
+        test_miles_listeners(exe, root)
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"

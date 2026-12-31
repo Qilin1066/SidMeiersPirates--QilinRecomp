@@ -408,6 +408,40 @@ void miles_pcm_wave_streams() {
     std::puts("PASS: Miles bounded PCM RIFF decoding, silent streams, shared voice capacity and reopen");
 }
 
+void miles_fast_2d_listeners() {
+    Fixture guest;
+    auto& media = *guest.media;
+    constexpr auto driver = Fixture::data;
+    constexpr auto provider = Fixture::data + 0x100;
+    constexpr auto listener_a = Fixture::data + 0x400;
+    constexpr auto listener_b = Fixture::data + 0x480;
+    constexpr auto listener_c = Fixture::data + 0x500;
+    constexpr auto output_pool = Fixture::arena_base + 0x4000;
+    media.open_miles_digital_driver(driver, {22050, 2, 16}, 32768, output_pool);
+    check(!media.register_miles_listener(driver, listener_a), "Miles opened a listener before attaching its provider");
+    media.set_miles_fast_2d_provider(driver, provider);
+    check(media.register_miles_listener(driver, listener_a) && media.register_miles_listener(driver, listener_b) &&
+              !media.register_miles_listener(driver, listener_a + 4) && !media.register_miles_listener(driver, provider) &&
+              !media.register_miles_listener(driver, output_pool) &&
+              media.miles_listener_allocations(driver) == std::vector{listener_a, listener_b},
+          "Miles listener allocations lost identity or allowed aliasing with owned memory");
+    check(media.allocate_miles_2d_sample(driver) == output_pool,
+          "Miles listener ownership reserved an ordinary voice slot");
+    check(!media.release_miles_listener(driver + 4, listener_a) && media.release_miles_listener(driver, listener_a) &&
+              !media.release_miles_listener(driver, listener_a) &&
+              media.miles_listener_allocations(driver) == std::vector{listener_b} &&
+              media.release_miles_listener(driver, listener_b) && media.register_miles_listener(driver, listener_c),
+          "Miles listener close retired the wrong wrapper or failed to reopen after release");
+    media.set_miles_fast_2d_provider(driver, 0);
+    check(media.miles_listener_allocations(driver).empty() && !media.register_miles_listener(driver, listener_a),
+          "Retired Miles provider state remained addressable");
+    media.set_miles_fast_2d_provider(driver, provider);
+    check(media.register_miles_listener(driver, listener_a) && media.close_miles_digital_driver(driver) &&
+              media.miles_listener_allocations(driver).empty(),
+          "Miles driver retirement retained a listener or an old provider scope");
+    std::puts("PASS: Miles listener identity, provider ownership and ordinary-slot independence");
+}
+
 std::uint32_t make_sound(Fixture& guest, std::uint32_t bytes) {
     check(guest.call("DirectSoundCreate8", {0, out, 0}) == DS_OK, "DirectSoundCreate8 failed");
     const auto sound = guest.get(out);
@@ -2220,6 +2254,7 @@ int main(int argc, char* argv[]) {
         miles_digital_driver();
         miles_shared_sample_pool();
         miles_pcm_wave_streams();
+        miles_fast_2d_listeners();
         Fixture guest;
         sound_wrap(guest);
         Fixture waveform;
