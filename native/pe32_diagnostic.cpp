@@ -908,8 +908,11 @@ private:
                 {"primitive_misc_caps", read32(caps, offsetof(D3DCAPS9, PrimitiveMiscCaps))},
                 {"raster_caps", read32(caps, offsetof(D3DCAPS9, RasterCaps))},
                 {"texture_caps", read32(caps, offsetof(D3DCAPS9, TextureCaps))},
+                {"texture_filter_caps", read32(caps, offsetof(D3DCAPS9, TextureFilterCaps))},
+                {"texture_address_caps", read32(caps, offsetof(D3DCAPS9, TextureAddressCaps))},
                 {"max_texture_width", read32(caps, offsetof(D3DCAPS9, MaxTextureWidth))},
                 {"max_texture_height", read32(caps, offsetof(D3DCAPS9, MaxTextureHeight))},
+                {"max_texture_blend_stages", read32(caps, offsetof(D3DCAPS9, MaxTextureBlendStages))},
                 {"max_simultaneous_textures", read32(caps, offsetof(D3DCAPS9, MaxSimultaneousTextures))},
                 {"vertex_shader_version", read32(caps, offsetof(D3DCAPS9, VertexShaderVersion))},
                 {"pixel_shader_version", read32(caps, offsetof(D3DCAPS9, PixelShaderVersion))}};

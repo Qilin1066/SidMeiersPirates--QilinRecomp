@@ -4387,6 +4387,9 @@ def d3d9_create_device_fixture(path, mode):
             assert mode == "unsupported_missing"
             code.extend(bytes.fromhex("bc00000100ff6244"))  # ESP = unmapped 0x10000.
     elif mode == "caps_trace":
+        for argument in (21, 3, 0, 22, 1, 0):  # A8R8G8B8 texture, no usage flags, X8 HAL adapter zero.
+            code.extend(bytes((0x6A, argument)))
+        code.extend(bytes.fromhex("538b13ff5228"))
         code.extend(bytes.fromhex("81ec30010000"))  # Reserve a writable x86 D3DCAPS9 (304 bytes).
 
         def factory_caps(adapter, device_type, result, *, null_output=False):
@@ -4408,6 +4411,7 @@ def d3d9_create_device_fixture(path, mode):
         code.extend(bytes.fromhex("81c4300100008b463c8b1050ff52088b1353ff520883c440"))
         expect(bytes.fromhex("39ec"))
         code.extend(bytes.fromhex("31c0c3"))
+        assert len(code) <= IDATA_RAW - TEXT_RAW
     elif mode == "texture_trace":
         # A backend can supply surfaces without the opt-in texture profile.
         for argument in (21, 3, 0, 22, 1, 0):
@@ -5005,6 +5009,11 @@ def test_vulkan_d3d9(exe):
             result = invoke(exe, target, report, "--strict-stubs", *profile, "--trace-d3d9-return")
             events = list(map(json.loads, result.stderr.splitlines()))
             assert result.returncode == 0 and report_rows(report) == [], events
+            texture_query, = [event for event in events if event.get("symbol") == "CheckDeviceFormat"]
+            assert texture_query["result_eax"] in ("0x00000000", "0x8876086a"), texture_query
+            texture_supported = texture_query["result_eax"] == "0x00000000"
+            extent = 2048 if texture_supported else 0
+            stage_count = int(texture_supported)
             caps = [event for event in events if event.get("symbol") == "GetDeviceCaps"]
             expected = [("IDirect3D9", "0x00000000", (0, 1, True)),
                         ("IDirect3D9", "0x8876086c", (7, 1, True)),
@@ -5023,8 +5032,12 @@ def test_vulkan_d3d9(exe):
                     assert event["get_device_caps_outputs"] == {
                         "device_type": 1, "adapter_ordinal": 0,
                         "presentation_intervals": 0 if len(profile) == 1 else 0x80000001,
-                        "device_caps": 0, "primitive_misc_caps": 0, "raster_caps": 0, "texture_caps": 0,
-                        "max_texture_width": 0, "max_texture_height": 0, "max_simultaneous_textures": 0,
+                        "device_caps": 0, "primitive_misc_caps": 0, "raster_caps": 0,
+                        "texture_caps": 0x4 if texture_supported else 0,
+                        "texture_filter_caps": 0x01000100 if texture_supported else 0,
+                        "texture_address_caps": 0x4 if texture_supported else 0,
+                        "max_texture_width": extent, "max_texture_height": extent,
+                        "max_texture_blend_stages": stage_count, "max_simultaneous_textures": stage_count,
                         "vertex_shader_version": 0, "pixel_shader_version": 0,
                     }, event
                 else:
