@@ -791,6 +791,10 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             constexpr std::uint32_t vertex_data = base + 0x400;
             constexpr std::uint32_t guard = 0x13579bdfu;
             constexpr std::uint32_t diffuse = 0x7e2468acu;
+            constexpr std::uint32_t stream_offset = 4;
+            constexpr std::uint32_t stream_stride = 32;
+            constexpr std::uint32_t start_vertex = 1;
+            constexpr auto invalid_call = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
             constexpr std::array texture_pixels{0x24f1b307u, 0x689a28dcu, 0xa411cd62u, 0xe7b6295bu};
             constexpr std::array replacement_pixels{0x2f9d63e1u, 0x4d6e1f39u, 0x8b17c6a4u, 0xf8348d21u};
             constexpr std::array<std::uint32_t, 14> textured_parameters{
@@ -804,19 +808,23 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                                                parameters, device_out}) == S_OK,
                     "Could not create the guest textured drawing device");
             const auto textured_device = get(device_out);
-            require(call(method(textured_device, 18), {textured_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, source_out}) == S_OK,
-                    "Could not fetch the textured drawing target");
-            const auto target = get(source_out);
-            require(call(method(target, 13), {target, description_out, 0, 0}) == S_OK &&
-                        get(description_out) == side * 4, "Could not lock the textured background");
-            const auto target_pixels = get(description_out + 4);
-            for (std::uint32_t pixel = 0; pixel < side * side; ++pixel) {
-                put(target_pixels + 4 * pixel, guard);
-            }
-            require(call(method(target, 14), {target}) == S_OK && call(method(target, 2), {target}) == 0 &&
-                        call(method(textured_device, 23), {textured_device, 2, 2, 1, 0, D3DFMT_A8R8G8B8,
-                                                           D3DPOOL_MANAGED, source_out, 0}) == S_OK,
-                    "Could not seed the textured background or create the managed guest texture");
+            const auto seed_background = [&] {
+                require(call(method(textured_device, 18), {textured_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, source_out}) == S_OK,
+                        "Could not fetch the textured drawing target");
+                const auto target = get(source_out);
+                require(call(method(target, 13), {target, description_out, 0, 0}) == S_OK &&
+                            get(description_out) == side * 4, "Could not lock the textured background");
+                const auto target_pixels = get(description_out + 4);
+                for (std::uint32_t pixel = 0; pixel < side * side; ++pixel) {
+                    put(target_pixels + 4 * pixel, guard);
+                }
+                require(call(method(target, 14), {target}) == S_OK && call(method(target, 2), {target}) == 0,
+                        "Could not seed the textured background");
+            };
+            seed_background();
+            require(call(method(textured_device, 23), {textured_device, 2, 2, 1, 0, D3DFMT_A8R8G8B8,
+                                                       D3DPOOL_MANAGED, source_out, 0}) == S_OK,
+                    "Could not create the managed guest texture");
             const auto texture = get(source_out);
             const auto upload = [&](const std::array<std::uint32_t, 4>& texels) {
                 require(call(method(texture, 19), {texture, 0, description_out, 0, 0}) == S_OK,
@@ -860,23 +868,30 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     address += 4;
                 }
             }
-            const auto draw_frame = [&](const std::array<std::uint32_t, 4>* sampled) {
+            const auto draw_frame = [&](const std::array<std::uint32_t, 4>* sampled, bool streamed = false,
+                                        std::optional<std::uint32_t> untextured_color = {}) {
                 const auto count = frames.size();
-                require(call(method(textured_device, 41), {textured_device}) == S_OK &&
-                            call(method(textured_device, 83), {textured_device, D3DPT_TRIANGLELIST, 2, vertex_data, 28}) == S_OK &&
-                            call(method(textured_device, 42), {textured_device}) == S_OK &&
+                require(call(method(textured_device, 41), {textured_device}) == S_OK, "Could not begin the guest draw scene");
+                const auto draw = streamed
+                    ? call(method(textured_device, 81), {textured_device, D3DPT_TRIANGLELIST, start_vertex, 2})
+                    : call(method(textured_device, 83), {textured_device, D3DPT_TRIANGLELIST, 2, vertex_data, 28});
+                require(draw == S_OK && call(method(textured_device, 42), {textured_device}) == S_OK &&
                             call(method(textured_device, 17), {textured_device, 0, 0, 0, 0}) == S_OK &&
-                            frames.size() == count + 1, "Textured UP draw did not deliver one guest frame");
+                            frames.size() == count + 1, "Guest draw did not deliver one frame");
                 const auto& frame = frames.back();
                 require(frame.width == side && frame.height == side && frame.guest_format == D3DFMT_A8R8G8B8 &&
-                            frame.bgra.size() == side * side * 4, "Textured UP frame lost its shape");
+                            frame.bgra.size() == side * side * 4, "Guest draw frame lost its shape");
                 for (std::size_t y = 0; y < side; ++y) {
                     for (std::size_t x = 0; x < side; ++x) {
                         const bool inside = x >= 1 && x < 7 && y >= 1 && y < 7;
                         const std::size_t texel = (y >= 4 ? 2u : 0u) + (x >= 4 ? 1u : 0u);
-                        const auto expected = inside ? (sampled ? (*sampled)[texel] : diffuse) : guard;
-                        require(x86_abi::read32(frame.bgra, 4 * (y * side + x)) == expected,
-                                "Textured UP frame differed from exact authored BGRA");
+                        const auto expected = inside ? (sampled ? (*sampled)[texel] : untextured_color.value_or(diffuse)) : guard;
+                        const auto actual = x86_abi::read32(frame.bgra, 4 * (y * side + x));
+                        if (actual != expected) {
+                            std::fprintf(stderr, "%s pixel (%zu,%zu): expected %08x, got %08x\n",
+                                         streamed ? "Streamed" : "UP", x, y, expected, actual);
+                            throw std::runtime_error("Guest draw frame differed from exact authored BGRA");
+                        }
                     }
                 }
             };
@@ -936,6 +951,71 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 measure(0xd9ad34a4u, second_half_edge);
                 std::puts("PASS: guest Vulkan MODULATE matched both native reference-driver rounding edges");
             }
+            constexpr std::uint32_t stream_length = stream_offset + (start_vertex + 6) * stream_stride;
+            constexpr auto textured_fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+            require(call(method(textured_device, 26), {textured_device, stream_length, 0, textured_fvf,
+                                                       D3DPOOL_MANAGED, destination_out, 0}) == S_OK,
+                    "Could not create the managed guest vertex buffer");
+            const auto buffer = get(destination_out);
+            const auto lock = method(buffer, 11);
+            const auto unlock = method(buffer, 12);
+            const auto release = method(buffer, 2);
+            require(call(lock, {buffer, 0, 0, description_out, 0}) == S_OK,
+                    "Could not lock the entire guest vertex buffer");
+            const auto stream_data = get(description_out);
+            for (std::uint32_t offset = 0; offset < stream_length; offset += 4) {
+                put(stream_data + offset, 0x7fc00000u);
+            }
+            for (std::uint32_t index = 0; index < vertex_order.size(); ++index) {
+                const auto source_vertex = vertex_data + index * 28;
+                const auto stream_vertex = stream_data + stream_offset + (start_vertex + index) * stream_stride;
+                // The native rounding probes replace diffuse in the UP vertices.
+                put(source_vertex + 16, diffuse);
+                for (std::uint32_t offset = 0; offset < 28; offset += 4) {
+                    put(stream_vertex + offset, get(source_vertex + offset));
+                }
+            }
+            require(call(unlock, {buffer}) == S_OK &&
+                        call(method(textured_device, 100), {textured_device, 0, buffer, stream_offset, stream_stride}) == S_OK &&
+                        call(release, {buffer}) == 0 &&
+                        call(method(textured_device, 101), {textured_device, 0, destination_out,
+                                                          description_out, description_out + 4}) == S_OK &&
+                        get(destination_out) == buffer && get(description_out) == stream_offset &&
+                        get(description_out + 4) == stream_stride,
+                    "Stream 0 did not keep the vertex buffer and return its exact binding");
+            upload(replacement_pixels);
+            stage(D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            stage(D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+            seed_background();
+            draw_frame(&replacement_pixels, true);
+
+            constexpr auto replacement_shade = 0xd348751bu;
+            constexpr auto first_vertex_offset = stream_offset + start_vertex * stream_stride;
+            require(call(lock, {buffer, first_vertex_offset, 0, description_out, 0}) == S_OK,
+                    "Could not lock the guest vertex buffer starting at its first drawn vertex");
+            const auto replacement_data = get(description_out);
+            for (std::uint32_t index = 0; index < vertex_order.size(); ++index) {
+                put(replacement_data + index * stream_stride + 16, replacement_shade);
+            }
+            require(call(method(textured_device, 41), {textured_device}) == S_OK &&
+                        call(method(textured_device, 81), {textured_device, D3DPT_TRIANGLELIST, start_vertex, 2}) == invalid_call &&
+                        call(unlock, {buffer}) == S_OK &&
+                        call(method(textured_device, 81), {textured_device, D3DPT_TRIANGLELIST, start_vertex + 1, 2}) == invalid_call &&
+                        call(method(textured_device, 42), {textured_device}) == S_OK &&
+                        call(release, {buffer}) == 0,
+                    "Locked or truncated vertex data could be drawn, or the stream leaked a caller reference");
+            stage(D3DTSS_COLOROP, D3DTOP_DISABLE);
+            stage(D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+            seed_background();
+            draw_frame(nullptr, true, replacement_shade);
+
+            seed_background();
+            draw_frame(nullptr);
+            require(call(method(textured_device, 101), {textured_device, 0, destination_out,
+                                                       description_out, description_out + 4}) == S_OK &&
+                        get(destination_out) == 0 && get(description_out) == 0 && get(description_out + 4) == 0,
+                    "DrawPrimitiveUP did not reset the prior stream 0 binding");
+            std::puts("PASS: guest Vulkan stream 0 rendered exact textured and replaced diffuse BGRA, then UP unbound it");
             require(call(method(textured_device, 65), {textured_device, 0, 0}) == S_OK &&
                         call(method(texture, 2), {texture}) == 0 &&
                         call(method(textured_device, 2), {textured_device}) == 0,

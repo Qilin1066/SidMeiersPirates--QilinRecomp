@@ -2694,6 +2694,116 @@ void verify_virtual_refresh() {
     std::puts("PASS: interval ONE gates real frame delivery, rolls back short waits and sink failures, and rebases after pauses");
 }
 
+void verify_vertex_stream() {
+    constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
+    const std::array<std::uint32_t, 14> params{
+        4, 4, D3DFMT_A8R8G8B8, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+    };
+    auto backend = std::make_shared<DrawProbeBackend>();
+    backend->offer_pair = true;
+    Fixture guest(desktop, backend);
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + 4 * index, params[index]);
+    }
+    const auto factory = guest.factory();
+    check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, multithreaded_software, guest.parameters, guest.out}) == S_OK,
+          "Vertex stream fixture could not create a windowed attachment pair");
+    const auto device = guest.get(guest.out);
+    constexpr std::uint32_t fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+    constexpr std::uint32_t offset = 3;
+    constexpr std::uint32_t stride = 25;
+    constexpr std::uint32_t vertex_bytes = 20;
+    constexpr auto size = offset + 3 * stride + vertex_bytes;
+    const auto create = [&](std::uint32_t length, std::uint32_t usage = 0, std::uint32_t pool = D3DPOOL_MANAGED) {
+        return guest.method(device, 26, {length, usage, fvf, pool, guest.out, 0});
+    };
+    const auto get_stream = [&] {
+        check(guest.method(device, 101, {0, guest.out, guest.out + 4, guest.out + 8}) == S_OK,
+              "GetStreamSource failed");
+        return std::array{guest.get(guest.out), guest.get(guest.out + 4), guest.get(guest.out + 8)};
+    };
+    const auto draw = [&](std::uint32_t first = 1, std::uint32_t count = 1) {
+        return guest.method(device, 81, {D3DPT_TRIANGLELIST, first, count});
+    };
+    check(get_stream() == std::array{0u, 0u, 0u} && create(0) == invalid_call && !guest.get(guest.out) &&
+              create(size, D3DUSAGE_DYNAMIC, D3DPOOL_DEFAULT) == invalid_call &&
+              create(size, 0, D3DPOOL_SYSTEMMEM) == invalid_call &&
+              create(UINT32_MAX) == static_cast<std::uint32_t>(E_OUTOFMEMORY) && create(size) == S_OK,
+          "CreateVertexBuffer accepted an unsupported allocation or changed initial state");
+    const auto buffer = guest.get(guest.out);
+    guest.guid(guest.scratch, IID_IDirect3DResource9);
+    check(guest.method(buffer, 0, {guest.scratch, guest.out}) == S_OK && guest.get(guest.out) == buffer &&
+              guest.method(buffer, 2, {}) == 1 && guest.method(buffer, 3, {guest.out}) == S_OK &&
+              guest.get(guest.out) == device && guest.method(device, 2, {}) == 2 &&
+              guest.method(buffer, 10, {}) == D3DRTYPE_VERTEXBUFFER && guest.method(buffer, 13, {guest.out}) == S_OK,
+          "Vertex buffer identity, type, or device pin changed");
+    const std::array<std::uint32_t, 6> description{D3DFMT_VERTEXDATA, D3DRTYPE_VERTEXBUFFER, 0, D3DPOOL_MANAGED, size, fvf};
+    for (std::uint32_t index = 0; index < description.size(); ++index) {
+        check(guest.get(guest.out + 4 * index) == description[index], "Vertex buffer guest descriptor changed");
+    }
+    const auto bind = [&](std::uint32_t address, std::uint32_t start, std::uint32_t pitch) {
+        return guest.method(device, 100, {0, address, start, pitch});
+    };
+    check(guest.method(device, 100, {1, buffer, offset, stride}) == invalid_call &&
+              bind(device, offset, stride) == invalid_call && bind(buffer, offset, stride) == S_OK &&
+              get_stream() == std::array{buffer, offset, stride} && guest.method(buffer, 2, {}) == 1 &&
+              guest.method(device, 101, {0, guest.out, guest.out + 4, guest.read_only}) == bad_pointer,
+          "Stream binding accepted a different interface or lost its reference");
+    check(draw() == invalid_call && guest.method(device, 41, {}) == S_OK &&
+              guest.method(device, 89, {fvf}) == S_OK,
+          "DrawPrimitive accepted a stream outside BeginScene");
+    check(guest.method(buffer, 11, {offset, UINT32_MAX, guest.out, 0}) == invalid_call &&
+              guest.method(buffer, 11, {offset, 0, guest.arena, 0}) == bad_pointer &&
+              guest.method(buffer, 11, {offset, 0, guest.out, 0}) == S_OK,
+          "Vertex buffer lock accepted a wrapping range or failed to stage the rest of the buffer");
+    const auto lock = guest.get(guest.out);
+    check(guest.method(buffer, 11, {0, 4, guest.out, 0}) == invalid_call && draw() == invalid_call && !backend->draws,
+          "A locked stream drew or permitted a nested lock");
+    constexpr std::array<std::uint32_t, 3> colors{0x11223344, 0x55667788, 0xaabbccdd};
+    for (std::uint32_t index = 0; index < colors.size(); ++index) {
+        const auto address = lock + (index + 1) * stride;
+        const auto fill = [&](std::uint32_t destination) {
+            guest.put(destination, std::bit_cast<std::uint32_t>(index == 1 ? 3.0f : 0.0f));
+            guest.put(destination + 4, std::bit_cast<std::uint32_t>(index == 2 ? 3.0f : 0.0f));
+            guest.put(destination + 8, std::bit_cast<std::uint32_t>(0.5f));
+            guest.put(destination + 12, std::bit_cast<std::uint32_t>(1.0f));
+            guest.put(destination + 16, colors[index]);
+        };
+        fill(address);
+        fill(guest.scratch + index * vertex_bytes);
+    }
+    check(guest.method(buffer, 12, {}) == S_OK && guest.method(buffer, 12, {}) == invalid_call &&
+              guest.method(buffer, 11, {offset + stride + 16, 4, guest.out, D3DLOCK_READONLY}) == S_OK,
+          "Vertex buffer lock lifecycle or read-only subrange failed");
+    const auto read_only_lock = guest.get(guest.out);
+    check(guest.get(read_only_lock) == colors.front(), "Vertex buffer subrange returned the wrong bytes");
+    guest.put(read_only_lock, 0);
+    check(guest.method(buffer, 12, {}) == S_OK && draw(2) == invalid_call && draw(UINT32_MAX) == invalid_call &&
+              draw(1, UINT32_MAX) == invalid_call && !backend->draws &&
+              bind(buffer, offset, 0) == S_OK && draw() == invalid_call && bind(buffer, offset, stride) == S_OK &&
+              guest.method(buffer, 2, {}) == 0 && get_stream() == std::array{buffer, offset, stride} &&
+              guest.method(buffer, 2, {}) == 0 && draw() == S_OK && backend->draws == 1,
+          "Buffered draw lost retained storage or accepted an out-of-range vertex");
+    for (std::size_t index = 0; index < colors.size(); ++index) {
+        const auto& vertex = backend->last_vertices.at(index);
+        check(vertex.diffuse == colors[index] && vertex.x == (index == 1 ? 3.0f : 0.0f) &&
+                  vertex.y == (index == 2 ? 3.0f : 0.0f) && vertex.z == 0.5f && vertex.rhw == 1.0f,
+              "Stream decoding ignored offset, start vertex, stride padding or read-only lock semantics");
+    }
+    check(guest.method(device, 83, {D3DPT_TRIANGLELIST, 1, guest.scratch, vertex_bytes}) == S_OK &&
+              backend->draws == 2 && get_stream() == std::array{0u, 0u, 0u} && draw() == invalid_call &&
+              guest.method(buffer, 1, {}) == 0 && create(size, D3DUSAGE_WRITEONLY, D3DPOOL_DEFAULT) == S_OK &&
+              guest.get(guest.out) == buffer,
+          "DrawPrimitiveUP retained stream zero or retired storage could not be reused");
+    check(guest.method(buffer, 11, {0, 4, guest.out, D3DLOCK_READONLY}) == invalid_call &&
+              bind(buffer, offset, stride) == S_OK && bind(0, 0, 0) == S_OK &&
+              get_stream() == std::array{0u, offset, stride} && bind(buffer, offset, stride) == S_OK &&
+              guest.method(buffer, 2, {}) == 0 && guest.method(device, 42, {}) == S_OK &&
+              guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !backend->live,
+          "Explicit unbind changed offset and stride or teardown leaked the retained buffer");
+    std::puts("PASS: guest D3D9 managed and default vertex streams, byte ranges, stride, ownership and UP reset");
+}
+
 void verify_arena_reuse() {
     Fixture guest(624);
     auto factory = guest.factory();
@@ -2735,6 +2845,7 @@ int main() {
         verify_virtual_stage0_texture();
         verify_draw_primitive_up(D3DFMT_A8R8G8B8);
         verify_draw_primitive_up(D3DFMT_X8R8G8B8);
+        verify_vertex_stream();
         verify_standalone_copy_targets(D3DFMT_R5G6B5);
         verify_standalone_copy_targets(D3DFMT_X1R5G5B5);
         verify_standalone_copy_targets(D3DFMT_A8);
