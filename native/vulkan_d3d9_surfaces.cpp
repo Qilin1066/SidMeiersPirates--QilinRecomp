@@ -119,19 +119,19 @@ StretchRectFilter surface_filter(Win32D3d9Filter filter) {
     throw std::invalid_argument("Unsupported guest StretchRect filter");
 }
 
-vk::ImageMemoryBarrier2 transfer_barrier(const VulkanSurface& surface, Layout transfer_layout,
-                                         vk::PipelineStageFlags2 stages, vk::AccessFlags2 access,
-                                         bool initialized, bool to_transfer) {
+vk::ImageMemoryBarrier2 surface_barrier(const VulkanSurface& surface, Layout work_layout,
+                                        vk::PipelineStageFlags2 stages, vk::AccessFlags2 access,
+                                        bool initialized, bool to_work) {
     const auto idle_layout = initialized ? Layout::eGeneral : Layout::eUndefined;
     const auto idle_stage = initialized ? vk::PipelineStageFlags2{Stage::eAllCommands} : vk::PipelineStageFlags2{};
     const auto idle_access = initialized ? Access::eMemoryRead | Access::eMemoryWrite : vk::AccessFlags2{};
     return {
-        .srcStageMask = to_transfer ? idle_stage : stages,
-        .srcAccessMask = to_transfer ? idle_access : access,
-        .dstStageMask = to_transfer ? stages : idle_stage,
-        .dstAccessMask = to_transfer ? access : idle_access,
-        .oldLayout = to_transfer ? idle_layout : transfer_layout,
-        .newLayout = to_transfer ? transfer_layout : idle_layout,
+        .srcStageMask = to_work ? idle_stage : stages,
+        .srcAccessMask = to_work ? idle_access : access,
+        .dstStageMask = to_work ? stages : idle_stage,
+        .dstAccessMask = to_work ? access : idle_access,
+        .oldLayout = to_work ? idle_layout : work_layout,
+        .newLayout = to_work ? work_layout : idle_layout,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = surface.image(),
@@ -139,7 +139,7 @@ vk::ImageMemoryBarrier2 transfer_barrier(const VulkanSurface& surface, Layout tr
     };
 }
 
-void wait_for_transfer(const vk::raii::Device& device, const vk::raii::Queue& queue, vk::Fence fence) {
+void wait_for_surface_work(const vk::raii::Device& device, const vk::raii::Queue& queue, vk::Fence fence) {
     for (;;) {
         try {
             if (device.waitForFences(fence, VK_TRUE, std::numeric_limits<std::uint64_t>::max()) ==
@@ -158,6 +158,25 @@ void wait_for_transfer(const vk::raii::Device& device, const vk::raii::Queue& qu
         } catch (const vk::OutOfDeviceMemoryError&) {
         }
         std::this_thread::yield();
+    }
+}
+
+template<class Record>
+std::uint32_t submit_surface_work(const vk::raii::Device& device, const vk::raii::Queue& queue,
+                                  vk::CommandPool pool, Record&& record) {
+    try {
+        const auto commands = device.allocateCommandBuffers({.commandPool = pool, .commandBufferCount = 1});
+        const auto& command = commands.front();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        record(command);
+        command.end();
+        const auto fence = device.createFence({});
+        const vk::CommandBufferSubmitInfo info{.commandBuffer = *command};
+        queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &info}, *fence);
+        wait_for_surface_work(device, queue, *fence);
+        return S_OK;
+    } catch (const vk::DeviceLostError&) {
+        return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
     }
 }
 
@@ -210,31 +229,76 @@ std::uint32_t VulkanD3d9TransferQueue::submit(VulkanD3d9Blit blit, bool source_i
     const auto access = alias ? Access::eTransferRead | Access::eTransferWrite : vk::AccessFlags2{Access::eTransferRead};
     const auto transition = [&](const vk::raii::CommandBuffer& command, bool to_transfer) {
         const std::array barriers{
-            transfer_barrier(*blit.source, blit.source_layout, stages, access,
+            surface_barrier(*blit.source, blit.source_layout, stages, access,
                              !to_transfer || source_initialized, to_transfer),
-            transfer_barrier(*blit.destination, blit.destination_layout, destination_stage, Access::eTransferWrite,
+            surface_barrier(*blit.destination, blit.destination_layout, destination_stage, Access::eTransferWrite,
                              !to_transfer || destination_initialized, to_transfer),
         };
         command.pipelineBarrier2({.imageMemoryBarrierCount = alias ? 1u : 2u, .pImageMemoryBarriers = barriers.data()});
     };
 
-    try {
-        const auto commands = device_.allocateCommandBuffers({.commandPool = *pool_, .commandBufferCount = 1});
-        const auto& command = commands.front();
-        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    return submit_surface_work(device_, queue_, *pool_, [&](const vk::raii::CommandBuffer& command) {
         transition(command, true);
         static_cast<void>(blit.work.record(command));
         transition(command, false);
-        command.end();
+    });
+}
 
-        const auto fence = device_.createFence({});
-        const vk::CommandBufferSubmitInfo info{.commandBuffer = *command};
-        queue_.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &info}, *fence);
-        wait_for_transfer(device_, queue_, *fence);
-        return S_OK;
-    } catch (const vk::DeviceLostError&) {
-        return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
+    bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value,
+    vk::ClearDepthStencilValue depth_value) try {
+    constexpr auto color_format = vk::Format::eB8G8R8A8Unorm;
+    constexpr auto depth_format = vk::Format::eD24UnormS8Uint;
+    constexpr auto color_layout = Layout::eColorAttachmentOptimal;
+    constexpr auto depth_layout = Layout::eDepthStencilAttachmentOptimal;
+    constexpr auto depth_stages = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
+    if (!color || !depth_stencil || !color->view() || !depth_stencil->view() ||
+        color->description().format != color_format || depth_stencil->description().format != depth_format ||
+        !(color->description().usage & Usage::eColorAttachment) ||
+        !(depth_stencil->description().usage & Usage::eDepthStencilAttachment) ||
+        color->description().extent != depth_stencil->description().extent ||
+        !(depth_value.depth >= 0.0f && depth_value.depth <= 1.0f) || depth_value.stencil > 255) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
+    const auto extent = color->description().extent;
+    constexpr std::array attachments{
+        vk::AttachmentDescription{.format = color_format, .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+            .initialLayout = color_layout, .finalLayout = color_layout},
+        vk::AttachmentDescription{.format = depth_format, .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eClear, .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+            .initialLayout = depth_layout, .finalLayout = depth_layout},
+    };
+    constexpr vk::AttachmentReference color_ref{0, color_layout};
+    constexpr vk::AttachmentReference depth_ref{1, depth_layout};
+    const vk::SubpassDescription subpass{.pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .colorAttachmentCount = 1, .pColorAttachments = &color_ref, .pDepthStencilAttachment = &depth_ref};
+    const auto pass = device_.createRenderPass({.attachmentCount = 2, .pAttachments = attachments.data(),
+        .subpassCount = 1, .pSubpasses = &subpass});
+    const std::array views{color->view(), depth_stencil->view()};
+    const auto framebuffer = device_.createFramebuffer({.renderPass = *pass, .attachmentCount = 2,
+        .pAttachments = views.data(), .width = extent.width, .height = extent.height, .layers = 1});
+    const std::array clears{vk::ClearValue{.color = color_value}, vk::ClearValue{.depthStencil = depth_value}};
+    return submit_surface_work(device_, queue_, *pool_, [&](const vk::raii::CommandBuffer& command) {
+        const auto transition = [&](bool to_attachment) {
+            const std::array barriers{
+                surface_barrier(*color, color_layout, Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
+                                !to_attachment || color_initialized, to_attachment),
+                surface_barrier(*depth_stencil, depth_layout, depth_stages, Access::eDepthStencilAttachmentWrite,
+                                !to_attachment || depth_initialized, to_attachment),
+            };
+            command.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers.data()});
+        };
+        transition(true);
+        command.beginRenderPass({.renderPass = *pass, .framebuffer = *framebuffer, .renderArea = {.extent = extent},
+            .clearValueCount = 2, .pClearValues = clears.data()}, vk::SubpassContents::eInline);
+        command.endRenderPass();
+        transition(false);
+    });
+} catch (const vk::DeviceLostError&) {
+    return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
 }
 
 VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
@@ -271,6 +335,34 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
 bool VulkanD3d9Surfaces::supports_surface_format(std::uint32_t format, bool depth_stencil) const {
     const auto description = surface_description({1, 1, format, depth_stencil});
     return description && store_->supports(*description);
+}
+
+bool VulkanD3d9Surfaces::supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const {
+    return transfer_queue_ && color == D3DFMT_A8R8G8B8 && depth == D3DFMT_D24S8 &&
+           supports_surface_format(color, false) && supports_surface_format(depth, true);
+}
+
+std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9Surface& color,
+                                                                    Win32D3d9Surface& depth) try {
+    if (!transfer_queue_) {
+        return std::nullopt;
+    }
+    auto* color_surface = dynamic_cast<OwnedSurface*>(&color);
+    auto* depth_surface = dynamic_cast<OwnedSurface*>(&depth);
+    if (!color_surface || !depth_surface || color_surface->store != store_ || depth_surface->store != store_) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    const auto result = transfer_queue_->clear_attachments(store_->acquire(color_surface->id),
+        store_->acquire(depth_surface->id), color_surface->initialized, depth_surface->initialized);
+    if (result == S_OK) {
+        color_surface->initialized = true;
+        depth_surface->initialized = true;
+    }
+    return result;
+} catch (const vk::OutOfDeviceMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::OutOfHostMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
 }
 
 std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,

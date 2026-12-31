@@ -89,6 +89,41 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     const auto method = [&](std::uint32_t object, std::uint32_t slot) { return get(get(object) + slot * 4); };
     const auto factory = call(Win32D3d9::imports().front().guest_address, {32});
     require(factory != 0, "Guest Direct3DCreate9 failed");
+    if (owning_bridge_validation) {
+        const auto supports = [&](std::uint32_t usage, std::uint32_t format) {
+            return call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, D3DRTYPE_SURFACE,
+                                             format}) == S_OK;
+        };
+        if (supports(D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8) && supports(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D24S8)) {
+            require(call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8,
+                                             D3DFMT_D24S8}) == S_OK, "Owned bridge did not expose the tested pair");
+            constexpr std::array<std::uint32_t, 14> paired{
+                4, 4, D3DFMT_A8R8G8B8, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+            };
+            for (std::size_t index = 0; index < paired.size(); ++index) {
+                put(parameters + 4 * static_cast<std::uint32_t>(index), paired[index]);
+            }
+            require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                             parameters, device_out}) == S_OK, "Owned Vulkan auto-depth CreateDevice failed");
+            const auto paired_device = get(device_out);
+            require(call(method(paired_device, 38), {paired_device, 0, source_out}) == S_OK &&
+                        call(method(paired_device, 40), {paired_device, destination_out}) == S_OK,
+                    "Owned windowed device did not expose its cleared pair");
+            const auto paired_color = get(source_out);
+            const auto paired_depth = get(destination_out);
+            require(paired_color != 0 && paired_depth != 0 && paired_color != paired_depth &&
+                        call(method(paired_device, 2), {paired_device}) == 2 &&
+                        call(method(paired_color, 2), {paired_color}) == 0 &&
+                        call(method(paired_depth, 2), {paired_depth}) == 0,
+                    "Owned implicit surfaces did not release their device pins");
+            for (std::size_t index = 0; index < paired.size(); ++index) {
+                put(parameters + 4 * static_cast<std::uint32_t>(index), 0);
+            }
+            std::puts("PASS: owned Vulkan CreateDevice published and released its windowed implicit attachments");
+        } else {
+            std::puts("SKIP: owned D3D9 implicit attachment profile requires X8 desktop, BGRA8 and D24S8");
+        }
+    }
     put(parameters + 32, 1); // x86 D3DPRESENT_PARAMETERS.Windowed
     require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, 0, parameters, device_out}) == S_OK,
             "Guest CreateDevice failed");
@@ -142,37 +177,46 @@ void image_barrier(const vk::raii::CommandBuffer& command, const VulkanSurface& 
     command.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
 }
 
+struct Readback {
+    vk::raii::DeviceMemory storage{nullptr};
+    vk::raii::Buffer buffer;
+
+    Readback(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::DeviceSize size)
+        : buffer(device.createBuffer({.size = size, .usage = vk::BufferUsageFlagBits::eTransferDst})) {
+        const auto required = buffer.getMemoryRequirements();
+        const auto memory = physical.getMemoryProperties();
+        constexpr auto host = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+        for (std::uint32_t type = 0; type < memory.memoryTypeCount; ++type) {
+            if ((required.memoryTypeBits & (1u << type)) && (memory.memoryTypes[type].propertyFlags & host) == host) {
+                storage = device.allocateMemory({.allocationSize = required.size, .memoryTypeIndex = type});
+                break;
+            }
+        }
+        require(static_cast<bool>(*storage), "No host-coherent storage for D3D9 Vulkan readback");
+        buffer.bindMemory(*storage, 0);
+    }
+};
+
+void submit(const vk::raii::Device& device, std::uint32_t family, const vk::raii::CommandBuffer& command) {
+    const auto fence = device.createFence({});
+    const vk::CommandBufferSubmitInfo info{.commandBuffer = *command};
+    device.getQueue(family, 0).submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &info}, *fence);
+    if (device.waitForFences(*fence, VK_TRUE, 5'000'000'000) != vk::Result::eSuccess) {
+        device.waitIdle();
+        throw std::runtime_error("Guest D3D9 fixture submission timed out");
+    }
+}
+
 void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, std::uint32_t family,
                 const std::shared_ptr<VulkanValidationLog>& validation) {
     static_cast<void>(guest_blits(physical, device, validation));
     auto blit = *guest_blits(physical, device);
     // The bridge and backend have been destroyed; only scheduled work owns the images.
-    vk::raii::DeviceMemory storage{nullptr};
-    const auto readback = device.createBuffer({.size = sizeof(Pixels), .usage = vk::BufferUsageFlagBits::eTransferDst});
-    const auto required = readback.getMemoryRequirements();
-    const auto memory = physical.getMemoryProperties();
-    constexpr auto host_flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
-    for (std::uint32_t type = 0; type < memory.memoryTypeCount; ++type) {
-        if ((required.memoryTypeBits & (1u << type)) && (memory.memoryTypes[type].propertyFlags & host_flags) == host_flags) {
-            storage = device.allocateMemory({.allocationSize = required.size, .memoryTypeIndex = type});
-            break;
-        }
-    }
-    require(static_cast<bool>(*storage), "No host-coherent storage for D3D9 Vulkan readback");
-    readback.bindMemory(*storage, 0);
+    const Readback readback(physical, device, sizeof(Pixels));
 
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
     const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 2});
     const auto& command = commands.front();
-    const auto submit = [&](const vk::raii::CommandBuffer& buffer) {
-        const auto fence = device.createFence({});
-        const vk::CommandBufferSubmitInfo info{.commandBuffer = *buffer};
-        device.getQueue(family, 0).submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &info}, *fence);
-        if (device.waitForFences(*fence, VK_TRUE, 5'000'000'000) != vk::Result::eSuccess) {
-            device.waitIdle();
-            throw std::runtime_error("Guest D3D9 fixture submission timed out");
-        }
-    };
     command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     for (const auto* surface : {blit.source.get(), blit.destination.get()}) {
         image_barrier(command, *surface, Layout::eUndefined, Layout::eTransferDstOptimal, {}, {},
@@ -187,7 +231,7 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
                       Stage::eClear, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
     }
     command.end();
-    submit(command);
+    submit(device, family, command);
 
     const auto destination = blit.destination;
     VulkanD3d9TransferQueue transfer(device, family);
@@ -200,24 +244,109 @@ void verify_gpu(const vk::raii::PhysicalDevice& physical, const vk::raii::Device
         .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
         .imageExtent = {output_size.width, output_size.height, 1},
     };
-    copy.copyImageToBuffer(destination->image(), Layout::eTransferSrcOptimal, *readback, region);
+    copy.copyImageToBuffer(destination->image(), Layout::eTransferSrcOptimal, *readback.buffer, region);
     constexpr vk::MemoryBarrier2 host{
         .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
         .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
     };
     copy.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
     copy.end();
-    submit(copy);
+    submit(device, family, copy);
 
     Pixels pixels{};
-    std::memcpy(pixels.data(), storage.mapMemory(0, sizeof(pixels)), sizeof(pixels));
-    storage.unmapMemory();
+    std::memcpy(pixels.data(), readback.storage.mapMemory(0, sizeof(pixels)), sizeof(pixels));
+    readback.storage.unmapMemory();
     for (std::size_t y = 0; y < output_size.height; ++y) {
         for (std::size_t x = 0; x < output_size.width; ++x) {
             const auto expected = x > 0 && x < 3 && y > 0 && y < 3 ? 0xff00ffffu : 0u;
             require(pixels[y * output_size.width + x] == expected, "Scheduled guest blit changed the wrong Vulkan texel");
         }
     }
+}
+
+void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                         std::uint32_t family) {
+    using Usage = vk::ImageUsageFlagBits;
+    using Aspect = vk::ImageAspectFlagBits;
+    constexpr auto transfer = Usage::eTransferSrc | Usage::eTransferDst;
+    constexpr VulkanSurfaceDesc color_desc{vk::Format::eB8G8R8A8Unorm, output_size, transfer | Usage::eColorAttachment};
+    constexpr VulkanSurfaceDesc depth_desc{vk::Format::eD24UnormS8Uint, output_size,
+                                           transfer | Usage::eDepthStencilAttachment};
+    VulkanSurfaceStore store(physical, device);
+    if (!store.supports(color_desc) || !store.supports(depth_desc)) {
+        std::puts("SKIP: exact paired attachment readback requires BGRA8 and D24S8");
+        return;
+    }
+    const auto color_id = store.create(color_desc);
+    const auto depth_id = store.create(depth_desc);
+    auto small_desc = depth_desc;
+    --small_desc.extent.width;
+    const auto small_id = store.create(small_desc);
+    const auto color = store.acquire(color_id);
+    const auto depth = store.acquire(depth_id);
+    const auto small_depth = store.acquire(small_id);
+    require(store.release(color_id) && store.release(depth_id) && store.release(small_id),
+            "Paired proof could not release store IDs while retaining leases");
+    VulkanD3d9TransferQueue queue(device, family);
+    constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    require(queue.clear_attachments(color, small_depth, false, false) == invalid &&
+                queue.clear_attachments(depth, color, false, false) == invalid &&
+                queue.clear_attachments(color, depth, false, false, {}, {2.0f, 0}) == invalid,
+            "Paired clear accepted a mismatched extent, reversed roles or out-of-range depth");
+
+    const auto pool = device.createCommandPool({.queueFamilyIndex = family});
+    constexpr auto stencil_bytes = output_size.width * output_size.height;
+    constexpr auto stencil_offset = 2 * sizeof(Pixels);
+    constexpr auto total_bytes = stencil_offset + stencil_bytes;
+    for (const bool repeated : {false, true}) {
+        const auto clear_color = repeated ? std::array{0.0f, 1.0f, 0.0f, 1.0f} : std::array{1.0f, 0.0f, 0.0f, 1.0f};
+        const auto stencil = repeated ? 0xc3u : 0x5au;
+        require(queue.clear_attachments(color, depth, repeated, repeated, {.float32 = clear_color},
+                                        {repeated ? 0.0f : 1.0f, stencil}) == S_OK,
+                "Production paired attachment clear failed");
+        const Readback readback(physical, device, total_bytes);
+        const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
+        const auto& command = commands.front();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        for (const auto* surface : {color.get(), depth.get()}) {
+            image_barrier(command, *surface, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                          Stage::eAllCommands, Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
+        }
+        const auto copy = [&](const VulkanSurface& surface, Aspect aspect, vk::DeviceSize offset) {
+            const vk::BufferImageCopy region{.bufferOffset = offset,
+                .imageSubresource = {.aspectMask = aspect, .layerCount = 1},
+                .imageExtent = {output_size.width, output_size.height, 1}};
+            command.copyImageToBuffer(surface.image(), Layout::eTransferSrcOptimal, *readback.buffer, region);
+        };
+        copy(*color, Aspect::eColor, 0);
+        copy(*depth, Aspect::eDepth, sizeof(Pixels));
+        copy(*depth, Aspect::eStencil, stencil_offset);
+        for (const auto* surface : {color.get(), depth.get()}) {
+            image_barrier(command, *surface, Layout::eTransferSrcOptimal, Layout::eGeneral,
+                          Stage::eCopy, Access::eTransferRead, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+        }
+        constexpr vk::MemoryBarrier2 host{
+            .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+            .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
+        };
+        command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+        command.end();
+        submit(device, family, command);
+        const auto* mapped = static_cast<const std::byte*>(readback.storage.mapMemory(0, total_bytes));
+        Pixels color_pixels{}, depth_pixels{};
+        std::array<std::byte, stencil_bytes> stencils{};
+        std::memcpy(color_pixels.data(), mapped, sizeof(color_pixels));
+        std::memcpy(depth_pixels.data(), mapped + sizeof(Pixels), sizeof(depth_pixels));
+        std::memcpy(stencils.data(), mapped + stencil_offset, stencils.size());
+        readback.storage.unmapMemory();
+        for (std::size_t index = 0; index < color_pixels.size(); ++index) {
+            require(color_pixels[index] == (repeated ? 0xff00ff00u : 0xffff0000u) &&
+                        (depth_pixels[index] & 0x00ffffffu) == (repeated ? 0u : 0x00ffffffu) &&
+                        std::to_integer<std::uint32_t>(stencils[index]) == stencil,
+                    "Paired clear BGRA, D24 or S8 readback did not match");
+        }
+    }
+    std::puts("PASS: exact 16 BGRA, D24 and S8 texels from first-use and repeated paired attachment clears");
 }
 
 void run(const std::shared_ptr<VulkanValidationLog>& validation) {
@@ -233,6 +362,7 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
         if (adapter && (features & required) == required) {
             const auto device = create_device(physical, adapter->queue_family);
             verify_gpu(physical, device, adapter->queue_family, validation);
+            verify_paired_clear(physical, device, adapter->queue_family);
             return;
         }
     }

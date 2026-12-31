@@ -17,13 +17,16 @@ struct VulkanD3d9Blit {
     VulkanSurfaceBlit work;
 };
 
-// Serial, synchronous transfer submission on graphics queue zero. Callers
+// Serial, synchronous surface work on graphics queue zero. Callers
 // serialize access to the queue and keep the device alive. Submitted images
 // must start UNDEFINED on first use or GENERAL if initialized, and finish GENERAL.
 class VulkanD3d9TransferQueue {
 public:
     VulkanD3d9TransferQueue(const vk::raii::Device& device, std::uint32_t queue_family);
     [[nodiscard]] std::uint32_t submit(VulkanD3d9Blit blit, bool source_initialized, bool destination_initialized);
+    [[nodiscard]] std::uint32_t clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
+        bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value = {},
+        vk::ClearDepthStencilValue depth_value = {1.0f, 0});
 
 private:
     const vk::raii::Device& device_;
@@ -49,6 +52,8 @@ public:
     std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
                                const Win32D3d9StretchRect& request) override;
     [[nodiscard]] bool supports_surface_format(std::uint32_t format, bool depth_stencil) const override;
+    [[nodiscard]] bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override;
+    std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface& color, Win32D3d9Surface& depth) override;
 
 private:
     std::shared_ptr<VulkanSurfaceStore> store_;

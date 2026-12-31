@@ -60,10 +60,14 @@ public:
     virtual std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
                                        const Win32D3d9StretchRect& request) = 0;
     [[nodiscard]] virtual bool supports_surface_format(std::uint32_t, bool) const { return false; }
+    [[nodiscard]] virtual bool supports_attachment_pair(std::uint32_t, std::uint32_t) const { return false; }
+    // Nullopt indicates that this backend has no paired-attachment operation.
+    virtual std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface&, Win32D3d9Surface&) { return {}; }
 };
 
 // A single guest dispatch thread owns one bridge and its dedicated writable x86 arena.
-// Its surface-only device has no implicit swapchain, textures, or rendering methods.
+// An opted-in backend can provide implicit windowed attachments. The bridge
+// has no swapchain presentation, textures, or raster pipeline.
 class Win32D3d9 {
 public:
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend);

@@ -67,6 +67,9 @@ constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(v
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
 constexpr auto create_target = offsetof(IDirect3DDevice9Vtbl, CreateRenderTarget) / sizeof(void*);
 constexpr auto create_depth = offsetof(IDirect3DDevice9Vtbl, CreateDepthStencilSurface) / sizeof(void*);
+constexpr auto get_back_buffer = offsetof(IDirect3DDevice9Vtbl, GetBackBuffer) / sizeof(void*);
+constexpr auto get_target = offsetof(IDirect3DDevice9Vtbl, GetRenderTarget) / sizeof(void*);
+constexpr auto get_depth = offsetof(IDirect3DDevice9Vtbl, GetDepthStencilSurface) / sizeof(void*);
 constexpr auto stretch = offsetof(IDirect3DDevice9Vtbl, StretchRect) / sizeof(void*);
 constexpr auto begin_scene = offsetof(IDirect3DDevice9Vtbl, BeginScene) / sizeof(void*);
 constexpr auto end_scene = offsetof(IDirect3DDevice9Vtbl, EndScene) / sizeof(void*);
@@ -95,6 +98,8 @@ constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}
 constexpr std::array device_methods{
     Method{get_factory, 2, "GetDirect3D"}, Method{create_target, 9, "CreateRenderTarget"},
     Method{create_depth, 9, "CreateDepthStencilSurface"}, Method{stretch, 6, "StretchRect"},
+    Method{get_back_buffer, 5, "GetBackBuffer"}, Method{get_target, 3, "GetRenderTarget"},
+    Method{get_depth, 2, "GetDepthStencilSurface"},
     Method{begin_scene, 1, "BeginScene"}, Method{end_scene, 1, "EndScene"},
 };
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
@@ -170,6 +175,8 @@ struct Object {
     std::uint32_t refs{1};
     std::uint32_t next_free{};
     bool inside_scene{};
+    bool implicit_surface{};
+    std::array<std::uint32_t, 2> attachments{};
     Win32D3d9SurfaceDesc description{};
     std::unique_ptr<Win32D3d9Surface> surface{};
 };
@@ -210,7 +217,10 @@ private:
     std::uint32_t publish(Object object, const X86Memory& memory);
     std::uint32_t add_ref(Object& object) noexcept;
     std::uint32_t release(std::uint32_t address) noexcept;
+    void retire(std::uint32_t address, Object& object) noexcept;
     std::uint32_t query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory);
+    std::uint32_t make_device(Args args, const X86Memory& memory);
+    std::uint32_t get_attachment(Object& device, std::size_t index, std::uint32_t destination, const X86Memory& memory);
     std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
     std::uint32_t stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory);
     std::uint32_t get_parent(const Object& object, std::uint32_t destination, const X86Memory& memory);
@@ -247,6 +257,7 @@ std::uint32_t Win32D3d9::Impl::publish(Object object, const X86Memory& memory) {
         write32(storage, 4 + slot * 4, token(object.type, slot));
     }
     const auto parent = object.parent;
+    const bool retain_parent = parent && object.refs;
     if (free) {
         auto& retired = objects_.find(address)->second;
         free = retired.next_free;
@@ -255,7 +266,7 @@ std::uint32_t Win32D3d9::Impl::publish(Object object, const X86Memory& memory) {
         objects_.emplace(address, std::move(object));
         next_ += bytes;
     }
-    if (parent) {
+    if (retain_parent) {
         add_ref(objects_.at(parent));
     }
     return address;
@@ -272,15 +283,32 @@ std::uint32_t Win32D3d9::Impl::release(std::uint32_t address) noexcept {
     auto& object = objects_.find(address)->second;
     const auto refs = --object.refs;
     if (!refs) {
-        const auto parent = std::exchange(object.parent, 0);
-        object.surface.reset();
-        auto& free = free_[footprint(object.type)];
-        object.next_free = std::exchange(free, address);
+        const auto parent = object.parent;
+        if (object.implicit_surface) {
+            // The wrapper stays cached at zero external refs. Its device may
+            // retire it during release of this final external parent pin.
+            release(parent);
+            return 0;
+        }
+        for (auto& attachment : object.attachments) {
+            if (attachment) {
+                retire(attachment, objects_.at(attachment));
+                attachment = 0;
+            }
+        }
+        retire(address, object);
         if (parent) {
             release(parent);
         }
     }
     return refs;
+}
+
+void Win32D3d9::Impl::retire(std::uint32_t address, Object& object) noexcept {
+    object.parent = 0;
+    object.surface.reset();
+    auto& free = free_[footprint(object.type)];
+    object.next_free = std::exchange(free, address);
 }
 
 std::uint32_t Win32D3d9::Impl::query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory) {
@@ -301,6 +329,83 @@ std::uint32_t Win32D3d9::Impl::get_parent(const Object& object, std::uint32_t de
     const auto result = output(memory, destination, 4);
     add_ref(objects_.at(object.parent));
     write32(result, 0, object.parent);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
+    const auto result = output(memory, args[6], 4);
+    write32(result, 0, 0);
+    const auto presentation = memory.read(args[5], 56);
+    if (args[1] != D3DADAPTER_DEFAULT || args[2] != D3DDEVTYPE_HAL || !read32(presentation, 32) ||
+        read32(presentation, 16) != D3DMULTISAMPLE_NONE || read32(presentation, 20)) {
+        return invalid_call;
+    }
+    if (!read32(presentation, 36)) {
+        write32(result, 0, publish({.type = Interface::device, .parent = args[0]}, memory));
+        return S_OK;
+    }
+
+    // Explicit, headless windowed buffers only. This profile does not attach
+    // a native window or substitute a format or dimensions into the request.
+    const auto width = read32(presentation, 0);
+    const auto height = read32(presentation, 4);
+    constexpr auto max_dimension = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+    if (!width || !height || width > max_dimension || height > max_dimension || args[3] ||
+        args[4] != D3DCREATE_SOFTWARE_VERTEXPROCESSING || read32(presentation, 12) != 1 ||
+        read32(presentation, 24) != D3DSWAPEFFECT_DISCARD || read32(presentation, 28) ||
+        read32(presentation, 44) || read32(presentation, 48) || read32(presentation, 52)) {
+        return invalid_call;
+    }
+    const auto color_format = read32(presentation, 8);
+    const auto depth_format = read32(presentation, 40);
+    constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    if (color_format != D3DFMT_A8R8G8B8 || depth_format != D3DFMT_D24S8 ||
+        !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
+        !backend_->supports_attachment_pair(color_format, depth_format)) {
+        return unavailable;
+    }
+    constexpr std::size_t attachment_count = 2;
+    const std::array descriptions{Win32D3d9SurfaceDesc{width, height, color_format},
+                                  Win32D3d9SurfaceDesc{width, height, depth_format, true}};
+    std::array<std::unique_ptr<Win32D3d9Surface>, attachment_count> surfaces;
+    for (std::size_t index = 0; index < attachment_count; ++index) {
+        surfaces[index] = backend_->create_surface(descriptions[index]);
+        if (!surfaces[index]) {
+            return unavailable;
+        }
+    }
+    const auto cleared = backend_->clear_attachment_pair(*surfaces[0], *surfaces[1]).value_or(unavailable);
+    if (cleared != S_OK) {
+        return cleared;
+    }
+    const auto device = publish({.type = Interface::device, .parent = args[0]}, memory);
+    try {
+        for (std::size_t index = 0; index < attachment_count; ++index) {
+            const auto attachment = publish({.type = Interface::surface, .parent = device, .refs = 0,
+                .implicit_surface = true, .description = descriptions[index], .surface = std::move(surfaces[index])}, memory);
+            objects_.at(device).attachments[index] = attachment;
+        }
+    } catch (...) {
+        release(device);
+        throw;
+    }
+    write32(result, 0, device);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::get_attachment(Object& device, std::size_t index, std::uint32_t destination,
+                                             const X86Memory& memory) {
+    const auto result = output(memory, destination, 4);
+    const auto address = device.attachments[index];
+    write32(result, 0, address);
+    if (!address) {
+        return static_cast<std::uint32_t>(D3DERR_NOTFOUND);
+    }
+    auto& surface = objects_.at(address);
+    if (!surface.refs) {
+        add_ref(device);
+    }
+    add_ref(surface);
     return S_OK;
 }
 
@@ -325,8 +430,9 @@ std::uint32_t Win32D3d9::Impl::create_surface(std::uint32_t device, bool depth, 
 std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory) {
     const auto source = objects_.find(args[1]);
     const auto destination = objects_.find(args[3]);
-    if (source == objects_.end() || destination == objects_.end() || !source->second.surface ||
-        !destination->second.surface || source->second.parent != device || destination->second.parent != device) {
+    if (source == objects_.end() || destination == objects_.end() || !source->second.refs || !destination->second.refs ||
+        !source->second.surface || !destination->second.surface || source->second.parent != device ||
+        destination->second.parent != device) {
         return invalid_call;
     }
     Win32D3d9Filter filter{};
@@ -512,10 +618,15 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             switch (args[2]) {
             case D3DDEVTYPE_HAL:
+                if (current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
+                    args[3] == current_display_mode_->format && args[4] == D3DFMT_A8R8G8B8 &&
+                    args[5] == D3DFMT_D24S8 && backend_->supports_attachment_pair(args[4], args[5])) {
+                    return S_OK;
+                }
+                [[fallthrough]];
             case D3DDEVTYPE_REF:
             case D3DDEVTYPE_SW:
             case D3DDEVTYPE_NULLREF:
-                // Pair compatibility requires a supported joint color and depth attachment binding.
                 return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
             default:
                 return invalid_call;
@@ -544,22 +655,18 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 return static_cast<std::uint32_t>(D3DERR_INVALIDDEVICE);
             }
         }
-        const auto result = output(memory, args[6], 4);
-        write32(result, 0, 0);
-        const auto presentation = memory.read(args[5], 56);
-        // Windowed, non-multisampled x86 D3DPRESENT_PARAMETERS with no implicit depth surface.
-        if (args[1] != D3DADAPTER_DEFAULT || args[2] != D3DDEVTYPE_HAL || !read32(presentation, 32) ||
-            read32(presentation, 16) != D3DMULTISAMPLE_NONE || read32(presentation, 20) || read32(presentation, 36)) {
-            return invalid_call;
-        }
-        write32(result, 0, publish({.type = Interface::device, .parent = args[0]}, memory));
-        return S_OK;
+        return thunk.slot == create_device ? make_device(args, memory) : invalid_call;
     }
     if (thunk.type == Interface::device) {
         switch (thunk.slot) {
         case get_factory: return get_parent(object, args[1], memory);
         case create_target: return create_surface(args[0], false, args, memory);
         case create_depth: return create_surface(args[0], true, args, memory);
+        case get_back_buffer:
+            return (!args[1] && !args[2] && args[3] == D3DBACKBUFFER_TYPE_MONO) ?
+                get_attachment(object, 0, args[4], memory) : invalid_call;
+        case get_target: return args[1] == 0 ? get_attachment(object, 0, args[2], memory) : invalid_call;
+        case get_depth: return get_attachment(object, 1, args[1], memory);
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
         case begin_scene:
         case end_scene: {

@@ -44,14 +44,27 @@ struct ProbeBackend final : Win32D3d9Backend {
         return format == (depth_stencil ? depth_format : color_format);
     }
 
+    bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override {
+        return offer_pair && color == D3DFMT_A8R8G8B8 && depth == D3DFMT_D24S8;
+    }
+
     std::unique_ptr<Win32D3d9Surface> create_surface(const Win32D3d9SurfaceDesc& description) override {
         ++creations;
-        if (description.width > 16 || description.height > 16) {
+        if (description.width > 16 || description.height > 16 || (fail_depth && description.depth_stencil)) {
             return {};
         }
         auto surface = std::make_unique<ProbeSurface>(description, live);
         last_surface = surface.get();
         return surface;
+    }
+
+    std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface& color, Win32D3d9Surface& depth) override {
+        ++pair_clears;
+        const auto& a = static_cast<ProbeSurface&>(color).description;
+        const auto& b = static_cast<ProbeSurface&>(depth).description;
+        check(!a.depth_stencil && b.depth_stencil && supports_attachment_pair(a.format, b.format) &&
+              a.width == b.width && a.height == b.height, "Clear did not receive the matching implicit surfaces");
+        return pair_result;
     }
 
     std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
@@ -83,6 +96,10 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t live{};
     std::size_t calls{};
     std::size_t creations{};
+    std::size_t pair_clears{};
+    bool offer_pair{};
+    bool fail_depth{};
+    std::uint32_t pair_result{};
     mutable std::size_t format_queries{};
     std::uint32_t color_format = D3DFMT_A8R8G8B8;
     std::uint32_t depth_format = D3DFMT_D24S8;
@@ -119,8 +136,8 @@ public:
         put(parameters + 32, 1);
     }
 
-    Fixture(std::vector<Win32D3d9DisplayMode> modes, Win32D3d9DisplayMode current)
-        : graphics(std::make_shared<Win32D3d9>(arena, 4096, backend, Win32D3d9AdapterIdentity{},
+    Fixture(std::vector<Win32D3d9DisplayMode> modes, Win32D3d9DisplayMode current, std::uint32_t arena_capacity = 4096)
+        : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend, Win32D3d9AdapterIdentity{},
                                               std::move(modes), current)),
           thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
         put(parameters + 32, 1);
@@ -872,6 +889,95 @@ void verify_arena_exhaustion() {
           "Failed publication retained its parent");
 }
 
+void verify_implicit_attachment_pair() {
+    constexpr auto invalid_output = 0xa5a55a5au;
+    constexpr auto out_of_memory = static_cast<std::uint32_t>(E_OUTOFMEMORY);
+    constexpr auto current = Win32D3d9DisplayMode{800, 600, 60, D3DFMT_X8R8G8B8};
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 3, D3DFMT_A8R8G8B8, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+    };
+    const auto configure = [&](Fixture& guest) {
+        for (std::uint32_t index = 0; index < params.size(); ++index) {
+            guest.put(guest.parameters + 4 * index, params[index]);
+        }
+        guest.put(guest.parameters - 4, invalid_output);
+        guest.put(guest.parameters + 56, invalid_output);
+    };
+    const auto create = [&](Fixture& guest, std::uint32_t factory) {
+        guest.put(guest.out, invalid_output);
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                                          guest.parameters, guest.out});
+    };
+    Fixture guest({}, current);
+    configure(guest);
+    const auto factory = guest.factory();
+    const auto match = [&] {
+        return guest.method(factory, 12, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_D24S8});
+    };
+    check(match() == not_available && create(guest, factory) == not_available && !guest.get(guest.out) &&
+          guest.backend->creations == 0, "Paired capability escaped backend opt-in");
+    guest.backend->offer_pair = true;
+    check(match() == S_OK && guest.backend->creations == 0, "Paired capability query allocated resources");
+    guest.put(guest.parameters + 32, 0);
+    check(create(guest, factory) == invalid_call && !guest.get(guest.out), "Implicit resources accepted fullscreen");
+    guest.put(guest.parameters + 32, 1);
+    guest.put(guest.parameters + 8, D3DFMT_X8R8G8B8);
+    check(create(guest, factory) == not_available && !guest.get(guest.out) && guest.backend->creations == 0,
+          "Implicit resources substituted an unsupported color format");
+    guest.put(guest.parameters + 8, D3DFMT_A8R8G8B8);
+
+    guest.backend->fail_depth = true;
+    check(create(guest, factory) == not_available && !guest.get(guest.out) && guest.backend->live == 0 &&
+          guest.backend->creations == 2 && guest.backend->pair_clears == 0,
+          "Implicit depth allocation failure leaked the color surface or called clear");
+    guest.backend->fail_depth = false;
+    guest.backend->pair_result = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    check(create(guest, factory) == guest.backend->pair_result && !guest.get(guest.out) && guest.backend->live == 0,
+          "Failed pair clear published a guest device or retained attachments");
+    guest.backend->pair_result = S_OK;
+    check(create(guest, factory) == S_OK && guest.backend->pair_clears == 2 && guest.backend->live == 2,
+          "CreateDevice did not initialize both implicit attachments");
+    const auto device = guest.get(guest.out);
+    check(guest.get(guest.parameters - 4) == invalid_output && guest.get(guest.parameters + 56) == invalid_output,
+          "CreateDevice wrote past the explicit presentation parameters");
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        check(guest.get(guest.parameters + 4 * index) == params[index], "CreateDevice rewrote explicit parameters");
+    }
+    check(guest.method(device, 38, {0, guest.out}) == S_OK, "GetRenderTarget did not expose the implicit target");
+    const auto color = guest.get(guest.out);
+    check(guest.method(device, 18, {0, 0, D3DBACKBUFFER_TYPE_MONO, guest.out}) == S_OK && guest.get(guest.out) == color &&
+          guest.method(device, 40, {guest.out}) == S_OK, "Implicit target identity differed from the backbuffer");
+    const auto depth = guest.get(guest.out);
+    check(depth != color && guest.method(depth, 12, {guest.scratch}) == S_OK &&
+          guest.get(guest.scratch) == D3DFMT_D24S8 && guest.get(guest.scratch + 24) == 4 &&
+          guest.get(guest.scratch + 28) == 3 && guest.method(color, 12, {guest.scratch}) == S_OK &&
+          guest.get(guest.scratch) == D3DFMT_A8R8G8B8, "Implicit surface attributes were incorrect");
+    check(guest.method(device, 38, {1, guest.out}) == invalid_call && guest.get(guest.out) == depth &&
+          guest.method(device, 18, {0, 1, D3DBACKBUFFER_TYPE_MONO, guest.out}) == invalid_call &&
+          guest.method(device, 40, {guest.read_only}) == bad_pointer, "Attachment getters accepted invalid arguments");
+    check(guest.method(color, 2, {}) == 1 && guest.method(color, 2, {}) == 0 && guest.backend->live == 2 &&
+          guest.method(color, 12, {guest.scratch}) == invalid_call &&
+          guest.method(device, 38, {0, guest.out}) == S_OK && guest.get(guest.out) == color,
+          "An implicit surface zero-ref transition did not preserve its cached identity");
+    check(guest.method(device, 2, {}) == 2 && guest.method(depth, 3, {guest.out}) == S_OK && guest.get(guest.out) == device &&
+          guest.method(device, 2, {}) == 2 && guest.method(depth, 2, {}) == 0 && guest.method(color, 2, {}) == 0 &&
+          guest.backend->live == 0 && guest.method(factory, 2, {}) == 0,
+          "Implicit external pins did not keep the device alive or created a reference cycle");
+
+    Fixture low_arena({}, current, 624); // Factory, device and only the first attachment fit.
+    configure(low_arena);
+    const auto low_factory = low_arena.factory();
+    low_arena.backend->offer_pair = true;
+    check(create(low_arena, low_factory) == out_of_memory && !low_arena.get(low_arena.out) && low_arena.backend->live == 0,
+          "Second attachment publication failure leaked partially published guest objects");
+    low_arena.put(low_arena.parameters + 36, 0);
+    const auto explicit_device = low_arena.device(low_factory);
+    const auto explicit_color = low_arena.make_surface(explicit_device, D3DFMT_A8R8G8B8);
+    check(low_arena.method(explicit_color, 2, {}) == 0 && low_arena.method(explicit_device, 2, {}) == 0 &&
+          low_arena.method(low_factory, 2, {}) == 0, "Arena rollback did not restore explicit surface and device slots");
+    std::puts("PASS: windowed implicit attachment publication, stable retrieval, release and rollback");
+}
+
 void verify_arena_reuse() {
     Fixture guest(624);
     auto factory = guest.factory();
@@ -906,6 +1012,7 @@ int main() {
         verify_depth_stencil_match();
         verify_factory_caps();
         verify_color_and_ownership();
+        verify_implicit_attachment_pair();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
