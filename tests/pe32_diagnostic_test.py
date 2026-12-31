@@ -2950,6 +2950,142 @@ def legacy_string_fixture(path, *, invalid=False):
 
 
 LEGACY_STRING_DESTRUCTOR = "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ"
+LEGACY_STRING_CSTR = "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@PBD@Z"
+
+
+def legacy_string_cstr_fixture(path, length, mode="valid"):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+    struct.pack_into("<I", image, 0x80 + 24 + 108, 80)
+
+    def data(offset, value):
+        assert IDATA_RAW + offset + len(value) <= RELOC_RAW
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        return IDATA_RVA + offset
+
+    for index, (module, module_offset, lookup, iat, entries) in enumerate((
+        (b"MSVCP71.dll", 0xB0, 0x50, 0x80, ((LEGACY_STRING_CSTR, 0xD8), (LEGACY_STRING_DESTRUCTOR, 0x128))),
+        (b"kernel32.dll", 0xBC, 0x60, 0xA0, (("GetLastError", 0x174), ("CloseHandle", 0x184))),
+        (b"MSVCR71.dll", 0xCC, 0x70, 0x90, (("malloc", 0x194), ("free", 0x1A0))),
+    )):
+        struct.pack_into("<5I", image, IDATA_RAW + index * 20, IDATA_RVA + lookup, 0, 0,
+                         data(module_offset, module + b"\0"), IDATA_RVA + iat)
+        for entry, (name, offset) in enumerate(entries):
+            name_rva = data(offset, b"\0\0" + name.encode("ascii") + b"\0")
+            for table in (lookup, iat):
+                struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, name_rva)
+
+    text_rva = data(0x1A8, bytes(65 + index % 26 for index in range(length)) + b"\0")
+    capacity = length | 15
+    code = bytearray(bytes.fromhex("89e583ec488d7424046a00"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(iat):
+        address(b"\xff\x15", iat)
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    def expect_field(offset, value):
+        expect(bytes((0x81, 0x7E, offset & 0xFF)) + struct.pack("<I", value))
+
+    call(KERNEL_IAT + 4)
+    expect(bytes.fromhex("85c0"))
+    code.extend(bytes.fromhex("89e7b912000000b8a5a5a5a5fcf3ab"))
+    if mode == "bad-source":
+        code.extend(bytes.fromhex("6800000100"))
+    else:
+        address(b"\x68", text_rva)
+    if mode == "bad-object":
+        code.extend(bytes.fromhex("8d4df8"))
+    elif mode == "readonly-object":
+        address(b"\xb9", text_rva)
+    else:
+        code.extend(bytes.fromhex("89f1"))
+    call(FIXTURE_IAT)
+    expect(bytes.fromhex("39f0"))  # EAX=this
+    expect(bytes.fromhex("8d45b839c4"))  # One callee-cleaned argument.
+    expect_field(-4, 0xA5A5A5A5)
+    expect_field(0, 0xA5A5A5A5)
+    expect_field(20, length)
+    expect_field(24, capacity)
+    expect_field(28, 0xA5A5A5A5)
+    if capacity > 15:
+        code.extend(bytes.fromhex("8b5e0489da"))  # EBX = allocation, EDX = comparison cursor.
+        for offset in (8, 12, 16):
+            expect_field(offset, 0xA5A5A5A5)
+    else:
+        code.extend(bytes.fromhex("8d5604"))
+        for offset in range(5 + length, 20):
+            expect(bytes((0x80, 0x7E, offset, 0xA5)))
+    address(b"\xbf", text_rva)
+    code.extend(b"\xb9" + struct.pack("<I", length + 1))
+    code.extend(bytes.fromhex("8a023a0774020f0b4247e2f4"))  # Compare the characters and NUL.
+    if mode == "forged-owner":
+        code.extend(bytes.fromhex("895e24c746341c000000c746381f0000008d4e20"))
+    else:
+        if mode == "corrupt-guard":
+            code.extend(bytes.fromhex("80732001"))  # Toggle the first trailing guard byte.
+        elif mode == "freed-reused":
+            code.append(0x53)
+            call(IDATA_RVA + 0x94)
+            code.extend(bytes.fromhex("83c4046a20"))
+            call(IDATA_RVA + 0x90)
+            code.extend(bytes.fromhex("83c404"))
+            expect(bytes.fromhex("39d8"))
+        code.extend(bytes.fromhex("89f1"))
+    call(FIXTURE_IAT + 4)
+    expect(bytes.fromhex("807e0400"))
+    expect_field(20, 0)
+    expect_field(24, 15)
+    expect_field(28, 0xA5A5A5A5)
+    if capacity > 15:
+        code.extend(b"\x68" + struct.pack("<I", capacity + 1))
+        call(IDATA_RVA + 0x90)
+        code.extend(bytes.fromhex("83c404"))
+        expect(bytes.fromhex("39d8"))  # Released backing is reusable at the same address.
+        code.append(0x50)
+        call(IDATA_RVA + 0x94)
+        code.extend(bytes.fromhex("83c404"))
+    call(KERNEL_IAT)
+    expect(bytes.fromhex("83f806"))
+    expect(bytes.fromhex("8d45b839c4"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def test_legacy_string_cstr(exe, root):
+    target, report = root / "legacy-string-cstr.exe", root / "legacy-string-cstr-stubs.hpp"
+    for length in (0, 15, 16, 28, 31, 32, 48):
+        legacy_string_cstr_fixture(target, length)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (length, result.stderr)
+    for mode, access, address, size in (
+        ("bad-source", "read_string", 0x10000, 1), ("bad-object", "write", 0x7003FFF4, 28),
+        ("readonly-object", "write", IMAGE_BASE + IDATA_RVA + 0x1A8, 28),
+    ):
+        legacy_string_cstr_fixture(target, 28, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], event
+        assert (event["event"], event["guest_address"], event["access"], event["size"]) == (
+            "invalid_guest_memory", f"0x{address:08x}", access, size), event
+    for mode, reason in (("forged-owner", "external_storage"), ("freed-reused", "external_storage"),
+                         ("corrupt-guard", "allocation_guard")):
+        legacy_string_cstr_fixture(target, 28, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], event
+        assert (event["event"], event["reason"], event["symbol"]) == (
+            "unsupported_crt_string_destructor", reason, LEGACY_STRING_DESTRUCTOR), event
+    print("PASS: legacy x86 thiscall C-string constructor, exact inline/external layout and guarded owned cleanup")
 
 
 def legacy_string_destructor_fixture(path, mode):
@@ -6189,6 +6325,7 @@ def test_diagnostic_win32(exe):
         assert result.returncode == 1 and "invalid_guest_memory" in result.stderr, result.stderr
         print("PASS: legacy x86 thiscall string construction, exact write footprint and invalid object rejection")
         test_legacy_string_destructor(exe, root)
+        test_legacy_string_cstr(exe, root)
 
         delete_target = root / "crt-delete.exe"
         delete_report = root / "delete-stubs.hpp"

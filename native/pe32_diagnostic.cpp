@@ -27,6 +27,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <system_error>
@@ -1706,6 +1707,20 @@ constexpr Pe32ImportThunk crt_exit{"msvcr71.dll", std::string_view("exit"), 0xf1
 constexpr Pe32ImportThunk crt_ci_pow{"msvcr71.dll", std::string_view("_CIpow"), 0xf1100370};
 constexpr Pe32ImportThunk crt_sprintf{"msvcr71.dll", std::string_view("sprintf"), 0xf1100380};
 constexpr Pe32ImportThunk crt_vsnprintf{"msvcr71.dll", std::string_view("_vsnprintf"), 0xf1100390};
+constexpr Pe32ImportThunk crt_string_construct_cstr{
+    "msvcp71.dll", std::string_view("??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@PBD@Z"),
+    0xf11003a0};
+constexpr std::size_t crt_string_object_size = 28;
+constexpr std::uint32_t crt_string_buffer_offset = 4;
+constexpr std::uint32_t crt_string_size_offset = 20;
+constexpr std::uint32_t crt_string_capacity_offset = 24;
+constexpr std::uint32_t crt_string_inline_capacity = 15;
+
+struct CrtStringStorage {
+    std::uint32_t owner;
+    std::uint32_t capacity;
+};
+
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -2490,6 +2505,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_memmove,
             crt_setlocale,
             crt_string_construct,
+            crt_string_construct_cstr,
             crt_string_destruct,
             crt_delete_array,
             crt_is_mb_lead,
@@ -2593,6 +2609,7 @@ int wmain(int argc, wchar_t** argv) {
         thunks->configure_main_module(image.base(), target.native());
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), cpu.crt_heap_capacity()),
                                     cpu.crt_heap_address());
+        std::map<std::uint32_t, CrtStringStorage> crt_string_storage;
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         ThunkEntryTrace thunk_entry{cpu, *thunks, image, std::span(imports).first(callable_import_count),
                                     image.unimplemented_imports(), options.trace_thunk_entry, options.trace_d3d9_return,
@@ -2709,6 +2726,7 @@ int wmain(int argc, wchar_t** argv) {
                                         "Diagnostic CRT free received an invalid allocation pointer",
                                     {pirates::X86MemoryAccess::write, address, 1});
                             }
+                            crt_string_storage.erase(address);
                         }
                         return saved_eax;
                     });
@@ -3309,17 +3327,49 @@ int wmain(int argc, wchar_t** argv) {
                     current = result;
                     return true;
                 }
-                if (current.eip == crt_string_construct.guest_address) {
+                const bool construct_from_cstr = current.eip == crt_string_construct_cstr.guest_address;
+                if (construct_from_cstr || current.eip == crt_string_construct.guest_address) {
                     // MSVCP71 x86 thiscall passes the object address in ECX.
                     const auto address = cpu.guest_ecx();
-                    pirates::x86_abi::stdcall(current, guest, 0, [&](auto) {
-                        // This is the native-verified write footprint for an empty ANSI string.
-                        const auto object = guest.write(address, 28);
-                        object[4] = std::byte{};
-                        pirates::x86_abi::write32(object, 20, 0);
-                        pirates::x86_abi::write32(object, 24, 15);
+                    auto result = current;
+                    bool allocation_failed = false;
+                    pirates::x86_abi::stdcall(result, guest, construct_from_cstr ? 1u : 0u, [&](auto args) {
+                        const auto object = guest.write(address, crt_string_object_size);
+                        const auto source = construct_from_cstr ? guest.string(args[0]) : std::string_view("");
+                        const auto length = static_cast<std::uint32_t>(source.size());
+                        const auto capacity = length | crt_string_inline_capacity;
+                        if (capacity == crt_string_inline_capacity) {
+                            std::memmove(object.data() + crt_string_buffer_offset, source.data(), source.size() + 1);
+                        } else {
+                            const auto allocation = crt_heap.allocate(capacity + 1);
+                            if (allocation.status != pirates::GuestHeapStatus::ok) {
+                                allocation_failed = true;
+                                return current.eax;
+                            }
+                            try {
+                                crt_string_storage.emplace(allocation.address, CrtStringStorage{address, capacity});
+                            } catch (const std::bad_alloc&) {
+                                static_cast<void>(crt_heap.free(allocation.address));
+                                allocation_failed = true;
+                                return current.eax;
+                            }
+                            const auto backing = guest.write(allocation.address, source.size() + 1);
+                            std::memmove(backing.data(), source.data(), backing.size());
+                            pirates::x86_abi::write32(object, crt_string_buffer_offset, allocation.address);
+                        }
+                        pirates::x86_abi::write32(object, crt_string_size_offset, length);
+                        pirates::x86_abi::write32(object, crt_string_capacity_offset, capacity);
                         return address;
                     });
+                    if (allocation_failed) {
+                        print_trace(Json{{"event", "unsupported_crt_string_constructor"}, {"severity", "fatal"},
+                                         {"module", crt_string_construct_cstr.module},
+                                         {"symbol", std::get<std::string_view>(crt_string_construct_cstr.symbol)},
+                                         {"reason", "out_of_memory"}, {"eip", hex32(current.eip)},
+                                         {"guest_return", hex32(result.eip)}});
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (current.eip == crt_string_destruct.guest_address) {
@@ -3327,22 +3377,31 @@ int wmain(int argc, wchar_t** argv) {
                     std::string_view unsupported;
                     const auto address = cpu.guest_ecx();
                     pirates::x86_abi::stdcall(result, guest, 0, [&](auto) {
-                        constexpr std::uint32_t buffer_offset = 4;
-                        constexpr std::uint32_t size_offset = 20;
-                        constexpr std::size_t capacity_offset = 24;
-                        constexpr std::uint32_t inline_capacity = 15;
-                        const auto object = guest.read(address, 28);
-                        if (pirates::x86_abi::read32(object, capacity_offset) > inline_capacity) {
-                            unsupported = "external_storage";
-                        } else {
-                            // The legacy destructor only uses capacity to choose inline or external storage.
-                            const auto first = guest.write(address + buffer_offset, 1);
-                            const auto length = guest.write(address + size_offset, sizeof(std::uint32_t));
-                            const auto capacity = guest.write(address + capacity_offset, sizeof(std::uint32_t));
-                            first.front() = std::byte{};
-                            pirates::x86_abi::write32(length, 0, 0);
-                            pirates::x86_abi::write32(capacity, 0, inline_capacity);
+                        const auto object = guest.read(address, crt_string_object_size);
+                        const auto current_capacity = pirates::x86_abi::read32(object, crt_string_capacity_offset);
+                        auto storage = crt_string_storage.end();
+                        if (current_capacity > crt_string_inline_capacity) {
+                            storage = crt_string_storage.find(pirates::x86_abi::read32(object, crt_string_buffer_offset));
+                            if (storage == crt_string_storage.end() || storage->second.owner != address ||
+                                storage->second.capacity != current_capacity) {
+                                unsupported = "external_storage";
+                                return current.eax;
+                            }
                         }
+                        // Validate every object write before retiring external storage.
+                        const auto first = guest.write(address + crt_string_buffer_offset, 1);
+                        const auto length = guest.write(address + crt_string_size_offset, sizeof(std::uint32_t));
+                        const auto capacity = guest.write(address + crt_string_capacity_offset, sizeof(std::uint32_t));
+                        if (storage != crt_string_storage.end()) {
+                            if (crt_heap.free(storage->first) != pirates::GuestHeapStatus::ok) {
+                                unsupported = "allocation_guard";
+                                return current.eax;
+                            }
+                            crt_string_storage.erase(storage);
+                        }
+                        first.front() = std::byte{};
+                        pirates::x86_abi::write32(length, 0, 0);
+                        pirates::x86_abi::write32(capacity, 0, crt_string_inline_capacity);
                         return current.eax;
                     });
                     if (!unsupported.empty()) {
