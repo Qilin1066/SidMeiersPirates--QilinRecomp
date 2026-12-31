@@ -758,7 +758,7 @@ public:
         GraphicsPipelineState pipeline_state{
             .depth_test = true, .depth_write = state.depth_write, .depth_compare = depth_compare,
             .cull = state.cull == D3DCULL_NONE ? vk::CullModeFlags{} : vk::CullModeFlagBits::eBack,
-            .front_face = vk::FrontFace::eClockwise,
+            .front_face = state.cull == D3DCULL_CW ? vk::FrontFace::eCounterClockwise : vk::FrontFace::eClockwise,
         };
         if (opaque_color) {
             // X8 surfaces are initialized and uploaded with alpha 255. Retain that byte when rasterizing.
@@ -1340,7 +1340,7 @@ std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surf
     if (vertices.empty() || vertices.size() % 3 || vertices.size() > 3u * 4096u ||
         !state.depth_test || (state.depth_compare != D3DCMP_LESS && state.depth_compare != D3DCMP_LESSEQUAL &&
                               state.depth_compare != D3DCMP_ALWAYS) ||
-        (state.cull != D3DCULL_NONE && state.cull != D3DCULL_CCW)) {
+        (state.cull != D3DCULL_NONE && state.cull != D3DCULL_CW && state.cull != D3DCULL_CCW)) {
         return invalid;
     }
     const auto color_lease = acquire_surface(color);

@@ -602,7 +602,7 @@ std::uint32_t set_draw_state(Win32D3d9DrawState& state, std::uint32_t selector, 
         }
         break;
     case D3DRS_CULLMODE:
-        if (value == D3DCULL_NONE || value == D3DCULL_CCW) {
+        if (value == D3DCULL_NONE || value == D3DCULL_CW || value == D3DCULL_CCW) {
             state.cull = value;
             return S_OK;
         }

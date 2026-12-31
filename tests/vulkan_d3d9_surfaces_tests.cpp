@@ -769,6 +769,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 std::uint32_t depth_compare{};
                 bool depth_write{true};
                 std::optional<Rect> expected_box{};
+                std::uint32_t cull{};
             };
             constexpr Rect seed{1, 1, 5, 7};
             constexpr Rect near_box{3, 2, 7, 6};
@@ -799,7 +800,15 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 UpDraw{full, 0.1f, seed_color, false, true, D3DCMP_LESS, true, left},
                 UpDraw{left, 0.02f, near_color, false, true, D3DCMP_LESS, false},
                 UpDraw{left, 0.06f, seed_color, false, true, D3DCMP_LESS, true},
+                // On a fresh target, each cull state keeps exactly one winding.
+                UpDraw{.box = {1, 1, 4, 3}, .z = 0.25f, .color = rejected_color, .reverse = false, .accepted = false,
+                       .cull = D3DCULL_CW},
+                UpDraw{.box = {4, 1, 7, 3}, .z = 0.25f, .color = seed_color, .reverse = true, .accepted = true},
+                UpDraw{.box = {1, 4, 4, 7}, .z = 0.25f, .color = near_color, .reverse = false, .accepted = true,
+                       .cull = D3DCULL_CCW},
+                UpDraw{.box = {4, 4, 7, 7}, .z = 0.25f, .color = rejected_color, .reverse = true, .accepted = false},
             };
+            constexpr std::size_t winding_start = draws.size() - 4;
             const std::array<std::uint32_t, 14> up_parameters{
                 side, side, color_format, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
                 D3DFMT_D24S8, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_DEFAULT,
@@ -892,11 +901,20 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 } else if (index == viewport_restore) {
                     set_viewport(full, 0.0f, 1.0f);
                 }
-                const auto& [box, z, color, reverse, accepted, depth_compare, depth_write, expected_box] = draws[index];
+                if (index == winding_start) {
+                    require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the depth-state UP device");
+                    up_device = create_up_device();
+                    expected.fill(background | alpha_mask);
+                }
+                const auto& [box, z, color, reverse, accepted, depth_compare, depth_write, expected_box, cull] = draws[index];
                 if (depth_compare) {
                     require(call(method(up_device, 57), {up_device, D3DRS_ZFUNC, depth_compare}) == S_OK &&
                                 call(method(up_device, 57), {up_device, D3DRS_ZWRITEENABLE, depth_write ? 1u : 0u}) == S_OK,
                             "Guest depth comparison could not be combined with an independent write state");
+                }
+                if (cull) {
+                    require(call(method(up_device, 57), {up_device, D3DRS_CULLMODE, cull}) == S_OK,
+                            "Guest rejected a supported triangle winding");
                 }
                 const std::array points{
                     std::pair{box.left, box.top}, std::pair{box.right, box.top},
@@ -945,6 +963,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                         alpha_mask ? "X8" : "A8");
             std::printf("PASS: guest XYZRHW %s matched independent depth writes under ALWAYS and LESS\n",
                         alpha_mask ? "X8" : "A8");
+            std::printf("PASS: four guest XYZRHW %s frames matched exact CW and CCW culling\n", alpha_mask ? "X8" : "A8");
         }
         if (call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE,
                                        D3DFMT_A8R8G8B8}) == S_OK) {
