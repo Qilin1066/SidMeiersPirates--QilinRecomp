@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-31
 
+- Windows x64 / H43 / F33. Integrated MSVC Release rebuilt the SDK and affected test targets at f00c49d after the standalone X8 and A8+D16 changes. All four SDK archives matched their build products. The same 10 runtime, media, FSR and Vulkan diagnostic CTests passed under core and synchronization validation in 24.41 seconds, including legacy GPU diagnostics in 4.57 and headless fullscreen in 3.26 seconds. Git diff stat has no source changes for the run. Logs are windows-msvc-acab02e/build-f00c49d.log, ctest-f00c49d.log and sdk-f00c49d-hashes.log.
+
 - F33. Commit f00c49d adds true single-buffer windowed A8+D16 pairing and depth-only Vulkan clears. Strict MSVC x64 CTest passed 2/2 in 1.07 seconds under core and synchronization validation. The authored guest queried the pair, created the device, read its depth descriptor, and matched 16 color pixels. Vulkan readback confirmed 16 exact D16 values for the initial and repeated clears with no stencil transfer. Older D24S8 and virtual fullscreen cases passed. Git diff stat reports 4 files changed, 141 insertions(+), 30 deletions(-). Log is pirates-d3d9-windowed-d16-verification-20261231/ctest.log.
 
 - G39 / F33. Installed f00c49d replay passed the exact A8+D16 pairing and then also requested X8+D24S8, which passed, and X8+D16, which remained unavailable. The diagnostic completed in 24.109 seconds with guest status 100 and zero accepted frames, with the original executable hash and all 1,377 file sizes and write times unchanged. Git diff stat has no source changes for the probe. Logs are trace/pc2004-virtual-a8-d16-32m-summary.json and companion JSONL.
