@@ -1245,6 +1245,107 @@ void verify_backbuffer_locks() {
     std::puts("PASS: bounded guest lock block, retained failed upload, read-only lock, retirement and arena rollback");
 }
 
+void verify_two_backbuffers() {
+    constexpr Win32D3d9DisplayMode current{800, 600, 60, D3DFMT_X8R8G8B8};
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 3, D3DFMT_A8R8G8B8, 2, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8,
+        D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, 0,
+    };
+    std::vector<std::uint32_t> delivered;
+    bool accept = false;
+    bool callback_guard = false;
+    Fixture* receiver = nullptr;
+    std::uint32_t callback_device = 0;
+    std::uint32_t callback_color = 0;
+    Fixture guest({}, current, 4096, [&](Win32D3d9Frame frame) {
+        constexpr auto alternate_stack = Fixture::stack + 0x100;
+        constexpr auto alternate_out = Fixture::out + 0x20;
+        callback_guard = receiver->method(callback_device, 38, {0, alternate_out}, alternate_stack) == S_OK &&
+            receiver->get(alternate_out) == callback_color &&
+            receiver->method(callback_color, 2, {}, alternate_stack) == 1 &&
+            receiver->method(callback_color, 13, {alternate_out, 0, 0}, alternate_stack) == invalid_call;
+        delivered.push_back(x86_abi::read32(frame.bgra));
+        return accept;
+    });
+    receiver = &guest;
+    guest.backend->offer_pair = true;
+    guest.backend->offer_lock = true;
+    for (std::uint32_t index = 0; index < params.size(); ++index) {
+        guest.put(guest.parameters + index * 4, params[index]);
+    }
+    const auto factory = guest.factory();
+    const auto create = [&] {
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING, guest.parameters, guest.out});
+    };
+    guest.put(guest.parameters + 32, 0);
+    check(create() == invalid_call && !guest.get(guest.out), "The two-buffer profile accepted fullscreen");
+    guest.put(guest.parameters + 32, 1);
+    check(create() == S_OK && guest.backend->creations == 4 && guest.backend->pair_clears == 3,
+          "Two buffers did not reserve and initialize a third image and one depth surface");
+    const auto device = guest.get(guest.out);
+    callback_device = device;
+    const auto backbuffer = [&](std::uint32_t index) {
+        check(guest.method(device, 18, {0, index, D3DBACKBUFFER_TYPE_MONO, guest.out}) == S_OK,
+              "GetBackBuffer rejected a valid two-buffer index");
+        return guest.get(guest.out);
+    };
+    const auto first = backbuffer(0);
+    const auto second = backbuffer(1);
+    callback_color = first;
+    guest.put(guest.out, 0xa5a5a5a5);
+    check(first != second && guest.method(device, 18, {0, 2, D3DBACKBUFFER_TYPE_MONO, guest.out}) == invalid_call &&
+              !guest.get(guest.out) && guest.method(device, 40, {guest.out}) == S_OK,
+          "Two-buffer index or out-of-range write did not match native behavior");
+    const auto depth = guest.get(guest.out);
+    const auto lock = [&](std::uint32_t surface, std::uint32_t flags) {
+        check(guest.method(surface, 13, {guest.scratch, 0, flags}) == S_OK && guest.get(guest.scratch) == 16,
+              "Two-buffer LockRect produced invalid guest output");
+        return guest.get(guest.scratch + 4);
+    };
+    const auto present = [&] { return guest.method(device, 17, {0, 0, 0, 0}); };
+    constexpr std::uint32_t color_a = 0x11223456;
+    constexpr std::uint32_t color_b = 0x66778899;
+    const auto bits_a = lock(first, 0);
+    const auto bits_b = lock(second, 0);
+    check(bits_b == bits_a - 48 && present() == invalid_call && delivered.empty(),
+          "Two simultaneous locks overlapped or allowed a Present");
+    guest.put(bits_a, color_a);
+    guest.put(bits_b, color_b);
+    check(guest.method(first, 14, {}) == S_OK && present() == invalid_call && delivered.empty(),
+          "Lock on second buffer failed to block Present");
+    const auto upper = lock(first, D3DLOCK_READONLY);
+    check(upper == bits_a && guest.get(upper) == color_a && guest.get(bits_b) == color_b &&
+              guest.method(first, 14, {}) == S_OK && guest.method(second, 14, {}) == S_OK,
+          "A freed upper lock span did not remain reusable without touching the lower span");
+    const auto read = [&](std::uint32_t surface) {
+        const auto value = guest.get(lock(surface, D3DLOCK_READONLY));
+        check(guest.method(surface, 14, {}) == S_OK, "Read-only lock failed to release");
+        return value;
+    };
+    guest.backend->capture_result = not_available;
+    check(present() == not_available && delivered.empty(), "Failed dual capture reached the sink");
+    guest.backend->capture_result = S_OK;
+    constexpr auto device_lost = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    check(present() == device_lost && callback_guard && delivered == std::vector{color_a} &&
+              read(first) == color_a && read(second) == color_b,
+          "Rejected sink advanced the queue or permitted a lock while delivering");
+    delivered.clear();
+    accept = true;
+    for (const auto& expected : std::array{std::array{color_b, 0u}, std::array{0u, color_a}, std::array{color_a, color_b}}) {
+        check(present() == S_OK && callback_guard && read(first) == expected[0] && read(second) == expected[1] &&
+                  backbuffer(0) == first && backbuffer(1) == second && guest.method(first, 2, {}) == 1 &&
+                  guest.method(second, 2, {}) == 1 && guest.method(device, 40, {guest.out}) == S_OK &&
+                  guest.get(guest.out) == depth && guest.method(depth, 2, {}) == 1,
+              "Accepted Present lost native rotation, stable wrappers, or auto-depth identity");
+    }
+    check(delivered == std::vector{color_a, color_b, 0u}, "Two-buffer sink received an incorrect discard sequence");
+    for (const auto object : {first, second, depth, device, factory}) {
+        check(guest.method(object, 2, {}) == 0, "Two-buffer profile retained a guest COM reference");
+    }
+    check(!guest.backend->live, "Two-buffer device leaked its private spare or attachments");
+    std::puts("PASS: stable two-buffer COM wrappers, exclusive lock spans, transactional three-image discard queue");
+}
+
 void verify_arena_reuse() {
     Fixture guest(624);
     auto factory = guest.factory();
@@ -1281,6 +1382,7 @@ int main() {
         verify_color_and_ownership();
         verify_implicit_attachment_pair();
         verify_backbuffer_locks();
+        verify_two_backbuffers();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();

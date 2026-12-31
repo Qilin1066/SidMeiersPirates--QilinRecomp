@@ -176,6 +176,52 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 for (std::uint32_t index = 0; index < 16; ++index) {
                     require(x86_abi::read32(upload.bgra, 4 * index) == expected(index), "Presented upload lost the exact BGRA payload");
                 }
+
+                put(parameters + 12, 2);
+                require(call(method(factory, 16), {factory, 0, D3DDEVTYPE_HAL, 0, behavior, parameters, device_out}) == S_OK,
+                        "Owned Vulkan two-buffer lockable device creation failed");
+                const auto dual = get(device_out);
+                const auto get_buffer = [&](std::uint32_t index) {
+                    require(call(method(dual, 18), {dual, 0, index, D3DBACKBUFFER_TYPE_MONO, source_out}) == S_OK,
+                            "GetBackBuffer rejected an index in the Vulkan pair");
+                    return get(source_out);
+                };
+                const auto buffers = std::array{get_buffer(0), get_buffer(1)};
+                std::array<std::uint32_t, 2> locked_bits{};
+                for (std::uint32_t index = 0; index < buffers.size(); ++index) {
+                    require(call(method(buffers[index], 13), {buffers[index], description_out, 0, 0}) == S_OK &&
+                                get(description_out) == 16, "Could not lock both independent Vulkan backbuffers");
+                    locked_bits[index] = get(description_out + 4);
+                }
+                require(locked_bits[0] == locked_bits[1] + sizeof(Pixels), "Vulkan guest lock spans overlapped");
+                constexpr std::uint32_t second_offset = 0x150f0a05u;
+                for (std::uint32_t index = 0; index < 16; ++index) {
+                    put(locked_bits[0] + 4 * index, pixel(index));
+                    put(locked_bits[1] + 4 * index, pixel(index) + second_offset);
+                }
+                require(call(method(buffers[0], 14), {buffers[0]}) == S_OK &&
+                            call(method(dual, 17), {dual, 0, 0, 0, 0}) == static_cast<std::uint32_t>(D3DERR_INVALIDCALL) &&
+                            call(method(buffers[1], 14), {buffers[1]}) == S_OK,
+                        "The second outstanding lock did not block Vulkan Present");
+                const auto before_cycle = frames.size();
+                for (std::size_t turn = 0; turn < 3; ++turn) {
+                    require(call(method(dual, 17), {dual, 0, 0, 0, 0}) == S_OK && get_buffer(0) == buffers[0] &&
+                                get_buffer(1) == buffers[1] && call(method(buffers[0], 2), {buffers[0]}) == 1 &&
+                                call(method(buffers[1], 2), {buffers[1]}) == 1 &&
+                                frames.size() == before_cycle + turn + 1, "Vulkan discard rotation lost a stable COM identity");
+                    const auto& frame = frames.back();
+                    require(frame.guest_format == format && frame.bgra.size() == sizeof(Pixels),
+                            "Vulkan discard rotation lost frame format or shape");
+                    for (std::uint32_t index = 0; index < 16; ++index) {
+                        const auto written = turn == 2 ? 0u : pixel(index) + (turn == 1 ? second_offset : 0u);
+                        const auto value = format == D3DFMT_X8R8G8B8 ? written | 0xff000000u : written;
+                        require(x86_abi::read32(frame.bgra, 4 * index) == value,
+                                "Vulkan discard sequence did not present the correct backing image");
+                    }
+                }
+                for (const auto object : {buffers[0], buffers[1], dual}) {
+                    require(call(method(object, 2), {object}) == 0, "Two-buffer Vulkan profile retained an object");
+                }
                 for (std::size_t index = 0; index < paired.size(); ++index) {
                     put(parameters + 4 * static_cast<std::uint32_t>(index), 0);
                 }
@@ -183,6 +229,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             std::puts("PASS: owned Vulkan CreateDevice published and released windowed A8 (0x20) and X8 (0x24) attachments");
             std::puts("PASS: opt-in guest Present delivered four exact owned A8/X8 Vulkan BGRA frames");
             std::puts("PASS: guest LockRect/UnlockRect round-tripped 32 distinct A8/X8 pixels through Vulkan and Present");
+            std::puts("PASS: two A8/X8 backbuffers delivered 96 exact Vulkan pixels through a three-image discard cycle");
         } else {
             std::puts("SKIP: owned D3D9 implicit attachment profile requires X8 desktop, BGRA8 and D24S8");
         }
