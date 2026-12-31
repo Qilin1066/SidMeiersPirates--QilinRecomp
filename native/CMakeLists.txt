@@ -534,10 +534,10 @@ if(WIN32)
         pirates_strict_warnings(PiratesPe32Diagnostic)
         if(BUILD_TESTING)
             set(pe32_diagnostic_test "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py")
-            add_test(NAME pirates-pe32-diagnostic COMMAND Python3::Interpreter
+            add_test(NAME pirates-pe32-diagnostic COMMAND Python3::Interpreter -u
                 "${pe32_diagnostic_test}" $<TARGET_FILE:PiratesPe32Diagnostic> --suite startup)
             foreach(suite IN ITEMS crt win32)
-                add_test(NAME pirates-pe32-diagnostic-${suite} COMMAND Python3::Interpreter
+                add_test(NAME pirates-pe32-diagnostic-${suite} COMMAND Python3::Interpreter -u
                     "${pe32_diagnostic_test}" $<TARGET_FILE:PiratesPe32Diagnostic> --suite ${suite})
             endforeach()
             # Each diagnostic subprocess still has its own timeout.
