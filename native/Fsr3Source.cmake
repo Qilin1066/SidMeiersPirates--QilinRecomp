@@ -110,6 +110,28 @@ foreach(pin IN LISTS fsr_source_pin)
         string(REPLACE [=[#include "ffx_provider.h"]=] [=[#include "ffx_api_helper.h"]=]
             backends_header "${backends_header}")
         file(CONFIGURE OUTPUT "${output}" CONTENT "${backends_header}" @ONLY)
+    elseif(relative STREQUAL "backend/vk/ffx_vk.cpp")
+        # EffectContext is over-aligned. Reserve padding and align its address
+        # before constructing the array inside the backend's scratch buffer.
+        file(READ "${input}" backend_source)
+        string(REPLACE
+            [=[pipelineArraySize + resourceArraySize + contextArraySize,]=]
+            [=[pipelineArraySize + resourceArraySize + contextArraySize +
+                            (alignof(BackendContext_VK::EffectContext) - 1),]=]
+            backend_source "${backend_source}")
+        string(REPLACE
+            [=[backendContext->pEffectContexts = (BackendContext_VK::EffectContext*)pMem;]=]
+            [=[pMem = reinterpret_cast<uint8_t*>(FFX_ALIGN_UP(reinterpret_cast<uintptr_t>(pMem),
+                                                          alignof(BackendContext_VK::EffectContext)));
+        backendContext->pEffectContexts = reinterpret_cast<BackendContext_VK::EffectContext*>(pMem);]=]
+            backend_source "${backend_source}")
+        file(CONFIGURE OUTPUT "${output}" CONTENT "${backend_source}" @ONLY)
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND relative STREQUAL "upscalers/fsr3/internal/ffx_fsr3upscaler.cpp")
+        # The copied SDK source names a compiler flag where a diagnostic group is expected.
+        file(READ "${input}" upscaler_source)
+        string(REPLACE [=[#pragma clang diagnostic ignored "-Wno-narrowing"]=] ""
+            upscaler_source "${upscaler_source}")
+        file(CONFIGURE OUTPUT "${output}" CONTENT "${upscaler_source}" @ONLY)
     else()
         configure_file("${input}" "${output}" COPYONLY)
     endif()
