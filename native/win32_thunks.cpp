@@ -83,7 +83,7 @@ enum class Api : std::uint32_t {
     GetDateFormatAnsi, GetTimeFormatAnsi, SetCurrentDirectoryAnsi, GetSpecialFolderPathAnsi, CreateDirectoryAnsi,
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
     RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
-    CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi
+    CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi, GetCursor, SetCursor
 };
 
 struct Definition {
@@ -180,10 +180,12 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "MapViewOfFile", 5, 0},
     Definition{"kernel32.dll", "UnmapViewOfFile", 1, FALSE},
     Definition{"user32.dll", "LoadCursorFromFileA", 1, 0},
+    Definition{"user32.dll", "GetCursor", 0, 0},
+    Definition{"user32.dll", "SetCursor", 1, 0},
 };
 constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
 constexpr auto end_mapping_api = static_cast<std::size_t>(Api::UnmapFileView) + 1;
-static_assert(definitions.size() == static_cast<std::size_t>(Api::LoadCursorFromFileAnsi) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::SetCursor) + 1);
 
 bool is_mapping_api(std::size_t index) noexcept {
     return index >= first_mapping_api && index < end_mapping_api;
@@ -191,6 +193,13 @@ bool is_mapping_api(std::size_t index) noexcept {
 
 constexpr std::uint32_t first_file_cursor = 0xf2f00000u;
 constexpr std::uint32_t end_file_cursor = 0xf3000000u;
+constexpr std::uint32_t stock_cursor_token_base = 0xf2c00000u;
+// Predefined IDC ordinals, including IDC_SIZE and IDC_ICON for native failure parity.
+constexpr std::array stock_cursors{
+    32512u, 32513u, 32514u, 32515u, 32516u, // Arrow, I-beam, wait, cross, up arrow.
+    32640u, 32641u, 32642u, 32643u, 32644u, 32645u, 32646u, // Obsolete IDs and resize cursors.
+    32648u, 32649u, 32650u, 32651u, 32671u, 32672u, // No, hand, app starting, help, pin, person.
+};
 
 constexpr auto import_table = [] {
     std::array<Pe32ImportThunk, definitions.size()> entries{};
@@ -605,6 +614,7 @@ struct GuestThreadStart {
     std::uint32_t id;
     GuestTlsValues tls_values{};
     std::uint32_t crt71_random_state = 1;
+    std::uint32_t cursor_handle{};
 };
 
 thread_local GuestThreadStart* active_guest_thread = nullptr;
@@ -951,6 +961,8 @@ private:
     std::wstring current_directory_; // Relative to root_ and shared by this guest's threads.
     std::uint32_t next_token_ = 1;
     std::uint32_t next_file_cursor_ = first_file_cursor;
+    std::array<bool, stock_cursors.size()> issued_stock_cursors_{};
+    std::uint32_t main_cursor_handle_{};
     std::unordered_map<std::uint32_t, std::shared_ptr<Object>> handles_;
     std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
     std::unordered_map<std::wstring, std::weak_ptr<Object>> named_waitables_;
@@ -2271,13 +2283,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         if (args[0] || args[1] > UINT16_MAX) {
             api_error(ERROR_NOT_SUPPORTED);
         }
-        // Predefined IDC ordinals, including IDC_SIZE and IDC_ICON for native failure parity.
-        constexpr std::array stock_cursors{
-            32512u, 32513u, 32514u, 32515u, 32516u, // Arrow, I-beam, wait, cross, up arrow.
-            32640u, 32641u, 32642u, 32643u, 32644u, 32645u, 32646u, // Obsolete IDs and resize cursors.
-            32648u, 32649u, 32650u, 32651u, 32671u, 32672u, // No, hand, app starting, help, pin, person.
-        };
-        if (std::ranges::find(stock_cursors, args[1]) == stock_cursors.end()) {
+        const auto ordinal = std::ranges::find(stock_cursors, args[1]);
+        if (ordinal == stock_cursors.end()) {
             api_error(ERROR_RESOURCE_NAME_NOT_FOUND);
         }
         SetLastError(ERROR_SUCCESS);
@@ -2289,7 +2296,8 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
             return 0;
         }
         // Keep only the ordinal in a guest handle, separate from the f2b00000 icon tokens.
-        constexpr std::uint32_t stock_cursor_token_base = 0xf2c00000u;
+        const std::lock_guard lock(mutex_);
+        issued_stock_cursors_[static_cast<std::size_t>(ordinal - stock_cursors.begin())] = true;
         return stock_cursor_token_base + args[1];
     }
     case Api::LoadCursorFromFileAnsi: {
@@ -2325,6 +2333,24 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         }
         thread.last_error = error;
         return next_file_cursor_++;
+    }
+    case Api::GetCursor:
+    case Api::SetCursor: {
+        const std::lock_guard lock(mutex_);
+        auto& current = active_guest_thread && active_guest_thread->owner == this ?
+            active_guest_thread->cursor_handle : main_cursor_handle_;
+        if (api == Api::GetCursor) {
+            return current;
+        }
+        const auto token = args[0];
+        const auto ordinal = std::ranges::find(stock_cursors, token - stock_cursor_token_base);
+        const bool issued_stock = ordinal != stock_cursors.end() &&
+            issued_stock_cursors_[static_cast<std::size_t>(ordinal - stock_cursors.begin())];
+        const bool issued_file = token >= first_file_cursor && token < next_file_cursor_;
+        if (token && !issued_stock && !issued_file) {
+            api_error(ERROR_INVALID_CURSOR_HANDLE);
+        }
+        return std::exchange(current, token);
     }
     case Api::GetStockObject: {
         const auto index = std::bit_cast<std::int32_t>(args[0]);

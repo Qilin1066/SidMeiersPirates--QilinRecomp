@@ -1211,7 +1211,7 @@ void guest_thread_calls(const std::filesystem::path& root) {
     constexpr auto process_api = "GetCurrentProcessId";
     constexpr auto thread_api = "GetCurrentThreadId";
     struct Probe {
-        std::promise<std::array<std::uint32_t, 10>> started;
+        std::promise<std::array<std::uint32_t, 13>> started;
         std::promise<bool> finished;
         std::mutex mutex;
         std::condition_variable_any changed;
@@ -1262,6 +1262,10 @@ void guest_thread_calls(const std::filesystem::path& root) {
           "Could not prepare independent process-local TLS values");
     const auto event = guest.call(runtime, "CreateEventA", {0, TRUE, TRUE, 0});
     check(event != 0, "Could not create the guest thread wait fixture event");
+    const auto worker_cursor = guest.call(runtime, "LoadCursorA", {0, 32512});
+    const auto main_cursor = guest.call(runtime, "LoadCursorA", {0, 32514});
+    check(worker_cursor && main_cursor && guest.call(runtime, "SetCursor", {main_cursor}) == 0,
+          "Could not select the main guest thread cursor");
 
     auto first_started = probes[0].started.get_future();
     auto first_finished = probes[0].finished.get_future();
@@ -1273,10 +1277,13 @@ void guest_thread_calls(const std::filesystem::path& root) {
         Guest worker;
         const auto initial_tls = worker.call(runtime, "TlsGetValue", {tls_slot});
         const auto written_tls = worker.call(runtime, "TlsSetValue", {tls_slot, worker_tls_value + parameter});
+        const auto initial_cursor = worker.call(runtime, "GetCursor", {});
+        const auto previous_cursor = worker.call(runtime, "SetCursor", {worker_cursor});
         probe.started.set_value({address, parameter, id, worker.call(runtime, process_api, {}),
                                  worker.call(runtime, thread_api, {}), worker.call(unrelated, thread_api, {}),
                                  initial_tls, written_tls, worker.call(runtime, "TlsGetValue", {tls_slot}),
-                                 worker.call(unrelated, "TlsGetValue", {other_slot})});
+                                 worker.call(unrelated, "TlsGetValue", {other_slot}), initial_cursor,
+                                 previous_cursor, worker.call(runtime, "GetCursor", {})});
         {
             std::unique_lock lock(probe.mutex);
             probe.changed.wait(lock, stop, [&] { return probe.released; });
@@ -1325,11 +1332,13 @@ void guest_thread_calls(const std::filesystem::path& root) {
           "GetExitCodeThread did not write only STILL_ACTIVE or changed last error on success");
 
     const auto first_args = first_started.get();
-    check(first_args == std::array<std::uint32_t, 10>{entry, 0, 1, process_id, guest.get(id_address), main_thread_id,
-                                                     0, TRUE, worker_tls_value, other_tls_value} &&
+    check(first_args == std::array<std::uint32_t, 13>{entry, 0, 1, process_id, guest.get(id_address), main_thread_id,
+                                                     0, TRUE, worker_tls_value, other_tls_value, 0, 0, worker_cursor} &&
           first_args[2] == first_args[4] && first_args[2] != main_thread_id && first_args[2] != process_id &&
           guest.get(id_address + 4) == sentinel,
-          "Guest worker arguments, process/thread IDs or TLS values were incorrect");
+          "Guest worker arguments, IDs, TLS or initial cursor state were incorrect");
+    check(guest.call(runtime, "GetCursor", {}) == main_cursor && guest.call(unrelated, "GetCursor", {}) == 0,
+          "Worker cursor changes leaked to its main thread or an unrelated guest runtime");
     check(guest.call(runtime, "WaitForSingleObject", {first, 0}) == WAIT_TIMEOUT,
           "A running guest worker handle was signaled");
     guest.put(handles, event);
@@ -1359,10 +1368,10 @@ void guest_thread_calls(const std::filesystem::path& root) {
     check(second != 0 && second_started.wait_for(5s) == std::future_status::ready,
           "Completed worker was not reaped from the limit or null ID output was rejected");
     const auto second_args = second_started.get();
-    check(second_args == std::array<std::uint32_t, 10>{entry, 1, 2, process_id, 2, main_thread_id,
-                                                      0, TRUE, worker_tls_value + 1, other_tls_value} &&
+    check(second_args == std::array<std::uint32_t, 13>{entry, 1, 2, process_id, 2, main_thread_id,
+                                                      0, TRUE, worker_tls_value + 1, other_tls_value, 0, 0, worker_cursor} &&
           second_args[2] != main_thread_id && second_args[2] != process_id,
-          "Second worker received an incorrect process/thread ID or reused TLS data");
+          "Second worker received an incorrect guest ID or reused TLS or cursor state");
     check(guest.call(runtime, "CloseHandle", {second}) == TRUE &&
           guest.call(runtime, "WaitForSingleObject", {second, 0}) == WAIT_FAILED &&
           guest.cpu.last_error == ERROR_INVALID_HANDLE && second_finished.wait_for(0ms) == std::future_status::timeout,
@@ -1853,13 +1862,19 @@ void file_cursor_calls(const std::filesystem::path& root) {
     Guest guest;
     const auto imports = Win32Thunks::imports();
     const auto mappings = Win32Thunks::file_mapping_imports();
-    const auto& cursor_import = imports.back();
-    check(mappings.size() == 3 && mappings[0].symbol == pirates::Pe32ImportSymbol{std::string_view{"CreateFileMappingA"}} &&
+    check(mappings.size() == 3 && imports.size() >= 4, "Cursor imports changed the size of the mapping range");
+    const auto& cursor_import = imports[imports.size() - 3];
+    const auto thunk_stride = mappings[1].guest_address - mappings[0].guest_address;
+    check(mappings[0].symbol == pirates::Pe32ImportSymbol{std::string_view{"CreateFileMappingA"}} &&
           mappings[1].symbol == pirates::Pe32ImportSymbol{std::string_view{"MapViewOfFile"}} &&
           mappings[2].symbol == pirates::Pe32ImportSymbol{std::string_view{"UnmapViewOfFile"}} &&
-          imports[imports.size() - 2].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetFileSize"}} &&
+          imports[imports.size() - 4].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetFileSize"}} &&
           cursor_import.symbol == pirates::Pe32ImportSymbol{std::string_view{"LoadCursorFromFileA"}} &&
-          cursor_import.guest_address - mappings[2].guest_address == mappings[1].guest_address - mappings[0].guest_address,
+          imports[imports.size() - 2].symbol == pirates::Pe32ImportSymbol{std::string_view{"GetCursor"}} &&
+          imports.back().symbol == pirates::Pe32ImportSymbol{std::string_view{"SetCursor"}} &&
+          cursor_import.guest_address == mappings[2].guest_address + thunk_stride &&
+          imports[imports.size() - 2].guest_address == cursor_import.guest_address + thunk_stride &&
+          imports.back().guest_address == cursor_import.guest_address + 2 * thunk_stride,
           "The cursor import changed the fixed Win32 mapping range");
     const auto load = [&](std::string_view name) {
         guest.string(Guest::data, name);
@@ -1913,6 +1928,25 @@ void file_cursor_calls(const std::filesystem::path& root) {
     check(guest.call(runtime, "RegisterClassExA", {record}) == 0x1235,
           "Guest class registration rejected a virtual file cursor");
     std::puts("PASS: sandboxed ANSI file cursors, native validation and virtual class identity");
+
+    guest.cpu.last_error = initial_error;
+    check(guest.call(runtime, "GetCursor", {}) == 0 && guest.cpu.last_error == initial_error,
+          "Loading or registering a cursor changed the initial guest cursor selection");
+    const auto arrow = guest.call(runtime, "LoadCursorA", {0, 32512});
+    check(arrow && guest.call(runtime, "SetCursor", {arrow}) == 0 && guest.call(runtime, "GetCursor", {}) == arrow &&
+          guest.call(runtime, "SetCursor", {first}) == arrow && guest.call(runtime, "GetCursor", {}) == first &&
+          guest.call(runtime, "SetCursor", {first}) == first && guest.cpu.last_error == initial_error,
+          "Virtual cursor selection did not accept issued handles and return the previous one");
+    for (const auto invalid : {second + 1, 0xf2c00000u + 32649u, 0xf2b00000u, 0xffffffffu}) {
+        check(guest.call(runtime, "SetCursor", {invalid}) == 0 && guest.cpu.last_error == ERROR_INVALID_CURSOR_HANDLE &&
+              guest.call(runtime, "GetCursor", {}) == first,
+              "An unissued or non-cursor handle changed the guest cursor selection");
+    }
+    guest.cpu.last_error = initial_error;
+    check(guest.call(runtime, "SetCursor", {0}) == first && guest.call(runtime, "GetCursor", {}) == 0 &&
+          guest.call(runtime, "SetCursor", {0}) == 0 && guest.cpu.last_error == initial_error,
+          "Hiding the virtual cursor did not return its old selection or preserve LastError");
+    std::puts("PASS: guest-only GetCursor and SetCursor identity, previous selection and hiding");
 }
 
 void stock_gdi_calls(Win32Thunks& runtime) {
