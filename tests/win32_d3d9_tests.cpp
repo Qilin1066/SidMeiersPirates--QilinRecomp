@@ -2986,6 +2986,12 @@ void verify_dual_texture_stage() {
             return guest.get(guest.identifier + offsetof(D3DCAPS9, MaxTextureBlendStages)) == stages &&
                    guest.get(guest.identifier + offsetof(D3DCAPS9, MaxSimultaneousTextures)) == stages;
         };
+        if (stages == 1) {
+            check(guest.refuses(guest.entry(device, 66)) && guest.refuses(guest.entry(device, 68)) &&
+                      guest.method(device, 67, {0, D3DTSS_RESULTARG, D3DTA_CURRENT}) == invalid_call &&
+                      guest.method(device, 69, {0, D3DSAMP_DMAPOFFSET, 256}) == invalid_call,
+                  "Single-stage backend accepted registers from the two-stage profile");
+        }
         check(guest.method(factory, 14, {0, D3DDEVTYPE_HAL, guest.identifier}) == S_OK && caps_match() &&
                   guest.method(device, 7, {guest.identifier}) == S_OK && caps_match() &&
                   guest.method(device, 89, {fvf}) == (stages == 2 ? S_OK : invalid_call) &&
@@ -3022,7 +3028,38 @@ void verify_dual_texture_stage() {
     const auto state = [&](std::uint32_t stage, std::uint32_t selector, std::uint32_t value) {
         return guest.method(device, 67, {stage, selector, value});
     };
+    const std::pair<std::uint32_t, std::uint32_t> sampler_defaults[]{
+        {D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP}, {D3DSAMP_BORDERCOLOR, 0}, {D3DSAMP_MIPMAPLODBIAS, 0},
+        {D3DSAMP_MAXMIPLEVEL, 0}, {D3DSAMP_MAXANISOTROPY, 1}, {D3DSAMP_SRGBTEXTURE, 0}, {D3DSAMP_ELEMENTINDEX, 0},
+    };
+    const std::pair<std::uint32_t, std::uint32_t> stage_defaults[]{
+        {D3DTSS_BUMPENVMAT00, 0}, {D3DTSS_BUMPENVMAT01, 0}, {D3DTSS_BUMPENVMAT10, 0}, {D3DTSS_BUMPENVMAT11, 0},
+        {D3DTSS_BUMPENVLSCALE, 0}, {D3DTSS_BUMPENVLOFFSET, 0}, {D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE},
+        {D3DTSS_COLORARG0, D3DTA_CURRENT}, {D3DTSS_ALPHAARG0, D3DTA_CURRENT}, {D3DTSS_RESULTARG, D3DTA_CURRENT},
+    };
+    const auto sampler_offset_is = [&](std::uint32_t index, std::uint32_t offset) {
+        return guest.method(device, 68, {index, D3DSAMP_DMAPOFFSET, guest.out}) == S_OK && guest.get(guest.out) == offset;
+    };
+    check(sampler_offset_is(0, 0) && sampler_offset_is(1, 0) &&
+              guest.method(device, 69, {0, D3DSAMP_DMAPOFFSET, 256}) == S_OK &&
+              sampler_offset_is(0, 256) && sampler_offset_is(1, 0) &&
+              guest.method(device, 69, {1, D3DSAMP_DMAPOFFSET, 256}) == S_OK &&
+              guest.method(device, 69, {0, D3DSAMP_DMAPOFFSET, 0}) == S_OK &&
+              guest.method(device, 69, {1, D3DSAMP_DMAPOFFSET, 257}) == invalid_call &&
+              sampler_offset_is(0, 0) && sampler_offset_is(1, 256),
+          "The displacement offset did not round-trip independently on both samplers");
     for (std::uint32_t index = 0; index < 2; ++index) {
+        const auto verify_defaults = [&](std::uint32_t getter, std::uint32_t setter, const auto& defaults) {
+            for (const auto& [selector, value] : defaults) {
+                check(guest.method(device, getter, {index, selector, guest.out}) == S_OK && guest.get(guest.out) == value &&
+                          guest.method(device, setter, {index, selector, value}) == S_OK &&
+                          guest.method(device, setter, {index, selector, value ^ 1u}) == invalid_call &&
+                          guest.method(device, getter, {index, selector, guest.out}) == S_OK && guest.get(guest.out) == value,
+                      "Two-stage fixed-function register accepted an unsupported value or lost its default");
+            }
+        };
+        verify_defaults(66, 67, stage_defaults);
+        verify_defaults(68, 69, sampler_defaults);
         check(guest.method(device, 65, {index, index ? second : first}) == S_OK &&
                   guest.method(device, 69, {index, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}) == S_OK &&
                   guest.method(device, 69, {index, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}) == S_OK &&
@@ -3034,6 +3071,10 @@ void verify_dual_texture_stage() {
                   state(index, D3DTSS_ALPHAOP, index ? D3DTOP_SELECTARG1 : D3DTOP_MODULATE) == S_OK,
               "Two-stage sampler or combiner setup failed");
     }
+    guest.put(guest.out, 0xdeadbeef);
+    check(guest.method(device, 66, {2, D3DTSS_RESULTARG, guest.out}) == invalid_call &&
+              guest.method(device, 68, {0, D3DSAMP_FORCE_DWORD, guest.out}) == invalid_call && guest.get(guest.out) == 0xdeadbeef,
+          "An unsupported register query modified its output");
     check(state(2, D3DTSS_COLOROP, D3DTOP_DISABLE) == S_OK && state(2, D3DTSS_COLOROP, D3DTOP_MODULATE) == invalid_call &&
               state(1, D3DTSS_COLORARG2, D3DTA_DIFFUSE) == invalid_call &&
               state(1, D3DTSS_TEXCOORDINDEX, 2) == invalid_call &&

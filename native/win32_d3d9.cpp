@@ -80,6 +80,8 @@ constexpr auto get_texture_slot = offsetof(IDirect3DDevice9Vtbl, GetTexture) / s
 constexpr auto set_texture_slot = offsetof(IDirect3DDevice9Vtbl, SetTexture) / sizeof(void*);
 constexpr auto set_texture_stage_state_slot = offsetof(IDirect3DDevice9Vtbl, SetTextureStageState) / sizeof(void*);
 constexpr auto set_sampler_state_slot = offsetof(IDirect3DDevice9Vtbl, SetSamplerState) / sizeof(void*);
+constexpr auto get_texture_stage_state_slot = offsetof(IDirect3DDevice9Vtbl, GetTextureStageState) / sizeof(void*);
+constexpr auto get_sampler_state_slot = offsetof(IDirect3DDevice9Vtbl, GetSamplerState) / sizeof(void*);
 constexpr auto texture_get_level_count = offsetof(IDirect3DTexture9Vtbl, GetLevelCount) / sizeof(void*);
 constexpr auto texture_get_level_desc = offsetof(IDirect3DTexture9Vtbl, GetLevelDesc) / sizeof(void*);
 constexpr auto texture_get_surface_level = offsetof(IDirect3DTexture9Vtbl, GetSurfaceLevel) / sizeof(void*);
@@ -147,6 +149,7 @@ constexpr std::size_t guest_locked_rect_size = 2 * sizeof(std::uint32_t);
 static_assert(get_container == 11 && lock_rect == 13 && unlock_rect == 14);
 static_assert(create_texture_slot == 23 && get_texture_slot == 64 && set_texture_slot == 65 &&
               set_texture_stage_state_slot == 67 && set_sampler_state_slot == 69);
+static_assert(get_texture_stage_state_slot == 66 && get_sampler_state_slot == 68);
 static_assert(texture_get_level_count == 13 && texture_get_level_desc == 17 && texture_get_surface_level == 18 &&
               texture_lock_rect == 19 && texture_unlock_rect == 20);
 static_assert(offsetof(IDirect3DTexture9Vtbl, GetDevice) / sizeof(void*) == get_device &&
@@ -202,6 +205,10 @@ constexpr std::array texture_device_methods{
     Method{set_texture_slot, 3, "SetTexture"}, Method{set_texture_stage_state_slot, 4, "SetTextureStageState"},
     Method{set_sampler_state_slot, 4, "SetSamplerState"},
 };
+constexpr std::array texture_register_getters{
+    Method{get_texture_stage_state_slot, 4, "GetTextureStageState"},
+    Method{get_sampler_state_slot, 4, "GetSamplerState"},
+};
 constexpr std::array texture_methods{
     Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
     Method{texture_get_level_count, 1, "GetLevelCount"}, Method{texture_get_level_desc, 3, "GetLevelDesc"},
@@ -245,11 +252,11 @@ std::optional<Thunk> decode(std::uint32_t address) noexcept {
 }
 
 const Method* method(Thunk thunk, bool presents = false, bool draws = false, bool explicit_clears = false,
-                     bool textures = false) noexcept {
+                     std::uint32_t texture_stages = 0) noexcept {
     if (thunk.type == Interface::exports) {
         return &create_factory;
     }
-    if ((thunk.type == Interface::texture && !textures) || (thunk.type == Interface::vertex_buffer && !draws)) {
+    if ((thunk.type == Interface::texture && !texture_stages) || (thunk.type == Interface::vertex_buffer && !draws)) {
         return nullptr;
     }
     if (thunk.slot < common_methods.size()) {
@@ -270,13 +277,19 @@ const Method* method(Thunk thunk, bool presents = false, bool draws = false, boo
             return &*found;
         }
     }
-    if (textures && thunk.type == Interface::device) {
+    if (texture_stages && thunk.type == Interface::device) {
         const auto found = std::ranges::find(texture_device_methods, thunk.slot, &Method::slot);
         if (found != texture_device_methods.end()) {
             return &*found;
         }
+        if (texture_stages == 2) {
+            const auto getter = std::ranges::find(texture_register_getters, thunk.slot, &Method::slot);
+            if (getter != texture_register_getters.end()) {
+                return &*getter;
+            }
+        }
     }
-    if (textures && thunk.type == Interface::surface && thunk.slot == get_container) {
+    if (texture_stages && thunk.type == Interface::surface && thunk.slot == get_container) {
         return &container_method;
     }
     std::span<const Method> methods = factory_methods;
@@ -387,6 +400,7 @@ struct TextureStage {
     std::uint32_t address_u{D3DTADDRESS_WRAP};
     std::uint32_t address_v{D3DTADDRESS_WRAP};
     std::uint32_t coordinate{};
+    std::uint32_t displacement_map_offset{};
 
     [[nodiscard]] bool disabled() const noexcept {
         return color.operation == D3DTOP_DISABLE && alpha.operation == D3DTOP_DISABLE;
@@ -400,6 +414,46 @@ struct TextureStage {
         return Win32D3d9TextureCombiner{*color_op, *alpha_op};
     }
 };
+
+// These stage settings correspond to the fixed-function point/clamp profile.
+constexpr std::optional<std::uint32_t> texture_stage_register(std::uint32_t selector) noexcept {
+    switch (selector) {
+    case D3DTSS_BUMPENVMAT00:
+    case D3DTSS_BUMPENVMAT01:
+    case D3DTSS_BUMPENVMAT10:
+    case D3DTSS_BUMPENVMAT11:
+    case D3DTSS_BUMPENVLSCALE:
+    case D3DTSS_BUMPENVLOFFSET:
+        return 0;
+    case D3DTSS_TEXTURETRANSFORMFLAGS:
+        return D3DTTFF_DISABLE;
+    case D3DTSS_COLORARG0:
+    case D3DTSS_ALPHAARG0:
+    case D3DTSS_RESULTARG:
+        return D3DTA_CURRENT;
+    default:
+        return std::nullopt;
+    }
+}
+
+constexpr std::optional<std::uint32_t> sampler_register(const TextureStage& stage, std::uint32_t selector) noexcept {
+    switch (selector) {
+    case D3DSAMP_ADDRESSW:
+        return D3DTADDRESS_WRAP;
+    case D3DSAMP_BORDERCOLOR:
+    case D3DSAMP_MIPMAPLODBIAS:
+    case D3DSAMP_MAXMIPLEVEL:
+    case D3DSAMP_SRGBTEXTURE:
+    case D3DSAMP_ELEMENTINDEX:
+        return 0;
+    case D3DSAMP_MAXANISOTROPY:
+        return 1;
+    case D3DSAMP_DMAPOFFSET:
+        return stage.displacement_map_offset;
+    default:
+        return std::nullopt;
+    }
+}
 
 std::uint32_t set_stage_op(TextureStage& state, std::uint32_t selector, std::uint32_t value,
                            bool has_previous, bool dual_texture) noexcept {
@@ -432,11 +486,25 @@ std::uint32_t set_stage_op(TextureStage& state, std::uint32_t selector, std::uin
         state.coordinate = value;
         return S_OK;
     default:
-        return invalid_call;
+        return dual_texture && texture_stage_register(selector) == value ? S_OK : invalid_call;
     }
 }
 
-std::uint32_t set_stage_sampler(TextureStage& state, std::uint32_t selector, std::uint32_t value) noexcept {
+std::uint32_t set_stage_sampler(TextureStage& state, std::uint32_t selector, std::uint32_t value,
+                                bool dual_texture) noexcept {
+    if (dual_texture) {
+        // Retain the pixel-sampler register without enabling displacement mapping.
+        if (selector == D3DSAMP_DMAPOFFSET) {
+            if (value != 0 && value != 256) {
+                return invalid_call;
+            }
+            state.displacement_map_offset = value;
+            return S_OK;
+        }
+        if (const auto current = sampler_register(state, selector)) {
+            return value == *current ? S_OK : invalid_call;
+        }
+    }
     if (selector == D3DSAMP_MINFILTER || selector == D3DSAMP_MAGFILTER) {
         return value == D3DTEXF_POINT ? S_OK : invalid_call;
     }
@@ -1960,7 +2028,21 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 ? S_OK : invalid_call;
         case set_sampler_state_slot:
             return args[1] < texture_stage_count()
-                ? set_stage_sampler(object.texture_stages[args[1]], args[2], args[3]) : invalid_call;
+                ? set_stage_sampler(object.texture_stages[args[1]], args[2], args[3], dual_texture_backend_ != nullptr)
+                : invalid_call;
+        case get_texture_stage_state_slot:
+        case get_sampler_state_slot: {
+            if (args[1] >= texture_stage_count() || !args[3]) {
+                return invalid_call;
+            }
+            const auto value = thunk.slot == get_texture_stage_state_slot
+                ? texture_stage_register(args[2]) : sampler_register(object.texture_stages[args[1]], args[2]);
+            if (!value) {
+                return invalid_call;
+            }
+            write32(output(memory, args[3], sizeof(std::uint32_t)), 0, *value);
+            return S_OK;
+        }
         case create_target: return create_surface(args[0], false, args, memory);
         case create_depth: return create_surface(args[0], true, args, memory);
         case get_back_buffer: {
@@ -2140,7 +2222,7 @@ bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
     const auto thunk = decode(thread.eip);
     const auto* entry = thunk
         ? method(*thunk, impl_->has_frame_sink(), impl_->has_draw_backend(), impl_->has_explicit_clear_backend(),
-                 impl_->has_texture_backend()) : nullptr;
+                 impl_->texture_stage_count()) : nullptr;
     if (!entry) {
         return false;
     }

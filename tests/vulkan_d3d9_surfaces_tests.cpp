@@ -1155,6 +1155,33 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             stage(D3DTSS_TEXCOORDINDEX, 1, 1);
             seed_background();
             draw_frame(&independent_uv);
+            constexpr std::pair<std::uint32_t, std::uint32_t> initialized_samplers[]{
+                {D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP}, {D3DSAMP_BORDERCOLOR, 0}, {D3DSAMP_MIPMAPLODBIAS, 0},
+                {D3DSAMP_MAXMIPLEVEL, 0}, {D3DSAMP_MAXANISOTROPY, 1}, {D3DSAMP_SRGBTEXTURE, 0},
+                {D3DSAMP_ELEMENTINDEX, 0}, {D3DSAMP_DMAPOFFSET, 256},
+            };
+            constexpr std::pair<std::uint32_t, std::uint32_t> initialized_stages[]{
+                {D3DTSS_BUMPENVMAT00, 0}, {D3DTSS_BUMPENVMAT01, 0}, {D3DTSS_BUMPENVMAT10, 0}, {D3DTSS_BUMPENVMAT11, 0},
+                {D3DTSS_BUMPENVLSCALE, 0}, {D3DTSS_BUMPENVLOFFSET, 0}, {D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE},
+                {D3DTSS_COLORARG0, D3DTA_CURRENT}, {D3DTSS_ALPHAARG0, D3DTA_CURRENT}, {D3DTSS_RESULTARG, D3DTA_CURRENT},
+            };
+            for (std::uint32_t index = 0; index < 2; ++index) {
+                const auto apply_registers = [&](std::uint32_t setter, std::uint32_t getter, const auto& registers) {
+                    for (const auto& [selector, value] : registers) {
+                        require(call(method(textured_device, setter), {textured_device, index, selector, value}) == S_OK,
+                                "Guest sampler or texture-stage initialization rejected a verified native value");
+                        put(description_out, 0xdeadbeefu);
+                        require(call(method(textured_device, getter), {textured_device, index, selector, description_out}) == S_OK &&
+                                    get(description_out) == value,
+                                "Guest sampler or texture-stage initialization did not round-trip its DWORD");
+                    }
+                };
+                apply_registers(69, 68, initialized_samplers);
+                apply_registers(67, 66, initialized_stages);
+            }
+            seed_background();
+            draw_frame(&independent_uv);
+            std::puts("PASS: 36 sampler and texture-stage writes round-tripped and preserved the exact native TEX2 frame");
             stage(D3DTSS_TEXCOORDINDEX, 0, 1);
             seed_background();
             draw_frame(&shared_uv);
