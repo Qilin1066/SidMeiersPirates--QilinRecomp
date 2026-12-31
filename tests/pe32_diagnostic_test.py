@@ -4351,13 +4351,17 @@ def d3d9_create_device_fixture(path, mode):
     parameter(0, 709)
     parameter(4, 363)
     parameter(40, 75)  # D3DFMT_D24S8.
-    simple_trace = mode in ("texture_trace", "stream_trace", "texture_level_trace", "transform_trace")
+    simple_trace = mode in ("texture_trace", "stream_trace", "texture_level_trace", "transform_trace", "viewport_trace")
     for windowed in ((1,) if simple_trace else (1, 0)):
         parameter(8, 21 if windowed else 22)  # A8R8G8B8 or X8R8G8B8.
         parameter(16, 0 if windowed else 2)
         parameter(20, 0 if windowed else 3)
         parameter(32, windowed)
-        parameter(36, 0 if windowed else 1)
+        attached_viewport = windowed and mode == "viewport_trace"
+        parameter(36, int(not windowed or attached_viewport))
+        if attached_viewport:
+            parameter(12, 1)
+            parameter(24, 1)  # D3DSWAPEFFECT_DISCARD.
         if not windowed:
             parameter(12, 3)
             parameter(24, 1)
@@ -4454,7 +4458,7 @@ def d3d9_create_device_fixture(path, mode):
                 expect(b"\x3d" + struct.pack("<I", hresult))
                 expect(bytes.fromhex("837e0c00"), equal=level != 0)
             code.extend(bytes.fromhex("8b460c8b1050ff52088b078b1050ff5208"))
-        else:
+        elif mode == "transform_trace":
             code.extend(bytes.fromhex("83ec4089e731c0b910000000fcf3ab89e7c7070000803f"))
             device_call(44, (2, None), 0)
             code.extend(bytes.fromhex("c70700000000"))
@@ -4462,6 +4466,17 @@ def d3d9_create_device_fixture(path, mode):
             expect(bytes.fromhex("813f0000803f"))
             device_call(57, (7, 2), 0x8876086C)
             code.extend(bytes.fromhex("83c440"))
+        else:
+            viewport = (2, 1, 4, 5, 0x3E800000, 0x3F400000)
+            code.extend(bytes.fromhex("83ec1889e7"))  # D3DVIEWPORT9 at EDI.
+            for index, word in enumerate(viewport):
+                code.extend(b"\xc7\x47" + bytes((index * 4,)) + struct.pack("<I", word))
+            device_call(47, (None,), 0)
+            code.extend(bytes.fromhex("c7470800000000"))
+            device_call(48, (None,), 0)
+            for index, word in enumerate(viewport):
+                expect(b"\x81\x7f" + bytes((index * 4,)) + struct.pack("<I", word))
+            code.extend(bytes.fromhex("83c418"))
         struct.pack_into("<i", code, skip_texture, len(code) - skip_texture - 4)
         code.extend(bytes.fromhex("8b463c8b1050ff52088b1353ff520883c440"))
         expect(bytes.fromhex("39ec"))
@@ -5124,6 +5139,29 @@ def test_vulkan_d3d9_state(exe):
             print("PASS: checked transform and render-state selectors without exposing matrix contents")
         else:
             assert capability["result_eax"] == "0x8876086a" and not state_calls, events
+            print("SKIP: Vulkan device does not expose the optional guest draw profile")
+
+        d3d9_create_device_fixture(target, "viewport_trace")
+        result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", "--trace-d3d9-return")
+        events = list(map(json.loads, result.stderr.splitlines()))
+        assert result.returncode == 0 and report_rows(report) == [], events
+        capability, = [event for event in events if event.get("symbol") == "CheckDeviceFormat"]
+        viewport_calls = [event for event in events if event.get("symbol") in ("SetViewport", "GetViewport")]
+        if capability["result_eax"] == "0x00000000":
+            expected_viewport = (
+                ("SetViewport", "set_viewport_inputs",
+                 {"viewport_present": True, "viewport": {"x": 2, "y": 1, "width": 4, "height": 5,
+                                                        "min_z_bits": 0x3E800000, "max_z_bits": 0x3F400000}}),
+                ("GetViewport", "get_viewport_inputs", {"viewport_present": True}),
+            )
+            assert len(viewport_calls) == len(expected_viewport), events
+            for event, (symbol, field, inputs) in zip(viewport_calls, expected_viewport):
+                assert event == {"event": "d3d9_call_return", "module": "d3d9.dll", "interface": "IDirect3DDevice9",
+                                 "symbol": symbol, "eip": event["eip"], "guest_return": event["guest_return"],
+                                 "result_eax": "0x00000000", field: inputs}, event
+            print("PASS: checked viewport input rectangle, depth bits and output pointer")
+        else:
+            assert capability["result_eax"] == "0x8876086a" and not viewport_calls, events
             print("SKIP: Vulkan device does not expose the optional guest draw profile")
 
         d3d9_create_device_fixture(target, "caps_trace")

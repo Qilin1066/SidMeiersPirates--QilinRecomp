@@ -857,6 +857,8 @@ private:
         case 26: return "CreateVertexBuffer";
         case 44: return "SetTransform";
         case 45: return "GetTransform";
+        case 47: return "SetViewport";
+        case 48: return "GetViewport";
         case 57: return "SetRenderState";
         case 65: return "SetTexture";
         case 67: return "SetTextureStageState";
@@ -911,6 +913,29 @@ private:
             const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
             return D3d9Inputs{symbol == "SetTransform" ? "set_transform_inputs" : "get_transform_inputs",
                 {{"state", read32(stack, 8)}, {"matrix_present", read32(stack, 12) != 0}}};
+        }
+        if (symbol == "SetViewport" || symbol == "GetViewport") {
+            const auto stack = memory.read(thread.esp, 3 * sizeof(std::uint32_t));
+            const auto pointer = read32(stack, 8);
+            const bool set = symbol == "SetViewport";
+            Json inputs{{"viewport_present", pointer != 0}};
+            if (set && pointer) {
+                try {
+                    static_assert(sizeof(D3DVIEWPORT9) == 24);
+                    const auto viewport = memory.read(pointer, sizeof(D3DVIEWPORT9));
+                    inputs["viewport"] = {
+                        {"x", read32(viewport, offsetof(D3DVIEWPORT9, X))},
+                        {"y", read32(viewport, offsetof(D3DVIEWPORT9, Y))},
+                        {"width", read32(viewport, offsetof(D3DVIEWPORT9, Width))},
+                        {"height", read32(viewport, offsetof(D3DVIEWPORT9, Height))},
+                        {"min_z_bits", read32(viewport, offsetof(D3DVIEWPORT9, MinZ))},
+                        {"max_z_bits", read32(viewport, offsetof(D3DVIEWPORT9, MaxZ))},
+                    };
+                } catch (const X86MemoryFault&) {
+                    // Report pointer presence even when the input record is unreadable.
+                }
+            }
+            return D3d9Inputs{set ? "set_viewport_inputs" : "get_viewport_inputs", std::move(inputs)};
         }
         if (symbol == "SetRenderState") {
             const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
