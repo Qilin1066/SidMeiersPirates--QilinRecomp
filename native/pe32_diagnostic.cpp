@@ -856,6 +856,8 @@ private:
         }
         // IDirect3DDevice9 guest vtable slots; the thunk keeps optional methods ordinal until dispatch.
         switch (slot) {
+        case 21: return "SetGammaRamp";
+        case 22: return "GetGammaRamp";
         case 23: return "CreateTexture";
         case 26: return "CreateVertexBuffer";
         case 44: return "SetTransform";
@@ -877,6 +879,15 @@ private:
     static std::optional<D3d9Inputs> device_inputs(std::string_view symbol, const X86ThreadState& thread,
                                                    const X86Memory& memory) {
         using pirates::x86_abi::read32;
+        if (symbol == "SetGammaRamp" || symbol == "GetGammaRamp") {
+            const bool set = symbol == "SetGammaRamp";
+            const auto stack = memory.read(thread.esp, (set ? 5u : 4u) * sizeof(std::uint32_t));
+            Json inputs{{"swap_chain", read32(stack, 8)}, {"ramp_present", read32(stack, set ? 16 : 12) != 0}};
+            if (set) {
+                inputs["flags"] = read32(stack, 12);
+            }
+            return D3d9Inputs{set ? "set_gamma_ramp_inputs" : "get_gamma_ramp_inputs", std::move(inputs)};
+        }
         if (symbol == "CreateTexture") {
             const auto stack = memory.read(thread.esp, 10 * sizeof(std::uint32_t));
             return D3d9Inputs{"create_texture_inputs", {

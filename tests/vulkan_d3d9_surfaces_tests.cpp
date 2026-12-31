@@ -483,6 +483,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     }
                 }
                 constexpr std::size_t draw_frames = 4;
+                constexpr std::size_t gamma_frames = 4;
                 if (fullscreen_queue) {
                     const auto depth_surface = [&] {
                         require(call(method(dual, 40), {dual, destination_out}) == S_OK,
@@ -562,6 +563,77 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     require(call(method(shared_depth, 2), {shared_depth}) == 0,
                             "Virtual fullscreen UP draw retained an extra depth reference");
                     std::puts("PASS: four virtual X8 DrawPrimitiveUP frames preserved rotating color, opaque alpha, locked rejection and shared depth");
+                    if (refresh_paced) {
+                        constexpr auto ramp_address = base + 0x700;
+                        constexpr auto guard = 0x4921ad83u;
+                        D3DGAMMARAMP identity{};
+                        D3DGAMMARAMP ramp{};
+                        for (std::uint32_t value = 0; value < 256; ++value) {
+                            identity.red[value] = identity.green[value] = identity.blue[value] = static_cast<WORD>(value * 257);
+                            ramp.red[value] = static_cast<WORD>(((255 - value) << 8) | 0xe9u);
+                            ramp.green[value] = static_cast<WORD>(((value ^ 0x5au) << 8) | 0x37u);
+                            ramp.blue[value] = static_cast<WORD>((((3 * value + 0x21u) & 0xffu) << 8) | 0xabu);
+                        }
+                        const auto load_ramp = [&](const D3DGAMMARAMP& input) {
+                            std::memcpy(memory.write(ramp_address, sizeof(input)).data(), &input, sizeof(input));
+                        };
+                        const auto check_ramp = [&](const D3DGAMMARAMP& expected) {
+                            std::ranges::fill(memory.write(ramp_address, sizeof(expected)), std::byte{0x7a});
+                            static_cast<void>(call(method(dual, 22), {dual, 0, ramp_address}));
+                            require(std::memcmp(memory.read(ramp_address, sizeof(expected)).data(), &expected, sizeof(expected)) == 0 &&
+                                        get(ramp_address - 4) == guard && get(ramp_address + sizeof(expected)) == guard,
+                                    "Virtual gamma Get lost a 16-bit ramp value or overwrote a guest guard");
+                        };
+                        put(ramp_address - 4, guard);
+                        put(ramp_address + sizeof(ramp), guard);
+                        check_ramp(identity);
+                        load_ramp(ramp);
+                        static_cast<void>(call(method(dual, 21), {dual, 0, D3DSGR_NO_CALIBRATION, ramp_address}));
+                        check_ramp(ramp);
+
+                        const auto raw = [&](std::uint32_t index, std::size_t turn) {
+                            return (pixel(index) + static_cast<std::uint32_t>(turn) * second_offset) | 0xff000000u;
+                        };
+                        const auto corrected = [&](std::uint32_t value) {
+                            const auto red_value = static_cast<std::uint32_t>(ramp.red[(value >> 16) & 0xffu] >> 8);
+                            const auto green_value = static_cast<std::uint32_t>(ramp.green[(value >> 8) & 0xffu] >> 8);
+                            const auto blue_value = static_cast<std::uint32_t>(ramp.blue[value & 0xffu] >> 8);
+                            return (value & 0xff000000u) | (red_value << 16) | (green_value << 8) | blue_value;
+                        };
+                        const auto gamma_begin = frames.size();
+                        for (std::size_t turn = 0; turn < gamma_frames; ++turn) {
+                            const bool restored = turn + 1 == gamma_frames;
+                            require(call(method(buffers[0], 13), {buffers[0], description_out, 0,
+                                        restored ? D3DLOCK_READONLY : 0u}) == S_OK && get(description_out) == 16,
+                                    "Could not lock the gamma fixture's Vulkan storage");
+                            const auto address = get(description_out + 4);
+                            for (std::uint32_t index = 0; index < 16; ++index) {
+                                if (restored) {
+                                    require(get(address + 4 * index) == raw(index, 0),
+                                            "Gamma processing mutated the previously presented Vulkan image");
+                                } else {
+                                    put(address + 4 * index, raw(index, turn));
+                                }
+                            }
+                            require(call(method(buffers[0], 14), {buffers[0]}) == S_OK, "Could not unlock gamma fixture storage");
+                            if (restored) {
+                                load_ramp(identity);
+                                static_cast<void>(call(method(dual, 21), {dual, 0, D3DSGR_CALIBRATE, ramp_address}));
+                                check_ramp(identity);
+                            }
+                            require(call(method(dual, 17), {dual, 0, 0, 0, 0}) == S_OK &&
+                                        frames.size() == gamma_begin + turn + 1 && frames.back().width == 4 &&
+                                        frames.back().height == 4 && frames.back().guest_format == D3DFMT_X8R8G8B8 &&
+                                        frames.back().bgra.size() == sizeof(Pixels),
+                                    "Virtual gamma Present lost a Vulkan frame");
+                            for (std::uint32_t index = 0; index < 16; ++index) {
+                                const auto value = restored ? raw(index, 0) : corrected(raw(index, turn));
+                                require(x86_abi::read32(frames.back().bgra, index * 4) == value,
+                                        "Virtual gamma Present changed channel order, quantization, alpha or identity restoration");
+                            }
+                        }
+                        std::puts("PASS: virtual gamma mapped 48 exact Vulkan display pixels, preserved raw storage and restored 16 identity pixels");
+                    }
                 }
                 for (const auto object : {buffers[0], buffers[1], dual}) {
                     require(call(method(object, 2), {object}) == 0, "Two-buffer Vulkan profile retained an object");
@@ -575,12 +647,12 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                         using Nanoseconds = std::chrono::nanoseconds;
                         constexpr auto period = Nanoseconds{16'666'667};
                         std::vector<Nanoseconds> expected_waits;
-                        for (std::int64_t frame = 1; frame <= 3 + static_cast<std::int64_t>(draw_frames); ++frame) {
+                        for (std::int64_t frame = 1; frame <= 3 + static_cast<std::int64_t>(draw_frames + gamma_frames); ++frame) {
                             expected_waits.push_back(frame * period);
                         }
                         require(scheduler->waits == expected_waits && scheduler->now == expected_waits.back(),
                                 "Physical Vulkan frames missed one virtual refresh per accepted output");
-                        std::puts("PASS: owned single-mode virtual display delivered exact X8 Vulkan pixels at seven refreshes");
+                        std::puts("PASS: owned single-mode virtual display delivered exact X8 Vulkan pixels at eleven refreshes");
                     } else {
                         std::puts("PASS: immediate-only headless fullscreen Vulkan delivered 48 exact X8 pixels in discard order");
                     }

@@ -91,6 +91,8 @@ constexpr auto create_target = offsetof(IDirect3DDevice9Vtbl, CreateRenderTarget
 constexpr auto create_depth = offsetof(IDirect3DDevice9Vtbl, CreateDepthStencilSurface) / sizeof(void*);
 constexpr auto present_frame = offsetof(IDirect3DDevice9Vtbl, Present) / sizeof(void*);
 constexpr auto get_back_buffer = offsetof(IDirect3DDevice9Vtbl, GetBackBuffer) / sizeof(void*);
+constexpr auto set_gamma_ramp = offsetof(IDirect3DDevice9Vtbl, SetGammaRamp) / sizeof(void*);
+constexpr auto get_gamma_ramp = offsetof(IDirect3DDevice9Vtbl, GetGammaRamp) / sizeof(void*);
 constexpr auto get_target = offsetof(IDirect3DDevice9Vtbl, GetRenderTarget) / sizeof(void*);
 constexpr auto get_depth = offsetof(IDirect3DDevice9Vtbl, GetDepthStencilSurface) / sizeof(void*);
 constexpr auto stretch = offsetof(IDirect3DDevice9Vtbl, StretchRect) / sizeof(void*);
@@ -161,6 +163,8 @@ static_assert(vertex_buffer_lock == 11 && vertex_buffer_unlock == 12 && vertex_b
 static_assert(sizeof(D3DVERTEXBUFFER_DESC) == 24);
 static_assert(set_indices == 104 && get_indices == 105);
 static_assert(test_cooperative_level == 3);
+static_assert(set_gamma_ramp == 21 && get_gamma_ramp == 22 && sizeof(D3DGAMMARAMP) == 1536 &&
+              offsetof(D3DGAMMARAMP, green) == 512 && offsetof(D3DGAMMARAMP, blue) == 1024);
 static_assert(set_transform == 44 && get_transform == 45 && sizeof(D3DMATRIX) == sizeof(MatrixWords));
 static_assert(set_viewport == 47 && get_viewport == 48 && sizeof(D3DVIEWPORT9) == 24);
 static_assert(set_fvf == 89 && set_render_state == 57 && draw_primitive_up == 83);
@@ -170,6 +174,7 @@ struct Method {
     std::uint32_t slot;
     std::uint8_t args;
     std::string_view name;
+    bool returns_value{true};
 };
 
 constexpr std::array common_methods{Method{0, 3, "QueryInterface"}, Method{1, 1, "AddRef"}, Method{2, 1, "Release"}};
@@ -190,6 +195,7 @@ constexpr std::array device_methods{
     Method{create_target, 9, "CreateRenderTarget"},
     Method{create_depth, 9, "CreateDepthStencilSurface"}, Method{stretch, 6, "StretchRect"},
     Method{get_back_buffer, 5, "GetBackBuffer"}, Method{get_target, 3, "GetRenderTarget"},
+    Method{set_gamma_ramp, 4, "SetGammaRamp", false}, Method{get_gamma_ramp, 3, "GetGammaRamp", false},
     Method{get_depth, 2, "GetDepthStencilSurface"},
     Method{begin_scene, 1, "BeginScene"}, Method{end_scene, 1, "EndScene"},
     Method{set_transform, 3, "SetTransform"}, Method{get_transform, 3, "GetTransform"},
@@ -534,6 +540,7 @@ struct Object {
     bool texture_uploaded{};
     std::uint32_t level_zero{};
     std::unique_ptr<DeviceTransforms> transforms{};
+    std::unique_ptr<D3DGAMMARAMP> gamma_ramp{};
     std::array<TextureStage, 2> texture_stages{
         TextureStage{}, TextureStage{.color = {D3DTOP_DISABLE}, .alpha = {D3DTOP_DISABLE}, .coordinate = 1},
     };
@@ -557,6 +564,22 @@ struct Object {
     std::unique_ptr<Win32D3d9Surface> discard_spare{};
     std::vector<std::byte> managed_bgra{};
 };
+
+constexpr auto identity_gamma_ramp = [] {
+    D3DGAMMARAMP ramp{};
+    for (std::size_t index = 0; index < std::size(ramp.red); ++index) {
+        ramp.red[index] = ramp.green[index] = ramp.blue[index] = static_cast<WORD>(index * 257);
+    }
+    return ramp;
+}();
+
+void apply_gamma_ramp(const D3DGAMMARAMP& ramp, std::span<std::byte> bgra) noexcept {
+    for (std::size_t offset = 0; offset < bgra.size(); offset += 4) {
+        bgra[offset] = static_cast<std::byte>(ramp.blue[std::to_integer<unsigned>(bgra[offset])] >> 8);
+        bgra[offset + 1] = static_cast<std::byte>(ramp.green[std::to_integer<unsigned>(bgra[offset + 1])] >> 8);
+        bgra[offset + 2] = static_cast<std::byte>(ramp.red[std::to_integer<unsigned>(bgra[offset + 2])] >> 8);
+    }
+}
 
 void reset_viewport(Object& device, const Win32D3d9SurfaceDesc& target) noexcept {
     device.viewport = {0, 0, target.width, target.height, 0.0f, 1.0f};
@@ -677,6 +700,7 @@ private:
     void retire(std::uint32_t address, Object& object) noexcept;
     std::uint32_t query_interface(std::uint32_t address, Object& object, Args args, const X86Memory& memory);
     std::uint32_t make_device(Args args, const X86Memory& memory);
+    std::uint32_t gamma_ramp(Object& device, Args args, bool set, const X86Memory& memory);
     std::uint32_t transform(Object& device, Args args, bool set, const X86Memory& memory);
     std::uint32_t viewport(Object& device, std::uint32_t address, bool set, const X86Memory& memory);
     std::uint32_t draw_up(Object& device, Args args, const X86Memory& memory);
@@ -850,6 +874,7 @@ void Win32D3d9::Impl::retire(std::uint32_t address, Object& object) noexcept {
     object.surface.reset();
     object.discard_spare.reset();
     object.transforms.reset();
+    object.gamma_ramp.reset();
     auto& free = free_[footprint(object.type)];
     object.next_free = std::exchange(free, address);
 }
@@ -873,6 +898,29 @@ std::uint32_t Win32D3d9::Impl::get_parent(const Object& object, std::uint32_t de
     const auto owner = object.texture_level_view ? objects_.at(object.parent).parent : object.parent;
     add_ref(objects_.at(owner));
     write32(result, 0, owner);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::gamma_ramp(Object& device, Args args, bool set, const X86Memory& memory) {
+    const auto address = args[set ? 3 : 2];
+    if (!device.fullscreen_window || args[1] || !address) {
+        return invalid_call;
+    }
+    if (set) {
+        if (args[2] != D3DSGR_NO_CALIBRATION && args[2] != D3DSGR_CALIBRATE) {
+            return invalid_call;
+        }
+        // Virtual output has no physical calibrator. Both flags use the guest's supplied ramp.
+        const auto input = memory.read(address, sizeof(D3DGAMMARAMP));
+        if (!device.gamma_ramp) {
+            device.gamma_ramp = std::make_unique<D3DGAMMARAMP>();
+        }
+        std::memcpy(device.gamma_ramp.get(), input.data(), input.size());
+    } else {
+        const auto result = output(memory, address, sizeof(D3DGAMMARAMP));
+        const auto& ramp = device.gamma_ramp ? *device.gamma_ramp : identity_gamma_ramp;
+        std::memcpy(result.data(), &ramp, result.size());
+    }
     return S_OK;
 }
 
@@ -1232,6 +1280,7 @@ std::uint32_t Win32D3d9::Impl::write_device_caps(std::uint32_t type, std::uint32
         if (supports_headless_fullscreen()) {
             const auto intervals = D3DPRESENT_INTERVAL_IMMEDIATE |
                 (headless_fullscreen_->scheduler ? D3DPRESENT_INTERVAL_ONE : 0u);
+            write32(caps, offsetof(D3DCAPS9, Caps2), D3DCAPS2_FULLSCREENGAMMA);
             write32(caps, offsetof(D3DCAPS9, PresentationIntervals), intervals);
         }
         return S_OK;
@@ -2003,6 +2052,8 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             return object.fullscreen_window && !accepts_fullscreen_window(object.fullscreen_window)
                 ? static_cast<std::uint32_t>(D3DERR_DEVICELOST) : S_OK;
         case get_factory: return get_parent(object, args[1], memory);
+        case set_gamma_ramp:
+        case get_gamma_ramp: return gamma_ramp(object, args, thunk.slot == set_gamma_ramp, memory);
         case set_transform:
         case get_transform: return transform(object, args, thunk.slot == set_transform, memory);
         case set_viewport:
@@ -2094,6 +2145,9 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
             }
             const auto status = capture_backbuffer(attachment, *size, work->frame);
+            if (status == S_OK && object.gamma_ramp) {
+                apply_gamma_ramp(*object.gamma_ramp, work->frame.bgra);
+            }
             if (status == S_OK && object.discard_spare) {
                 presenting_device_ = args[0];
                 work->refresh_paced = object.refresh_paced;
@@ -2226,6 +2280,7 @@ bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
     if (!entry) {
         return false;
     }
+    const auto caller_eax = thread.eax;
     x86_abi::stdcall(thread, memory, entry->args, [&](Args args) -> std::uint32_t {
         try {
             if (entry == &present_method) {
@@ -2245,6 +2300,9 @@ bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
             return thunk->type == Interface::exports ? 0 : invalid_call;
         }
     });
+    if (!entry->returns_value) {
+        thread.eax = caller_eax;
+    }
     return true;
 }
 

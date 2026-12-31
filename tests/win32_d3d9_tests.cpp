@@ -319,6 +319,7 @@ public:
     static constexpr std::uint32_t arena = 0x200000;
     static constexpr std::uint32_t read_only = 0x300000;
     static constexpr std::uint32_t identifier = 0x400004;
+    static constexpr std::uint32_t gamma = 0x500004;
 
     explicit Fixture(std::uint32_t arena_capacity = 4096)
         : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend)),
@@ -377,10 +378,10 @@ public:
     }
 
     std::uint32_t method(std::uint32_t object, std::uint32_t slot, std::initializer_list<std::uint32_t> tail,
-                         std::uint32_t guest_stack = stack) {
+                         std::uint32_t guest_stack = stack, std::uint32_t initial_eax = 0) {
         std::vector<std::uint32_t> args{object};
         args.insert(args.end(), tail.begin(), tail.end());
-        return invoke(entry(object, slot), args, guest_stack);
+        return invoke(entry(object, slot), args, guest_stack, initial_eax);
     }
 
     std::uint32_t entry(std::uint32_t object, std::uint32_t slot) const { return get(get(object) + slot * 4); }
@@ -399,7 +400,8 @@ public:
     Win32Thunks thunks;
 
 private:
-    std::uint32_t invoke(std::uint32_t thunk, std::span<const std::uint32_t> args, std::uint32_t guest_stack = stack) {
+    std::uint32_t invoke(std::uint32_t thunk, std::span<const std::uint32_t> args, std::uint32_t guest_stack = stack,
+                         std::uint32_t initial_eax = 0) {
         constexpr std::uint32_t continuation = 0x401000;
         constexpr std::uint32_t canary = 0x5a5aa5a5;
         put(guest_stack - 4, canary);
@@ -410,7 +412,7 @@ private:
             cursor += 4;
         }
         put(cursor, canary);
-        X86ThreadState state{0, guest_stack, thunk, 0x4321};
+        X86ThreadState state{initial_eax, guest_stack, thunk, 0x4321};
         check(thunks.invoke(state, memory), "D3D9 thunk rejected a supported entry");
         check(state.eip == continuation && state.esp == cursor && state.last_error == 0x4321,
               "Incorrect x86 stdcall return, stack cleanup or LastError");
@@ -428,9 +430,10 @@ private:
     std::array<std::byte, 4096> backing{};
     std::array<std::byte, adapter_identifier_size> read_only_output{};
     std::array<std::byte, adapter_identifier_size + 8> adapter_output{};
-    const std::array<X86MemoryRegion, 4> regions{{{0x100000, heap}, {arena, backing},
+    std::array<std::byte, sizeof(D3DGAMMARAMP) + 8> gamma_output{};
+    const std::array<X86MemoryRegion, 5> regions{{{0x100000, heap}, {arena, backing},
                                                   {read_only, read_only_output, false},
-                                                  {identifier - 4, adapter_output}}};
+                                                  {identifier - 4, adapter_output}, {gamma - 4, gamma_output}}};
     const X86Memory memory{regions};
 };
 
@@ -2607,6 +2610,160 @@ void verify_headless_fullscreen() {
     std::puts("PASS: exact opt-in headless fullscreen mode, immediate-only capabilities, checked requests and teardown");
 }
 
+void verify_virtual_gamma_ramp() {
+    constexpr Win32D3d9DisplayMode mode{4, 3, 60, D3DFMT_X8R8G8B8};
+    constexpr std::uint32_t window = 0x10173;
+    constexpr std::uint32_t eax = 0x8badf00d;
+    constexpr std::uint32_t canary = 0xcc66aa22;
+    constexpr auto ramp_bytes = static_cast<std::uint32_t>(sizeof(D3DGAMMARAMP));
+    constexpr auto address = Fixture::gamma;
+    constexpr auto caps2 = Fixture::identifier + offsetof(D3DCAPS9, Caps2);
+    std::vector<Win32D3d9Frame> frames;
+    Fixture guest({mode}, mode, 4096, [&](Win32D3d9Frame frame) {
+        frames.push_back(std::move(frame));
+        return frames.size() > 1;
+    }, Win32D3d9HeadlessFullscreen{mode, window});
+    guest.backend->offer_pair = true;
+    guest.backend->offer_opaque_pair = true;
+    guest.backend->offer_lock = true;
+    const auto factory = guest.factory();
+    check(guest.method(factory, 14, {0, D3DDEVTYPE_HAL, guest.identifier}) == S_OK &&
+              guest.get(caps2) == D3DCAPS2_FULLSCREENGAMMA,
+          "Virtual-fullscreen gamma advertised the wrong capabilities");
+    const std::array<std::uint32_t, 14> parameters{
+        mode.width, mode.height, mode.format, 2, 0, 0, D3DSWAPEFFECT_DISCARD, window, 0, 1, D3DFMT_D24S8,
+        D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_IMMEDIATE,
+    };
+    for (std::uint32_t index = 0; index < parameters.size(); ++index) {
+        guest.put(guest.parameters + index * 4, parameters[index]);
+    }
+    const auto create = [&] {
+        check(guest.method(factory, 16, {0, D3DDEVTYPE_HAL, window, multithreaded_software, guest.parameters,
+                                        guest.out}) == S_OK, "Gamma fixture could not create its virtual device");
+        return guest.get(guest.out);
+    };
+    auto device = create();
+    const auto set = [&](std::uint32_t chain, std::uint32_t flags, std::uint32_t input) {
+        check(guest.method(device, 21, {chain, flags, input}, guest.stack, eax) == eax,
+              "SetGammaRamp changed the caller's EAX despite its void ABI");
+    };
+    const auto get = [&](std::uint32_t chain, std::uint32_t output) {
+        check(guest.method(device, 22, {chain, output}, guest.stack, eax) == eax,
+              "GetGammaRamp changed the caller's EAX despite its void ABI");
+    };
+    const auto store_ramp = [&](const D3DGAMMARAMP& ramp) {
+        const auto bytes = std::as_bytes(std::span(&ramp, 1));
+        for (std::uint32_t index = 0; index < ramp_bytes; index += 4) {
+            guest.put(address + index, x86_abi::read32(bytes, index));
+        }
+    };
+    const auto check_ramp = [&](const D3DGAMMARAMP& expected) {
+        const auto bytes = std::as_bytes(std::span(&expected, 1));
+        for (std::uint32_t index = 0; index < ramp_bytes; index += 4) {
+            check(guest.get(address + index) == x86_abi::read32(bytes, index), "The guest gamma ramp bytes differ");
+        }
+        check(guest.get(address - 4) == canary && guest.get(address + ramp_bytes) == canary,
+              "Gamma ramp wrote beyond its checked guest record");
+    };
+    D3DGAMMARAMP identity{}, authored{};
+    for (std::uint32_t index = 0; index < 256; ++index) {
+        identity.red[index] = identity.green[index] = identity.blue[index] = static_cast<WORD>(257 * index);
+        authored.red[index] = static_cast<WORD>(((255 - index) << 8) | 0xf3);
+        authored.green[index] = static_cast<WORD>((((index + 37) & 0xff) << 8) | 0xa5);
+        authored.blue[index] = static_cast<WORD>(((index / 2) << 8) | 0xb6);
+    }
+    guest.put(address - 4, canary);
+    guest.put(address + ramp_bytes, canary);
+    get(0, address);
+    check_ramp(identity);
+    store_ramp(authored);
+    set(0, D3DSGR_CALIBRATE, address);
+    store_ramp(identity); // Overwrite the supplied memory to prove Set copied the complete raw ramp.
+    set(1, D3DSGR_NO_CALIBRATION, address);
+    set(0, 2, address);
+    set(0, D3DSGR_NO_CALIBRATION, 0);
+    set(0, D3DSGR_NO_CALIBRATION, address + ramp_bytes - 4);
+    set(0, D3DSGR_NO_CALIBRATION, UINT32_MAX - 3);
+    get(1, address);
+    get(0, address + ramp_bytes - 4);
+    get(0, Fixture::read_only);
+    get(0, UINT32_MAX - 3);
+    get(0, 0);
+    check_ramp(identity);
+    const auto vtable = guest.get(device);
+    get(0, device);
+    check(guest.get(device) == vtable, "GetGammaRamp wrote into the graphics object arena");
+    get(0, address);
+    check_ramp(authored);
+
+    const auto raw_pixel = [](std::uint32_t index) {
+        return (0x91u + index) << 24 | (17u + index) << 16 | (33u + 2 * index) << 8 | (51u + 3 * index);
+    };
+    const auto check_frame = [&](const Win32D3d9Frame& frame, bool corrected) {
+        check(frame.width == mode.width && frame.height == mode.height && frame.guest_format == mode.format,
+              "Gamma Present changed frame metadata");
+        for (std::uint32_t index = 0; index < mode.width * mode.height; ++index) {
+            const auto expected = corrected
+                ? (0x91u + index) << 24 | (238u - index) << 16 | (70u + 2 * index) << 8 | ((51u + 3 * index) / 2)
+                : raw_pixel(index);
+            check(x86_abi::read32(frame.bgra, index * 4) == expected,
+                  "Virtual Present changed the wrong channel, alpha, or gamma application count");
+        }
+    };
+    check(guest.method(device, 18, {0, 0, 0, guest.out}) == S_OK, "Gamma fixture could not acquire its backbuffer");
+    const auto backbuffer = guest.get(guest.out);
+    const auto lock = [&](std::uint32_t flags) {
+        check(guest.method(backbuffer, 13, {guest.scratch, 0, flags}) == S_OK, "Gamma fixture backbuffer lock failed");
+        return guest.get(guest.scratch + 4);
+    };
+    const auto seed = [&] {
+        const auto pixels = lock(0);
+        for (std::uint32_t index = 0; index < mode.width * mode.height; ++index) {
+            guest.put(pixels + index * 4, raw_pixel(index));
+        }
+        check(guest.method(backbuffer, 14, {}) == S_OK, "Gamma fixture could not upload its raw pixels");
+    };
+    const auto present = [&] { return guest.method(device, 17, {0, 0, 0, 0}); };
+    seed();
+    check(present() == static_cast<std::uint32_t>(D3DERR_DEVICELOST) && frames.size() == 1,
+          "Rejected gamma frame did not use virtual Present rollback");
+    check_frame(frames.front(), true);
+    const auto pixels = lock(D3DLOCK_READONLY);
+    for (std::uint32_t index = 0; index < mode.width * mode.height; ++index) {
+        check(guest.get(pixels + index * 4) == raw_pixel(index), "Gamma Present modified the guest backbuffer");
+    }
+    check(guest.method(backbuffer, 14, {}) == S_OK && present() == S_OK && frames.size() == 2,
+          "Repeated gamma Present did not capture the original backing again");
+    check_frame(frames.back(), true);
+    store_ramp(identity);
+    set(0, D3DSGR_NO_CALIBRATION, address);
+    seed();
+    check(present() == S_OK && frames.size() == 3, "Restoring the identity gamma ramp failed");
+    check_frame(frames.back(), false);
+    store_ramp(authored);
+    set(0, D3DSGR_NO_CALIBRATION, address);
+    check(guest.method(backbuffer, 2, {}) == 0 && guest.method(device, 2, {}) == 0 && !guest.backend->live,
+          "Gamma fixture leaked virtual presentation resources");
+    device = create();
+    get(0, address);
+    check_ramp(identity);
+    check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !guest.backend->live,
+          "Gamma state survived releasing the virtual device");
+
+    Fixture windowed;
+    const auto windowed_factory = windowed.factory();
+    const auto windowed_device = windowed.device(windowed_factory);
+    windowed.put(address, canary);
+    check(windowed.method(windowed_device, 7, {Fixture::identifier}) == S_OK && windowed.get(caps2) == 0 &&
+              windowed.method(windowed_device, 21, {0, D3DSGR_CALIBRATE, address}, windowed.stack, eax) == eax &&
+              windowed.method(windowed_device, 22, {0, address}, windowed.stack, eax) == eax &&
+              windowed.get(address) == canary,
+          "Windowed presentation exposed virtual fullscreen gamma state");
+    check(windowed.method(windowed_device, 2, {}) == 0 && windowed.method(windowed_factory, 2, {}) == 0,
+          "Windowed gamma no-op leaked a guest object");
+    std::puts("PASS: virtual fullscreen gamma raw words, void stdcall, checked memory, RGB mapping and raw backbuffer");
+}
+
 void verify_live_fullscreen_window() {
     constexpr Win32D3d9DisplayMode mode{4, 3, 60, D3DFMT_X8R8G8B8};
     constexpr std::uint32_t window = 0x10234;
@@ -3238,6 +3395,7 @@ int main() {
         verify_backbuffer_locks();
         verify_two_backbuffers();
         verify_headless_fullscreen();
+        verify_virtual_gamma_ramp();
         verify_live_fullscreen_window();
         verify_virtual_refresh();
         verify_depth_and_errors();

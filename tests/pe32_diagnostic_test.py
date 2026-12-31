@@ -4925,6 +4925,22 @@ def d3d9_headless_fullscreen_fixture(path, mode):
         present(0x8876086C)
         query_clock(0)
         method(device, 2)
+    elif mode == "gamma":
+        expect_result()
+        # Allocate and fill 3 x 256 WORDs on the guest stack, using DWORD stores.
+        code.extend(bytes.fromhex("81ec0006000089e7b878563412b980010000fcf3ab89e7"))
+        code.append(0x57)
+        push(1, 0)  # Calibrated flag and implicit swapchain zero.
+        method(device, 21)
+        code.extend(bytes.fromhex("c70700000000c787fc05000000000000"))
+        code.append(0x57)
+        push(0)
+        method(device, 22)
+        expect(bytes.fromhex("813f78563412"))
+        expect(bytes.fromhex("81bffc05000078563412"))
+        code.extend(bytes.fromhex("81c400060000"))
+        method(device, 2)
+        destroy_window()
     else:
         expect_result(0x8876086C)
         expect_local(device, 0)
@@ -4966,15 +4982,24 @@ def test_vulkan_d3d9_headless_fullscreen(exe):
             detail = event["detail"]
             assert detail == "Missing option value" or "fullscreen" in detail, (args, event)
 
-        for mode in ("disabled", "foreign", "mismatched", "child", "destroyed", "stale-present", "live"):
+        for mode in ("disabled", "foreign", "mismatched", "child", "destroyed", "stale-present", "live", "gamma"):
             d3d9_headless_fullscreen_fixture(target, mode)
             flags = ("--vulkan-d3d9",) if mode == "disabled" else profile
-            result = invoke(exe, target, report, "--strict-stubs", *flags)
+            trace = ("--trace-d3d9-return",) if mode == "gamma" else ()
+            result = invoke(exe, target, report, "--strict-stubs", *flags, *trace)
             events = list(map(json.loads, result.stderr.splitlines()))
             if mode == "disabled" and no_vulkan_d3d9_adapter(result, events):
                 print(f"SKIP: {events[0]['detail']}")
                 return 77
             assert result.returncode == 0 and report_rows(report) == [], (mode, events)
+            if mode == "gamma":
+                set_gamma, get_gamma = [event for event in events if event.get("symbol") in
+                                        ("SetGammaRamp", "GetGammaRamp")]
+                assert set_gamma["symbol"] == "SetGammaRamp" and set_gamma["set_gamma_ramp_inputs"] == {
+                    "swap_chain": 0, "flags": 1, "ramp_present": True}, events
+                assert get_gamma["symbol"] == "GetGammaRamp" and get_gamma["get_gamma_ramp_inputs"] == {
+                    "swap_chain": 0, "ramp_present": True}, events
+                events = [event for event in events if event["event"] != "d3d9_call_return"]
             expected = [{"event": "execution_complete", "guest_exit_code": 0}]
             if mode != "disabled":
                 expected.insert(0, {"event": "headless_fullscreen_complete", "frames_delivered": 2 if mode == "live" else 0,
