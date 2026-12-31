@@ -3,6 +3,7 @@
 #include "graphics_debug.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -46,6 +47,7 @@ public:
                         const Win32D3d9Frame* bgra = nullptr);
     [[nodiscard]] std::string_view device_name() const noexcept;
     [[nodiscard]] bool uses_present_fences() const noexcept;
+    [[nodiscard]] std::size_t retired_chain_count() const noexcept;
 
 private:
     class Impl;

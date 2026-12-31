@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -190,6 +191,7 @@ struct Slot {
     vk::raii::Fence finished;
     bool submitted = false;
     std::optional<BgraUpload> upload{};
+    std::uint64_t retire_before{};
 };
 
 Slot make_slot(const vk::raii::Device& device, std::uint32_t family) {
@@ -214,6 +216,9 @@ struct Swapchain {
     vk::raii::SwapchainKHR handle;
     vk::Extent2D extent;
     std::vector<SwapImage> images;
+    bool has_present_requests{};
+    std::optional<std::uint32_t> first_replacement_present{};
+    bool replacement_reacquired{};
 
     Swapchain(const vk::raii::Device& device, const vk::SwapchainCreateInfoKHR& info, bool present_fences)
         : handle(device.createSwapchainKHR(info)), extent(info.imageExtent) {
@@ -233,6 +238,14 @@ struct Swapchain {
             });
         }
     }
+};
+
+struct RetiredSwapchain {
+    std::uint64_t generation;
+    Swapchain chain;
+
+    RetiredSwapchain(std::uint64_t old_generation, Swapchain&& old_chain) noexcept
+        : generation(old_generation), chain(std::move(old_chain)) {}
 };
 
 void record_frame(const vk::raii::CommandBuffer& command, const SwapImage& image, vk::Extent2D extent,
@@ -353,9 +366,11 @@ public:
                         std::optional<WsiResultInjection>* injection, const Win32D3d9Frame* bgra);
     std::string_view device_name() const noexcept { return adapter_.graphics.properties.deviceName.data(); }
     bool uses_present_fences() const noexcept { return adapter_.present_fences; }
+    std::size_t retired_chain_count() const noexcept { return retired_.size(); }
 
 private:
     void drain();
+    void retire_proven_chains(Slot& slot);
     bool rebuild(vk::Extent2D window, std::uint64_t revision);
 
     VulkanLoader loader_;
@@ -371,6 +386,7 @@ private:
     vk::raii::Queue queue_;
     std::vector<Slot> slots_;
     std::optional<Swapchain> swapchain_;
+    std::deque<RetiredSwapchain> retired_;
     std::uint64_t revision_{};
     std::uint64_t recreations_{};
     std::uint64_t frame_sequence_{};
@@ -418,8 +434,15 @@ WindowSwapchain::Impl::~Impl() {
     }
 }
 
+void WindowSwapchain::Impl::retire_proven_chains(Slot& slot) {
+    const auto generation = std::exchange(slot.retire_before, 0);
+    while (!retired_.empty() && retired_.front().generation < generation) {
+        retired_.pop_front();
+    }
+}
+
 void WindowSwapchain::Impl::drain() {
-    if (!swapchain_) {
+    if (!swapchain_ && retired_.empty()) {
         return;
     }
     if (adapter_.present_fences) {
@@ -434,22 +457,36 @@ void WindowSwapchain::Impl::drain() {
             }
         }
     } else {
-        // Core WSI has no present fence. Use the conventional idle point on rebuild and shutdown.
+        // This waits for graphics submissions, including any proof below.
+        // Unextended WSI has no equivalent proof for its last presents at shutdown.
         queue_.waitIdle();
     }
     for (auto& slot : slots_) {
+        if (slot.retire_before) {
+            retire_proven_chains(slot);
+        }
         slot.submitted = false;
     }
 }
 
 bool WindowSwapchain::Impl::rebuild(vk::Extent2D window, std::uint64_t revision) {
     try {
-        const auto info = swapchain_info(adapter_.physical, *surface_, window, static_cast<std::uint32_t>(slots_.size()),
-                                         bgra_upload_);
+        auto info = swapchain_info(adapter_.physical, *surface_, window, static_cast<std::uint32_t>(slots_.size()),
+                                   bgra_upload_);
         if (!info) {
             return false;
         }
         drain();
+        std::optional<Swapchain> unused;
+        if (!adapter_.present_fences && swapchain_) {
+            info->oldSwapchain = *swapchain_->handle;
+            if (swapchain_->has_present_requests) {
+                retired_.emplace_back(recreations_, std::move(*swapchain_));
+            } else {
+                unused.emplace(std::move(*swapchain_));
+            }
+        }
+        // oldSwapchain becomes retired even if the Vulkan creation call fails.
         swapchain_.reset();
         swapchain_.emplace(device_, *info, adapter_.present_fences);
         revision_ = revision;
@@ -480,7 +517,7 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
                                           const std::array<float, 4>& clear, std::span<const std::uint32_t> bins,
                                           const GuestDrawLabel& guest, std::optional<WsiResultInjection>* injection,
                                           const Win32D3d9Frame* bgra) {
-    if ((stale_ || revision != revision_) && !rebuild(window, revision)) {
+    if ((!swapchain_ || stale_ || revision != revision_) && !rebuild(window, revision)) {
         return {false, recreations_, slot_mask_, std::nullopt};
     }
     if (bgra) {
@@ -494,6 +531,9 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     auto& slot = slots_[submission_slot];
     if (slot.finished.getStatus() == vk::Result::eNotReady) {
         return {false, recreations_, slot_mask_, std::nullopt};
+    }
+    if (slot.retire_before) {
+        retire_proven_chains(slot);
     }
     slot.submitted = false;
     if (bgra) {
@@ -557,6 +597,11 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     }, *slot.finished);
     ++frame_sequence_;
     slot.submitted = true;
+    if (swapchain_->first_replacement_present == index && !swapchain_->replacement_reacquired) {
+        // The slot fence proves the acquire signal was consumed after this replacement image's first present.
+        slot.retire_before = recreations_;
+        swapchain_->replacement_reacquired = true;
+    }
     slot_mask_ |= 1u << submission_slot;
     next_slot_ = (next_slot_ + 1) % static_cast<std::uint32_t>(slots_.size());
 
@@ -572,6 +617,14 @@ FrameOutcome WindowSwapchain::Impl::render(vk::Extent2D window, std::uint64_t re
     };
     auto status = static_cast<vk::Result>(queue_.getDispatcher()->vkQueuePresentKHR(
         static_cast<VkQueue>(*queue_), &static_cast<const VkPresentInfoKHR&>(present)));
+    if (!adapter_.present_fences) {
+        const bool accepted = status == vk::Result::eSuccess || status == vk::Result::eSuboptimalKHR;
+        swapchain_->has_present_requests |= accepted || status == vk::Result::eErrorOutOfDateKHR ||
+            status == vk::Result::eErrorSurfaceLostKHR || status == vk::Result::eErrorFullScreenExclusiveModeLostEXT;
+        if (accepted && !retired_.empty() && !swapchain_->first_replacement_present) {
+            swapchain_->first_replacement_present = index;
+        }
+    }
     // Keep the real present queued so the wait semaphore and any present fence can retire.
     if (status == vk::Result::eSuccess || status == vk::Result::eSuboptimalKHR) {
         if (consume_injection(injection, WsiResultInjection::present_out_of_date)) {
@@ -606,5 +659,6 @@ FrameOutcome WindowSwapchain::render(std::uint32_t width, std::uint32_t height, 
 
 std::string_view WindowSwapchain::device_name() const noexcept { return impl_->device_name(); }
 bool WindowSwapchain::uses_present_fences() const noexcept { return impl_->uses_present_fences(); }
+std::size_t WindowSwapchain::retired_chain_count() const noexcept { return impl_->retired_chain_count(); }
 
 } // namespace pirates::smoke

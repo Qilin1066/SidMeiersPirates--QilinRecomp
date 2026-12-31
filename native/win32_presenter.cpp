@@ -475,10 +475,55 @@ void run_swapchain_recovery_diagnostic(WsiRecoveryMode mode) {
                                              scenario.name);
                 }
                 recovered_slots |= 1u << *recovered.submission_slot;
+                if (!renderer.uses_present_fences() && scenario.rebuild && frame_index == 0) {
+                    if (renderer.retired_chain_count() != 1) {
+                        throw std::runtime_error("Core WSI retired the old chain before replacement reacquisition");
+                    }
+                    const auto paused = renderer.render(0, 0, revision + 1, frame.clear, {}, frame.guest);
+                    if (paused.presented || paused.submission_slot || renderer.retired_chain_count() != 1) {
+                        throw std::runtime_error("A non-drawable extent changed pending WSI retirement");
+                    }
+                }
             }
             if (recovered_slots != (1u << slots) - 1) {
                 throw std::runtime_error(std::string("Recovery did not rotate through all slots after ") +
                                          scenario.name);
+            }
+            const auto wait_for_core_retirement = [&] {
+                const auto deadline = Clock::now() + 5s;
+                while (renderer.retired_chain_count() != 0) {
+                    if (Clock::now() >= deadline) {
+                        throw std::runtime_error("Core WSI did not retire old chains after replacement reacquisition");
+                    }
+                    draw();
+                }
+            };
+            if (!renderer.uses_present_fences() && scenario.rebuild) {
+                wait_for_core_retirement();
+                if (slots == 3 && scenario.result == Result::acquire_out_of_date) {
+                    const auto skip_acquire = [&] {
+                        std::optional skipped(Result::acquire_out_of_date);
+                        if (draw(&skipped).submission_slot) {
+                            throw std::runtime_error("An injected out-of-date acquire unexpectedly submitted work");
+                        }
+                    };
+                    skip_acquire();
+                    draw();
+                    if (renderer.retired_chain_count() != 1) {
+                        throw std::runtime_error("Core WSI did not retain the chain across the first rebuild");
+                    }
+                    skip_acquire();
+                    skip_acquire(); // The next replacement is rebuilt again before it can present.
+                    if (renderer.retired_chain_count() != 2) {
+                        throw std::runtime_error("Core WSI lost pending retirement across consecutive rebuilds");
+                    }
+                    draw();
+                    if (renderer.retired_chain_count() != 2) {
+                        throw std::runtime_error("Core WSI retained a chain that never presented");
+                    }
+                    wait_for_core_retirement();
+                    std::puts("PASS: core WSI retires both presented generations after replacement reacquisition");
+                }
             }
             std::printf("Recovered from injected %s across %u frame slots using %s\n", scenario.name, slots,
                         renderer.uses_present_fences() ? "present fences" : "core WSI");
