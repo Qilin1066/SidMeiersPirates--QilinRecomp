@@ -103,7 +103,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 require(call(method(factory, 12), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, format,
                                                  D3DFMT_D24S8}) == S_OK, "Owned bridge did not expose the tested pair");
                 const std::array<std::uint32_t, 14> paired{
-                    4, 4, format, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8, 0, 0, 0,
+                    4, 4, format, 1, D3DMULTISAMPLE_NONE, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8,
+                    D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, 0,
                 };
                 for (std::size_t index = 0; index < paired.size(); ++index) {
                     put(parameters + 4 * static_cast<std::uint32_t>(index), paired[index]);
@@ -125,13 +126,43 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 require(call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) == S_OK &&
                             call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) == S_OK && frames.size() == before + 2,
                         "Implicit surface did not deliver both guest Presents");
+                const auto lock = [&](std::uint32_t flags) {
+                    require(call(method(paired_color, 13), {paired_color, description_out, 0, flags}) == S_OK &&
+                                get(description_out) == 16, "Vulkan backbuffer LockRect returned an invalid pitch");
+                    const auto bits = get(description_out + 4);
+                    require(bits == base + arena_offset + arena_size - sizeof(Pixels), "Guest lock escaped its checked arena");
+                    return bits;
+                };
+                const auto unlock = [&] {
+                    require(call(method(paired_color, 14), {paired_color}) == S_OK, "Vulkan backbuffer UnlockRect failed");
+                };
+                const auto pixel = [](std::uint32_t index) { return 0x10705030u + index * 0x01010101u; };
+                const auto expected = [&](std::uint32_t index) {
+                    return format == D3DFMT_X8R8G8B8 ? pixel(index) | 0xff000000u : pixel(index);
+                };
+                auto bits = lock(0);
+                for (std::uint32_t index = 0; index < 16; ++index) {
+                    require(get(bits + 4 * index) == (format == D3DFMT_X8R8G8B8 ? 0xff000000u : 0u),
+                            "Vulkan-to-guest LockRect lost the initialized color contents");
+                    put(bits + 4 * index, pixel(index));
+                }
+                require(call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) ==
+                            static_cast<std::uint32_t>(D3DERR_INVALIDCALL), "Present read a locked backbuffer");
+                unlock();
+                bits = lock(D3DLOCK_READONLY);
+                for (std::uint32_t index = 0; index < 16; ++index) {
+                    require(get(bits + 4 * index) == expected(index), "Guest-to-Vulkan lock upload changed an exact pixel");
+                }
+                unlock();
+                require(call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) == S_OK && frames.size() == before + 3,
+                        "Guest Present could not deliver the uploaded backbuffer");
                 require(paired_color != 0 && paired_depth != 0 && paired_color != paired_depth &&
                             call(method(paired_device, 2), {paired_device}) == 2 &&
                             call(method(paired_color, 2), {paired_color}) == 0 &&
                             call(method(paired_depth, 2), {paired_depth}) == 0,
                         "Owned implicit surfaces did not release their device pins");
                 const auto alpha = format == D3DFMT_X8R8G8B8 ? std::byte{0xff} : std::byte{0};
-                for (std::size_t index = before; index < frames.size(); ++index) {
+                for (std::size_t index = before; index < before + 2; ++index) {
                     const auto& frame = frames[index];
                     require(frame.width == 4 && frame.height == 4 && frame.guest_format == format &&
                                 frame.bgra.size() == sizeof(Pixels), "Presented frame lost format, shape or size after release");
@@ -140,12 +171,18 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                                 "Guest Present returned incorrect raw Vulkan BGRA bytes");
                     }
                 }
+                const auto& upload = frames.back();
+                require(upload.guest_format == format && upload.bgra.size() == sizeof(Pixels), "Uploaded frame lost its format");
+                for (std::uint32_t index = 0; index < 16; ++index) {
+                    require(x86_abi::read32(upload.bgra, 4 * index) == expected(index), "Presented upload lost the exact BGRA payload");
+                }
                 for (std::size_t index = 0; index < paired.size(); ++index) {
                     put(parameters + 4 * static_cast<std::uint32_t>(index), 0);
                 }
             }
             std::puts("PASS: owned Vulkan CreateDevice published and released windowed A8 (0x20) and X8 (0x24) attachments");
             std::puts("PASS: opt-in guest Present delivered four exact owned A8/X8 Vulkan BGRA frames");
+            std::puts("PASS: guest LockRect/UnlockRect round-tripped 32 distinct A8/X8 pixels through Vulkan and Present");
         } else {
             std::puts("SKIP: owned D3D9 implicit attachment profile requires X8 desktop, BGRA8 and D24S8");
         }

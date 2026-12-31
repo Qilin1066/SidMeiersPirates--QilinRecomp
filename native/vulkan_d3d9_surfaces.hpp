@@ -32,6 +32,8 @@ private:
     friend class VulkanD3d9Surfaces;
     [[nodiscard]] std::uint32_t read_bgra(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
                                           std::span<std::byte> pixels);
+    [[nodiscard]] std::uint32_t write_bgra(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
+                                           std::span<const std::byte> pixels, bool opaque);
     const vk::raii::Device& device_;
     vk::raii::Queue queue_;
     vk::raii::CommandPool pool_;
@@ -58,6 +60,8 @@ public:
     [[nodiscard]] bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override;
     std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface& color, Win32D3d9Surface& depth) override;
     std::optional<std::uint32_t> capture_frame(const Win32D3d9Surface& color, Win32D3d9Frame& frame) override;
+    [[nodiscard]] bool supports_lockable_backbuffer(std::uint32_t format) const override;
+    std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface& color, std::span<const std::byte> bgra) override;
     // Acquire an image created by this backend. Keep its device alive through the lease.
     [[nodiscard]] VulkanSurfaceLease acquire_surface(const Win32D3d9Surface& surface) const;
 

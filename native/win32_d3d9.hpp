@@ -38,6 +38,7 @@ struct Win32D3d9SurfaceDesc {
     bool depth_stencil{};
     bool discardable{};
     bool implicit_color{};
+    bool lockable{};
 };
 
 enum class Win32D3d9Filter { none, point, linear };
@@ -90,6 +91,8 @@ public:
     // Nullopt indicates that this backend has no paired-attachment operation.
     virtual std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface&, Win32D3d9Surface&) { return {}; }
     virtual std::optional<std::uint32_t> capture_frame(const Win32D3d9Surface&, Win32D3d9Frame&) { return {}; }
+    [[nodiscard]] virtual bool supports_lockable_backbuffer(std::uint32_t) const { return false; }
+    virtual std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface&, std::span<const std::byte>) { return {}; }
 };
 
 // The bridge serializes dispatch to its dedicated writable x86 arena and backend.

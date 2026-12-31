@@ -78,6 +78,10 @@ constexpr auto end_scene = offsetof(IDirect3DDevice9Vtbl, EndScene) / sizeof(voi
 constexpr auto get_device = offsetof(IDirect3DSurface9Vtbl, GetDevice) / sizeof(void*);
 constexpr auto get_type = offsetof(IDirect3DSurface9Vtbl, GetType) / sizeof(void*);
 constexpr auto get_desc = offsetof(IDirect3DSurface9Vtbl, GetDesc) / sizeof(void*);
+constexpr auto lock_rect = offsetof(IDirect3DSurface9Vtbl, LockRect) / sizeof(void*);
+constexpr auto unlock_rect = offsetof(IDirect3DSurface9Vtbl, UnlockRect) / sizeof(void*);
+constexpr std::size_t guest_locked_rect_size = 2 * sizeof(std::uint32_t);
+static_assert(lock_rect == 13 && unlock_rect == 14);
 
 struct Method {
     std::uint32_t slot;
@@ -105,7 +109,8 @@ constexpr std::array device_methods{
     Method{begin_scene, 1, "BeginScene"}, Method{end_scene, 1, "EndScene"},
 };
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
-                                     Method{get_desc, 2, "GetDesc"}};
+                                     Method{get_desc, 2, "GetDesc"}, Method{lock_rect, 4, "LockRect"},
+                                     Method{unlock_rect, 1, "UnlockRect"}};
 constexpr Method create_factory{0, 1, "Direct3DCreate9"};
 constexpr Method present_method{present_frame, 5, "Present"};
 
@@ -187,6 +192,13 @@ struct Object {
     std::unique_ptr<Win32D3d9Surface> surface{};
 };
 
+struct BackbufferLock {
+    std::uint32_t surface;
+    std::uint32_t address;
+    std::size_t size;
+    bool read_only;
+};
+
 constexpr std::size_t footprint(Interface type) noexcept {
     // Factory and surface interfaces have the same number of slots.
     return type == Interface::device ? 1 : 0;
@@ -233,6 +245,11 @@ private:
     std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
     std::uint32_t stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory);
     std::uint32_t get_parent(const Object& object, std::uint32_t destination, const X86Memory& memory);
+    [[nodiscard]] std::optional<std::uint32_t> lock_address(std::size_t size) const noexcept;
+    [[nodiscard]] bool is_locked(std::uint32_t address) const noexcept;
+    std::uint32_t capture_backbuffer(const Object& color, std::size_t size, Win32D3d9Frame& frame);
+    std::uint32_t lock_backbuffer(const Object& color, Args args, const X86Memory& memory);
+    std::uint32_t unlock_backbuffer(Object& color, std::uint32_t address, const X86Memory& memory);
 
     std::uint32_t arena_begin_;
     std::uint64_t arena_end_;
@@ -247,6 +264,7 @@ private:
     std::mutex dispatch_mutex_;
     std::recursive_mutex present_mutex_;
     bool delivering_frame_{};
+    std::optional<BackbufferLock> backbuffer_lock_;
 };
 
 std::span<std::byte> Win32D3d9::Impl::output(const X86Memory& memory, std::uint32_t address, std::size_t size) const {
@@ -260,7 +278,8 @@ std::uint32_t Win32D3d9::Impl::publish(Object object, const X86Memory& memory) {
     const auto slots = static_cast<std::uint32_t>(slot_counts[static_cast<std::size_t>(object.type)]);
     const auto bytes = (slots + 1) * 4;
     auto& free = free_[footprint(object.type)];
-    if (!free && bytes > arena_end_ - next_) {
+    const auto limit = backbuffer_lock_ ? backbuffer_lock_->address : arena_end_;
+    if (!free && bytes > limit - next_) {
         throw std::bad_alloc();
     }
     const auto address = free ? free : static_cast<std::uint32_t>(next_);
@@ -298,6 +317,9 @@ std::uint32_t Win32D3d9::Impl::release(std::uint32_t address) noexcept {
     if (!refs) {
         const auto parent = object.parent;
         if (object.implicit_surface) {
+            if (is_locked(address)) {
+                backbuffer_lock_.reset();
+            }
             // The wrapper stays cached at zero external refs. Its device may
             // retire it during release of this final external parent pin.
             release(parent);
@@ -349,11 +371,17 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     const auto result = output(memory, args[6], 4);
     write32(result, 0, 0);
     const auto presentation = memory.read(args[5], 56);
+    const auto flags = read32(presentation, 44);
+    constexpr auto lockable_flag = static_cast<std::uint32_t>(D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
+    constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     if (args[1] != D3DADAPTER_DEFAULT || args[2] != D3DDEVTYPE_HAL || !read32(presentation, 32) ||
         read32(presentation, 16) != D3DMULTISAMPLE_NONE || read32(presentation, 20)) {
         return invalid_call;
     }
     if (!read32(presentation, 36)) {
+        if (flags & lockable_flag) {
+            return unavailable;
+        }
         write32(result, 0, publish({.type = Interface::device, .parent = args[0]}, memory));
         return S_OK;
     }
@@ -368,20 +396,24 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
     if (!width || !height || width > max_dimension || height > max_dimension || args[3] ||
         behavior != D3DCREATE_SOFTWARE_VERTEXPROCESSING || read32(presentation, 12) != 1 ||
         read32(presentation, 24) != D3DSWAPEFFECT_DISCARD || read32(presentation, 28) ||
-        read32(presentation, 44) || read32(presentation, 48) || read32(presentation, 52)) {
+        (flags & ~lockable_flag) || read32(presentation, 48) || read32(presentation, 52)) {
         return invalid_call;
     }
     const auto color_format = read32(presentation, 8);
     const auto depth_format = read32(presentation, 40);
-    constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     if ((color_format != D3DFMT_A8R8G8B8 && color_format != D3DFMT_X8R8G8B8) || depth_format != D3DFMT_D24S8 ||
         !current_display_mode_ || current_display_mode_->format != D3DFMT_X8R8G8B8 ||
         !backend_->supports_attachment_pair(color_format, depth_format)) {
         return unavailable;
     }
+    const bool lockable = (flags & lockable_flag) != 0;
+    const auto lock_size = lockable ? Win32D3d9Frame::bgra_size(width, height) : std::nullopt;
+    if (lockable && (!lock_size || !backend_->supports_lockable_backbuffer(color_format))) {
+        return unavailable;
+    }
     constexpr std::size_t attachment_count = 2;
     const std::array descriptions{Win32D3d9SurfaceDesc{.width = width, .height = height, .format = color_format,
-                                                      .implicit_color = true},
+                                                      .implicit_color = true, .lockable = lockable},
                                   Win32D3d9SurfaceDesc{width, height, depth_format, true}};
     std::array<std::unique_ptr<Win32D3d9Surface>, attachment_count> surfaces;
     for (std::size_t index = 0; index < attachment_count; ++index) {
@@ -400,6 +432,13 @@ std::uint32_t Win32D3d9::Impl::make_device(Args args, const X86Memory& memory) {
             const auto attachment = publish({.type = Interface::surface, .parent = device, .refs = 0,
                 .implicit_surface = true, .description = descriptions[index], .surface = std::move(surfaces[index])}, memory);
             objects_.at(device).attachments[index] = attachment;
+        }
+        if (lock_size) {
+            const auto bits = lock_address(*lock_size);
+            if (!bits) {
+                throw std::bad_alloc();
+            }
+            static_cast<void>(memory.write(*bits, *lock_size));
         }
     } catch (...) {
         release(device);
@@ -448,7 +487,7 @@ std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene,
     const auto destination = objects_.find(args[3]);
     if (source == objects_.end() || destination == objects_.end() || !source->second.refs || !destination->second.refs ||
         !source->second.surface || !destination->second.surface || source->second.parent != device ||
-        destination->second.parent != device) {
+        destination->second.parent != device || is_locked(args[1]) || is_locked(args[3])) {
         return invalid_call;
     }
     Win32D3d9Filter filter{};
@@ -485,6 +524,68 @@ std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene,
     }
     return backend_->stretch_rect(*source->second.surface, *destination->second.surface,
                                   {source_rect, destination_rect, filter});
+}
+
+std::optional<std::uint32_t> Win32D3d9::Impl::lock_address(std::size_t size) const noexcept {
+    return size <= arena_end_ - next_ ? std::optional{static_cast<std::uint32_t>(arena_end_ - size)} : std::nullopt;
+}
+
+bool Win32D3d9::Impl::is_locked(std::uint32_t address) const noexcept {
+    return backbuffer_lock_ && backbuffer_lock_->surface == address;
+}
+
+std::uint32_t Win32D3d9::Impl::capture_backbuffer(const Object& color, std::size_t size, Win32D3d9Frame& frame) {
+    const auto status = backend_->capture_frame(*color.surface, frame).value_or(static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE));
+    if (status != S_OK) {
+        return status;
+    }
+    const auto& desc = color.description;
+    return frame.width == desc.width && frame.height == desc.height && frame.guest_format == desc.format &&
+           frame.bgra.size() == size ? S_OK : invalid_call;
+}
+
+std::uint32_t Win32D3d9::Impl::lock_backbuffer(const Object& color, Args args, const X86Memory& memory) {
+    if (!color.description.lockable || backbuffer_lock_ || args[2] || (args[3] && args[3] != D3DLOCK_READONLY) ||
+        objects_.at(color.parent).inside_scene) {
+        return invalid_call;
+    }
+    if (!args[1]) {
+        return bad_pointer;
+    }
+    const auto result = output(memory, args[1], guest_locked_rect_size);
+    const auto& desc = color.description;
+    const auto size = Win32D3d9Frame::bgra_size(desc.width, desc.height);
+    const auto bits = size ? lock_address(*size) : std::nullopt;
+    if (!bits) {
+        return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+    }
+    const auto destination = memory.write(*bits, *size);
+    Win32D3d9Frame frame;
+    const auto status = capture_backbuffer(color, *size, frame);
+    if (status != S_OK) {
+        return status;
+    }
+    std::ranges::copy(frame.bgra, destination.begin());
+    backbuffer_lock_ = BackbufferLock{args[0], *bits, *size, args[3] == D3DLOCK_READONLY};
+    write32(result, 0, desc.width * 4);
+    write32(result, sizeof(std::uint32_t), *bits);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::unlock_backbuffer(Object& color, std::uint32_t address, const X86Memory& memory) {
+    if (!is_locked(address)) {
+        return invalid_call;
+    }
+    if (!backbuffer_lock_->read_only) {
+        const auto bytes = memory.read(backbuffer_lock_->address, backbuffer_lock_->size);
+        const auto status = backend_->upload_backbuffer(*color.surface, bytes).value_or(
+            static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE));
+        if (status != S_OK) {
+            return status;
+        }
+    }
+    backbuffer_lock_.reset();
+    return S_OK;
 }
 
 std::uint32_t Win32D3d9::Impl::present(Thunk thunk, Args args, const X86Memory& memory) {
@@ -721,22 +822,14 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         case get_depth: return get_attachment(object, 1, args[1], memory);
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
         case present_frame: {
-            if (!frame || object.inside_scene || !object.attachments[0] || args[1] || args[2] || args[3] || args[4]) {
+            if (!frame || object.inside_scene || !object.attachments[0] || is_locked(object.attachments[0]) ||
+                args[1] || args[2] || args[3] || args[4]) {
                 return invalid_call;
             }
-            constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
             const auto& attachment = objects_.at(object.attachments[0]);
             const auto& desc = attachment.description;
             const auto size = Win32D3d9Frame::bgra_size(desc.width, desc.height);
-            if (!size) {
-                return unavailable;
-            }
-            const auto status = backend_->capture_frame(*attachment.surface, *frame).value_or(unavailable);
-            if (status != S_OK) {
-                return status;
-            }
-            return frame->width == desc.width && frame->height == desc.height && frame->guest_format == desc.format &&
-                   frame->bgra.size() == *size ? S_OK : invalid_call;
+            return size ? capture_backbuffer(attachment, *size, *frame) : static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
         }
         case begin_scene:
         case end_scene: {
@@ -755,6 +848,12 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
     }
     if (thunk.slot == get_type) {
         return D3DRTYPE_SURFACE;
+    }
+    if (thunk.slot == lock_rect) {
+        return lock_backbuffer(object, args, memory);
+    }
+    if (thunk.slot == unlock_rect) {
+        return unlock_backbuffer(object, args[0], memory);
     }
     const auto& desc = object.description;
     const std::array description{

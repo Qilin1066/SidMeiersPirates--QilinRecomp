@@ -77,14 +77,33 @@ struct ProbeBackend final : Win32D3d9Backend {
 
     std::optional<std::uint32_t> capture_frame(const Win32D3d9Surface& color, Win32D3d9Frame& frame) override {
         ++frame_captures;
-        const auto& desc = static_cast<const ProbeSurface&>(color).description;
+        const auto& surface = static_cast<const ProbeSurface&>(color);
+        const auto& desc = surface.description;
         check(desc.implicit_color && !desc.depth_stencil, "Capture received a non-backbuffer surface");
         if (capture_result == S_OK) {
             frame = {desc.width, desc.height, desc.format,
                      std::vector<std::byte>(malform_capture ? 1u : *Win32D3d9Frame::bgra_size(desc.width, desc.height),
                                             std::byte{0x2b})};
+            if (desc.lockable && !malform_capture) {
+                std::memcpy(frame.bgra.data(), surface.pixels.data(), frame.bgra.size());
+            }
         }
         return capture_result;
+    }
+
+    bool supports_lockable_backbuffer(std::uint32_t format) const override {
+        return offer_lock && (format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8);
+    }
+
+    std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface& color, std::span<const std::byte> bgra) override {
+        ++frame_uploads;
+        auto& surface = static_cast<ProbeSurface&>(color);
+        check(surface.description.lockable && bgra.size() == Win32D3d9Frame::bgra_size(surface.description.width,
+              surface.description.height), "Upload received a bad writable surface or extent");
+        if (upload_result == S_OK) {
+            std::memcpy(surface.pixels.data(), bgra.data(), bgra.size());
+        }
+        return upload_result;
     }
 
     std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
@@ -118,12 +137,15 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t creations{};
     std::size_t pair_clears{};
     std::size_t frame_captures{};
+    std::size_t frame_uploads{};
     bool offer_pair{};
     bool offer_opaque_pair{};
+    bool offer_lock{};
     bool fail_depth{};
     bool malform_capture{};
     std::uint32_t pair_result{};
     std::uint32_t capture_result{};
+    std::uint32_t upload_result{};
     mutable std::size_t format_queries{};
     std::uint32_t color_format = D3DFMT_A8R8G8B8;
     std::uint32_t depth_format = D3DFMT_D24S8;
@@ -1133,6 +1155,96 @@ void verify_implicit_attachment_pair() {
     std::puts("PASS: windowed X8 attachment identity, scoped capability, transfer rejection and 512 concurrent iterations");
 }
 
+void verify_backbuffer_locks() {
+    constexpr Win32D3d9DisplayMode current{800, 600, 60, D3DFMT_X8R8G8B8};
+    constexpr auto out_of_memory = static_cast<std::uint32_t>(E_OUTOFMEMORY);
+    constexpr std::array<std::uint32_t, 14> params{
+        4, 3, D3DFMT_A8R8G8B8, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1, D3DFMT_D24S8,
+        D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, 0,
+    };
+    const auto configure = [&](Fixture& guest) {
+        for (std::uint32_t index = 0; index < params.size(); ++index) {
+            guest.put(guest.parameters + 4 * index, params[index]);
+        }
+        guest.backend->offer_pair = true;
+    };
+    const auto create = [](Fixture& guest, std::uint32_t factory) {
+        return guest.method(factory, 16, {0, D3DDEVTYPE_HAL, 0, D3DCREATE_SOFTWARE_VERTEXPROCESSING, guest.parameters, guest.out});
+    };
+    unsigned presented = 0;
+    Fixture guest({}, current, 776, [&](Win32D3d9Frame) { ++presented; return true; });
+    configure(guest);
+    const auto factory = guest.factory();
+    check(create(guest, factory) == not_available && !guest.get(guest.out) && !guest.backend->creations,
+          "Lockable flag escaped the backend capability check");
+    guest.backend->offer_lock = true;
+    guest.put(guest.parameters + 36, 0);
+    check(create(guest, factory) == not_available && !guest.get(guest.out), "Attachmentless device claimed a lockable backbuffer");
+    guest.put(guest.parameters + 36, 1);
+    check(create(guest, factory) == S_OK, "Windowed lockable backbuffer creation failed");
+    const auto device = guest.get(guest.out);
+    check(guest.method(device, 18, {0, 0, 0, guest.out}) == S_OK, "GetBackBuffer did not expose the lockable image");
+    const auto color = guest.get(guest.out);
+    const auto lock = [&](std::uint32_t output = Fixture::scratch, std::uint32_t rect = 0, std::uint32_t flags = 0) {
+        return guest.method(color, 13, {output, rect, flags});
+    };
+    const auto unlock = [&] { return guest.method(color, 14, {}); };
+    constexpr std::uint32_t canary = 0xa55ac33c;
+    for (const auto offset : {0u, 4u, 8u}) {
+        guest.put(guest.scratch + offset, canary);
+    }
+    check(unlock() == invalid_call && lock(0) == bad_pointer && lock(guest.read_only) == bad_pointer &&
+              lock(guest.arena) == bad_pointer && lock(guest.scratch, guest.out) == invalid_call &&
+              lock(guest.scratch, 0, D3DLOCK_DISCARD) == invalid_call && guest.get(guest.scratch) == canary &&
+              guest.get(guest.scratch + 4) == canary && !guest.backend->frame_captures,
+          "LockRect accepted an invalid request or wrote to a rejected output");
+    guest.backend->capture_result = not_available;
+    check(lock() == not_available && guest.get(guest.scratch) == canary && unlock() == invalid_call,
+          "Failed lock capture reserved memory or touched the guest output");
+    guest.backend->capture_result = S_OK;
+    check(lock() == S_OK && guest.get(guest.scratch) == 16 && guest.get(guest.scratch + 8) == canary,
+          "LockRect did not write the exact x86 output record");
+    const auto bits = guest.get(guest.scratch + 4);
+    check(bits == Fixture::arena + 776 - 48 && !guest.get(bits) && lock() == invalid_call &&
+              guest.method(device, 17, {0, 0, 0, 0}) == invalid_call && !presented &&
+              guest.method(device, 34, {color, 0, color, 0, D3DTEXF_NONE}) == invalid_call,
+          "Locked bytes, duplicate lock or conflicting GPU access were not bounded");
+    check(guest.method(device, 28, {4, 4, D3DFMT_A8R8G8B8, 0, 0, 0, guest.out, 0}) == out_of_memory && !guest.get(guest.out),
+          "COM object allocation overlapped an active lock");
+
+    constexpr std::uint32_t pixel = 0x77214365;
+    guest.put(bits, pixel);
+    guest.backend->upload_result = not_available;
+    check(unlock() == not_available && lock() == invalid_call && guest.get(bits) == pixel,
+          "Failed upload did not retain the exact retryable lock");
+    guest.backend->upload_result = S_OK;
+    check(unlock() == S_OK && unlock() == invalid_call && guest.backend->frame_uploads == 2,
+          "UnlockRect did not retry or allowed a second unlock");
+    check(lock(guest.scratch, 0, D3DLOCK_READONLY) == S_OK && guest.get(guest.get(guest.scratch + 4)) == pixel &&
+              unlock() == S_OK && guest.backend->frame_uploads == 2,
+          "Read-only LockRect did not return the uploaded bytes or performed an upload");
+    check(lock() == S_OK && guest.method(color, 2, {}) == 0 && guest.backend->frame_uploads == 2 &&
+              guest.method(device, 18, {0, 0, 0, guest.out}) == S_OK && guest.get(guest.out) == color &&
+              lock() == S_OK && unlock() == S_OK, "Final Release did not discard and reclaim the active lock");
+    const auto explicit_color = guest.make_surface(device, D3DFMT_A8R8G8B8);
+    check(guest.method(explicit_color, 13, {guest.scratch, 0, 0}) == invalid_call &&
+              guest.method(explicit_color, 2, {}) == 0 && guest.method(color, 2, {}) == 0 &&
+              guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !guest.backend->live,
+          "Lockable backbuffer changed explicit-surface scope or cleanup");
+
+    Fixture undersized({}, current, 700);
+    configure(undersized);
+    undersized.backend->offer_lock = true;
+    const auto other_factory = undersized.factory();
+    check(create(undersized, other_factory) == out_of_memory && !undersized.get(undersized.out) && !undersized.backend->live,
+          "Undersized lock arena published a device or retained attachments");
+    undersized.put(undersized.parameters + 44, 0);
+    check(create(undersized, other_factory) == S_OK && undersized.method(undersized.get(undersized.out), 2, {}) == 0 &&
+              undersized.method(other_factory, 2, {}) == 0 && !undersized.backend->live,
+          "Failed lockable creation did not roll back the COM arena");
+    std::puts("PASS: bounded guest lock block, retained failed upload, read-only lock, retirement and arena rollback");
+}
+
 void verify_arena_reuse() {
     Fixture guest(624);
     auto factory = guest.factory();
@@ -1168,6 +1280,7 @@ int main() {
         verify_factory_caps();
         verify_color_and_ownership();
         verify_implicit_attachment_pair();
+        verify_backbuffer_locks();
         verify_depth_and_errors();
         verify_arena_exhaustion();
         verify_arena_reuse();
