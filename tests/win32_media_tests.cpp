@@ -46,8 +46,10 @@ public:
     static constexpr std::uint32_t separate_header = 0x300000;
 
     explicit Fixture(bool headless = true, Win32ThunkOptions options = {},
-                     std::function<std::optional<Win32GamepadState>()> poll_gamepad = {})
-        : media(std::make_shared<Win32Media>(Win32MediaConfig{arena_base, arena_size, headless, std::move(poll_gamepad)})),
+                     std::function<std::optional<Win32GamepadState>()> poll_gamepad = {},
+                     Win32Media::PollXInputSlot poll_xinput_slot = {})
+        : media(std::make_shared<Win32Media>(Win32MediaConfig{arena_base, arena_size, headless, std::move(poll_gamepad)},
+                                             std::move(poll_xinput_slot))),
           runtime(std::filesystem::temp_directory_path(), {}, media, std::move(options)) {}
 
     std::shared_ptr<Win32Media> media;
@@ -2129,6 +2131,99 @@ void buffered_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) 
           "Unacquired gamepad exposed buffered input");
 }
 
+void select_xinput_slots() {
+    std::array<std::optional<Win32GamepadState>, XUSER_MAX_COUNT> slots{};
+    std::vector<std::uint32_t> reads;
+    Fixture guest(true, {}, {}, [&](std::uint32_t slot) {
+        reads.push_back(slot);
+        return slots.at(slot);
+    });
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "Could not create slot test input");
+    const auto input = guest.get(out);
+    check(guest.plan_input_enumeration(input, DI8DEVCLASS_GAMECTRL, DIEDFL_ATTACHEDONLY).count == 0 &&
+              reads == std::vector<std::uint32_t>{0, 1, 2, 3},
+          "An empty XInput inventory did not check all four slots");
+    slots[3] = Win32GamepadState{.buttons = XINPUT_GAMEPAD_A};
+    const auto attached = guest.plan_input_enumeration(input, DI8DEVCLASS_GAMECTRL, DIEDFL_ATTACHEDONLY);
+    check(attached.status == DI_OK && attached.count == 1, "Slot 3 did not attach the virtual gamepad");
+    DIDEVICEINSTANCEA instance{};
+    std::memcpy(&instance, attached.devices[0].data(), sizeof(instance));
+    check(instance.guidInstance == win32_gamepad_instance, "Host slot changed the virtual gamepad identity");
+
+    constexpr auto entries = Fixture::data + 0x400;
+    guest.put(entries + 4, 48);
+    guest.put(entries + 8, DIDFT_PSHBUTTON);
+    guest.put(desc, 24);
+    guest.put(desc + 4, 16);
+    guest.put(desc + 8, DIDF_ABSAXIS);
+    guest.put(desc + 12, 80);
+    guest.put(desc + 16, 1);
+    guest.put(desc + 20, entries);
+    constexpr auto property = Fixture::data + 0x600;
+    guest.put(property, 20);
+    guest.put(property + 4, 16);
+    guest.put(property + 16, 4);
+    const auto create = [&] {
+        guest.copy(format, std::span(&win32_gamepad_instance, 1));
+        check(guest.method(input, 3, {format, out, 0}) == DI_OK, "Could not create the virtual slot gamepad");
+        const auto device = guest.get(out);
+        check(guest.method(device, 11, {desc}) == DI_OK && guest.method(device, 6, {1, property}) == DI_OK &&
+                  guest.method(device, 7, {}) == DI_OK,
+              "Could not configure the virtual slot gamepad");
+        return device;
+    };
+    const auto first = create();
+    const auto second = create();
+    constexpr auto packet = Fixture::data + 0x700;
+    constexpr auto count = Fixture::data + 0x800;
+    constexpr auto event = count + 4;
+    const auto lost = static_cast<std::uint32_t>(DIERR_INPUTLOST);
+    const auto read_data = [&](std::uint32_t device, std::uint32_t flags = 0) {
+        guest.put(count, 1);
+        return guest.method(device, 10, {20, event, count, flags});
+    };
+    reads.clear();
+    check(guest.method(first, 25, {}) == DI_OK && reads == std::vector<std::uint32_t>{0, 1, 2, 3} &&
+              guest.method(second, 25, {}) == DI_OK,
+          "Initial polling did not bind the first connected slot");
+    slots[0] = Win32GamepadState{.buttons = XINPUT_GAMEPAD_A};
+    slots[1] = Win32GamepadState{};
+    slots[3] = Win32GamepadState{};
+    reads.clear();
+    check(guest.method(first, 25, {}) == DI_OK && guest.method(second, 25, {}) == DI_OK &&
+              reads == std::vector<std::uint32_t>{3, 3} &&
+              guest.method(first, 9, {80, packet}) == DI_OK && guest.get<std::uint8_t>(packet + 48) == 0,
+          "A lower slot stole the still-connected controller");
+    check(read_data(first, DIGDD_PEEK) == DI_OK && guest.get(count) == 1 &&
+              read_data(second, DIGDD_PEEK) == DI_OK && guest.get(count) == 1,
+          "The original controller did not queue an event for both guest devices");
+    slots[3].reset();
+    check(guest.plan_input_enumeration(input, DI8DEVCLASS_GAMECTRL, DIEDFL_ATTACHEDONLY).count == 1,
+          "Attached-only enumeration lost the available replacement");
+    reads.clear();
+    guest.put(event, 0x12345678);
+    check(guest.method(first, 25, {}) == lost && reads == std::vector<std::uint32_t>{3, 0} &&
+              read_data(first) == lost && read_data(second) == lost && guest.get(count) == 1 &&
+              guest.get(event) == 0x12345678 && guest.method(first, 25, {}) == DI_OK &&
+              read_data(first) == DI_OK && guest.get(count) == 0 &&
+              guest.method(first, 9, {80, packet}) == DI_OK && guest.get<std::uint8_t>(packet + 48) == 0x80,
+          "Replacement did not report loss, discard both FIFOs, or select the lowest available slot");
+    slots[0] = Win32GamepadState{};
+    check(guest.method(first, 25, {}) == DI_OK && read_data(first) == DI_OK && guest.get(count) == 1 &&
+              guest.get(event) == 48 && guest.get(event + 4) == 0 && guest.method(second, 25, {}) == DI_OK &&
+              read_data(second) == DI_OK && guest.get(count) == 0,
+          "A replacement did not establish independent baselines for both guest devices");
+    slots.fill(std::nullopt);
+    check(guest.method(first, 25, {}) == lost && guest.method(first, 25, {}) == lost,
+          "Total controller removal did not keep the virtual device lost");
+    slots[0] = Win32GamepadState{.buttons = XINPUT_GAMEPAD_A};
+    check(guest.method(first, 25, {}) == DI_OK && read_data(first) == DI_OK && guest.get(count) == 0 &&
+              guest.method(first, 9, {80, packet}) == DI_OK && guest.get<std::uint8_t>(packet + 48) == 0x80,
+          "Reconnect in the same slot did not establish a fresh baseline");
+    std::puts("PASS: XInput slot scan, sticky selection, replacement loss and FIFO reset");
+}
+
 void replay_buffered_gamepad() {
     InputTrace trace;
     std::optional<Win32GamepadState> source;
@@ -2329,6 +2424,7 @@ int main(int argc, char* argv[]) {
         replay_gamepad();
         replay_custom_gamepad();
         replay_buffered_gamepad();
+        select_xinput_slots();
         check(guest.call("timeGetDevCaps", {out, 8}) == TIMERR_NOERROR && guest.get(out) <= guest.get(out + 4),
               "WinMM timer capability marshaling failed");
         std::puts("PASS: multimedia guest ABI, PCM wraparound, waveform position units and DirectInput transitions");

@@ -348,8 +348,8 @@ struct BufferedInputEvent {
 
 class XInputGamepad {
 public:
-    explicit XInputGamepad(bool enabled) {
-        if (enabled) {
+    XInputGamepad(bool enabled, Win32Media::PollXInputSlot poll_slot) : poll_slot_(std::move(poll_slot)) {
+        if (enabled && !poll_slot_) {
             module_ = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (module_) {
                 read_ = std::bit_cast<Read>(GetProcAddress(module_, "XInputGetState"));
@@ -365,10 +365,43 @@ public:
     XInputGamepad(const XInputGamepad&) = delete;
     XInputGamepad& operator=(const XInputGamepad&) = delete;
 
-    [[nodiscard]] bool available() const noexcept { return read_ != nullptr; }
-    [[nodiscard]] std::optional<Win32GamepadState> poll() const {
+    [[nodiscard]] bool available() const noexcept { return read_ || poll_slot_; }
+    [[nodiscard]] bool attached() const { return find_slot().has_value(); }
+
+    struct Poll {
+        std::optional<Win32GamepadState> state;
+        bool lost_selection{};
+    };
+
+    [[nodiscard]] Poll poll() {
+        const auto found = find_slot();
+        const auto next = found ? std::optional{found->slot} : std::nullopt;
+        const bool lost = selected_ && next != selected_;
+        selected_ = next;
+        return {found ? std::optional{found->state} : std::nullopt, lost};
+    }
+
+private:
+    struct SlotState {
+        std::uint32_t slot;
+        Win32GamepadState state;
+    };
+
+    [[nodiscard]] std::optional<SlotState> find_slot() const {
+        if (selected_) {
+            if (const auto state = read_slot(*selected_)) { return SlotState{*selected_, *state}; }
+        }
+        for (std::uint32_t slot = 0; slot < XUSER_MAX_COUNT; ++slot) {
+            if (selected_ == slot) { continue; }
+            if (const auto state = read_slot(slot)) { return SlotState{slot, *state}; }
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<Win32GamepadState> read_slot(std::uint32_t slot) const {
+        if (poll_slot_) { return poll_slot_(slot); }
         XINPUT_STATE state{};
-        if (!read_ || read_(0, &state) != ERROR_SUCCESS) {
+        if (!read_ || read_(slot, &state) != ERROR_SUCCESS) {
             return std::nullopt;
         }
         const auto& pad = state.Gamepad;
@@ -376,10 +409,11 @@ public:
                                 pad.bLeftTrigger, pad.bRightTrigger, pad.wButtons};
     }
 
-private:
     using Read = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
     HMODULE module_{};
     Read read_{};
+    Win32Media::PollXInputSlot poll_slot_;
+    std::optional<std::uint32_t> selected_;
 };
 
 constexpr std::array<std::uint16_t, 10> gamepad_buttons{
@@ -740,9 +774,10 @@ class Win32Media::Impl {
     enum class Sink { endpoint, headless, headless_packet };
 
 public:
-    explicit Impl(Win32MediaConfig config)
+    Impl(Win32MediaConfig config, PollXInputSlot poll_xinput_slot)
         : arena_(config), headless_(config.headless),
-          poll_gamepad_(std::move(config.poll_gamepad)), physical_gamepad_(!headless_ && !poll_gamepad_),
+          poll_gamepad_(std::move(config.poll_gamepad)),
+          physical_gamepad_(!headless_ && !poll_gamepad_, std::move(poll_xinput_slot)),
           output_(WasapiOutput::create_backend({
               .render = [this](const PcmOutputPacket& packet) {
                   render(packet.samples, packet.padding_frames, Sink::endpoint, packet.generation, packet);
@@ -1622,7 +1657,7 @@ Win32InputEnumeration Win32Media::Impl::plan_input_enumeration(Args args) {
         }
         if (index == static_cast<std::size_t>(InputDevice::gamepad) &&
             (!gamepad_registered || ((flags & DIEDFL_ATTACHEDONLY) &&
-                                     !(poll_gamepad_ ? poll_gamepad_() : physical_gamepad_.poll())))) {
+                                     !(poll_gamepad_ ? poll_gamepad_().has_value() : physical_gamepad_.attached())))) {
             continue;
         }
         const auto instance = input_device_instance(identity, sizeof(DIDEVICEINSTANCEA));
@@ -1632,14 +1667,23 @@ Win32InputEnumeration Win32Media::Impl::plan_input_enumeration(Args args) {
 }
 
 GamepadControls Win32Media::Impl::sample_gamepad(Device& device, std::optional<std::uint32_t> sequence) {
-    const auto state = poll_gamepad_ ? poll_gamepad_() : physical_gamepad_.poll();
-    if (!state) {
+    const auto sample = poll_gamepad_ ? XInputGamepad::Poll{poll_gamepad_()} : physical_gamepad_.poll();
+    if (sample.lost_selection) {
+        for (auto& [address, object] : objects_) {
+            if (object.type == Interface::device && object.device.kind == InputDevice::gamepad) {
+                object.device.discard_events();
+                object.device.gamepad_lost = true;
+            }
+        }
+        reject(DIERR_INPUTLOST);
+    }
+    if (!sample.state) {
         device.discard_events();
         device.gamepad_lost = true;
         reject(DIERR_INPUTLOST);
     }
     device.gamepad_lost = false;
-    const auto controls = gamepad_controls(*state);
+    const auto controls = gamepad_controls(*sample.state);
     if (sequence) {
         if (device.previous_gamepad) {
             const auto timestamp = static_cast<std::uint32_t>(timing_.counter() / 1'000'000);
@@ -1986,7 +2030,9 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
     }
 }
 
-Win32Media::Win32Media(Win32MediaConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
+Win32Media::Win32Media(Win32MediaConfig config) : Win32Media(std::move(config), {}) {}
+Win32Media::Win32Media(Win32MediaConfig config, PollXInputSlot poll_xinput_slot)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(poll_xinput_slot))) {}
 Win32Media::~Win32Media() = default;
 
 std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_table; }

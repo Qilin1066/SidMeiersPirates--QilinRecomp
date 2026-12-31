@@ -69,8 +69,11 @@ struct Win32MilesPcmWave {
 
 class Win32Media {
 public:
+    using PollXInputSlot = std::function<std::optional<Win32GamepadState>(std::uint32_t slot)>;
     // The caller registers this dedicated arena as writable in X86Memory.
     explicit Win32Media(Win32MediaConfig config);
+    // An injected slot reader exercises physical selection without opening XInput.
+    Win32Media(Win32MediaConfig config, PollXInputSlot poll_xinput_slot);
     ~Win32Media();
     Win32Media(const Win32Media&) = delete;
     Win32Media& operator=(const Win32Media&) = delete;
