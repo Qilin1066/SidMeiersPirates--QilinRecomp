@@ -2081,6 +2081,7 @@ void verify_implicit_attachment_pair() {
     check(create(guest, factory) == S_OK && guest.backend->pair_clears == 2 && guest.backend->live == 2,
           "CreateDevice did not initialize both implicit attachments");
     const auto device = guest.get(guest.out);
+    check(guest.method(device, 3, {}) == S_OK, "An operational windowed device reported lost");
     check(guest.refuses(guest.entry(device, 17)) && guest.backend->frame_captures == 0,
           "A bridge with no frame sink dispatched Present");
     check(guest.get(guest.parameters - 4) == invalid_output && guest.get(guest.parameters + 56) == invalid_output,
@@ -2594,6 +2595,9 @@ void verify_live_fullscreen_window() {
     check(create(window) == S_OK && guest.get(guest.out), "A newly registered guest HWND was rejected");
     const auto device = guest.get(guest.out);
     const auto present = [&] { return guest.method(device, 17, {0, 0, 0, 0}); };
+    const auto cooperative_level = [&] { return guest.method(device, 3, {}); };
+    constexpr auto device_lost = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+    check(cooperative_level() == S_OK, "A live virtual fullscreen device reported lost");
     check(guest.method(device, 18, {0, 0, 0, guest.out}) == S_OK, "Could not obtain a live-window backbuffer");
     const auto color = guest.get(guest.out);
     check(guest.method(color, 13, {guest.scratch, 0, 0}) == S_OK, "Could not lock the current backbuffer");
@@ -2603,19 +2607,21 @@ void verify_live_fullscreen_window() {
           "Could not upload the test window frame");
     const auto captures = guest.backend->frame_captures;
     live_window = replacement;
-    check(present() == invalid_call, "An unrelated live HWND authorized the device's revoked window");
+    check(cooperative_level() == device_lost && present() == invalid_call,
+          "An unrelated live HWND authorized the device's revoked window");
     live_window = window;
     validator_failed = true;
-    check(present() == invalid_call && guest.backend->frame_captures == captures && delivered.empty() &&
+    check(cooperative_level() == device_lost && present() == invalid_call &&
+              guest.backend->frame_captures == captures && delivered.empty() &&
               scheduler->waits.empty(),
           "A revoked or throwing validator allowed capture, pacing or delivery");
     validator_failed = false;
-    check(present() == S_OK && delivered == std::vector{pixel} && scheduler->waits == std::vector{period} &&
-              checked == std::vector(6u, window),
+    check(cooperative_level() == S_OK && present() == S_OK && delivered == std::vector{pixel} &&
+              scheduler->waits == std::vector{period} && checked == std::vector(10u, window),
           "Retry after validator rejection lost the original HWND, backbuffer or refresh deadline");
     check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !guest.backend->live,
           "Live fullscreen device teardown leaked attachments");
-    std::puts("PASS: dynamic fullscreen HWND registration, revocation and failed validation preserve delivery and cadence");
+    std::puts("PASS: fullscreen HWND liveness controls cooperative status and preserves delivery and cadence");
 }
 
 void verify_virtual_refresh() {

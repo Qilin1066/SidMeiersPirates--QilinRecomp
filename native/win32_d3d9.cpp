@@ -72,6 +72,7 @@ constexpr auto check_device_multisample = offsetof(IDirect3D9Vtbl, CheckDeviceMu
 constexpr auto check_depth_stencil_match = offsetof(IDirect3D9Vtbl, CheckDepthStencilMatch) / sizeof(void*);
 constexpr auto factory_caps = offsetof(IDirect3D9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(void*);
+constexpr auto test_cooperative_level = offsetof(IDirect3DDevice9Vtbl, TestCooperativeLevel) / sizeof(void*);
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
 constexpr auto device_caps = offsetof(IDirect3DDevice9Vtbl, GetDeviceCaps) / sizeof(void*);
 constexpr auto create_texture_slot = offsetof(IDirect3DDevice9Vtbl, CreateTexture) / sizeof(void*);
@@ -144,6 +145,7 @@ static_assert(create_vertex_buffer == 26 && draw_primitive == 81 && set_stream_s
 static_assert(vertex_buffer_lock == 11 && vertex_buffer_unlock == 12 && vertex_buffer_description == 13);
 static_assert(sizeof(D3DVERTEXBUFFER_DESC) == 24);
 static_assert(set_indices == 104 && get_indices == 105);
+static_assert(test_cooperative_level == 3);
 static_assert(set_fvf == 89 && set_render_state == 57 && draw_primitive_up == 83);
 static_assert(set_render_target == 37 && set_depth_stencil == 39 && clear_attachments == 43);
 
@@ -166,6 +168,7 @@ constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}
                                      Method{factory_caps, 4, "GetDeviceCaps"},
                                      Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
+    Method{test_cooperative_level, 1, "TestCooperativeLevel"},
     Method{get_factory, 2, "GetDirect3D"}, Method{device_caps, 2, "GetDeviceCaps"},
     Method{create_target, 9, "CreateRenderTarget"},
     Method{create_depth, 9, "CreateDepthStencilSurface"}, Method{stretch, 6, "StretchRect"},
@@ -1843,6 +1846,9 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
     }
     if (thunk.type == Interface::device) {
         switch (thunk.slot) {
+        case test_cooperative_level:
+            return object.fullscreen_window && !accepts_fullscreen_window(object.fullscreen_window)
+                ? static_cast<std::uint32_t>(D3DERR_DEVICELOST) : S_OK;
         case get_factory: return get_parent(object, args[1], memory);
         case device_caps: return write_device_caps(D3DDEVTYPE_HAL, args[1], memory);
         case create_texture_slot: return create_texture(args, memory);

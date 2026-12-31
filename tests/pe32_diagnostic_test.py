@@ -4761,7 +4761,11 @@ def d3d9_headless_fullscreen_fixture(path, mode):
         destroy_window()
     elif mode == "stale-present":
         expect_result()
+        method(device, 3)  # TestCooperativeLevel while the virtual window is live.
+        expect_result()
         destroy_window()
+        method(device, 3)
+        expect_result(0x88760868)  # D3DERR_DEVICELOST for the revoked guest window.
         present(0x8876086C)
         query_clock(0)
         method(device, 2)
@@ -4820,7 +4824,7 @@ def test_vulkan_d3d9_headless_fullscreen(exe):
                 expected.insert(0, {"event": "headless_fullscreen_complete", "frames_delivered": 2 if mode == "live" else 0,
                                     "virtual_elapsed_ns": 33_333_334 if mode == "live" else 0})
             assert events == expected, (mode, events)
-        print("PASS: explicit virtual fullscreen mode, live guest HWNDs, two lockable buffers, paced frames and shared QPC")
+        print("PASS: virtual fullscreen, guest HWND lifecycle and cooperative level, two lockable buffers, paced frames and shared QPC")
         return 0
 
 
