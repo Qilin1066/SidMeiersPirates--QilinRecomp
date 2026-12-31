@@ -4085,9 +4085,10 @@ def d3d9_create_device_fixture(path, mode):
     def parameter(offset, value):
         code.extend(bytes((0xC7, 0x46, offset)) + struct.pack("<I", value))
 
-    def create_device(*, invalid_parameters=False):
+    def create_device(*, focus_window=0, invalid_parameters=False):
         code.extend(bytes.fromhex("576a01" if invalid_parameters else "5756"))  # Output and parameters.
-        code.extend(bytes.fromhex("6a206a006a016a00538b13ff5240"))  # Other inputs and IDirect3D9 slot 16.
+        code.extend(bytes.fromhex("6a2068") + struct.pack("<I", focus_window))
+        code.extend(bytes.fromhex("6a016a00538b13ff5240"))  # Other inputs and IDirect3D9 slot 16.
         returns.append(TEXT_RVA + len(code))
 
     parameter(0, 709)
@@ -4099,7 +4100,13 @@ def d3d9_create_device_fixture(path, mode):
         parameter(20, 0 if windowed else 3)
         parameter(32, windowed)
         parameter(36, 0 if windowed else 1)
-        create_device()
+        if not windowed:
+            parameter(12, 3)
+            parameter(24, 1)
+            parameter(44, 2)
+            parameter(48, 60)
+            parameter(52, 0x80000000)
+        create_device(focus_window=0 if windowed else 0x12345678)
         expected = 0 if windowed else 0x8876086C
         expect(b"\x3d" + struct.pack("<I", expected))
         expect(bytes.fromhex("833f00"), equal=not windowed)
@@ -4116,6 +4123,11 @@ def d3d9_create_device_fixture(path, mode):
         code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
         code.extend(bytes.fromhex("ff6210"))
     else:
+        parameter(28, 0x12345678)
+        for focus_window in (0, 0x12345678, 0x23456789):
+            create_device(focus_window=focus_window)
+            expect(bytes.fromhex("3d6c087688"))  # Fullscreen remains unsupported for these window relationships.
+            expect(bytes.fromhex("833f00"))
         create_device(invalid_parameters=True)
         expect(bytes.fromhex("3d03400080"))  # E_POINTER without a trace of the invalid record.
         expect(bytes.fromhex("833f00"))
@@ -4164,22 +4176,34 @@ def test_vulkan_d3d9(exe):
             events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
             returned = [event for event in events if event["event"] == "d3d9_call_return"]
             assert [event["symbol"] for event in returned] == (
-                ["Direct3DCreate9", "CreateDevice", "CreateDevice"] +
-                ([] if failed else ["CreateDevice", "Release", "Release"])
+                ["Direct3DCreate9"] + ["CreateDevice"] * len(returns) + ([] if failed else ["Release", "Release"])
             ), events
-            for index, (event, offset, eax) in enumerate(zip(returned[1:], returns,
-                                                            ("0x00000000", "0x8876086c", "0x80004003"))):
+            windows = [
+                (False, False, False, "none"),
+                (True, False, False, "focus_window"),
+                (False, True, False, "device_window"),
+                (True, True, True, "device_window"),
+                (True, True, False, "device_window"),
+            ]
+            expected_results = ["0x00000000"] + ["0x8876086c"] * (len(windows) - 1) + ["0x80004003"]
+            for index, (event, offset, eax) in enumerate(zip(returned[1:], returns, expected_results)):
                 assert event["module"] == "d3d9.dll" and event["interface"] == "IDirect3D9", event
                 assert (int(event["guest_return"], 16) & 0xFFF) == offset - TEXT_RVA, event
                 assert event["result_eax"] == eax, event
-                if index < 2:
+                if index < len(windows):
                     windowed = index == 0
+                    focus_present, device_present, windows_match, window_source = windows[index]
                     assert event["create_device_inputs"] == {
                         "adapter": 0, "device_type": 1, "behavior_flags": 32,
+                        "focus_window_present": focus_present, "device_window_present": device_present,
+                        "windows_match": windows_match, "effective_window_source": window_source,
                         "back_buffer_width": 709, "back_buffer_height": 363,
-                        "back_buffer_format": 21 if windowed else 22,
+                        "back_buffer_format": 21 if windowed else 22, "back_buffer_count": 0 if windowed else 3,
+                        "swap_effect": 0 if windowed else 1,
                         "multisample_type": 0 if windowed else 2, "multisample_quality": 0 if windowed else 3,
                         "windowed": windowed, "auto_depth_stencil": not windowed, "auto_depth_stencil_format": 75,
+                        "flags": 0 if windowed else 2, "fullscreen_refresh_rate_hz": 0 if windowed else 60,
+                        "presentation_interval": 0 if windowed else 0x80000000,
                     }, event
                 else:
                     assert "create_device_inputs" not in event, event

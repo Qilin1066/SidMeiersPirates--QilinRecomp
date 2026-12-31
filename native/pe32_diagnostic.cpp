@@ -693,12 +693,25 @@ private:
         using pirates::x86_abi::read32;
         const auto stack = memory.read(thread.esp, 8 * sizeof(std::uint32_t)); // Return address, this, six arguments.
         const auto presentation = memory.read(read32(stack, 24), 56);     // Wire size of x86 D3DPRESENT_PARAMETERS.
+        const auto focus_window = read32(stack, 16);
+        const auto device_window = read32(presentation, 28);
+        const char* effective_window_source = "none";
+        if (device_window) {
+            effective_window_source = "device_window";
+        } else if (focus_window) {
+            effective_window_source = "focus_window";
+        }
         return {{"adapter", read32(stack, 8)}, {"device_type", read32(stack, 12)},
+                {"focus_window_present", focus_window != 0}, {"device_window_present", device_window != 0},
+                {"windows_match", focus_window != 0 && focus_window == device_window},
+                {"effective_window_source", effective_window_source},
                 {"behavior_flags", read32(stack, 20)}, {"back_buffer_width", read32(presentation, 0)},
                 {"back_buffer_height", read32(presentation, 4)}, {"back_buffer_format", read32(presentation, 8)},
+                {"back_buffer_count", read32(presentation, 12)}, {"swap_effect", read32(presentation, 24)},
                 {"multisample_type", read32(presentation, 16)}, {"multisample_quality", read32(presentation, 20)},
                 {"windowed", read32(presentation, 32) != 0}, {"auto_depth_stencil", read32(presentation, 36) != 0},
-                {"auto_depth_stencil_format", read32(presentation, 40)}};
+                {"auto_depth_stencil_format", read32(presentation, 40)}, {"flags", read32(presentation, 44)},
+                {"fullscreen_refresh_rate_hz", read32(presentation, 48)}, {"presentation_interval", read32(presentation, 52)}};
     }
 
     void remember_d3d9_call(const X86ThreadState& thread, const X86Memory& memory) noexcept {
