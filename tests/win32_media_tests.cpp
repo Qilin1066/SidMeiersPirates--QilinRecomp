@@ -43,6 +43,7 @@ public:
     static constexpr std::uint32_t arena_size = 0x30000;
     static constexpr std::uint32_t data = memory_base + 0x200;
     static constexpr std::uint32_t stack = memory_base + 0x20;
+    static constexpr std::uint32_t separate_header = 0x300000;
 
     explicit Fixture(bool headless = true, Win32ThunkOptions options = {},
                      std::function<std::optional<Win32GamepadState>()> poll_gamepad = {})
@@ -53,6 +54,7 @@ public:
     Win32Thunks runtime;
 
     void service() { media->service(memory_); }
+    void set_separate_header_writable(bool writable) { regions_.back().writable = writable; }
 
     void put(std::uint32_t address, std::uint32_t value) {
         std::memcpy(memory_.write(address, 4).data(), &value, 4);
@@ -105,7 +107,10 @@ private:
 
     std::array<std::byte, memory_size> heap_{};
     std::vector<std::byte> arena_ = std::vector<std::byte>(arena_size);
-    const std::array<X86MemoryRegion, 2> regions_{{{memory_base, heap_}, {arena_base, arena_}}};
+    std::array<std::byte, 32> separate_header_bytes_{};
+    std::array<X86MemoryRegion, 3> regions_{{
+        {memory_base, heap_}, {arena_base, arena_}, {separate_header, separate_header_bytes_},
+    }};
     const X86Memory memory_{regions_};
 };
 
@@ -463,6 +468,53 @@ void replacement_endpoint(Fixture& guest, bool default_changed) {
           guest.call("waveOutClose", {reset_wave}) == MMSYSERR_NOERROR, "Replacement playback did not finish cleanly");
     std::puts(default_changed ? "PASS: default endpoint handoff retires known playback before switching from a valid endpoint" :
               "PASS: replacement audio endpoint re-renders only unconfirmed and still-active PCM");
+}
+
+void wave_reset_fault_preserves_queue() {
+    Fixture guest;
+    guest.put(format, 0x00020001);
+    guest.put(format + 4, 48000);
+    guest.put(format + 8, 192000);
+    guest.put(format + 12, 0x00100004);
+    check(guest.call("waveOutOpen", {out, 0, format, 0, 0, 0}) == MMSYSERR_NOERROR,
+          "Could not open waveform for reset fault test");
+    const auto wave = guest.get(out);
+    constexpr auto header1 = Fixture::data + 0x120;
+    constexpr auto header2 = Fixture::separate_header;
+    constexpr auto audio = Fixture::data + 0x1a0;
+    constexpr auto position = Fixture::data + 0x1c0;
+    constexpr std::array<std::int16_t, 4> packet{111, -111, 222, -222};
+    guest.copy(audio, std::span<const std::int16_t>(packet));
+    for (const auto header : {header1, header2}) {
+        guest.put(header, audio);
+        guest.put(header + 4, sizeof(packet));
+        check(guest.call("waveOutPrepareHeader", {wave, header, 32}) == MMSYSERR_NOERROR &&
+              guest.call("waveOutWrite", {wave, header, 32}) == MMSYSERR_NOERROR,
+              "Could not queue waveform reset test packet");
+    }
+    std::array<std::int16_t, 2> frame{};
+    guest.media->render_headless(frame);
+    check(frame == std::array<std::int16_t, 2>{111, -111} &&
+          guest.call("waveOutPause", {wave}) == MMSYSERR_NOERROR, "Could not pause a partially played waveform");
+    guest.set_separate_header_writable(false);
+    check(guest.call("waveOutReset", {wave}) == MMSYSERR_INVALPARAM, "Reset accepted a read-only queued header");
+    guest.set_separate_header_writable(true);
+    for (const auto header : {header1, header2}) {
+        check(guest.get(header + 16) == (WHDR_PREPARED | WHDR_INQUEUE), "Failed reset changed WAVEHDR flags");
+    }
+    guest.put(position, TIME_BYTES);
+    check(guest.call("waveOutGetPosition", {wave, position, 12}) == MMSYSERR_NOERROR &&
+          guest.get(position + 4) == 4, "Failed reset changed the retired cursor");
+    check(guest.call("waveOutClose", {wave}) == WAVERR_STILLPLAYING, "Failed reset emptied the waveform queue");
+    guest.media->render_headless(frame);
+    check(frame == std::array<std::int16_t, 2>{}, "Failed reset resumed the paused waveform");
+    check(guest.call("waveOutReset", {wave}) == MMSYSERR_NOERROR, "Reset retry failed");
+    for (const auto header : {header1, header2}) {
+        check(guest.get(header + 16) == (WHDR_PREPARED | WHDR_DONE), "Reset retry did not complete both headers");
+    }
+    check(guest.call("waveOutGetPosition", {wave, position, 12}) == MMSYSERR_NOERROR &&
+          guest.get(position + 4) == 0, "Successful reset did not zero the retired cursor");
+    check(guest.call("waveOutClose", {wave}) == MMSYSERR_NOERROR, "Could not close the reset waveform");
 }
 
 void wave_position_units(Fixture& guest) {
@@ -1801,6 +1853,7 @@ int main(int argc, char* argv[]) {
         sound_wrap(guest);
         Fixture waveform;
         wave_playback(waveform);
+        wave_reset_fault_preserves_queue();
         Fixture rejected;
         rejected_audio_packets(rejected);
         Fixture replacement;

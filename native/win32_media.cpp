@@ -907,13 +907,20 @@ std::uint32_t Win32Media::Impl::wave(std::uint32_t slot, Args args, const X86Mem
         return MMSYSERR_NOERROR;
     }
     if (slot == wave_reset) {
+        // Validate all WAVEHDR destinations before canceling playback or changing any flags.
+        std::vector<std::span<std::byte>> headers;
+        headers.reserve(wave.jobs.size());
         for (const auto& job : wave.jobs) {
-            wave.headers.at(job.header).state = WaveState::done;
+            headers.push_back(memory.write(job.header, 32));
+        }
+        for (std::size_t index = 0; index < headers.size(); ++index) {
+            const auto fields = headers[index];
+            write32(fields, 16, (read32(fields, 16) | WHDR_DONE | WHDR_PREPARED) & ~WHDR_INQUEUE);
+            wave.headers.at(wave.jobs[index].header).state = WaveState::prepared;
         }
         wave.jobs.clear();
         wave.completed_bytes = wave.queued_bytes = 0;
         wave.paused = false;
-        refresh_headers(wave, memory);
         return MMSYSERR_NOERROR;
     }
     if (slot == wave_position) {
