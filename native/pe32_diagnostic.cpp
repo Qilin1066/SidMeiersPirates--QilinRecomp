@@ -61,6 +61,7 @@ struct Options {
     fs::path report = L"pe32-stubs.hpp";
     std::vector<std::wstring> guest_arguments;
     std::vector<std::wstring> guest_environment;
+    std::vector<std::uint32_t> trace_addresses;
     std::uint64_t instruction_limit = 1'000'000;
     bool strict{};
     bool vulkan_d3d9{};
@@ -69,6 +70,24 @@ struct Options {
     bool trace_d3d9_return{};
     bool help{};
 };
+
+std::uint32_t parse_trace_address(std::wstring_view text) {
+    const bool hex = text.starts_with(L"0x") || text.starts_with(L"0X");
+    if (hex) { text.remove_prefix(2); }
+    std::array<char, 10> digits{};
+    if (text.empty() || text.size() > (hex ? 8u : digits.size()) ||
+        std::ranges::any_of(text, [](wchar_t value) { return value > 0x7f; })) {
+        throw std::invalid_argument("Invalid 32-bit thunk trace address");
+    }
+    std::ranges::transform(text, digits.begin(), [](wchar_t value) { return static_cast<char>(value); });
+    std::uint32_t address{};
+    const auto end = digits.data() + text.size();
+    const auto result = std::from_chars(digits.data(), end, address, hex ? 16 : 10);
+    if (result.ec != std::errc{} || result.ptr != end) {
+        throw std::invalid_argument("Invalid 32-bit thunk trace address");
+    }
+    return address;
+}
 
 Options parse_args(int argc, wchar_t** argv) {
     Options options;
@@ -86,6 +105,8 @@ Options parse_args(int argc, wchar_t** argv) {
             options.vulkan_d3d9 = true;
         } else if (argument == L"--trace-thunk-entry") {
             options.trace_thunk_entry = true;
+        } else if (argument == L"--trace-thunk-address") {
+            options.trace_addresses.push_back(parse_trace_address(next()));
         } else if (argument == L"--instruction-budget-only") {
             options.instruction_budget_only = true;
         } else if (argument == L"--trace-d3d9-return") {
@@ -661,6 +682,7 @@ struct ThunkEntryTrace {
     std::span<const Pe32UnimplementedImport> unresolved;
     bool trace_entry;
     bool trace_d3d9_return;
+    std::span<const std::uint32_t> entry_addresses;
 
     struct D3d9Return {
         std::string_view symbol;
@@ -678,7 +700,7 @@ struct ThunkEntryTrace {
         }
         const auto result = DiagnosticCpu::step(&trace.cpu, thread, memory);
         if (result.kind == pirates::GuestStepKind::import_call) {
-            if (trace.trace_entry) {
+            if (trace.trace_entry || std::ranges::find(trace.entry_addresses, thread.eip) != trace.entry_addresses.end()) {
                 trace.emit(thread, memory);
             }
             if (trace.trace_d3d9_return) {
@@ -2130,7 +2152,8 @@ int wmain(int argc, wchar_t** argv) {
                          "                            [--data-dir DIR] [--max-instructions N]\n"
                          "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
                          "                            [--instruction-budget-only] [--vulkan-d3d9]\n"
-                         "                            [--trace-thunk-entry] [--trace-d3d9-return] TARGET\n";
+                         "                            [--trace-thunk-entry] [--trace-thunk-address ADDRESS]\n"
+                         "                            [--trace-d3d9-return] TARGET\n";
             return options.help ? 0 : 2;
         }
         if (options.report.empty() || (fs::exists(options.report) &&
@@ -2250,8 +2273,9 @@ int wmain(int argc, wchar_t** argv) {
                                     cpu.crt_heap_address());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         ThunkEntryTrace thunk_entry{cpu, *thunks, image, std::span(imports).first(callable_import_count),
-                                    image.unimplemented_imports(), options.trace_thunk_entry, options.trace_d3d9_return};
-        const bool trace_thunks = options.trace_thunk_entry || options.trace_d3d9_return;
+                                    image.unimplemented_imports(), options.trace_thunk_entry, options.trace_d3d9_return,
+                                    options.trace_addresses};
+        const bool trace_thunks = options.trace_thunk_entry || options.trace_d3d9_return || !options.trace_addresses.empty();
         const auto executor = trace_thunks ? ThunkEntryTrace::step : DiagnosticCpu::step;
         void* context = trace_thunks ? static_cast<void*>(&thunk_entry) : static_cast<void*>(&cpu);
         std::uint32_t num_lock_state = 0;

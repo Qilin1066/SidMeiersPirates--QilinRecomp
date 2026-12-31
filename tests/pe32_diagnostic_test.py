@@ -4270,6 +4270,20 @@ def test_thunk_entry_trace(exe, root):
     check_entry(posted, "PostQuitMessage", returns[0])
     check_entry(received, "GetMessageA", returns[1])
 
+    result = invoke(exe, target, report, "--strict-stubs", "--trace-thunk-address", posted["eip"])
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+    assert [json.loads(line) for line in result.stderr.splitlines()] == [posted, complete]
+
+    decimal = str(int(received["eip"], 16))
+    result = invoke(exe, target, report, "--strict-stubs", "--trace-thunk-address", decimal,
+                    "--trace-thunk-address", posted["eip"], "--trace-thunk-address", decimal)
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+    assert [json.loads(line) for line in result.stderr.splitlines()] == [posted, received, complete]
+
+    for invalid in ("0x100000000", "4294967296", "-1", "0x", "0x123z"):
+        result = invoke(exe, target, report, "--trace-thunk-address", invalid)
+        assert result.returncode == 2 and "Invalid 32-bit thunk trace address" in result.stderr, result.stderr
+
     continuation, = write_fixture(queue_quit=False)
     try:
         subprocess.run([str(exe), "--instruction-budget-only", "--strict-stubs", "--trace-thunk-entry",
