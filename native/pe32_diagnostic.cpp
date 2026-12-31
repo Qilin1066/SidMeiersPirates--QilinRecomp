@@ -1713,6 +1713,8 @@ constexpr Pe32ImportThunk crt_string_construct_cstr{
 constexpr Pe32ImportThunk crt_string_construct_copy{
     "msvcp71.dll", std::string_view("??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@ABV01@@Z"),
     0xf11003b0};
+constexpr Pe32ImportThunk miles_startup{"mss32.dll", std::string_view("_AIL_startup@0"), 0xf11003c0};
+constexpr Pe32ImportThunk miles_shutdown{"mss32.dll", std::string_view("_AIL_shutdown@0"), 0xf11003d0};
 constexpr std::size_t crt_string_object_size = 28;
 constexpr std::uint32_t crt_string_buffer_offset = 4;
 constexpr std::uint32_t crt_string_size_offset = 20;
@@ -1722,6 +1724,88 @@ constexpr std::uint32_t crt_string_inline_capacity = 15;
 struct CrtStringStorage {
     std::uint32_t owner;
     std::uint32_t capacity;
+};
+
+class DiagnosticMilesLifecycle {
+public:
+    DiagnosticMilesLifecycle(DiagnosticCpu& cpu, const Win32Media& media) : cpu_(cpu), media_(media) {}
+
+    void startup(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        if (started_) {
+            return complete(thread, memory, 0);
+        }
+        active_ = true;
+        allocate(thread, memory, 0);
+    }
+
+    void shutdown(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        if (!started_) {
+            return complete(thread, memory, 0);
+        }
+        active_ = true;
+        release(thread, memory, 0);
+    }
+
+private:
+    // The installed Miles 6.6a startup initializes two private pools.
+    static constexpr std::array pool_bytes{37888u, 19200u};
+
+    void require_idle() const {
+        if (active_) {
+            throw std::runtime_error("Reentrant Miles startup or shutdown during a guest memory callback");
+        }
+    }
+
+    static void complete(X86ThreadState& thread, const X86Memory& memory, std::uint32_t result) {
+        pirates::x86_abi::stdcall(thread, memory, 0, [result](auto) { return result; });
+    }
+
+    void allocate(X86ThreadState& thread, const X86Memory& memory, std::size_t index) {
+        cpu_.begin_stdcall_callback(thread, memory, media_.miles_memory_hooks().allocate, pool_bytes[index],
+            [this, index](X86ThreadState& returned, const X86Memory& guest) {
+                const auto address = returned.eax;
+                if (!address) {
+                    throw X86MemoryFault("Miles startup allocator returned null",
+                                         {X86MemoryAccess::write, address, pool_bytes[index]});
+                }
+                static_cast<void>(guest.write(address, pool_bytes[index]));
+                if (index && std::uint64_t{allocations_[0]} + pool_bytes[0] > address &&
+                    std::uint64_t{address} + pool_bytes[index] > allocations_[0]) {
+                    throw X86MemoryFault("Miles startup allocator returned overlapping pools",
+                                         {X86MemoryAccess::write, address, pool_bytes[index]});
+                }
+                allocations_[index] = address;
+                if (index + 1 < pool_bytes.size()) {
+                    allocate(returned, guest, index + 1);
+                    return;
+                }
+                started_ = true;
+                active_ = false;
+                complete(returned, guest, 1);
+            });
+    }
+
+    void release(X86ThreadState& thread, const X86Memory& memory, std::size_t index) {
+        cpu_.begin_stdcall_callback(thread, memory, media_.miles_memory_hooks().release, allocations_[index],
+            [this, index](X86ThreadState& returned, const X86Memory& guest) {
+                allocations_[index] = 0;
+                if (index + 1 < pool_bytes.size()) {
+                    release(returned, guest, index + 1);
+                    return;
+                }
+                started_ = false;
+                active_ = false;
+                complete(returned, guest, 1);
+            });
+    }
+
+    DiagnosticCpu& cpu_;
+    const Win32Media& media_;
+    std::array<std::uint32_t, pool_bytes.size()> allocations_{};
+    bool active_{};
+    bool started_{};
 };
 
 constexpr std::size_t version_fixed_offset = 40;
@@ -2543,6 +2627,8 @@ int wmain(int argc, wchar_t** argv) {
             crt_atof,
             crt_ci_pow,
             crt_qsort,
+            miles_startup,
+            miles_shutdown,
             variant_init,
             variant_clear,
             sys_string_len,
@@ -2614,6 +2700,7 @@ int wmain(int argc, wchar_t** argv) {
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), cpu.crt_heap_capacity()),
                                     cpu.crt_heap_address());
         std::map<std::uint32_t, CrtStringStorage> crt_string_storage;
+        DiagnosticMilesLifecycle miles(cpu, *media);
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         ThunkEntryTrace thunk_entry{cpu, *thunks, image, std::span(imports).first(callable_import_count),
                                     image.unimplemented_imports(), options.trace_thunk_entry, options.trace_d3d9_return,
@@ -2795,6 +2882,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == crt_qsort.guest_address) {
                     cpu.begin_qsort(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_startup.guest_address) {
+                    miles.startup(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_shutdown.guest_address) {
+                    miles.shutdown(current, guest);
                     return true;
                 }
                 if (current.eip == variant_init.guest_address) {

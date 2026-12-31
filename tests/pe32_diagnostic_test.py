@@ -2954,6 +2954,143 @@ LEGACY_STRING_CSTR = "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@
 LEGACY_STRING_COPY = "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@ABV01@@Z"
 
 
+def miles_lifecycle_fixture(path, mode="valid"):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+
+    def data(offset, value):
+        assert IDATA_RAW + offset + len(value) <= RELOC_RAW
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        return IDATA_RVA + offset
+
+    for index, (module, module_offset, lookup, iat, entries) in enumerate((
+        (b"mss32.dll", 0xB0, 0x40, 0x80, (
+            (b"_AIL_mem_use_malloc@4", 0xD0), (b"_AIL_mem_use_free@4", 0xF0),
+            (b"_AIL_startup@0", 0x110), (b"_AIL_shutdown@0", 0x130),
+        )),
+        (b"msvcr71.dll", 0xC0, 0x60, 0xA0, ((b"malloc", 0x150), (b"free", 0x160))),
+    )):
+        struct.pack_into("<5I", image, IDATA_RAW + index * 20, IDATA_RVA + lookup, 0, 0,
+                         data(module_offset, module + b"\0"), IDATA_RVA + iat)
+        for entry, (name, offset) in enumerate(entries):
+            name_rva = data(offset, b"\0\0" + name + b"\0")
+            for table in (lookup, iat):
+                struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, name_rva)
+
+    # EBX points to two call counters followed by the addresses returned by the guest allocator.
+    code = bytearray(bytes.fromhex("89e583ec2089e331c0890389430489430889430c"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        address(b"\xff\x15", slot)
+
+    def expect(comparison, condition=0x74):
+        code.extend(comparison + bytes((condition, 2, 0x0F, 0x0B)))
+
+    def lifecycle_call(slot, expected_result):
+        call(FIXTURE_IAT + slot)
+        expect(bytes((0x83, 0xF8, expected_result)))
+        expect(bytes.fromhex("39dc"))  # The Miles call restores the original ESP.
+
+    code.append(0x68)
+    allocate_relocation = len(code)
+    relocations.append(0x3000 | allocate_relocation)
+    code.extend(bytes(4))
+    call(FIXTURE_IAT)
+    code.append(0x68)
+    release_relocation = len(code)
+    relocations.append(0x3000 | release_relocation)
+    code.extend(bytes(4))
+    call(FIXTURE_IAT + 4)
+    lifecycle_call(12, 0)
+    lifecycle_call(8, 1)
+    expect(bytes.fromhex("833b02"))
+    expect(bytes.fromhex("837b0400"))
+    expect(bytes.fromhex("8b430885c0"), condition=0x75)
+    expect(bytes.fromhex("8b530c85d2"), condition=0x75)
+    expect(bytes.fromhex("39d0"), condition=0x75)
+    lifecycle_call(8, 0)
+    expect(bytes.fromhex("833b02"))
+    expect(bytes.fromhex("837b0400"))
+    lifecycle_call(12, 1)
+    expect(bytes.fromhex("833b02"))
+    expect(bytes.fromhex("837b0402"))
+    lifecycle_call(12, 0)
+    expect(bytes.fromhex("837b0402"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+
+    if mode == "bad-target":
+        relocations.remove(0x3000 | allocate_relocation)
+        struct.pack_into("<I", code, allocate_relocation, 0x10000)
+    else:
+        struct.pack_into("<I", code, allocate_relocation, IMAGE_BASE + TEXT_RVA + len(code))
+    code.extend(bytes.fromhex("8b0b"))  # ECX = allocation counter.
+    expect(bytes.fromhex("83f902"), condition=0x72)
+    code.extend(b"\xb8" + struct.pack("<I", 37888) + bytes.fromhex("85c97405"))
+    code.extend(b"\xb8" + struct.pack("<I", 19200))
+    expect(bytes.fromhex("39442404"))
+    if mode in ("null-first", "null-second"):
+        failed_index = int(mode == "null-second")
+        code.extend(bytes((0x83, 0xF9, failed_index, 0x75, 5)))
+        code.extend(bytes.fromhex("31c0c20400"))
+    elif mode == "overlapping-pools":
+        code.extend(bytes.fromhex("83f90175068b4308c20400"))
+    code.extend(bytes.fromhex("51ff742408"))  # Save the counter and push the original size for cdecl malloc.
+    call(KERNEL_IAT)
+    code.extend(bytes.fromhex("83c4045989448b08ff03"))
+    code.extend(b"\xc3" if mode == "allocator-cdecl" else bytes.fromhex("c20400"))
+
+    struct.pack_into("<I", code, release_relocation, IMAGE_BASE + TEXT_RVA + len(code))
+    code.extend(bytes.fromhex("8b4b04"))  # ECX = free counter.
+    expect(bytes.fromhex("83f902"), condition=0x72)
+    expect(bytes.fromhex("8b448b0839442404"))
+    code.append(0x50)
+    call(KERNEL_IAT + 4)
+    code.extend(bytes.fromhex("83c404ff4304"))
+    code.extend(b"\xc3" if mode == "free-cdecl" else bytes.fromhex("c20400"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def test_miles_lifecycle(exe, root):
+    target, report = root / "miles-lifecycle.exe", root / "miles-lifecycle-stubs.hpp"
+    miles_lifecycle_fixture(target)
+    result = invoke(exe, target, report, "--strict-stubs")
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
+
+    for mode, address, access, size, detail in (
+        ("null-first", 0, "write", 37888, "Miles startup allocator returned null"),
+        ("null-second", 0, "write", 19200, "Miles startup allocator returned null"),
+        ("bad-target", 0x10000, "execute", 1, "outside executable image memory"),
+        ("overlapping-pools", None, "write", 19200, "Miles startup allocator returned overlapping pools"),
+    ):
+        miles_lifecycle_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert (event["event"], event["access"], event["size"]) == ("invalid_guest_memory", access, size), event
+        assert detail in event["detail"], event
+        if address is not None:
+            assert int(event["guest_address"], 16) == address, event
+        else:
+            assert int(event["guest_address"], 16) != 0, event
+
+    for mode in ("allocator-cdecl", "free-cdecl"):
+        miles_lifecycle_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert (event["event"], event["detail"]) == (
+            "runtime_error", "Diagnostic stdcall callback did not return with callee stack balance"), event
+    print("PASS: Miles startup/shutdown stdcall memory hooks, allocation sizes, FIFO release and checked callback failures")
+
+
 def legacy_string_import_fixture(path, length):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -6126,6 +6263,7 @@ def test_diagnostic_crt(exe):
             assert result.returncode == 1 and report_rows(qsort_report) == [], (mode, event)
             assert event["event"] == "runtime_error" and event["detail"] == detail, event
         print("PASS: diagnostic CRT qsort complete records, guest comparators with nested imports, cdecl and bounds")
+        test_miles_lifecycle(exe, root)
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"

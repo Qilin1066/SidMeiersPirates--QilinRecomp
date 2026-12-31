@@ -31,6 +31,11 @@ struct Win32MediaConfig {
     std::function<std::optional<Win32GamepadState>()> poll_gamepad{};
 };
 
+struct Win32MilesMemoryHooks {
+    std::uint32_t allocate;
+    std::uint32_t release;
+};
+
 class Win32Media {
 public:
     // The caller registers this dedicated arena as writable in X86Memory.
@@ -45,6 +50,7 @@ public:
     [[nodiscard]] static std::string_view thunk_name(std::uint32_t address) noexcept;
     bool invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented = nullptr,
                 Win32Trace* trace = nullptr);
+    [[nodiscard]] Win32MilesMemoryHooks miles_memory_hooks() const;
     void on_message(const X86WindowMessage& message);
     // Publish completed waveform header flags at a guest-memory synchronization point.
     void service(const X86Memory& memory);

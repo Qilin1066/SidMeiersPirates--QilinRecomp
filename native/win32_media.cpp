@@ -654,6 +654,11 @@ public:
           })) {}
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
+
+    Win32MilesMemoryHooks miles_memory_hooks() {
+        const std::lock_guard lock(mutex_);
+        return {miles_malloc_, miles_free_};
+    }
     void message(const X86WindowMessage& message) {
         const std::lock_guard lock(mutex_);
         if (focus_message(message)) { return; }
@@ -1603,6 +1608,8 @@ Win32Media::Win32Media(Win32MediaConfig config) : impl_(std::make_unique<Impl>(s
 Win32Media::~Win32Media() = default;
 
 std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_table; }
+
+Win32MilesMemoryHooks Win32Media::miles_memory_hooks() const { return impl_->miles_memory_hooks(); }
 
 std::optional<Win32ThunkDescription> Win32Media::describe(std::uint32_t address) noexcept {
     if (const auto hook = miles_default_memory_hook(address); !hook.empty()) {

@@ -4,6 +4,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <functional>
 #include <optional>
 
 namespace pirates {
@@ -48,6 +49,9 @@ public:
     [[nodiscard]] std::uint32_t register_exit_callback(std::uint32_t target);
     void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory, bool terminate = false);
     void begin_qsort(X86ThreadState& thread, const X86Memory& memory);
+    using CallbackCompletion = std::function<void(X86ThreadState&, const X86Memory&)>;
+    void begin_stdcall_callback(X86ThreadState& thread, const X86Memory& memory, std::uint32_t target,
+                                std::uint32_t argument, CallbackCompletion completion);
     [[nodiscard]] nlohmann::json x87_operands() const;
     [[nodiscard]] nlohmann::json snapshot() const;
     static GuestStep step(void* instance, X86ThreadState& thread, const X86Memory& memory);

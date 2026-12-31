@@ -25,6 +25,7 @@
 #include <limits>
 #include <set>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace pirates {
@@ -254,6 +255,8 @@ public:
     std::uint32_t register_exit_callback(std::uint32_t target);
     void begin_exit_callbacks(X86ThreadState& thread, const X86Memory& memory, bool terminate);
     void begin_qsort(X86ThreadState& thread, const X86Memory& memory);
+    void begin_stdcall_callback(X86ThreadState& thread, const X86Memory& memory, std::uint32_t target,
+                                std::uint32_t argument, CallbackCompletion completion);
     Json x87_operands() const { return x87_snapshot(engine_.get(), 2); }
     Json snapshot() const;
     GuestStep step(X86ThreadState& thread, const X86Memory& memory);
@@ -318,6 +321,7 @@ private:
         bool exit_callbacks{};
         std::optional<std::uint32_t> exit_status{};
         std::optional<SortState> sort{};
+        CallbackCompletion completion{};
     };
     std::vector<CallbackFrame> callback_frames_;
     std::vector<std::uint32_t> exit_callbacks_;
@@ -772,6 +776,33 @@ void DiagnosticCpu::Impl::begin_qsort(X86ThreadState& thread, const X86Memory& m
     advance_callbacks(thread, memory);
 }
 
+void DiagnosticCpu::Impl::begin_stdcall_callback(X86ThreadState& thread, const X86Memory& memory,
+                                                 std::uint32_t target, std::uint32_t argument,
+                                                 CallbackCompletion completion) {
+    constexpr std::uint32_t frame_size = 2 * sizeof(std::uint32_t);
+    require_executable_callback(target);
+    if (callback_frames_.size() == max_callback_depth || !completion) {
+        throw std::logic_error("Invalid diagnostic stdcall callback request");
+    }
+    if (thread.esp < frame_size) {
+        throw X86MemoryFault("Guest stdcall callback frame wraps the address space",
+                             {X86MemoryAccess::write, thread.esp, frame_size});
+    }
+    if (std::uint64_t{thread.esp} + sizeof(std::uint32_t) >= x86_abi::address_limit) {
+        throw X86MemoryFault("Guest stdcall caller frame wraps the address space",
+                             {X86MemoryAccess::read, thread.esp, sizeof(std::uint32_t)});
+    }
+    const auto caller_return = read32(memory.read(thread.esp, sizeof(std::uint32_t)));
+    const auto callback_esp = thread.esp - frame_size;
+    const auto stack = memory.write(callback_esp, frame_size);
+    callback_frames_.push_back({.return_address = caller_return, .entry_esp = thread.esp, .entry_eax = thread.eax,
+                                .active_target = target, .completion = std::move(completion)});
+    write32(stack, 0, callback_return);
+    write32(stack, sizeof(std::uint32_t), argument);
+    thread.esp = callback_esp;
+    thread.eip = target;
+}
+
 void DiagnosticCpu::Impl::require_executable_callback(std::uint32_t target) const {
     if (std::ranges::none_of(executable_image_, [target](const auto& range) {
             return target >= range.base && target - range.base < range.size;
@@ -786,6 +817,18 @@ void DiagnosticCpu::Impl::advance_callbacks(X86ThreadState& thread, const X86Mem
         throw std::runtime_error("Invalid diagnostic CRT callback stack");
     }
     auto& frame = callback_frames_.back();
+    if (frame.completion) {
+        if (frame.entry_esp != thread.esp) {
+            throw std::runtime_error("Diagnostic stdcall callback did not return with callee stack balance");
+        }
+        if (read32(memory.read(frame.entry_esp, sizeof(std::uint32_t))) != frame.return_address) {
+            throw std::runtime_error("Diagnostic stdcall callback changed its outer return address");
+        }
+        auto completion = std::move(frame.completion);
+        callback_frames_.pop_back();
+        completion(thread, memory);
+        return;
+    }
     if (frame.sort) {
         advance_qsort(frame, thread, memory);
         return;
@@ -956,7 +999,8 @@ Json DiagnosticCpu::Impl::snapshot() const {
     };
     Json result = Json::object();
     for (const auto& frame : callback_frames_) {
-        const auto category = frame.sort ? "crt_qsort_callbacks" :
+        const auto category = frame.completion ? "guest_stdcall_callbacks" :
+                              frame.sort ? "crt_qsort_callbacks" :
                               frame.exit_callbacks ? "crt_exit_callbacks" : "crt_initializers";
         auto& callbacks = result[category];
         callbacks.push_back({{"target", hex32(frame.active_target)}, {"caller_return", hex32(frame.return_address)}});
@@ -1037,6 +1081,12 @@ void DiagnosticCpu::begin_exit_callbacks(X86ThreadState& thread, const X86Memory
 
 void DiagnosticCpu::begin_qsort(X86ThreadState& thread, const X86Memory& memory) {
     impl_->begin_qsort(thread, memory);
+}
+
+void DiagnosticCpu::begin_stdcall_callback(X86ThreadState& thread, const X86Memory& memory,
+                                            std::uint32_t target, std::uint32_t argument,
+                                            CallbackCompletion completion) {
+    impl_->begin_stdcall_callback(thread, memory, target, argument, std::move(completion));
 }
 
 GuestStep DiagnosticCpu::step(void* instance, X86ThreadState& thread, const X86Memory& memory) {
