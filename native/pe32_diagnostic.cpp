@@ -63,6 +63,7 @@ struct Options {
     bool strict{};
     bool vulkan_d3d9{};
     bool trace_thunk_entry{};
+    bool trace_d3d9_return{};
     bool help{};
 };
 
@@ -82,6 +83,8 @@ Options parse_args(int argc, wchar_t** argv) {
             options.vulkan_d3d9 = true;
         } else if (argument == L"--trace-thunk-entry") {
             options.trace_thunk_entry = true;
+        } else if (argument == L"--trace-d3d9-return") {
+            options.trace_d3d9_return = true;
         } else if (argument == L"--report") {
             options.report = next();
         } else if (argument == L"--stub-abi") {
@@ -126,19 +129,76 @@ void print_trace(const Json& event) {
 struct ThunkEntryTrace {
     DiagnosticCpu& cpu;
     const Win32Thunks& thunks;
+    const Pe32Image& image;
     std::span<const Pe32ImportThunk> imports;
     std::span<const Pe32UnimplementedImport> unresolved;
+    bool trace_entry;
+    bool trace_d3d9_return;
+
+    struct D3d9Return {
+        std::string_view symbol;
+        std::string_view interface_name;
+        std::uint32_t thunk;
+        std::uint32_t continuation;
+    };
+    std::optional<D3d9Return> pending{};
 
     static pirates::GuestStep step(void* context, X86ThreadState& thread, const X86Memory& memory) {
-        const auto& trace = *static_cast<ThunkEntryTrace*>(context);
+        auto& trace = *static_cast<ThunkEntryTrace*>(context);
+        if (const auto call = std::exchange(trace.pending, std::nullopt); call && thread.eip == call->continuation) {
+            trace.emit_d3d9_return(*call, thread.eax);
+        }
         const auto result = DiagnosticCpu::step(&trace.cpu, thread, memory);
         if (result.kind == pirates::GuestStepKind::import_call) {
-            trace.emit(thread, memory);
+            if (trace.trace_entry) {
+                trace.emit(thread, memory);
+            }
+            if (trace.trace_d3d9_return) {
+                trace.remember_d3d9_call(thread, memory);
+            }
         }
         return result;
     }
 
 private:
+    void remember_d3d9_call(const X86ThreadState& thread, const X86Memory& memory) noexcept {
+        const auto identity = thunks.describe(thread.eip);
+        if (!identity || identity->module != "d3d9.dll") {
+            return;
+        }
+        const auto* symbol = std::get_if<std::string_view>(&identity->symbol);
+        if (!symbol) {
+            return;
+        }
+        try {
+            const auto continuation = pirates::x86_abi::read32(memory.read(thread.esp, sizeof(std::uint32_t)));
+            if (continuation < image.base() || continuation - image.base() >= image.size()) {
+                return;
+            }
+            MEMORY_BASIC_INFORMATION page{};
+            constexpr auto executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            if (VirtualQuery(image.data() + (continuation - image.base()), &page, sizeof(page)) &&
+                page.State == MEM_COMMIT && (page.Protect & executable) && !(page.Protect & PAGE_GUARD)) {
+                pending = D3d9Return{*symbol, identity->interface_name, thread.eip, continuation};
+            }
+        } catch (...) {
+            // The dispatcher handles malformed guest frames independently of tracing.
+        }
+    }
+
+    static void emit_d3d9_return(const D3d9Return& call, std::uint32_t eax) noexcept {
+        try {
+            Json event{{"event", "d3d9_call_return"}, {"module", "d3d9.dll"}, {"symbol", call.symbol},
+                       {"eip", hex32(call.thunk)}, {"guest_return", hex32(call.continuation)}, {"result_eax", hex32(eax)}};
+            if (!call.interface_name.empty()) {
+                event["interface"] = call.interface_name;
+            }
+            print_trace(event);
+        } catch (...) {
+            // The trace sink must not change guest dispatch.
+        }
+    }
+
     void emit(const X86ThreadState& thread, const X86Memory& memory) const noexcept {
         try {
             Json event{{"event", "iat_call_enter"}, {"eip", hex32(thread.eip)}};
@@ -1317,7 +1377,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
                          "                            [--data-dir DIR] [--max-instructions N]\n"
                          "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
-                         "                            [--vulkan-d3d9] [--trace-thunk-entry] TARGET\n";
+                         "                            [--vulkan-d3d9] [--trace-thunk-entry] [--trace-d3d9-return] TARGET\n";
             return options.help ? 0 : 2;
         }
         if (options.report.empty() || (fs::exists(options.report) &&
@@ -1420,10 +1480,11 @@ int wmain(int argc, wchar_t** argv) {
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), DiagnosticCpu::crt_heap_size),
                                     cpu.crt_heap_address());
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
-        ThunkEntryTrace thunk_entry{cpu, *thunks, std::span(imports).first(callable_import_count),
-                                    image.unimplemented_imports()};
-        const auto executor = options.trace_thunk_entry ? ThunkEntryTrace::step : DiagnosticCpu::step;
-        void* context = options.trace_thunk_entry ? static_cast<void*>(&thunk_entry) : static_cast<void*>(&cpu);
+        ThunkEntryTrace thunk_entry{cpu, *thunks, image, std::span(imports).first(callable_import_count),
+                                    image.unimplemented_imports(), options.trace_thunk_entry, options.trace_d3d9_return};
+        const bool trace_thunks = options.trace_thunk_entry || options.trace_d3d9_return;
+        const auto executor = trace_thunks ? ThunkEntryTrace::step : DiagnosticCpu::step;
+        void* context = trace_thunks ? static_cast<void*>(&thunk_entry) : static_cast<void*>(&cpu);
         const auto result = GuestHarness(*thunks, std::cerr, GuestTraceOptions{
             .extra_symbols = diagnostic_imports,
             .unimplemented_imports = image.unimplemented_imports(),

@@ -2623,6 +2623,51 @@ def test_thunk_entry_trace(exe, root):
     print("PASS: diagnostic thunk entries are flushed before dispatch, including a blocked GetMessageA")
 
 
+def d3d9_create_device_fixture(path, mode):
+    image = single_module_fixture(path, ("Direct3DCreate9",), b"d3d9.dll")
+    # Save initial ESP, reserve the 56-byte x86 presentation record and two pointers, and clear the record.
+    code = bytearray(bytes.fromhex("89e583ec4089e731c0b910000000fcf3ab89e66a20ff15"))
+    relocations = [0x3000 | len(code)]
+    code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+
+    def expect(comparison, *, equal=True):
+        code.extend(comparison)
+        code.extend(bytes((0x74 if equal else 0x75, 2, 0x0F, 0x0B)))
+
+    expect(bytes.fromhex("85c0"), equal=False)
+    code.extend(bytes.fromhex("89c38d7e38"))  # EBX holds the factory and EDI points to the returned device pointer.
+    returns = []
+    for windowed in (1, 0):
+        code.extend(bytes.fromhex("c74620") + struct.pack("<I", windowed))
+        code.extend(bytes.fromhex("57566a006a006a016a00538b13ff5240"))  # IDirect3D9::CreateDevice slot 16.
+        returns.append(TEXT_RVA + len(code))
+        expected = 0 if windowed else 0x8876086C
+        expect(b"\x3d" + struct.pack("<I", expected))
+        expect(bytes.fromhex("833f00"), equal=not windowed)
+        if windowed:
+            code.extend(bytes.fromhex("8b0789463c"))  # Keep the accepted device across the rejected call.
+
+    if mode == "unsupported":
+        # IDirect3DDevice9::Present slot 17 with four NULL arguments, then fail if execution resumed.
+        code.extend(bytes.fromhex("8b463c8b106a006a006a006a0050ff52440f0b"))
+    elif mode == "invalid_return":
+        # Set up a normally supported GetAdapterCount with its return in the mapped, non-executable IAT.
+        code.extend(bytes.fromhex("538b1368"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+        code.extend(bytes.fromhex("ff6210"))
+    else:
+        code.extend(bytes.fromhex("8b463c8b1050ff5208"))  # Release the device reference and its factory retention.
+        expect(bytes.fromhex("85c0"))
+        code.extend(bytes.fromhex("8b1353ff5208"))  # Release the remaining factory reference.
+        expect(bytes.fromhex("85c0"))
+        code.extend(bytes.fromhex("83c440"))
+        expect(bytes.fromhex("39ec"))
+        code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+    return returns
+
+
 def test_vulkan_d3d9(exe):
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-d3d9-") as folder:
         root = Path(folder)
@@ -2645,6 +2690,43 @@ def test_vulkan_d3d9(exe):
         ], events
         assert events[-1] == {"event": "execution_complete", "guest_exit_code": 0}, events
         print("PASS: diagnostic Vulkan D3D9 opt-in, module references, exact exports and callable COM factory")
+
+        for mode in ("complete", "unsupported", "invalid_return"):
+            returns = d3d9_create_device_fixture(target, mode)
+            failed = mode != "complete"
+            trace_flags = ["--trace-d3d9-return"]
+            if failed:
+                trace_flags.append("--trace-thunk-entry")
+            result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9", *trace_flags)
+            assert result.returncode == int(failed) and report_rows(report) == [], result.stderr
+            events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+            returned = [event for event in events if event["event"] == "d3d9_call_return"]
+            assert [event["symbol"] for event in returned] == (
+                ["Direct3DCreate9", "CreateDevice", "CreateDevice"] + ([] if failed else ["Release", "Release"])
+            ), events
+            for event, offset, eax in zip(returned[1:3], returns, ("0x00000000", "0x8876086c")):
+                assert event["module"] == "d3d9.dll" and event["interface"] == "IDirect3D9", event
+                assert (int(event["guest_return"], 16) & 0xFFF) == offset - TEXT_RVA, event
+                assert event["result_eax"] == eax, event
+                if failed:
+                    entry = events[events.index(event) - 1]
+                    assert entry["event"] == "iat_call_enter" and entry["symbol"] == "CreateDevice", events
+                    assert (entry["eip"], entry["guest_return"]) == (event["eip"], event["guest_return"]), events
+            if mode == "unsupported":
+                entry, failure = events[-2:]
+                assert entry["event"] == "iat_call_enter" and failure["event"] == "unsupported_d3d9_method", events
+                assert entry["slot"] == failure["slot"] == 17, events
+                assert entry["interface"] == failure["interface"] == "IDirect3DDevice9", events
+            elif mode == "invalid_return":
+                entry, failure = events[-2:]
+                assert entry["event"] == "iat_call_enter" and entry["symbol"] == "GetAdapterCount", events
+                assert failure["event"] == "invalid_guest_memory" and failure["access"] == "execute", events
+                assert failure["guest_address"] == entry["guest_return"], events
+            else:
+                assert events[:-1] == returned and events[-1] == {
+                    "event": "execution_complete", "guest_exit_code": 0,
+                }, events
+        print("PASS: exact CreateDevice HRESULTs and no trace for an unsupported slot or non-executable return")
         return 0
 
 
