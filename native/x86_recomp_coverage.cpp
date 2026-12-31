@@ -187,6 +187,9 @@ std::optional<Coverage::D3d9Detail> Coverage::inspect_d3d9(const CoverageThunk& 
         Call{offsetof(IDirect3DDevice9Vtbl, CreateCubeTexture) / sizeof(void*), 8, 5, "CreateCubeTexture", D3d9Kind::format},
         Call{offsetof(IDirect3DDevice9Vtbl, CreateOffscreenPlainSurface) / sizeof(void*), 7, 4, "CreateOffscreenPlainSurface",
              D3d9Kind::format},
+        Call{offsetof(IDirect3DDevice9Vtbl, SetFVF) / sizeof(void*), 2, 2, "SetFVF", D3d9Kind::vertex_format},
+        Call{offsetof(IDirect3DDevice9Vtbl, DrawPrimitiveUP) / sizeof(void*), 5, 2, "DrawPrimitiveUP",
+             D3d9Kind::user_primitive},
         Call{offsetof(IDirect3DDevice9Vtbl, CreateVertexShader) / sizeof(void*), 3, 2, "CreateVertexShader",
              D3d9Kind::first_shader_opcode},
         Call{offsetof(IDirect3DDevice9Vtbl, CreatePixelShader) / sizeof(void*), 3, 2, "CreatePixelShader",
@@ -215,6 +218,11 @@ std::optional<Coverage::D3d9Detail> Coverage::inspect_d3d9(const CoverageThunk& 
         case D3d9Kind::render_state:
             detail.value = word(call->selector_word + 1);
             return detail;
+        case D3d9Kind::user_primitive:
+            detail.key.binding = word(5); // Vertex stride, excluding the guest vertex pointer.
+            detail.value = word(3);
+            return detail;
+        case D3d9Kind::vertex_format:
         case D3d9Kind::format:
             return detail;
         case D3d9Kind::first_shader_opcode:
@@ -415,6 +423,13 @@ void Coverage::dump(int exit_code) const {
         case D3d9Kind::format:
             row.update({{"kind", "format"}, {"format", key.selector}});
             break;
+        case D3d9Kind::vertex_format:
+            row.update({{"kind", "vertex_format"}, {"fvf", key.selector}});
+            break;
+        case D3d9Kind::user_primitive:
+            row.update({{"kind", "user_primitive"}, {"primitive_type", key.selector}, {"vertex_stride", key.binding},
+                        {"primitive_count", *detail.value}});
+            return row;
         case D3d9Kind::first_shader_opcode:
             row.update({{"kind", "first_shader_opcode"}, {"opcode", key.selector},
                         {"shader_stage", (key.shader_version >> 16) == 0xfffe ? "vertex" : "pixel"},

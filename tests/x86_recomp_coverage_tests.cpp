@@ -186,21 +186,26 @@ void verify_typed_d3d9_attribution(const std::filesystem::path& report_path) {
     call(91, {continuation, self, 0xfffffffcu, 0}); // Unmapped high pointer.
     call(57, {continuation, self}, stack_top - 8); // Truncated frame.
     call(57, {continuation, 0, 7, 1});            // Null object skips payload attribution.
+    call(89, {continuation, self, 0x144}); // SetFVF
+    call(83, {continuation, self, 4, 2, 0xfffffffcu, 28}); // Pointer is deliberately outside the guest map.
+    call(83, {continuation, self, 4, 3, 0, 28});
+    call(83, {continuation, self, 4, 2, 0, 20});
+    call(83, {continuation, self, 4, 2, 0}, stack_top - 20); // Missing stride.
     call(91, {continuation, self, shader, 0});
     coverage.fault(&guest, "Authored shader dispatch");
 
     const auto report = read_report(coverage, report_path);
     const auto& ranked = report.at("d3d9_state_blockers");
     const auto& events = report.at("thunk_calls");
-    check(report.at("thunk_call_count") == 22 && report.at("recomp_lookup_misses").empty() &&
-              report.at("function_hits").at(0).at("blockers") == 22 && ranked.size() == 12,
+    check(report.at("thunk_call_count") == 27 && report.at("recomp_lookup_misses").empty() &&
+              report.at("function_hits").at(0).at("blockers") == 27 && ranked.size() == 15,
           "Typed state observations changed the method-level counts");
     check(ranked.at(0) == Json{{"rank", 1}, {"kind", "render_state"}, {"method", "SetRenderState"}, {"slot", 57},
                               {"state", 7}, {"value", 0}, {"hits", 2}, {"first_sequence", 1},
                               {"caller_block", entry + 16}, {"caller_function", entry}, {"caller_rva", 0x1000}} &&
               ranked.at(1).at("kind") == "sampler_state" && ranked.at(1).at("sampler") == 1 && ranked.at(1).at("hits") == 2 &&
               ranked.at(2).at("kind") == "first_shader_opcode" && ranked.at(2).at("hits") == 2 &&
-              ranked.at(3).at("state") == 8 && ranked.at(4).at("sampler") == 2,
+              ranked.at(4).at("state") == 8 && ranked.at(5).at("sampler") == 2,
           "Typed rows did not rank independently by frequency and stable ties");
     check(events.at(1).at("d3d9_detail").at("value") == 42 &&
               events.at(6).at("d3d9_detail").at("kind") == "texture_stage_state" &&
@@ -209,6 +214,16 @@ void verify_typed_d3d9_attribution(const std::filesystem::path& report_path) {
               events.at(8).at("d3d9_detail").at("method") == "CreateCubeTexture" &&
               events.at(9).at("d3d9_detail").at("format") == 22 && events.at(10).at("d3d9_detail").at("format") == 23,
           "Scalar events did not retain their own payload and resource roles");
+    const auto& draw = events.at(22).at("d3d9_detail");
+    check(events.at(21).at("d3d9_detail") ==
+              Json{{"kind", "vertex_format"}, {"method", "SetFVF"}, {"slot", 89}, {"fvf", 0x144}} &&
+          draw == Json{{"kind", "user_primitive"}, {"method", "DrawPrimitiveUP"}, {"slot", 83},
+                       {"primitive_type", 4}, {"primitive_count", 2}, {"vertex_stride", 28}} &&
+          events.at(23).at("d3d9_detail").at("primitive_count") == 3 &&
+          events.at(24).at("d3d9_detail").at("vertex_stride") == 20 &&
+          !events.at(25).contains("d3d9_detail") && events.at(25).at("unimplemented") == true &&
+          ranked.at(3).at("kind") == "user_primitive" && ranked.at(3).at("hits") == 2,
+          "FVF and DrawPrimitiveUP reports lost checked scalar arguments or grouped distinct strides");
     const auto& shader_detail = events.at(11).at("d3d9_detail");
     check(shader_detail == Json{{"kind", "first_shader_opcode"}, {"opcode", 1}, {"shader_stage", "vertex"},
                                {"shader_major", 3}, {"shader_minor", 0}, {"method", "CreateVertexShader"},

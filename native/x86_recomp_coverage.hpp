@@ -69,7 +69,7 @@ private:
         std::uint64_t blockers{};
     };
     enum class ThunkBlocker : std::uint8_t { none, unimplemented, unsupported_d3d9_method };
-    enum class D3d9Kind : std::uint8_t { render_state, sampler_state, texture_stage_state, format, first_shader_opcode };
+    enum class D3d9Kind : std::uint8_t { render_state, sampler_state, texture_stage_state, format, first_shader_opcode, vertex_format, user_primitive };
     struct D3d9Key {
         D3d9Kind kind;
         std::uint32_t selector;
