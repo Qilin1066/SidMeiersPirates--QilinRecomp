@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -64,8 +65,8 @@ DisplaySnapshot primary_display_snapshot() {
 
 class OwnedSurface final : public Win32D3d9Surface {
 public:
-    OwnedSurface(std::shared_ptr<VulkanSurfaceStore> store, std::uint32_t guest_format)
-        : store(std::move(store)), guest_format(guest_format) {}
+    OwnedSurface(std::shared_ptr<VulkanSurfaceStore> store, const Win32D3d9SurfaceDesc& desc)
+        : store(std::move(store)), guest_format(desc.format), implicit_color(desc.implicit_color && !desc.depth_stencil) {}
 
     ~OwnedSurface() override {
         if (id != VulkanSurfaceId{}) {
@@ -76,6 +77,7 @@ public:
     std::shared_ptr<VulkanSurfaceStore> store;
     VulkanSurfaceId id{};
     const std::uint32_t guest_format;
+    const bool implicit_color;
     bool initialized{};
 };
 
@@ -303,9 +305,59 @@ std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease colo
     return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
 }
 
+std::uint32_t VulkanD3d9TransferQueue::read_bgra(const vk::raii::PhysicalDevice& physical,
+                                                const VulkanSurface& surface, std::span<std::byte> pixels) {
+    vk::raii::DeviceMemory storage{nullptr};
+    const auto buffer = device_.createBuffer({.size = pixels.size(), .usage = vk::BufferUsageFlagBits::eTransferDst});
+    const auto required = buffer.getMemoryRequirements();
+    const auto properties = physical.getMemoryProperties();
+    bool coherent = false;
+    for (std::uint32_t type = 0; type < properties.memoryTypeCount; ++type) {
+        const auto flags = properties.memoryTypes[type].propertyFlags;
+        if ((required.memoryTypeBits & (1u << type)) && (flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+            storage = device_.allocateMemory({.allocationSize = required.size, .memoryTypeIndex = type});
+            coherent = static_cast<bool>(flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+            break;
+        }
+    }
+    if (!*storage) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    }
+    buffer.bindMemory(*storage, 0);
+    const auto extent = surface.description().extent;
+    const auto status = submit_surface_work(device_, queue_, *pool_, [&](const vk::raii::CommandBuffer& command) {
+        constexpr auto layout = Layout::eTransferSrcOptimal;
+        const auto source = surface_barrier(surface, layout, Stage::eCopy, Access::eTransferRead, true, true);
+        command.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &source});
+        const vk::BufferImageCopy region{.imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+            .imageExtent = {extent.width, extent.height, 1}};
+        command.copyImageToBuffer(surface.image(), layout, *buffer, region);
+        const auto idle = surface_barrier(surface, layout, Stage::eCopy, Access::eTransferRead, true, false);
+        constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+            .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
+        command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host,
+                                  .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &idle});
+    });
+    if (status != S_OK) {
+        return status;
+    }
+    const auto* mapped = storage.mapMemory(0, VK_WHOLE_SIZE);
+    try {
+        if (!coherent) {
+            device_.invalidateMappedMemoryRanges(vk::MappedMemoryRange{.memory = *storage, .size = VK_WHOLE_SIZE});
+        }
+        std::memcpy(pixels.data(), mapped, pixels.size());
+    } catch (...) {
+        storage.unmapMemory();
+        throw;
+    }
+    storage.unmapMemory();
+    return S_OK;
+}
+
 VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                                        Schedule schedule)
-    : store_(std::make_shared<VulkanSurfaceStore>(physical, device)), schedule_(std::move(schedule)) {
+    : physical_(physical), store_(std::make_shared<VulkanSurfaceStore>(physical, device)), schedule_(std::move(schedule)) {
     if (!schedule_) {
         throw std::invalid_argument("Vulkan D3D9 surfaces require a scheduler");
     }
@@ -313,7 +365,7 @@ VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical,
 
 VulkanD3d9Surfaces::VulkanD3d9Surfaces(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                                        std::uint32_t transfer_queue_family)
-    : store_(std::make_shared<VulkanSurfaceStore>(physical, device)),
+    : physical_(physical), store_(std::make_shared<VulkanSurfaceStore>(physical, device)),
       transfer_queue_(std::make_unique<VulkanD3d9TransferQueue>(device, transfer_queue_family)) {}
 
 std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32D3d9SurfaceDesc& description) {
@@ -321,7 +373,7 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
     if (!surface_desc) {
         return nullptr;
     }
-    auto surface = std::make_unique<OwnedSurface>(store_, description.format);
+    auto surface = std::make_unique<OwnedSurface>(store_, description);
     try {
         surface->id = store_->create(*surface_desc);
     } catch (const vk::FormatNotSupportedError&) {
@@ -375,6 +427,42 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9
     return static_cast<std::uint32_t>(E_OUTOFMEMORY);
 }
 
+std::optional<std::uint32_t> VulkanD3d9Surfaces::capture_frame(const Win32D3d9Surface& color,
+                                                             Win32D3d9Frame& frame) try {
+    if (!transfer_queue_) {
+        return {};
+    }
+    const auto image = acquire_surface(color);
+    if (!image) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    const auto& surface = static_cast<const OwnedSurface&>(color);
+    const auto& description = image->description();
+    if (!surface.implicit_color || !surface.initialized || description.format != vk::Format::eB8G8R8A8Unorm) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    const auto [width, height] = description.extent;
+    const auto size = Win32D3d9Frame::bgra_size(width, height);
+    if (!size) {
+        return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+    }
+    Win32D3d9Frame captured{.width = width, .height = height, .guest_format = surface.guest_format,
+                            .bgra = std::vector<std::byte>(*size)};
+    const auto status = transfer_queue_->read_bgra(physical_, *image, captured.bgra);
+    if (status == S_OK) {
+        frame = std::move(captured);
+    }
+    return status;
+} catch (const vk::DeviceLostError&) {
+    return static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+} catch (const vk::OutOfDeviceMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::OutOfHostMemoryError&) {
+    return static_cast<std::uint32_t>(E_OUTOFMEMORY);
+} catch (const vk::SystemError&) {
+    return static_cast<std::uint32_t>(E_FAIL);
+}
+
 std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
                                              const Win32D3d9StretchRect& request) {
     auto* from = dynamic_cast<OwnedSurface*>(&source);
@@ -423,6 +511,12 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
 
 std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, std::uint32_t arena_size,
                                                   std::shared_ptr<VulkanValidationLog> validation) {
+    return make_vulkan_d3d9_bridge(arena_address, arena_size, std::move(validation), {});
+}
+
+std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, std::uint32_t arena_size,
+                                                  std::shared_ptr<VulkanValidationLog> validation,
+                                                  Win32D3d9FrameSink frame_sink) {
     auto owner = std::make_shared<HeadlessD3d9Device>(std::move(validation));
     const auto properties = owner->physical.getProperties();
     const auto name_end = std::ranges::find(properties.deviceName, '\0');
@@ -435,7 +529,7 @@ std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(std::uint32_t arena_address, 
     auto* surfaces = &*owner->surfaces;
     std::shared_ptr<Win32D3d9Backend> backend(std::move(owner), surfaces);
     return std::make_shared<Win32D3d9>(arena_address, arena_size, std::move(backend), std::move(adapter),
-                                      std::move(display.modes), display.current);
+                                      std::move(display.modes), display.current, std::move(frame_sink));
 }
 
 } // namespace pirates::smoke

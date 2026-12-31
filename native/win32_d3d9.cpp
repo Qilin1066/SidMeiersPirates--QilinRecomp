@@ -68,6 +68,7 @@ constexpr auto create_device = offsetof(IDirect3D9Vtbl, CreateDevice) / sizeof(v
 constexpr auto get_factory = offsetof(IDirect3DDevice9Vtbl, GetDirect3D) / sizeof(void*);
 constexpr auto create_target = offsetof(IDirect3DDevice9Vtbl, CreateRenderTarget) / sizeof(void*);
 constexpr auto create_depth = offsetof(IDirect3DDevice9Vtbl, CreateDepthStencilSurface) / sizeof(void*);
+constexpr auto present_frame = offsetof(IDirect3DDevice9Vtbl, Present) / sizeof(void*);
 constexpr auto get_back_buffer = offsetof(IDirect3DDevice9Vtbl, GetBackBuffer) / sizeof(void*);
 constexpr auto get_target = offsetof(IDirect3DDevice9Vtbl, GetRenderTarget) / sizeof(void*);
 constexpr auto get_depth = offsetof(IDirect3DDevice9Vtbl, GetDepthStencilSurface) / sizeof(void*);
@@ -106,6 +107,7 @@ constexpr std::array device_methods{
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
                                      Method{get_desc, 2, "GetDesc"}};
 constexpr Method create_factory{0, 1, "Direct3DCreate9"};
+constexpr Method present_method{present_frame, 5, "Present"};
 
 struct Thunk {
     Interface type;
@@ -124,12 +126,15 @@ std::optional<Thunk> decode(std::uint32_t address) noexcept {
     return Thunk{static_cast<Interface>(index), slot};
 }
 
-const Method* method(Thunk thunk) noexcept {
+const Method* method(Thunk thunk, bool presents = false) noexcept {
     if (thunk.type == Interface::exports) {
         return &create_factory;
     }
     if (thunk.slot < common_methods.size()) {
         return &common_methods[thunk.slot];
+    }
+    if (presents && thunk.type == Interface::device && thunk.slot == present_frame) {
+        return &present_method;
     }
     std::span<const Method> methods = factory_methods;
     if (thunk.type == Interface::device) {
@@ -200,9 +205,10 @@ class Win32D3d9::Impl {
 public:
     Impl(std::uint32_t address, std::uint32_t size, std::shared_ptr<Win32D3d9Backend> backend,
          Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
-         std::optional<Win32D3d9DisplayMode> current_display_mode)
+         std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink)
         : arena_begin_(address), arena_end_(std::uint64_t{address} + size), next_(address), backend_(std::move(backend)),
-          adapter_(std::move(adapter)), display_modes_(std::move(display_modes)), current_display_mode_(current_display_mode) {
+          adapter_(std::move(adapter)), display_modes_(std::move(display_modes)), current_display_mode_(current_display_mode),
+          frame_sink_(std::move(frame_sink)) {
         if (!address || address % 4 || !size || size % 4 || arena_end_ > 0xf1000000u || !backend_) {
             throw std::invalid_argument("D3D9 bridge requires a dedicated writable guest arena and a backend");
         }
@@ -211,7 +217,9 @@ public:
         }
     }
 
-    std::uint32_t dispatch(Thunk thunk, Args args, const X86Memory& memory);
+    std::uint32_t dispatch(Thunk thunk, Args args, const X86Memory& memory, Win32D3d9Frame* frame = nullptr);
+    std::uint32_t present(Thunk thunk, Args args, const X86Memory& memory);
+    [[nodiscard]] bool has_frame_sink() const noexcept { return static_cast<bool>(frame_sink_); }
 
 private:
     std::span<std::byte> output(const X86Memory& memory, std::uint32_t address, std::size_t size) const;
@@ -234,8 +242,11 @@ private:
     Win32D3d9AdapterIdentity adapter_;
     const std::vector<Win32D3d9DisplayMode> display_modes_;
     const std::optional<Win32D3d9DisplayMode> current_display_mode_;
+    const Win32D3d9FrameSink frame_sink_;
     std::unordered_map<std::uint32_t, Object> objects_;
     std::mutex dispatch_mutex_;
+    std::recursive_mutex present_mutex_;
+    bool delivering_frame_{};
 };
 
 std::span<std::byte> Win32D3d9::Impl::output(const X86Memory& memory, std::uint32_t address, std::size_t size) const {
@@ -476,7 +487,31 @@ std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene,
                                   {source_rect, destination_rect, filter});
 }
 
-std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory& memory) {
+std::uint32_t Win32D3d9::Impl::present(Thunk thunk, Args args, const X86Memory& memory) {
+    const std::lock_guard delivery_lock(present_mutex_);
+    if (delivering_frame_) {
+        return invalid_call;
+    }
+    Win32D3d9Frame frame;
+    const auto status = dispatch(thunk, args, memory, &frame);
+    if (status != S_OK) {
+        return status;
+    }
+    delivering_frame_ = true;
+    bool delivered = false;
+    try {
+        delivered = frame_sink_(std::move(frame));
+    } catch (const std::bad_alloc&) {
+        delivering_frame_ = false;
+        throw;
+    } catch (...) {
+        // A failed consumer cannot acknowledge the guest's frame.
+    }
+    delivering_frame_ = false;
+    return delivered ? S_OK : static_cast<std::uint32_t>(D3DERR_DEVICELOST);
+}
+
+std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory& memory, Win32D3d9Frame* frame) {
     const std::lock_guard lock(dispatch_mutex_);
     if (thunk.type == Interface::exports) {
         return (args[0] & 0x7fffffffu) == 32 ? publish({.type = Interface::factory}, memory) : 0;
@@ -685,6 +720,24 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         case get_target: return args[1] == 0 ? get_attachment(object, 0, args[2], memory) : invalid_call;
         case get_depth: return get_attachment(object, 1, args[1], memory);
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
+        case present_frame: {
+            if (!frame || object.inside_scene || !object.attachments[0] || args[1] || args[2] || args[3] || args[4]) {
+                return invalid_call;
+            }
+            constexpr auto unavailable = static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+            const auto& attachment = objects_.at(object.attachments[0]);
+            const auto& desc = attachment.description;
+            const auto size = Win32D3d9Frame::bgra_size(desc.width, desc.height);
+            if (!size) {
+                return unavailable;
+            }
+            const auto status = backend_->capture_frame(*attachment.surface, *frame).value_or(unavailable);
+            if (status != S_OK) {
+                return status;
+            }
+            return frame->width == desc.width && frame->height == desc.height && frame->guest_format == desc.format &&
+                   frame->bgra.size() == *size ? S_OK : invalid_call;
+        }
         case begin_scene:
         case end_scene: {
             const bool entering = thunk.slot == begin_scene;
@@ -729,8 +782,14 @@ Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std:
 Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
                      Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
                      std::optional<Win32D3d9DisplayMode> current_display_mode)
+    : Win32D3d9(arena_address, arena_size, std::move(backend), std::move(adapter), std::move(display_modes),
+                current_display_mode, {}) {}
+
+Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+                     Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
+                     std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink)
     : impl_(std::make_unique<Impl>(arena_address, arena_size, std::move(backend), std::move(adapter),
-                                  std::move(display_modes), current_display_mode)) {}
+                                  std::move(display_modes), current_display_mode, std::move(frame_sink))) {}
 
 Win32D3d9::~Win32D3d9() = default;
 
@@ -749,12 +808,15 @@ std::optional<Win32ThunkDescription> Win32D3d9::describe(std::uint32_t address) 
 
 bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
     const auto thunk = decode(thread.eip);
-    const auto* entry = thunk ? method(*thunk) : nullptr;
+    const auto* entry = thunk ? method(*thunk, impl_->has_frame_sink()) : nullptr;
     if (!entry) {
         return false;
     }
     x86_abi::stdcall(thread, memory, entry->args, [&](Args args) -> std::uint32_t {
         try {
+            if (entry == &present_method) {
+                return impl_->present(*thunk, args, memory);
+            }
             return impl_->dispatch(*thunk, args, memory);
         } catch (const X86MemoryFault&) {
             if (thunk->type == Interface::factory &&

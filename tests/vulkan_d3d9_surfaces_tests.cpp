@@ -50,6 +50,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
     const X86Memory memory(regions);
 
     std::optional<VulkanD3d9Blit> queued;
+    std::vector<Win32D3d9Frame> frames;
     unsigned scheduled{};
     const auto capture = [&](VulkanD3d9Blit blit) -> std::uint32_t {
         require(blit.source->description().format == vk::Format::eB8G8R8A8Unorm &&
@@ -66,7 +67,8 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
         return S_OK;
     };
     auto bridge = owning_bridge_validation
-        ? make_vulkan_d3d9_bridge(base + arena_offset, arena_size, owning_bridge_validation)
+        ? make_vulkan_d3d9_bridge(base + arena_offset, arena_size, owning_bridge_validation,
+                                  [&](Win32D3d9Frame frame) { frames.push_back(std::move(frame)); return true; })
         : std::make_shared<Win32D3d9>(base + arena_offset, arena_size,
                                      std::make_shared<VulkanD3d9Surfaces>(physical, device, capture));
     Win32Thunks thunks(std::filesystem::current_path(), {}, {}, {.d3d9 = std::move(bridge)});
@@ -119,16 +121,31 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 const auto paired_depth = get(destination_out);
                 require(paired_color != 0 && call(method(paired_color, 12), {paired_color, description_out}) == S_OK &&
                             get(description_out) == format, "Owned Vulkan surface lost its guest color format");
+                const auto before = frames.size();
+                require(call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) == S_OK &&
+                            call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) == S_OK && frames.size() == before + 2,
+                        "Implicit surface did not deliver both guest Presents");
                 require(paired_color != 0 && paired_depth != 0 && paired_color != paired_depth &&
                             call(method(paired_device, 2), {paired_device}) == 2 &&
                             call(method(paired_color, 2), {paired_color}) == 0 &&
                             call(method(paired_depth, 2), {paired_depth}) == 0,
                         "Owned implicit surfaces did not release their device pins");
+                const auto alpha = format == D3DFMT_X8R8G8B8 ? std::byte{0xff} : std::byte{0};
+                for (std::size_t index = before; index < frames.size(); ++index) {
+                    const auto& frame = frames[index];
+                    require(frame.width == 4 && frame.height == 4 && frame.guest_format == format &&
+                                frame.bgra.size() == sizeof(Pixels), "Presented frame lost format, shape or size after release");
+                    for (std::size_t byte = 0; byte < frame.bgra.size(); ++byte) {
+                        require(frame.bgra[byte] == (byte % 4 == 3 ? alpha : std::byte{0}),
+                                "Guest Present returned incorrect raw Vulkan BGRA bytes");
+                    }
+                }
                 for (std::size_t index = 0; index < paired.size(); ++index) {
                     put(parameters + 4 * static_cast<std::uint32_t>(index), 0);
                 }
             }
             std::puts("PASS: owned Vulkan CreateDevice published and released windowed A8 (0x20) and X8 (0x24) attachments");
+            std::puts("PASS: opt-in guest Present delivered four exact owned A8/X8 Vulkan BGRA frames");
         } else {
             std::puts("SKIP: owned D3D9 implicit attachment profile requires X8 desktop, BGRA8 and D24S8");
         }
@@ -418,6 +435,28 @@ void verify_implicit_color_alpha(const vk::raii::PhysicalDevice& physical, const
                 "Implicit A8/X8 raw BGRA alpha did not match transparent/opaque semantics");
     }
     std::puts("PASS: exact 16 transparent A8 and 16 opaque X8 raw Vulkan BGRA texels");
+
+    const auto paint_commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
+    const auto& paint = paint_commands.front();
+    const auto& opaque = *surfaces.back();
+    paint.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    image_barrier(paint, opaque, Layout::eGeneral, Layout::eTransferDstOptimal,
+                  Stage::eAllCommands, Access::eMemoryWrite, Stage::eClear, Access::eTransferWrite);
+    constexpr vk::ClearColorValue red{.float32 = std::array{1.0f, 0.0f, 0.0f, 1.0f}};
+    paint.clearColorImage(opaque.image(), Layout::eTransferDstOptimal, red, opaque.range());
+    image_barrier(paint, opaque, Layout::eTransferDstOptimal, Layout::eGeneral,
+                  Stage::eClear, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+    paint.end();
+    submit(device, family, paint);
+    Win32D3d9Frame capture;
+    require(backend.capture_frame(*x8, capture) == S_OK && capture.bgra.size() == sizeof(Pixels),
+            "Production Vulkan frame capture failed for a known non-black surface");
+    Pixels red_pixels{};
+    std::memcpy(red_pixels.data(), capture.bgra.data(), capture.bgra.size());
+    for (const auto pixel : red_pixels) {
+        require(pixel == 0xffff0000u, "Production capture lost Vulkan BGRA channel order or source data");
+    }
+    std::puts("PASS: production frame capture read 16 authored opaque red Vulkan BGRA pixels");
 }
 
 void run(const std::shared_ptr<VulkanValidationLog>& validation) {

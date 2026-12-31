@@ -26,6 +26,9 @@ constexpr auto bad_pointer = static_cast<std::uint32_t>(E_POINTER);
 constexpr std::uint32_t adapter_identifier_size = 1100;
 constexpr std::uint32_t multithreaded_software = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED;
 static_assert(multithreaded_software == 0x24);
+static_assert(Win32D3d9Frame::bgra_size(4, 3) == 48 && Win32D3d9Frame::bgra_size(8192, 4096) == 128u * 1024u * 1024u);
+static_assert(!Win32D3d9Frame::bgra_size(0, 3) && !Win32D3d9Frame::bgra_size(8192, 4097) &&
+              !Win32D3d9Frame::bgra_size(0xffffffffu, 0xffffffffu));
 
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -72,6 +75,18 @@ struct ProbeBackend final : Win32D3d9Backend {
         return pair_result;
     }
 
+    std::optional<std::uint32_t> capture_frame(const Win32D3d9Surface& color, Win32D3d9Frame& frame) override {
+        ++frame_captures;
+        const auto& desc = static_cast<const ProbeSurface&>(color).description;
+        check(desc.implicit_color && !desc.depth_stencil, "Capture received a non-backbuffer surface");
+        if (capture_result == S_OK) {
+            frame = {desc.width, desc.height, desc.format,
+                     std::vector<std::byte>(malform_capture ? 1u : *Win32D3d9Frame::bgra_size(desc.width, desc.height),
+                                            std::byte{0x2b})};
+        }
+        return capture_result;
+    }
+
     std::uint32_t stretch_rect(Win32D3d9Surface& source, Win32D3d9Surface& destination,
                                const Win32D3d9StretchRect& request) override {
         ++calls;
@@ -102,10 +117,13 @@ struct ProbeBackend final : Win32D3d9Backend {
     std::size_t calls{};
     std::size_t creations{};
     std::size_t pair_clears{};
+    std::size_t frame_captures{};
     bool offer_pair{};
     bool offer_opaque_pair{};
     bool fail_depth{};
+    bool malform_capture{};
     std::uint32_t pair_result{};
+    std::uint32_t capture_result{};
     mutable std::size_t format_queries{};
     std::uint32_t color_format = D3DFMT_A8R8G8B8;
     std::uint32_t depth_format = D3DFMT_D24S8;
@@ -142,9 +160,10 @@ public:
         put(parameters + 32, 1);
     }
 
-    Fixture(std::vector<Win32D3d9DisplayMode> modes, Win32D3d9DisplayMode current, std::uint32_t arena_capacity = 4096)
+    Fixture(std::vector<Win32D3d9DisplayMode> modes, Win32D3d9DisplayMode current, std::uint32_t arena_capacity = 4096,
+            Win32D3d9FrameSink frame_sink = {})
         : graphics(std::make_shared<Win32D3d9>(arena, arena_capacity, backend, Win32D3d9AdapterIdentity{},
-                                              std::move(modes), current)),
+                                              std::move(modes), current, std::move(frame_sink))),
           thunks(std::filesystem::temp_directory_path(), {}, {}, {.d3d9 = graphics}) {
         put(parameters + 32, 1);
     }
@@ -945,6 +964,8 @@ void verify_implicit_attachment_pair() {
     check(create(guest, factory) == S_OK && guest.backend->pair_clears == 2 && guest.backend->live == 2,
           "CreateDevice did not initialize both implicit attachments");
     const auto device = guest.get(guest.out);
+    check(guest.refuses(guest.entry(device, 17)) && guest.backend->frame_captures == 0,
+          "A bridge with no frame sink dispatched Present");
     check(guest.get(guest.parameters - 4) == invalid_output && guest.get(guest.parameters + 56) == invalid_output,
           "CreateDevice wrote past the explicit presentation parameters");
     for (std::uint32_t index = 0; index < params.size(); ++index) {
@@ -984,7 +1005,24 @@ void verify_implicit_attachment_pair() {
           low_arena.method(low_factory, 2, {}) == 0, "Arena rollback did not restore explicit surface and device slots");
     std::puts("PASS: windowed implicit attachment publication, stable retrieval, release and rollback");
 
-    Fixture opaque({}, current);
+    Fixture* sink_guest = nullptr;
+    std::uint32_t sink_device = 0;
+    std::uint32_t sink_backbuffer = 0;
+    bool sink_accepts = true;
+    bool sink_reentered = false;
+    std::vector<Win32D3d9Frame> received;
+    Fixture opaque({}, current, 4096, [&](Win32D3d9Frame frame) {
+        constexpr auto alternate_stack = Fixture::stack + 0x100;
+        constexpr auto alternate_out = Fixture::out + 0x20;
+        auto& callback_guest = *sink_guest;
+        sink_reentered = callback_guest.method(sink_device, 18, {0, 0, D3DBACKBUFFER_TYPE_MONO, alternate_out},
+                                               alternate_stack) == S_OK && callback_guest.get(alternate_out) == sink_backbuffer &&
+                         callback_guest.method(sink_backbuffer, 2, {}, alternate_stack) == 1 &&
+                         callback_guest.method(sink_device, 17, {0, 0, 0, 0}, alternate_stack) == invalid_call;
+        received.push_back(std::move(frame));
+        return sink_accepts;
+    });
+    sink_guest = &opaque;
     configure(opaque);
     opaque.put(opaque.parameters + 8, D3DFMT_X8R8G8B8);
     const auto opaque_factory = opaque.factory();
@@ -1017,9 +1055,11 @@ void verify_implicit_attachment_pair() {
     check(create(opaque, opaque_factory, multithreaded_software) == S_OK && opaque.backend->pair_clears == 1,
           "Windowed X8/D24S8 pair rejected multithreaded software vertex processing");
     const auto opaque_device = opaque.get(opaque.out);
+    sink_device = opaque_device;
     check(opaque.method(opaque_device, 18, {0, 0, D3DBACKBUFFER_TYPE_MONO, opaque.out}) == S_OK,
           "Windowed X8 backbuffer could not be retrieved");
     const auto opaque_color = opaque.get(opaque.out);
+    sink_backbuffer = opaque_color;
     check(opaque.method(opaque_color, 12, {opaque.scratch}) == S_OK && opaque.get(opaque.scratch) == D3DFMT_X8R8G8B8,
           "Opaque backbuffer exposed A8 or lost its D3D9 format");
     const auto a8 = opaque.make_surface(opaque_device, D3DFMT_A8R8G8B8);
@@ -1056,9 +1096,40 @@ void verify_implicit_attachment_pair() {
     }
     check(opaque.backend->creations == 3 + workers.size() * iterations && opaque.backend->live == 3,
           "Concurrent dispatch lost a backend allocation or leaked a surface");
+
+    opaque.put(opaque.parameters + 36, 0);
+    const auto attachmentless_device = opaque.device(opaque_factory);
+    check(opaque.method(attachmentless_device, 17, {0, 0, 0, 0}) == invalid_call &&
+          opaque.method(attachmentless_device, 2, {}) == 0, "Present accepted a device without an implicit backbuffer");
+    opaque.put(opaque.parameters + 36, 1);
+    for (std::uint32_t index = 0; index < 4; ++index) {
+        check(opaque.method(opaque_device, 17, {index == 0, index == 1, index == 2, index == 3}) == invalid_call,
+              "Present accepted a rectangle, override window or dirty region");
+    }
+    check(opaque.method(opaque_device, 41, {}) == S_OK &&
+          opaque.method(opaque_device, 17, {0, 0, 0, 0}) == invalid_call && opaque.method(opaque_device, 42, {}) == S_OK &&
+          opaque.backend->frame_captures == 0, "Present inside BeginScene performed a capture");
+    const auto present = [&] { return opaque.method(opaque_device, 17, {0, 0, 0, 0}); };
+    opaque.backend->capture_result = not_available;
+    check(present() == not_available && received.empty(), "A failed capture delivered a frame to the sink");
+    opaque.backend->capture_result = S_OK;
+    opaque.backend->malform_capture = true;
+    check(present() == invalid_call && received.empty(), "A malformed capture reached the sink");
+    opaque.backend->malform_capture = false;
+    check(present() == S_OK && sink_reentered && received.size() == 1 && opaque.backend->frame_captures == 3,
+          "Present did not deliver exactly once or allow a separate-stack COM query");
+    sink_accepts = false;
+    check(present() == static_cast<std::uint32_t>(D3DERR_DEVICELOST) && received.size() == 2 && sink_reentered,
+          "Present reported success after sink rejection");
     check(opaque.method(a8, 2, {}) == 0 && opaque.method(opaque_color, 2, {}) == 0 &&
           opaque.method(opaque_device, 2, {}) == 0 && opaque.method(opaque_factory, 2, {}) == 0 &&
           !opaque.backend->live, "The opaque implicit profile leaked its attachment pair");
+    for (const auto& frame : received) {
+        check(frame.width == 4 && frame.height == 3 && frame.guest_format == D3DFMT_X8R8G8B8 &&
+              frame.bgra.size() == 4 * 4 * 3 && std::ranges::all_of(frame.bgra, [](auto b) { return b == std::byte{0x2b}; }),
+              "The sink's owned bytes did not survive guest resource teardown");
+    }
+    std::puts("PASS: opt-in Present owns frames through release, rejects recursion and allows separate-stack COM queries");
     std::puts("PASS: windowed X8 attachment identity, scoped capability, transfer rejection and 512 concurrent iterations");
 }
 

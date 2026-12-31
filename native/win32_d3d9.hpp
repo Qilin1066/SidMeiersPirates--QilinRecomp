@@ -2,6 +2,7 @@
 
 #include "win32_thunks.hpp"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,30 @@ struct Win32D3d9StretchRect {
     Win32D3d9Filter filter;
 };
 
+struct Win32D3d9Frame {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::uint32_t guest_format{};
+    std::vector<std::byte> bgra; // Tightly packed, top-to-bottom rows.
+
+    [[nodiscard]] static constexpr std::optional<std::size_t> bgra_size(std::uint32_t width,
+                                                                        std::uint32_t height) noexcept {
+        constexpr std::uint64_t bytes_per_pixel = 4;
+        constexpr std::uint64_t max_frame_bytes = 128u * 1024u * 1024u;
+        const auto pixels = std::uint64_t{width} * height;
+        if (!pixels || pixels > max_frame_bytes / bytes_per_pixel) {
+            return {};
+        }
+        return static_cast<std::size_t>(pixels * bytes_per_pixel);
+    }
+};
+
+// A sink owns the frame passed to it. Calls are synchronous and serialized for
+// this bridge and run outside its dispatch mutex. Recursive Present on the same
+// bridge fails. A sink can make another COM call using its own guest stack.
+// A sink must not wait for another thread to Present through the same bridge.
+using Win32D3d9FrameSink = std::function<bool(Win32D3d9Frame)>;
+
 class Win32D3d9Surface {
 public:
     virtual ~Win32D3d9Surface() = default;
@@ -64,14 +89,15 @@ public:
     [[nodiscard]] virtual bool supports_attachment_pair(std::uint32_t, std::uint32_t) const { return false; }
     // Nullopt indicates that this backend has no paired-attachment operation.
     virtual std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface&, Win32D3d9Surface&) { return {}; }
+    virtual std::optional<std::uint32_t> capture_frame(const Win32D3d9Surface&, Win32D3d9Frame&) { return {}; }
 };
 
 // The bridge serializes dispatch to its dedicated writable x86 arena and backend.
 // The backend must be exclusive to the bridge during dispatch and must not reenter it.
 // Concurrent callers keep their object references live and use stacks and outputs disjoint
 // from each other and from the arena. The bridge and memory must outlive all calls.
-// An opted-in backend can provide implicit windowed attachments. The bridge
-// has no swapchain presentation, textures, or raster pipeline.
+// An opted-in backend can provide implicit windowed attachments and deliver a
+// host-owned frame to an explicit sink. The bridge has no swapchain, textures or raster pipeline.
 class Win32D3d9 {
 public:
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend);
@@ -82,6 +108,9 @@ public:
     Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
               Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
               std::optional<Win32D3d9DisplayMode> current_display_mode);
+    Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<Win32D3d9Backend> backend,
+              Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
+              std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink);
     ~Win32D3d9();
     Win32D3d9(const Win32D3d9&) = delete;
     Win32D3d9& operator=(const Win32D3d9&) = delete;

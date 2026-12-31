@@ -29,6 +29,9 @@ public:
         vk::ClearDepthStencilValue depth_value = {1.0f, 0});
 
 private:
+    friend class VulkanD3d9Surfaces;
+    [[nodiscard]] std::uint32_t read_bgra(const vk::raii::PhysicalDevice& physical, const VulkanSurface& surface,
+                                          std::span<std::byte> pixels);
     const vk::raii::Device& device_;
     vk::raii::Queue queue_;
     vk::raii::CommandPool pool_;
@@ -54,10 +57,12 @@ public:
     [[nodiscard]] bool supports_surface_format(std::uint32_t format, bool depth_stencil) const override;
     [[nodiscard]] bool supports_attachment_pair(std::uint32_t color, std::uint32_t depth) const override;
     std::optional<std::uint32_t> clear_attachment_pair(Win32D3d9Surface& color, Win32D3d9Surface& depth) override;
+    std::optional<std::uint32_t> capture_frame(const Win32D3d9Surface& color, Win32D3d9Frame& frame) override;
     // Acquire an image created by this backend. Keep its device alive through the lease.
     [[nodiscard]] VulkanSurfaceLease acquire_surface(const Win32D3d9Surface& surface) const;
 
 private:
+    const vk::raii::PhysicalDevice& physical_;
     std::shared_ptr<VulkanSurfaceStore> store_;
     Schedule schedule_;
     std::unique_ptr<VulkanD3d9TransferQueue> transfer_queue_;
@@ -68,5 +73,8 @@ private:
 // binds Win32D3d9::imports(), and installs the result in Win32ThunkOptions.
 [[nodiscard]] std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(
     std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<VulkanValidationLog> validation = {});
+[[nodiscard]] std::shared_ptr<Win32D3d9> make_vulkan_d3d9_bridge(
+    std::uint32_t arena_address, std::uint32_t arena_size, std::shared_ptr<VulkanValidationLog> validation,
+    Win32D3d9FrameSink frame_sink);
 
 } // namespace pirates::smoke
