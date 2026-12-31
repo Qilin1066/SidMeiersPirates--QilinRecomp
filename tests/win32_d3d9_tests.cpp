@@ -205,26 +205,30 @@ struct DrawProbeBackend final : ProbeBackend, Win32D3d9DrawBackend {
 };
 
 struct ExplicitClearProbeBackend final : ProbeBackend, Win32D3d9ExplicitClearBackend {
-    [[nodiscard]] bool supports_explicit_alpha_depth_clear() const override { return offer_explicit; }
+    [[nodiscard]] bool supports_explicit_alpha_depth_clear(std::uint32_t format) const override {
+        return explicit_depth_format != 0 && format == explicit_depth_format;
+    }
 
     std::uint32_t clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
-                                             std::uint32_t argb, float z) override {
+        std::uint32_t argb, float z, std::optional<std::uint8_t> stencil) override {
         const auto& target = static_cast<const ProbeSurface&>(color).description;
         const auto& zbuffer = static_cast<const ProbeSurface&>(depth).description;
         check(!target.implicit_color && target.format == D3DFMT_A8 &&
-                  zbuffer.depth_stencil && zbuffer.format == D3DFMT_D16,
+                  zbuffer.depth_stencil && zbuffer.format == explicit_depth_format,
               "Explicit clear did not select the standalone alpha/depth surfaces");
         ++clears;
         last_argb = argb;
         last_z = z;
+        last_stencil = stencil;
         return clear_result;
     }
 
-    bool offer_explicit{};
+    std::uint32_t explicit_depth_format{};
     std::size_t clears{};
     std::uint32_t clear_result{};
     std::uint32_t last_argb{};
     float last_z{};
+    std::optional<std::uint8_t> last_stencil;
 };
 
 class Fixture {
@@ -1012,9 +1016,11 @@ void verify_standalone_d24x8_depth() {
     std::puts("PASS: standalone D24X8 reports exact depth-only format, descriptor and transfer roles");
 }
 
-void verify_explicit_alpha_depth_clear() {
+void verify_explicit_alpha_depth_clear(std::uint32_t depth_format) {
     constexpr std::uint32_t alpha = D3DFMT_A8;
-    constexpr std::uint32_t depth16 = D3DFMT_D16;
+    constexpr std::uint32_t color_depth = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER;
+    constexpr std::uint32_t color_depth_stencil = color_depth | D3DCLEAR_STENCIL;
+    constexpr std::array<std::uint32_t, 3> explicit_depth_formats{D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D24X8};
     constexpr auto missing = static_cast<std::uint32_t>(D3DERR_NOTFOUND);
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
     const auto pair = [](Fixture& guest, std::uint32_t factory, std::uint32_t format) {
@@ -1024,20 +1030,22 @@ void verify_explicit_alpha_depth_clear() {
         Fixture unsupported(desktop, std::make_shared<ExplicitClearProbeBackend>());
         const auto factory = unsupported.factory();
         const auto device = unsupported.device(factory);
-        check(pair(unsupported, factory, depth16) == not_available, "Disabled explicit clear claimed the alpha/depth pair");
+        check(pair(unsupported, factory, depth_format) == not_available, "Disabled explicit clear claimed the alpha/depth pair");
         for (const auto slot : {37u, 39u, 43u}) {
             check(unsupported.refuses(unsupported.entry(device, slot)), "Disabled backend resolved an explicit attachment slot");
         }
     }
     auto backend = std::make_shared<ExplicitClearProbeBackend>();
-    backend->offer_explicit = true;
+    backend->explicit_depth_format = depth_format;
     backend->offer_pair = true;
     backend->offer_opaque_pair = true;
     Fixture guest(desktop, backend);
     const auto factory = guest.factory();
-    check(pair(guest, factory, depth16) == S_OK && pair(guest, factory, D3DFMT_D24S8) == not_available &&
-              pair(guest, factory, D3DFMT_D24X8) == not_available &&
-              guest.method(factory, 9, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, alpha, 1}) == not_available &&
+    for (const auto format : explicit_depth_formats) {
+        check(pair(guest, factory, format) == (format == depth_format ? S_OK : not_available),
+              "Factory explicit alpha pair did not follow the independent backend depth capability");
+    }
+    check(guest.method(factory, 9, {0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, alpha, 1}) == not_available &&
               !backend->creations,
           "Explicit alpha/depth pair was advertised as an implicit or unverified format");
     constexpr std::array<std::uint32_t, 14> params{
@@ -1061,6 +1069,14 @@ void verify_explicit_alpha_depth_clear() {
     const auto implicit_color = guest.get(guest.out);
     check(depth_get() == S_OK, "Missing implicit depth surface");
     const auto implicit_depth = guest.get(guest.out);
+    for (const auto unsupported : explicit_depth_formats) {
+        if (unsupported != depth_format) {
+            const auto rejected = guest.make_surface(device, unsupported, true);
+            check(depth_set(rejected) == invalid_call && depth_get() == S_OK && guest.get(guest.out) == implicit_depth &&
+                      guest.method(implicit_depth, 2, {}) == 1 && guest.method(rejected, 2, {}) == 0,
+                  "An unsupported explicit depth format changed or leaked the current binding");
+        }
+    }
     guest.put(guest.parameters + 36, 0);
     const auto foreign_device = guest.device(factory);
     const auto foreign = guest.make_surface(foreign_device, alpha);
@@ -1075,7 +1091,7 @@ void verify_explicit_alpha_depth_clear() {
           "Wrong parent, extent or RT index changed the binding");
     for (const bool depth_first : {false, true}) {
         const auto color = guest.make_surface(device, alpha);
-        const auto depth = guest.make_surface(device, depth16, true);
+        const auto depth = guest.make_surface(device, depth_format, true);
         check(color_set(depth) == invalid_call && depth_set(color) == invalid_call,
               "Explicit alpha clear accepted reversed attachment roles");
         check((depth_first ? depth_set(depth) : color_set(color)) == S_OK && clear() == invalid_call &&
@@ -1087,16 +1103,29 @@ void verify_explicit_alpha_depth_clear() {
                   guest.method(depth, 2, {}) == 0,
               "Native zero-public-ref behavior or stable attachment identities changed");
         const auto before = backend->clears;
-        check(clear(D3DCLEAR_TARGET) == invalid_call && clear(D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x7fc00000) == invalid_call &&
-                  clear(D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x3f800000, 1, guest.scratch) == invalid_call &&
-                  clear(D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x3f800000, 0, 0, 1) == invalid_call &&
+        check(clear(D3DCLEAR_TARGET) == invalid_call && clear(D3DCLEAR_STENCIL) == invalid_call &&
+                  clear(color_depth, 0x7fc00000) == invalid_call && clear(color_depth, 0x3f800000, 1, guest.scratch) == invalid_call &&
+                  clear(color_depth, 0x3f800000, 0, 0, 1) == invalid_call &&
+                  clear(color_depth_stencil, 0x3f800000, 0, 0, 256) == invalid_call &&
                   backend->clears == before && clear() == S_OK && backend->clears == before + 1 &&
-                  backend->last_argb == 0x11223344 && backend->last_z == 1.0f,
+                  backend->last_argb == 0x11223344 && backend->last_z == 1.0f && !backend->last_stencil,
               "Bound explicit clear did not forward exactly the supported flag/color/depth profile");
         backend->clear_result = static_cast<std::uint32_t>(D3DERR_DEVICELOST);
         check(clear() == backend->clear_result && backend->clears == before + 2,
               "Explicit clear changed the backend HRESULT");
         backend->clear_result = S_OK;
+        if (depth_format == D3DFMT_D24S8) {
+            for (const auto stencil : {0u, 0x5au, 0xffu}) {
+                check(clear(color_depth_stencil, 0x3e800000, 0, 0, stencil) == S_OK &&
+                          backend->last_z == 0.25f && backend->last_stencil == static_cast<std::uint8_t>(stencil),
+                      "D24S8 full clear did not forward the exact stencil value");
+            }
+            check(clear() == S_OK && !backend->last_stencil && backend->clears == before + 6,
+                  "D24S8 color/depth-only clear tried to reset stencil");
+        } else {
+            check(clear(color_depth_stencil, 0x3f800000, 0, 0, 0x5a) == invalid_call && backend->clears == before + 2,
+                  "A depth-only clear accepted an explicit stencil value");
+        }
         check(guest.method(device, 18, {0, 0, 0, guest.out}) == S_OK && guest.get(guest.out) == implicit_color &&
                   guest.method(implicit_color, 2, {}) == 1,
               "Explicit RT0 replaced the implicit swapchain backbuffer");
@@ -1111,7 +1140,8 @@ void verify_explicit_alpha_depth_clear() {
     check(guest.method(implicit_color, 2, {}) == 0 && guest.method(implicit_depth, 2, {}) == 0 &&
               guest.method(device, 2, {}) == 0 && !backend->live && guest.method(factory, 2, {}) == 0,
           "Bound zero-public-ref surfaces kept their device or factory alive");
-    std::puts("PASS: explicit A8/D16 bindings support either setter order, checked full clear and native zero-ref ownership");
+    std::printf("PASS: explicit A8/depth%u supports either binding order, checked full clear and native zero-ref ownership\n",
+                depth_format);
 }
 
 void verify_draw_primitive_up(std::uint32_t color_format) {
@@ -2282,7 +2312,9 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
-        verify_explicit_alpha_depth_clear();
+        verify_explicit_alpha_depth_clear(D3DFMT_D16);
+        verify_explicit_alpha_depth_clear(D3DFMT_D24S8);
+        verify_explicit_alpha_depth_clear(D3DFMT_D24X8);
         verify_draw_primitive_up(D3DFMT_A8R8G8B8);
         verify_draw_primitive_up(D3DFMT_X8R8G8B8);
         verify_standalone_copy_targets(D3DFMT_R5G6B5);

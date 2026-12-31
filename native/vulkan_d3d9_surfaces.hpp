@@ -34,6 +34,9 @@ public:
 private:
     friend class VulkanD3d9Surfaces;
     class DrawQueue;
+    [[nodiscard]] std::uint32_t clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
+        bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value,
+        vk::ClearDepthStencilValue depth_value, bool clear_stencil);
     [[nodiscard]] std::uint32_t draw_primitive_up(const vk::raii::PhysicalDevice& physical,
         const VulkanSurface& color, const VulkanSurface& depth,
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state, bool opaque_color);
@@ -78,9 +81,9 @@ public:
     std::optional<std::uint32_t> upload_backbuffer(Win32D3d9Surface& color, std::span<const std::byte> bgra) override;
     std::uint32_t draw_primitive_up(Win32D3d9Surface& color, Win32D3d9Surface& depth,
         std::span<const Win32D3d9XyzrhwDiffuseVertex> vertices, const Win32D3d9DrawState& state) override;
-    [[nodiscard]] bool supports_explicit_alpha_depth_clear() const override;
+    [[nodiscard]] bool supports_explicit_alpha_depth_clear(std::uint32_t depth_format) const override;
     std::uint32_t clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
-                                            std::uint32_t argb, float z) override;
+                                            std::uint32_t argb, float z, std::optional<std::uint8_t> stencil) override;
     // Acquire an image created by this backend. Keep its device alive through the lease.
     [[nodiscard]] VulkanSurfaceLease acquire_surface(const Win32D3d9Surface& surface) const;
 

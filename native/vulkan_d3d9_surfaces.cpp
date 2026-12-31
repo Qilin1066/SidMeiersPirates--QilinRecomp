@@ -93,6 +93,10 @@ bool standalone_copy_format(std::uint32_t format) noexcept {
     return packed_color_format(format) || format == D3DFMT_A8;
 }
 
+bool explicit_alpha_depth_format(std::uint32_t format) noexcept {
+    return format == D3DFMT_D16 || format == D3DFMT_D24S8 || format == D3DFMT_D24X8;
+}
+
 std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexcept {
     if (desc.depth_stencil) {
         switch (desc.format) {
@@ -561,17 +565,22 @@ std::uint32_t VulkanD3d9TransferQueue::copy_standalone_color(const VulkanSurface
 }
 
 std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
+    bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value, vk::ClearDepthStencilValue depth_value) {
+    return clear_attachments(std::move(color), std::move(depth_stencil), color_initialized, depth_initialized,
+                             color_value, depth_value, true);
+}
+
+std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
     bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value,
-    vk::ClearDepthStencilValue depth_value) try {
+    vk::ClearDepthStencilValue depth_value, bool clear_stencil) try {
     constexpr auto color_layout = Layout::eColorAttachmentOptimal;
     constexpr auto depth_layout = Layout::eDepthStencilAttachmentOptimal;
     constexpr auto depth_stages = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
     const auto color_format = color ? color->description().format : vk::Format::eUndefined;
     const auto depth_format = depth_stencil ? depth_stencil->description().format : vk::Format::eUndefined;
-    const bool alpha_only_pair = color_format == vk::Format::eA8UnormKHR && depth_format == vk::Format::eD16Unorm;
     const bool supported_color = color_format == vk::Format::eB8G8R8A8Unorm ||
         color_format == vk::Format::eR5G6B5UnormPack16 || color_format == vk::Format::eA1R5G5B5UnormPack16 ||
-        alpha_only_pair;
+        color_format == vk::Format::eA8UnormKHR;
     const bool has_stencil = depth_format == vk::Format::eD24UnormS8Uint;
     const bool depth_only = depth_format == vk::Format::eD16Unorm || depth_format == vk::Format::eX8D24UnormPack32;
     if (!color || !depth_stencil || !color->view() || !depth_stencil->view() ||
@@ -582,6 +591,16 @@ std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease colo
         !(depth_value.depth >= 0.0f && depth_value.depth <= 1.0f) || depth_value.stencil > (has_stencil ? 255u : 0u)) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
+    auto stencil_load = vk::AttachmentLoadOp::eDontCare;
+    auto depth_access = vk::AccessFlags2{Access::eDepthStencilAttachmentWrite};
+    if (has_stencil) {
+        if (clear_stencil) {
+            stencil_load = vk::AttachmentLoadOp::eClear;
+        } else if (depth_initialized) {
+            stencil_load = vk::AttachmentLoadOp::eLoad;
+            depth_access |= Access::eDepthStencilAttachmentRead;
+        }
+    }
     const auto extent = color->description().extent;
     const std::array attachments{
         vk::AttachmentDescription{.format = color_format, .samples = vk::SampleCountFlagBits::e1,
@@ -590,7 +609,7 @@ std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease colo
             .initialLayout = color_layout, .finalLayout = color_layout},
         vk::AttachmentDescription{.format = depth_format, .samples = vk::SampleCountFlagBits::e1,
             .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
-            .stencilLoadOp = has_stencil ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eDontCare,
+            .stencilLoadOp = stencil_load,
             .stencilStoreOp = has_stencil ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare,
             .initialLayout = depth_layout, .finalLayout = depth_layout},
     };
@@ -609,7 +628,7 @@ std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease colo
             const std::array barriers{
                 surface_barrier(*color, color_layout, Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
                                 !to_attachment || color_initialized, to_attachment),
-                surface_barrier(*depth_stencil, depth_layout, depth_stages, Access::eDepthStencilAttachmentWrite,
+                surface_barrier(*depth_stencil, depth_layout, depth_stages, depth_access,
                                 !to_attachment || depth_initialized, to_attachment),
             };
             command.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers.data()});
@@ -798,13 +817,14 @@ std::optional<std::uint32_t> VulkanD3d9Surfaces::clear_attachment_pair(Win32D3d9
     return static_cast<std::uint32_t>(E_OUTOFMEMORY);
 }
 
-bool VulkanD3d9Surfaces::supports_explicit_alpha_depth_clear() const {
-    return transfer_queue_ && maintenance5_enabled_ && supports_surface_format(D3DFMT_A8, false) &&
-           supports_surface_format(D3DFMT_D16, true);
+bool VulkanD3d9Surfaces::supports_explicit_alpha_depth_clear(std::uint32_t depth_format) const {
+    return transfer_queue_ && maintenance5_enabled_ && explicit_alpha_depth_format(depth_format) &&
+           supports_surface_format(D3DFMT_A8, false) &&
+           supports_surface_format(depth_format, true);
 }
 
 std::uint32_t VulkanD3d9Surfaces::clear_explicit_alpha_depth(Win32D3d9Surface& color, Win32D3d9Surface& depth,
-    std::uint32_t argb, float z) try {
+    std::uint32_t argb, float z, std::optional<std::uint8_t> stencil) try {
     if (!transfer_queue_ || !maintenance5_enabled_) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
@@ -818,18 +838,25 @@ std::uint32_t VulkanD3d9Surfaces::clear_explicit_alpha_depth(Win32D3d9Surface& c
     auto& depth_surface = static_cast<OwnedSurface&>(depth);
     const auto extent = color_lease->description().extent;
     const auto limits = physical_.getProperties().limits;
-    if (color_surface.implicit_color || color_surface.guest_format != D3DFMT_A8 || depth_surface.guest_format != D3DFMT_D16 ||
+    const auto expected_depth = surface_format({.format = depth_surface.guest_format, .depth_stencil = true});
+    const bool has_stencil = expected_depth == vk::Format::eD24UnormS8Uint;
+    const auto depth_aspects = has_stencil ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+                                           : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth};
+    if (color_surface.implicit_color || color_surface.guest_format != D3DFMT_A8 ||
+        !explicit_alpha_depth_format(depth_surface.guest_format) ||
+        !expected_depth || (stencil && !has_stencil) ||
         color_lease->description().format != vk::Format::eA8UnormKHR ||
-        depth_lease->description().format != vk::Format::eD16Unorm ||
+        depth_lease->description().format != *expected_depth ||
         extent != depth_lease->description().extent || extent.width > limits.maxFramebufferWidth ||
         extent.height > limits.maxFramebufferHeight ||
         color_lease->range().aspectMask != vk::ImageAspectFlagBits::eColor ||
-        depth_lease->range().aspectMask != vk::ImageAspectFlagBits::eDepth) {
+        depth_lease->range().aspectMask != depth_aspects) {
         return invalid;
     }
     const auto alpha = static_cast<float>(argb >> 24) / 255.0f;
     const auto status = transfer_queue_->clear_attachments(std::move(color_lease), std::move(depth_lease),
-        color_surface.initialized, depth_surface.initialized, {.float32 = std::array{0.0f, 0.0f, 0.0f, alpha}}, {z, 0});
+        color_surface.initialized, depth_surface.initialized, {.float32 = std::array{0.0f, 0.0f, 0.0f, alpha}},
+        {z, stencil.value_or(0)}, stencil.has_value());
     if (status == S_OK) {
         color_surface.initialized = true;
         depth_surface.initialized = true;

@@ -138,6 +138,7 @@ constexpr std::array explicit_clear_methods{
     Method{set_render_target, 3, "SetRenderTarget"}, Method{set_depth_stencil, 2, "SetDepthStencilSurface"},
     Method{clear_attachments, 7, "Clear"},
 };
+constexpr std::array<std::uint32_t, 3> explicit_clear_depth_formats{D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D24X8};
 
 struct Thunk {
     Interface type;
@@ -220,7 +221,9 @@ Win32D3d9DrawBackend* optional_draw_backend(Win32D3d9Backend* backend) {
 
 Win32D3d9ExplicitClearBackend* optional_explicit_clear_backend(Win32D3d9Backend* backend) {
     auto* clear = dynamic_cast<Win32D3d9ExplicitClearBackend*>(backend);
-    return clear && clear->supports_explicit_alpha_depth_clear() ? clear : nullptr;
+    return clear && std::ranges::any_of(explicit_clear_depth_formats, [clear](std::uint32_t format) {
+        return clear->supports_explicit_alpha_depth_clear(format);
+    }) ? clear : nullptr;
 }
 
 std::optional<Win32D3d9Rect> read_rect(const X86Memory& memory, std::uint32_t address) {
@@ -361,6 +364,7 @@ private:
     std::uint32_t write_device_caps(std::uint32_t type, std::uint32_t destination, const X86Memory& memory) const;
     std::uint32_t get_attachment(Object& device, std::uint32_t address, std::uint32_t destination, const X86Memory& memory);
     std::uint32_t set_attachment(Object& device, std::size_t index, std::uint32_t address, std::uint32_t owner);
+    [[nodiscard]] bool supports_explicit_clear_depth(std::uint32_t format) const;
     void unbind_attachment(std::uint32_t address) noexcept;
     std::uint32_t clear_explicit_pair(const Object& device, Args args);
     std::uint32_t create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory);
@@ -773,10 +777,10 @@ std::uint32_t Win32D3d9::Impl::set_attachment(Object& device, std::size_t index,
         auto& surface = candidate->second;
         const auto& desc = surface.description;
         const bool depth = index == 1;
-        const auto expected_format = static_cast<std::uint32_t>(depth ? D3DFMT_D16 : D3DFMT_A8);
+        const bool explicit_format = depth ? supports_explicit_clear_depth(desc.format) : desc.format == D3DFMT_A8;
         if (desc.depth_stencil != depth || desc.width != implicit_color.width || desc.height != implicit_color.height ||
             (surface.implicit_surface ? address != device.attachments[index]
-                                      : (desc.discardable || desc.format != expected_format))) {
+                                      : (desc.discardable || !explicit_format))) {
             return invalid_call;
         }
         if (!surface.implicit_surface) {
@@ -790,10 +794,18 @@ std::uint32_t Win32D3d9::Impl::set_attachment(Object& device, std::size_t index,
     return S_OK;
 }
 
+bool Win32D3d9::Impl::supports_explicit_clear_depth(std::uint32_t format) const {
+    return explicit_clear_backend_ &&
+        std::ranges::find(explicit_clear_depth_formats, format) != explicit_clear_depth_formats.end() &&
+        explicit_clear_backend_->supports_explicit_alpha_depth_clear(format);
+}
+
 std::uint32_t Win32D3d9::Impl::clear_explicit_pair(const Object& device, Args args) {
     constexpr std::uint32_t color_and_depth = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER;
+    const bool clears_stencil = args[3] == (color_and_depth | D3DCLEAR_STENCIL);
     const auto z = std::bit_cast<float>(args[5]);
-    if (!explicit_clear_backend_ || args[1] || args[2] || args[3] != color_and_depth || args[6] ||
+    if (!explicit_clear_backend_ || args[1] || args[2] || (args[3] != color_and_depth && !clears_stencil) ||
+        (clears_stencil ? args[6] > std::numeric_limits<std::uint8_t>::max() : args[6] != 0) ||
         !(z >= 0.0f && z <= 1.0f) || !device.current[0] || !device.current[1] ||
         is_locked(device.attachments[0]) || presenting_device_ == args[0]) {
         return invalid_call;
@@ -801,10 +813,11 @@ std::uint32_t Win32D3d9::Impl::clear_explicit_pair(const Object& device, Args ar
     const auto& color = objects_.at(device.current[0]);
     const auto& depth = objects_.at(device.current[1]);
     if (!color.bound_standalone || !depth.bound_standalone ||
-        color.description.format != D3DFMT_A8 || depth.description.format != D3DFMT_D16) {
+        color.description.format != D3DFMT_A8 || (clears_stencil && depth.description.format != D3DFMT_D24S8)) {
         return invalid_call;
     }
-    return explicit_clear_backend_->clear_explicit_alpha_depth(*color.surface, *depth.surface, args[4], z);
+    const auto stencil = clears_stencil ? std::optional{static_cast<std::uint8_t>(args[6])} : std::nullopt;
+    return explicit_clear_backend_->clear_explicit_alpha_depth(*color.surface, *depth.surface, args[4], z, stencil);
 }
 
 std::uint32_t Win32D3d9::Impl::create_surface(std::uint32_t device, bool depth, Args args, const X86Memory& memory) {
@@ -1199,8 +1212,9 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
             }
             switch (args[2]) {
             case D3DDEVTYPE_HAL:
-                if (explicit_clear_backend_ && current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
-                    args[3] == current_display_mode_->format && args[4] == D3DFMT_A8 && args[5] == D3DFMT_D16) {
+                if (current_display_mode_ && current_display_mode_->format == D3DFMT_X8R8G8B8 &&
+                    args[3] == current_display_mode_->format && args[4] == D3DFMT_A8 &&
+                    supports_explicit_clear_depth(args[5])) {
                     return S_OK;
                 }
                 if (args[3] == D3DFMT_X8R8G8B8 && args[4] == D3DFMT_X8R8G8B8 && args[5] == D3DFMT_D24S8 &&

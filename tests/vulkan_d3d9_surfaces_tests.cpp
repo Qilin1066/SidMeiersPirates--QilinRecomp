@@ -354,31 +354,39 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 unlock();
                 require(call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) == S_OK && frames.size() == before + 3,
                         "Guest Present could not deliver the uploaded backbuffer");
-                if (!fullscreen_queue && format == D3DFMT_X8R8G8B8 &&
-                    supports(D3DUSAGE_RENDERTARGET, D3DFMT_A8) && supports(D3DUSAGE_DEPTHSTENCIL, D3DFMT_D16)) {
+                for (const auto depth : std::array<std::uint32_t, 3>{D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D24X8}) {
+                    if (fullscreen_queue || format != D3DFMT_X8R8G8B8 ||
+                        !supports(D3DUSAGE_RENDERTARGET, D3DFMT_A8) || !supports(D3DUSAGE_DEPTHSTENCIL, depth)) {
+                        continue;
+                    }
+                    const auto before_clear_present = frames.size();
                     const auto unchanged = frames.back().bgra;
+                    const bool has_stencil = depth == D3DFMT_D24S8;
+                    constexpr std::uint32_t color_depth_flags = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER;
                     require(call(method(paired_device, 28), {paired_device, 4, 4, D3DFMT_A8, 0, 0, 0, source_out, 0}) == S_OK &&
-                                call(method(paired_device, 29), {paired_device, 4, 4, D3DFMT_D16, 0, 0, 0,
+                                call(method(paired_device, 29), {paired_device, 4, 4, depth, 0, 0, 0,
                                                                 destination_out, 0}) == S_OK,
-                            "Could not create the standalone A8/D16 clear targets");
+                            "Could not create the standalone A8/depth clear targets");
                     const auto explicit_color = get(source_out);
                     const auto explicit_depth = get(destination_out);
                     require(call(method(paired_device, 37), {paired_device, 0, explicit_color}) == S_OK &&
                                 call(method(paired_device, 39), {paired_device, explicit_depth}) == S_OK &&
-                                call(method(paired_device, 43), {paired_device, 0, 0, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,
-                                                            0x11223344u, std::bit_cast<std::uint32_t>(1.0f), 0}) == S_OK &&
-                                call(method(paired_device, 43), {paired_device, 0, 0, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,
+                                call(method(paired_device, 43), {paired_device, 0, 0,
+                                    color_depth_flags | (has_stencil ? D3DCLEAR_STENCIL : 0u),
+                                    0x11223344u, std::bit_cast<std::uint32_t>(1.0f), has_stencil ? 0x5au : 0u}) == S_OK &&
+                                call(method(paired_device, 43), {paired_device, 0, 0, color_depth_flags,
                                                             0xcbee5017u, std::bit_cast<std::uint32_t>(0.25f), 0}) == S_OK,
-                            "Could not bind and clear the explicit Vulkan A8/D16 pair");
+                            "Could not bind and clear the explicit Vulkan A8/depth pair");
                     require(call(method(paired_device, 17), {paired_device, 0, 0, 0, 0}) == S_OK &&
-                                frames.size() == before + 4 && frames.back().bgra == unchanged,
+                                frames.size() == before_clear_present + 1 && frames.back().bgra == unchanged,
                             "Clearing explicit attachments changed the implicit backbuffer");
                     require(call(method(paired_device, 37), {paired_device, 0, paired_color}) == S_OK &&
                                 call(method(paired_device, 39), {paired_device, paired_depth}) == S_OK &&
                                 call(method(explicit_color, 2), {explicit_color}) == 0 &&
                                 call(method(explicit_depth, 2), {explicit_depth}) == 0,
-                            "Restoring implicit bindings retained the explicit A8/D16 objects");
-                    std::puts("PASS: explicit guest A8/D16 clears left the implicit X8 backbuffer unchanged");
+                            "Restoring implicit bindings retained the explicit A8/depth objects");
+                    std::printf("PASS: explicit guest A8/depth format %u clears left the implicit X8 backbuffer unchanged\n",
+                                static_cast<unsigned>(depth));
                 }
                 require(paired_color != 0 && paired_depth != 0 && paired_color != paired_depth &&
                             call(method(paired_device, 2), {paired_device}) == 2 &&
@@ -805,8 +813,9 @@ struct Readback {
     vk::raii::DeviceMemory storage{nullptr};
     vk::raii::Buffer buffer;
 
-    Readback(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::DeviceSize size)
-        : buffer(device.createBuffer({.size = size, .usage = vk::BufferUsageFlagBits::eTransferDst})) {
+    Readback(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::DeviceSize size,
+             vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eTransferDst)
+        : buffer(device.createBuffer({.size = size, .usage = usage})) {
         const auto required = buffer.getMemoryRequirements();
         const auto memory = physical.getMemoryProperties();
         constexpr auto host = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
@@ -1181,66 +1190,78 @@ void verify_implicit_packed_capture(const vk::raii::PhysicalDevice& physical, co
 }
 
 void verify_explicit_alpha_depth_clear(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
-                                      std::uint32_t family, VulkanD3d9Surfaces& disabled) {
+                                      std::uint32_t family, VulkanD3d9Surfaces& disabled, std::uint32_t format) {
     constexpr vk::Extent2D extent{8, 8};
     constexpr auto texels = extent.width * extent.height;
     constexpr std::size_t alpha_offset = 16;
     constexpr std::size_t depth_offset = alpha_offset + texels + 16;
-    constexpr std::size_t bytes = depth_offset + texels * sizeof(std::uint16_t) + 16;
+    constexpr std::size_t stencil_offset = depth_offset + texels * 4 + 16;
+    constexpr std::size_t bytes = stencil_offset + texels + 16;
     constexpr auto color_aspect = vk::ImageAspectFlagBits::eColor;
     constexpr auto depth_aspect = vk::ImageAspectFlagBits::eDepth;
+    constexpr auto stencil_aspect = vk::ImageAspectFlagBits::eStencil;
     constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    const bool depth16 = format == D3DFMT_D16;
+    const bool has_stencil = format == D3DFMT_D24S8;
+    const auto depth_stride = depth16 ? 2u : 4u;
     VulkanD3d9Surfaces backend(physical, device, family, true);
-    if (!backend.supports_explicit_alpha_depth_clear()) {
-        std::puts("SKIP: paired Vulkan A8/D16 clear requires both attachment formats");
+    require(!backend.supports_explicit_alpha_depth_clear(D3DFMT_D32),
+            "A8 clear capability claimed an unrelated depth format");
+    if (!backend.supports_explicit_alpha_depth_clear(format)) {
+        std::printf("SKIP: Vulkan A8/depth format %u requires both attachment formats\n", format);
         return;
     }
 
     const auto color = backend.create_surface({extent.width, extent.height, D3DFMT_A8});
-    const auto depth = backend.create_surface({extent.width, extent.height, D3DFMT_D16, true});
-    const auto mismatch = backend.create_surface({extent.width - 1, extent.height, D3DFMT_D16, true});
+    const auto depth = backend.create_surface({extent.width, extent.height, format, true});
+    const auto mismatch = backend.create_surface({extent.width - 1, extent.height, format, true});
     const auto wrong_color = backend.create_surface({extent.width, extent.height, D3DFMT_A8R8G8B8});
     VulkanD3d9Surfaces other(physical, device, family, true);
-    const auto foreign = other.create_surface({extent.width, extent.height, D3DFMT_D16, true});
-    require(color && depth && mismatch && wrong_color && foreign, "Could not allocate the owned A8/D16 clear fixtures");
+    const auto foreign = other.create_surface({extent.width, extent.height, format, true});
+    require(color && depth && mismatch && wrong_color && foreign, "Could not allocate the owned A8/depth clear fixtures");
     const auto alpha_image = backend.acquire_surface(*color);
     const auto depth_image = backend.acquire_surface(*depth);
+    const auto depth_aspects = has_stencil ? depth_aspect | stencil_aspect : vk::ImageAspectFlags{depth_aspect};
     require(alpha_image && depth_image && alpha_image->range().aspectMask == color_aspect &&
-                depth_image->range().aspectMask == depth_aspect, "Explicit clear did not preserve the native Vulkan aspects");
-    require(!disabled.supports_explicit_alpha_depth_clear() &&
-                disabled.clear_explicit_alpha_depth(*color, *depth, 0, 1.0f) == static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE),
-            "Explicit A8/D16 clear was callable without logical maintenance5");
+                depth_image->range().aspectMask == depth_aspects, "Explicit clear did not preserve the native Vulkan aspects");
+    require(!disabled.supports_explicit_alpha_depth_clear(format) &&
+                disabled.clear_explicit_alpha_depth(*color, *depth, 0, 1.0f, std::nullopt) ==
+                    static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE),
+            "Explicit A8/depth clear was callable without logical maintenance5");
 
     const auto pool = device.createCommandPool({.queueFamilyIndex = family});
-    const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 2});
     const Readback readback(physical, device, bytes);
-    struct Clear { std::uint32_t argb; float z; std::uint16_t depth_word; };
-    constexpr std::array clears{Clear{0x11223344u, 1.0f, 0xffff}, Clear{0xcbee5017u, 0.25f, 0x4000}};
-    for (std::size_t index = 0; index < clears.size(); ++index) {
-        const auto [argb, z, expected_depth] = clears[index];
-        require(backend.clear_explicit_alpha_depth(*color, *depth, argb, z) == S_OK,
-                "Production Vulkan standalone A8/D16 clear failed");
-        require(backend.clear_explicit_alpha_depth(*color, *mismatch, 0, 1.0f) == invalid &&
-                    backend.clear_explicit_alpha_depth(*wrong_color, *depth, 0, 1.0f) == invalid &&
-                    backend.clear_explicit_alpha_depth(*color, *foreign, 0, 1.0f) == invalid &&
-                    backend.clear_explicit_alpha_depth(*color, *depth, 0, std::numeric_limits<float>::quiet_NaN()) == invalid,
-                "Explicit clear accepted invalid ownership, extent, format or depth");
+    enum class Stencil { omit, uniform, split };
+    const auto split_stencil = [](std::size_t pixel) {
+        return pixel % extent.width < 4 ? std::byte{0x5a} : std::byte{0x35};
+    };
+    const auto region = [&](vk::ImageAspectFlagBits aspect, vk::DeviceSize offset) {
+        return vk::BufferImageCopy{.bufferOffset = offset,
+            .imageSubresource = {.aspectMask = aspect, .layerCount = 1}, .imageExtent = {extent.width, extent.height, 1}};
+    };
+    const auto read_exact = [&](std::byte alpha_byte, std::uint32_t expected_depth, Stencil stencil) {
         auto* mapped = readback.storage.mapMemory(0, bytes);
         std::memset(mapped, 0xa5, bytes);
         readback.storage.unmapMemory();
-        const auto& command = commands[index];
+        const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
+        const auto& command = commands.front();
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         const auto copy = [&](const VulkanSurface& surface, vk::ImageAspectFlagBits aspect, vk::DeviceSize offset) {
-            image_barrier(command, surface, Layout::eGeneral, Layout::eTransferSrcOptimal,
-                          Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
-            const vk::BufferImageCopy region{.bufferOffset = offset,
-                .imageSubresource = {.aspectMask = aspect, .layerCount = 1}, .imageExtent = {extent.width, extent.height, 1}};
-            command.copyImageToBuffer(surface.image(), Layout::eTransferSrcOptimal, *readback.buffer, region);
-            image_barrier(command, surface, Layout::eTransferSrcOptimal, Layout::eGeneral,
-                          Stage::eCopy, Access::eTransferRead, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+            command.copyImageToBuffer(surface.image(), Layout::eTransferSrcOptimal, *readback.buffer, region(aspect, offset));
         };
+        for (const auto* surface : {alpha_image.get(), depth_image.get()}) {
+            image_barrier(command, *surface, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                          Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
+        }
         copy(*alpha_image, color_aspect, alpha_offset);
         copy(*depth_image, depth_aspect, depth_offset);
+        if (stencil != Stencil::omit) {
+            copy(*depth_image, stencil_aspect, stencil_offset);
+        }
+        for (const auto* surface : {alpha_image.get(), depth_image.get()}) {
+            image_barrier(command, *surface, Layout::eTransferSrcOptimal, Layout::eGeneral,
+                          Stage::eCopy, Access::eTransferRead, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+        }
         constexpr vk::MemoryBarrier2 host{.srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
             .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead};
         command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
@@ -1254,12 +1275,60 @@ void verify_explicit_alpha_depth_clear(const vk::raii::PhysicalDevice& physical,
         std::array<std::byte, bytes> expected{};
         expected.fill(std::byte{0xa5});
         for (std::size_t pixel = 0; pixel < texels; ++pixel) {
-            expected[alpha_offset + pixel] = static_cast<std::byte>(argb >> 24);
-            std::memcpy(expected.data() + depth_offset + pixel * sizeof(expected_depth), &expected_depth, sizeof(expected_depth));
+            expected[alpha_offset + pixel] = alpha_byte;
+            const auto depth_byte = depth_offset + pixel * depth_stride;
+            std::memcpy(expected.data() + depth_byte, &expected_depth, depth_stride);
+            if (!depth16) {
+                // Copying a 24-bit depth aspect does not define the high byte of its four-byte texel.
+                actual[depth_byte + 3] = expected[depth_byte + 3];
+            }
+            if (stencil != Stencil::omit) {
+                expected[stencil_offset + pixel] = stencil == Stencil::split ? split_stencil(pixel) : std::byte{0x35};
+            }
         }
-        require(actual == expected, "Explicit A8/D16 clear changed exact alpha, depth or canaries");
+        require(actual == expected, "Explicit paired clear changed exact alpha, depth, stencil or canaries");
+    };
+
+    const auto full_depth = depth16 ? 0xffffu : 0xffffffu;
+    const auto near_depth = depth16 ? 0x4000u : 0x400000u;
+    require(backend.clear_explicit_alpha_depth(*color, *depth, 0x11223344u, 1.0f, std::nullopt) == S_OK,
+            "Could not first-clear the standalone Vulkan A8/depth pair");
+    require(backend.clear_explicit_alpha_depth(*color, *mismatch, 0, 1.0f, std::nullopt) == invalid &&
+                backend.clear_explicit_alpha_depth(*wrong_color, *depth, 0, 1.0f, std::nullopt) == invalid &&
+                backend.clear_explicit_alpha_depth(*color, *foreign, 0, 1.0f, std::nullopt) == invalid &&
+                backend.clear_explicit_alpha_depth(*color, *depth, 0, std::numeric_limits<float>::quiet_NaN(),
+                                                   std::nullopt) == invalid,
+            "Explicit clear accepted invalid ownership, extent, format or depth");
+    read_exact(std::byte{0x11}, full_depth, Stencil::omit);
+    if (has_stencil) {
+        require(backend.clear_explicit_alpha_depth(*color, *depth, 0x11223344u, 1.0f, std::uint8_t{0x35}) == S_OK,
+                "Could not seed stencil with an explicit paired clear");
+        read_exact(std::byte{0x11}, full_depth, Stencil::uniform);
+        const Readback seed(physical, device, texels, vk::BufferUsageFlagBits::eTransferSrc);
+        auto* mapped = static_cast<std::byte*>(seed.storage.mapMemory(0, texels));
+        for (std::size_t pixel = 0; pixel < texels; ++pixel) {
+            mapped[pixel] = split_stencil(pixel);
+        }
+        seed.storage.unmapMemory();
+        const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 1});
+        const auto& command = commands.front();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        image_barrier(command, *depth_image, Layout::eGeneral, Layout::eTransferDstOptimal,
+                      Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite, Stage::eCopy, Access::eTransferWrite);
+        command.copyBufferToImage(*seed.buffer, depth_image->image(), Layout::eTransferDstOptimal, region(stencil_aspect, 0));
+        image_barrier(command, *depth_image, Layout::eTransferDstOptimal, Layout::eGeneral,
+                      Stage::eCopy, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+        command.end();
+        submit(device, family, command);
+    } else {
+        require(backend.clear_explicit_alpha_depth(*color, *depth, 0, 1.0f, std::uint8_t{0x35}) == invalid,
+                "Depth-only Vulkan format accepted an explicit stencil clear");
     }
-    std::puts("PASS: two standalone Vulkan A8/D16 clears matched 128 exact alpha bytes and 128 depth words with intact guards");
+    require(backend.clear_explicit_alpha_depth(*color, *depth, 0xcbee5017u, 0.25f, std::nullopt) == S_OK,
+            "Could not repeat the standalone Vulkan color/depth clear");
+    read_exact(std::byte{0xcb}, near_depth, has_stencil ? Stencil::split : Stencil::omit);
+    std::printf("PASS: A8/depth format %u exact alpha and depth clear/readback%s, guards intact\n", format,
+                has_stencil ? ", explicit stencil and preserved nonuniform stencil" : "");
 }
 
 void verify_alpha_only_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
@@ -1269,7 +1338,7 @@ void verify_alpha_only_copy(const vk::raii::PhysicalDevice& physical, const vk::
     const Win32D3d9SurfaceDesc guest{output_size.width, output_size.height, D3DFMT_A8};
     VulkanD3d9Surfaces disabled(physical, device, family);
     VulkanSurfaceStore default_store(physical, device);
-    require(!disabled.supports_surface_format(D3DFMT_A8, false) && !disabled.supports_explicit_alpha_depth_clear() &&
+    require(!disabled.supports_surface_format(D3DFMT_A8, false) && !disabled.supports_explicit_alpha_depth_clear(D3DFMT_D16) &&
                 !disabled.create_surface(guest) &&
                 !default_store.supports({vk::Format::eA8UnormKHR, output_size, target}),
             "A8 was advertised or allocated when logical maintenance5 was disabled");
@@ -1280,7 +1349,9 @@ void verify_alpha_only_copy(const vk::raii::PhysicalDevice& physical, const vk::
         return;
     }
     verify_standalone_color_copy(physical, selected.device, family, D3DFMT_A8, selected.maintenance5_enabled);
-    verify_explicit_alpha_depth_clear(physical, selected.device, family, disabled);
+    for (const auto format : std::array<std::uint32_t, 3>{D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D24X8}) {
+        verify_explicit_alpha_depth_clear(physical, selected.device, family, disabled, format);
+    }
 }
 
 void verify_d24x8_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
