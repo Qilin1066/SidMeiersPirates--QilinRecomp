@@ -463,7 +463,7 @@ if(DEFINED X86RECOMP_ORIGIN_SDK AND EXISTS "${X86RECOMP_ORIGIN_BUILD}/CMakeCache
             "${X86RECOMP_ORIGIN_SOURCE}/x86_x87.hpp"
             "${X86RECOMP_ORIGIN_SOURCE}/x86_recomp_runtime.hpp")
         # These headers define types shared by the runtime, PE32, and Vulkan archives.
-        foreach(_abi_header IN ITEMS win32_thunks.hpp win32_d3d9.hpp)
+        foreach(_abi_header IN ITEMS win32_thunks.hpp win32_d3d9.hpp win32_presenter.hpp)
             if(EXISTS "${X86RECOMP_ORIGIN_SOURCE}/${_abi_header}")
                 list(APPEND _refresh_inputs "${X86RECOMP_ORIGIN_SOURCE}/${_abi_header}")
             endif()

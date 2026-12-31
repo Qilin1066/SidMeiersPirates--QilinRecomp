@@ -107,7 +107,8 @@ def verify_private_header_refresh(root, sdk, generated, binary):
     origin_source = root / "SDK origin source"
     origin_build = root / "SDK origin build"
     shutil.copytree(sdk / "include", origin_source)
-    headers = [origin_source / name for name in ("win32_thunks.hpp", "win32_d3d9.hpp")]
+    abi_headers = ("win32_thunks.hpp", "win32_d3d9.hpp", "win32_presenter.hpp")
+    headers = [origin_source / name for name in abi_headers]
     for header in headers:
         header.write_text("// Original fixture for an internal SDK ABI header.\n", encoding="utf-8")
     (origin_source / "CMakeLists.txt").write_text(
@@ -137,7 +138,7 @@ def verify_private_header_refresh(root, sdk, generated, binary):
         after = stamp.stat().st_mtime_ns
         assert after > before, f"{header.name} did not refresh the SDK"
         before = after
-    print("PASS: in-tree thunk and D3D9 ABI header edits refreshed the generated SDK")
+    print("PASS: in-tree thunk, D3D9 and presenter ABI header edits refreshed the generated SDK")
 
 
 def verify(tool, root):
