@@ -2,6 +2,7 @@
 #ifdef PIRATES_TEST_SOURCE_FSR3
 #include "vulkan_display_overlay.hpp"
 #include "vulkan_fsr3_source.hpp"
+#include "vulkan_surface_store.hpp"
 #else
 #include "vulkan_fsr3.hpp"
 #endif
@@ -57,13 +58,17 @@ struct Image {
     Fsr3Image description;
 };
 
-Image create_image(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::Extent2D size,
-                   vk::Format format, vk::ImageUsageFlags usage) {
-    const vk::ImageCreateInfo info{
+vk::ImageCreateInfo image_info(vk::Extent2D size, vk::Format format, vk::ImageUsageFlags usage) {
+    return {
         .imageType = vk::ImageType::e2D, .format = format, .extent = {size.width, size.height, 1},
         .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal, .usage = usage,
     };
+}
+
+Image create_image(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device, vk::Extent2D size,
+                   vk::Format format, vk::ImageUsageFlags usage) {
+    const auto info = image_info(size, format, usage);
     auto image = device.createImage(info);
     auto memory = allocate(physical, device, image.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
     image.bindMemory(*memory, 0);
@@ -71,28 +76,37 @@ Image create_image(const vk::raii::PhysicalDevice& physical, const vk::raii::Dev
     return {std::move(memory), std::move(image), description};
 }
 
-void image_barrier(const vk::raii::CommandBuffer& command, const Image& image, Layout old_layout, Layout new_layout,
+#ifdef PIRATES_TEST_SOURCE_FSR3
+Fsr3Image describe_surface(const VulkanSurface& surface) {
+    const auto& desc = surface.description();
+    // The surface store creates exactly this one-sample, one-mip, optimal 2D image.
+    const auto info = image_info(desc.extent, desc.format, desc.usage);
+    return {static_cast<VkImage>(surface.image()), static_cast<const VkImageCreateInfo&>(info)};
+}
+#endif
+
+void image_barrier(const vk::raii::CommandBuffer& command, vk::Image image, Layout old_layout, Layout new_layout,
                    vk::PipelineStageFlags2 source_stage, vk::AccessFlags2 source_access,
                    vk::PipelineStageFlags2 destination_stage, vk::AccessFlags2 destination_access) {
     const vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = source_stage, .srcAccessMask = source_access, .dstStageMask = destination_stage,
         .dstAccessMask = destination_access, .oldLayout = old_layout, .newLayout = new_layout,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = *image.image, .subresourceRange = range,
+        .image = image, .subresourceRange = range,
     };
     command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
 }
 
-void clear_input(const vk::raii::CommandBuffer& command, const Image& image, vk::ClearColorValue color, bool first) {
+void clear_input(const vk::raii::CommandBuffer& command, vk::Image image, vk::ClearColorValue color, bool first) {
     image_barrier(command, image, first ? Layout::eUndefined : Layout::eShaderReadOnlyOptimal,
                   Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eComputeShader,
                   first ? Access::eNone : Access::eShaderSampledRead, Stage::eClear, Access::eTransferWrite);
-    command.clearColorImage(*image.image, Layout::eTransferDstOptimal, color, range);
+    command.clearColorImage(image, Layout::eTransferDstOptimal, color, range);
     image_barrier(command, image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
                   Stage::eClear, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
 }
 
-void upload_scene(const vk::raii::CommandBuffer& command, const Image& image, vk::Buffer staging, bool first) {
+void upload_scene(const vk::raii::CommandBuffer& command, vk::Image image, vk::Buffer staging, bool first) {
     image_barrier(command, image, first ? Layout::eUndefined : Layout::eShaderReadOnlyOptimal,
                   Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eComputeShader,
                   first ? Access::eNone : Access::eShaderSampledRead, Stage::eCopy, Access::eTransferWrite);
@@ -100,7 +114,7 @@ void upload_scene(const vk::raii::CommandBuffer& command, const Image& image, vk
         .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
         .imageExtent = {render_size.width, render_size.height, 1},
     };
-    command.copyBufferToImage2({.srcBuffer = staging, .dstImage = *image.image,
+    command.copyBufferToImage2({.srcBuffer = staging, .dstImage = image,
                                 .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &region});
     image_barrier(command, image, Layout::eTransferDstOptimal, Layout::eShaderReadOnlyOptimal,
                   Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderSampledRead);
@@ -136,14 +150,14 @@ void write_overlay(const vk::raii::DeviceMemory& memory) {
     memory.unmapMemory();
 }
 
-void upload_overlay(const vk::raii::CommandBuffer& command, const Image& overlay, vk::Buffer staging) {
+void upload_overlay(const vk::raii::CommandBuffer& command, vk::Image overlay, vk::Buffer staging) {
     image_barrier(command, overlay, Layout::eUndefined, Layout::eTransferDstOptimal,
                   Stage::eNone, Access::eNone, Stage::eCopy, Access::eTransferWrite);
     constexpr vk::BufferImageCopy2 copy{
         .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
         .imageExtent = {display_size.width, display_size.height, 1},
     };
-    command.copyBufferToImage2({.srcBuffer = staging, .dstImage = *overlay.image,
+    command.copyBufferToImage2({.srcBuffer = staging, .dstImage = overlay,
                                .dstImageLayout = Layout::eTransferDstOptimal, .regionCount = 1, .pRegions = &copy});
     image_barrier(command, overlay, Layout::eTransferDstOptimal, Layout::eGeneral,
                   Stage::eCopy, Access::eTransferWrite, Stage::eComputeShader, Access::eShaderStorageRead);
@@ -270,20 +284,24 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     constexpr auto input_usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
     constexpr auto output_usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
                                   vk::ImageUsageFlagBits::eTransferDst;
-    const auto color = create_image(physical, device, render_size, rgba, input_usage);
     const auto depth = create_image(physical, device, render_size, vk::Format::eR32Sfloat, input_usage);
     const auto motion = create_image(physical, device, render_size, vk::Format::eR16G16Sfloat, input_usage);
-    const auto output = create_image(physical, device, display_size, rgba, output_usage);
 #ifdef PIRATES_TEST_SOURCE_FSR3
     static_cast<void>(dll);
+    VulkanSurfaceStore store(physical, device);
+    const auto scene_id = store.create({rgba, render_size, input_usage});
+    const auto output_id = store.create({rgba, display_size, output_usage});
+    const auto scene_lease = store.acquire(scene_id);
+    const auto output_lease = store.acquire(output_id);
+    const auto color = describe_surface(*scene_lease);
+    const auto output = describe_surface(*output_lease);
     VulkanFsr3Source fsr(physical, device, {true, true}, render_size, display_size);
     const auto overlay = create_image(physical, device, display_size, rgba,
                                       vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst);
-    const auto output_view = device.createImageView({.image = *output.image, .viewType = vk::ImageViewType::e2D,
-                                                     .format = rgba, .subresourceRange = range});
     const auto overlay_view = device.createImageView({.image = *overlay.image, .viewType = vk::ImageViewType::e2D,
                                                       .format = rgba, .subresourceRange = range});
-    const VulkanDisplayOverlay compositor(device, {*output.image, *output_view}, {*overlay.image, *overlay_view}, display_size);
+    const VulkanDisplayOverlay compositor(device, {output_lease->image(), output_lease->view()},
+                                          {*overlay.image, *overlay_view}, display_size);
     vk::raii::DeviceMemory overlay_memory{nullptr};
     const auto overlay_staging = device.createBuffer({.size = readback_bytes, .usage = vk::BufferUsageFlagBits::eTransferSrc});
     overlay_memory = allocate(physical, device, overlay_staging.getMemoryRequirements(),
@@ -292,6 +310,10 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
     write_overlay(overlay_memory);
     constexpr auto frame_readback_bytes = 2 * readback_bytes;
 #else
+    const auto scene_image = create_image(physical, device, render_size, rgba, input_usage);
+    const auto output_image = create_image(physical, device, display_size, rgba, output_usage);
+    const auto color = scene_image.description;
+    const auto output = output_image.description;
     constexpr Fsr3EnabledFeatures enabled{
         .compute_derivative_group_linear = true,
         .storage_write_without_format = true,
@@ -301,6 +323,8 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
                    static_cast<const VkExtent2D&>(render_size), static_cast<const VkExtent2D&>(display_size));
     constexpr auto frame_readback_bytes = readback_bytes;
 #endif
+    const vk::Image color_handle{color.image};
+    const vk::Image output_handle{output.image};
 
     vk::raii::DeviceMemory upload_memory{nullptr};
     const auto upload = device.createBuffer({.size = scene_bytes, .usage = vk::BufferUsageFlagBits::eTransferSrc});
@@ -328,17 +352,17 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 #ifdef PIRATES_TEST_SOURCE_FSR3
         if (first) {
-            upload_overlay(command, overlay, *overlay_staging);
+            upload_overlay(command, *overlay.image, *overlay_staging);
         }
 #endif
-        upload_scene(command, color, *upload, first);
-        clear_input(command, depth, vk::ClearColorValue{.float32 = std::array{0.6f, 0.f, 0.f, 0.f}}, first);
-        clear_input(command, motion, vk::ClearColorValue{.float32 = std::array{scene.motion_x, 0.f, 0.f, 0.f}}, first);
-        image_barrier(command, output, first ? Layout::eUndefined : Layout::eTransferSrcOptimal,
+        upload_scene(command, color_handle, *upload, first);
+        clear_input(command, *depth.image, vk::ClearColorValue{.float32 = std::array{0.6f, 0.f, 0.f, 0.f}}, first);
+        clear_input(command, *motion.image, vk::ClearColorValue{.float32 = std::array{scene.motion_x, 0.f, 0.f, 0.f}}, first);
+        image_barrier(command, output_handle, first ? Layout::eUndefined : Layout::eTransferSrcOptimal,
                       Layout::eTransferDstOptimal, first ? Stage::eNone : Stage::eCopy,
                       first ? Access::eNone : Access::eTransferRead, Stage::eClear, Access::eTransferWrite);
-        command.clearColorImage(*output.image, Layout::eTransferDstOptimal, vk::ClearColorValue{.float32 = std::array<float, 4>{}}, range);
-        image_barrier(command, output, Layout::eTransferDstOptimal, Layout::eGeneral,
+        command.clearColorImage(output_handle, Layout::eTransferDstOptimal, vk::ClearColorValue{.float32 = std::array<float, 4>{}}, range);
+        image_barrier(command, output_handle, Layout::eTransferDstOptimal, Layout::eGeneral,
                       Stage::eClear, Access::eTransferWrite, Stage::eComputeShader,
                       Access::eShaderStorageRead | Access::eShaderStorageWrite);
         const auto jitter = fsr3_jitter(cut ? 0 : frame, render_size.width, display_size.width).value();
@@ -347,19 +371,19 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
 #else
         fsr.record(static_cast<VkCommandBuffer>(*command),
 #endif
-                   {.color = color.description, .depth = depth.description, .motion = motion.description,
-                    .output = output.description, .jitter_x = jitter.x, .jitter_y = jitter.y, .reset = cut});
-        image_barrier(command, output, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                   {.color = color, .depth = depth.description, .motion = motion.description,
+                    .output = output, .jitter_x = jitter.x, .jitter_y = jitter.y, .reset = cut});
+        image_barrier(command, output_handle, Layout::eGeneral, Layout::eTransferSrcOptimal,
                       Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
-        copy_output(command, *output.image, *readback);
+        copy_output(command, output_handle, *readback);
 #ifdef PIRATES_TEST_SOURCE_FSR3
-        image_barrier(command, output, Layout::eTransferSrcOptimal, Layout::eGeneral,
+        image_barrier(command, output_handle, Layout::eTransferSrcOptimal, Layout::eGeneral,
                       Stage::eCopy | Stage::eComputeShader, Access::eTransferRead | Access::eShaderStorageWrite,
                       Stage::eComputeShader, Access::eShaderStorageRead | Access::eShaderStorageWrite);
         compositor.record(command);
-        image_barrier(command, output, Layout::eGeneral, Layout::eTransferSrcOptimal,
+        image_barrier(command, output_handle, Layout::eGeneral, Layout::eTransferSrcOptimal,
                       Stage::eComputeShader, Access::eShaderStorageWrite, Stage::eCopy, Access::eTransferRead);
-        copy_output(command, *output.image, *readback, readback_bytes);
+        copy_output(command, output_handle, *readback, readback_bytes);
 #endif
         constexpr vk::MemoryBarrier2 host{
             .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
@@ -369,6 +393,13 @@ void check_upscaling(const std::filesystem::path& dll, const vk::raii::PhysicalD
         command.end();
         const auto fence = device.createFence({});
         const vk::CommandBufferSubmitInfo work{.commandBuffer = *command};
+#ifdef PIRATES_TEST_SOURCE_FSR3
+        // Retire the IDs after recording. Only the leases keep both images alive through every fence.
+        if (first && (!store.release(scene_id) || !store.release(output_id) ||
+                      store.release(scene_id) || store.release(output_id))) {
+            throw std::runtime_error("FSR 3 surface IDs were not retired before submission");
+        }
+#endif
         queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &work}, *fence);
         if (device.waitForFences(*fence, VK_TRUE, 30'000'000'000) != vk::Result::eSuccess) {
             device.waitIdle();
@@ -481,6 +512,7 @@ int main(int argc, char** argv) {
         }
         std::puts("PASS: FSR 3.1.6 upscales a moving 128x128 scene to 256x256 and resets on a color cut");
 #ifdef PIRATES_TEST_SOURCE_FSR3
+        std::puts("PASS: same-device scene and output leases survive ID retirement through all three FSR fences");
         std::puts("PASS: post-upscale native-resolution overlay matches all 256x256 pixels on three frames");
 #endif
         return 0;
