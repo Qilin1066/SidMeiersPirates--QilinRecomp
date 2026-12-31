@@ -813,7 +813,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 side, side, color_format, 1, 0, 0, D3DSWAPEFFECT_DISCARD, 0, 1, 1,
                 D3DFMT_D24S8, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER, 0, D3DPRESENT_INTERVAL_DEFAULT,
             };
-            const auto create_up_device = [&] {
+            const auto create_up_device = [&](std::uint32_t background_color) {
                 auto offset = parameters;
                 for (const auto parameter : up_parameters) {
                     put(offset, parameter);
@@ -830,14 +830,14 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                             get(description_out) == side * 4, "Could not seed the UP background");
                 const auto pixels = get(description_out + 4);
                 for (std::uint32_t index = 0; index < side * side; ++index) {
-                    put(pixels + 4 * index, background);
+                    put(pixels + 4 * index, background_color);
                 }
                 require(call(method(target, 14), {target}) == S_OK && call(method(target, 2), {target}) == 0 &&
                             call(method(up_device, 89), {up_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE}) == S_OK,
                         "Could not unlock the UP target or set the guest FVF");
                 return up_device;
             };
-            auto up_device = create_up_device();
+            auto up_device = create_up_device(background);
             const auto set_viewport = [&](Rect rect, float min_z, float max_z) {
                 const std::array words{rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                                        std::bit_cast<std::uint32_t>(min_z), std::bit_cast<std::uint32_t>(max_z)};
@@ -855,11 +855,40 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             };
             std::array<std::uint32_t, side * side> expected{};
             expected.fill(background | alpha_mask);
-            const auto first_frame = frames.size();
+            const auto draw_up = [&](Rect box, float z, std::uint32_t color, bool reverse) {
+                const auto next_frame = frames.size() + 1;
+                const std::array points{
+                    std::pair{box.left, box.top}, std::pair{box.right, box.top},
+                    std::pair{box.left, box.bottom}, std::pair{box.right, box.bottom},
+                };
+                const auto order = reverse ? std::array{0, 2, 1, 2, 3, 1} : std::array{0, 1, 2, 2, 1, 3};
+                auto offset = vertex_data;
+                for (const auto vertex : order) {
+                    const auto [x, y] = points[static_cast<std::size_t>(vertex)];
+                    put(offset, std::bit_cast<std::uint32_t>(static_cast<float>(x) - 0.5f));
+                    put(offset + 4, std::bit_cast<std::uint32_t>(static_cast<float>(y) - 0.5f));
+                    put(offset + 8, std::bit_cast<std::uint32_t>(z));
+                    put(offset + 12, std::bit_cast<std::uint32_t>(1.0f));
+                    put(offset + 16, color);
+                    offset += 20;
+                }
+                require(call(method(up_device, 41), {up_device}) == S_OK &&
+                            call(method(up_device, 83), {up_device, D3DPT_TRIANGLELIST, 2, vertex_data, 20}) == S_OK &&
+                            call(method(up_device, 42), {up_device}) == S_OK &&
+                            call(method(up_device, 17), {up_device, 0, 0, 0, 0}) == S_OK &&
+                            frames.size() == next_frame, "UP draw did not present one guest frame");
+            };
+            const auto verify_up_frame = [&] {
+                const auto& frame = frames.back();
+                require(frame.width == side && frame.height == side && frame.guest_format == color_format &&
+                            frame.bgra.size() == sizeof(expected) &&
+                            std::memcmp(frame.bgra.data(), expected.data(), sizeof(expected)) == 0,
+                        "UP frame differed from native x86 BGRA pixels");
+            };
             for (std::size_t index = 0; index < draws.size(); ++index) {
                 if (index == 3) {
                     require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the first UP device");
-                    up_device = create_up_device();
+                    up_device = create_up_device(background);
                     expected.fill(background | alpha_mask);
                     constexpr std::array world{
                          2.0f,  0.0f,  0.0f, 0.0f,
@@ -894,7 +923,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 }
                 if (index == viewport_seed) {
                     require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the second UP device");
-                    up_device = create_up_device();
+                    up_device = create_up_device(background);
                     expected.fill(background | alpha_mask);
                 } else if (index == viewport_clip) {
                     set_viewport(clip, 0.25f, 0.75f);
@@ -903,7 +932,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                 }
                 if (index == winding_start) {
                     require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the depth-state UP device");
-                    up_device = create_up_device();
+                    up_device = create_up_device(background);
                     expected.fill(background | alpha_mask);
                 }
                 const auto& [box, z, color, reverse, accepted, depth_compare, depth_write, expected_box, cull] = draws[index];
@@ -916,26 +945,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     require(call(method(up_device, 57), {up_device, D3DRS_CULLMODE, cull}) == S_OK,
                             "Guest rejected a supported triangle winding");
                 }
-                const std::array points{
-                    std::pair{box.left, box.top}, std::pair{box.right, box.top},
-                    std::pair{box.left, box.bottom}, std::pair{box.right, box.bottom},
-                };
-                const auto order = reverse ? std::array{0, 2, 1, 2, 3, 1} : std::array{0, 1, 2, 2, 1, 3};
-                auto offset = vertex_data;
-                for (const auto vertex : order) {
-                    const auto [x, y] = points[static_cast<std::size_t>(vertex)];
-                    put(offset, std::bit_cast<std::uint32_t>(static_cast<float>(x) - 0.5f));
-                    put(offset + 4, std::bit_cast<std::uint32_t>(static_cast<float>(y) - 0.5f));
-                    put(offset + 8, std::bit_cast<std::uint32_t>(z));
-                    put(offset + 12, std::bit_cast<std::uint32_t>(1.0f));
-                    put(offset + 16, color);
-                    offset += 20;
-                }
-                require(call(method(up_device, 41), {up_device}) == S_OK &&
-                            call(method(up_device, 83), {up_device, D3DPT_TRIANGLELIST, 2, vertex_data, 20}) == S_OK &&
-                            call(method(up_device, 42), {up_device}) == S_OK &&
-                            call(method(up_device, 17), {up_device, 0, 0, 0, 0}) == S_OK &&
-                            frames.size() == first_frame + index + 1, "UP draw did not present one guest frame");
+                draw_up(box, z, color, reverse);
                 if (accepted) {
                     const auto clipped = index >= viewport_clip && index < viewport_restore
                         ? Rect{std::max(box.left, clip.left), std::max(box.top, clip.top),
@@ -948,13 +958,49 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                         }
                     }
                 }
-                const auto& frame = frames.back();
-                require(frame.width == side && frame.height == side && frame.guest_format == color_format &&
-                            frame.bgra.size() == sizeof(expected) &&
-                            std::memcmp(frame.bgra.data(), expected.data(), sizeof(expected)) == 0,
-                        "UP frame differed from native x86 BGRA pixels");
+                verify_up_frame();
             }
-            require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the last UP device");
+            require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the culling UP device");
+            constexpr std::uint32_t blend_background = 0xac976630;
+            constexpr std::uint32_t blend_source = 0x550a66cc;
+            constexpr std::uint32_t blend_result = 0x8f686664;
+            up_device = create_up_device(blend_background);
+            expected.fill(blend_background | alpha_mask);
+            const auto set_blend_state = [&](std::uint32_t state, std::uint32_t value) {
+                require(call(method(up_device, 57), {up_device, state, value}) == S_OK,
+                        "Guest rejected a supported blend state");
+            };
+            set_blend_state(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+            set_blend_state(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            struct BlendDraw {
+                Rect box;
+                bool blended;
+            };
+            constexpr std::array blend_draws{
+                BlendDraw{{1, 1, 4, 4}, false},
+                BlendDraw{{4, 1, 7, 4}, true},
+                BlendDraw{{1, 4, 4, 7}, false},
+                BlendDraw{{4, 4, 7, 7}, true},
+            };
+            const auto draw_blend = [&](Rect box, std::uint32_t result) {
+                draw_up(box, 0.375f, blend_source, false);
+                for (auto y = box.top; y < box.bottom; ++y) {
+                    for (auto x = box.left; x < box.right; ++x) {
+                        expected[y * side + x] = result | alpha_mask;
+                    }
+                }
+                verify_up_frame();
+            };
+            for (const auto& [box, blended] : blend_draws) {
+                set_blend_state(D3DRS_ALPHABLENDENABLE, blended ? 1u : 0u);
+                draw_blend(box, blended ? blend_result : blend_source);
+            }
+            set_blend_state(D3DRS_SRCBLEND, D3DBLEND_ONE);
+            set_blend_state(D3DRS_DESTBLEND, D3DBLEND_ZERO);
+            draw_blend({0, 0, 1, 1}, blend_source);
+            require(call(method(up_device, 2), {up_device}) == 0, "Could not retire the blend-state UP device");
+            std::printf("PASS: five guest XYZRHW %s frames matched staged source-alpha blending and exact BGRA\n",
+                        alpha_mask ? "X8" : "A8");
             std::printf("PASS: eight guest DrawPrimitiveUP frames matched native RGB, %s alpha, half-pixel, cull and depth behavior\n",
                         alpha_mask ? "opaque X8" : "guest A8");
             std::printf("PASS: five guest XYZRHW %s frames ignored nonidentity world, view and projection matrices\n",

@@ -696,7 +696,10 @@ class VulkanD3d9TransferQueue::DrawQueue {
 public:
     DrawQueue(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
               const vk::raii::Queue& queue, std::uint32_t family)
-        : physical_(physical), device_(device), queue_(queue), pass_(create_up_pass(device)), layout_(device.createPipelineLayout({})),
+        : physical_(physical), device_(device), queue_(queue),
+          can_blend_(static_cast<bool>(physical.getFormatProperties(up_color_format).optimalTilingFeatures &
+                                       vk::FormatFeatureFlagBits::eColorAttachmentBlend)),
+          pass_(create_up_pass(device)), layout_(device.createPipelineLayout({})),
           pipelines_(create_up_pipeline_cache(device, *layout_, *pass_)),
           staging_(physical, device, queue, family, 2, sizeof(UpVertex) * 6) {}
 
@@ -706,6 +709,9 @@ public:
         std::span<const Vertex> vertices, const Win32D3d9DrawState& state, bool opaque_color,
         const std::array<Win32D3d9TextureCombiner, 2>& combiners) {
         constexpr auto invalid = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+        if (state.alpha_blend && !can_blend_) {
+            return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
+        }
         const std::uint32_t texture_count = textures[1] ? 2u : textures[0] ? 1u : 0u;
         const auto extent = color.description().extent;
         vk::Rect2D scissor{.extent = extent};
@@ -760,6 +766,14 @@ public:
             .cull = state.cull == D3DCULL_NONE ? vk::CullModeFlags{} : vk::CullModeFlagBits::eBack,
             .front_face = state.cull == D3DCULL_CW ? vk::FrontFace::eCounterClockwise : vk::FrontFace::eClockwise,
         };
+        if (state.alpha_blend) {
+            auto& blend = pipeline_state.blend;
+            blend.blendEnable = true;
+            blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = state.source_blend == D3DBLEND_SRCALPHA
+                ? vk::BlendFactor::eSrcAlpha : vk::BlendFactor::eOne;
+            blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = state.destination_blend == D3DBLEND_INVSRCALPHA
+                ? vk::BlendFactor::eOneMinusSrcAlpha : vk::BlendFactor::eZero;
+        }
         if (opaque_color) {
             // X8 surfaces are initialized and uploaded with alpha 255. Retain that byte when rasterizing.
             pipeline_state.blend.colorWriteMask &= ~vk::ColorComponentFlagBits::eA;
@@ -849,6 +863,7 @@ private:
     const vk::raii::PhysicalDevice& physical_;
     const vk::raii::Device& device_;
     const vk::raii::Queue& queue_;
+    bool can_blend_;
     vk::raii::RenderPass pass_;
     vk::raii::PipelineLayout layout_;
     GraphicsPipelineCache pipelines_;
@@ -1340,7 +1355,9 @@ std::uint32_t VulkanD3d9Surfaces::draw_up(Win32D3d9Surface& color, Win32D3d9Surf
     if (vertices.empty() || vertices.size() % 3 || vertices.size() > 3u * 4096u ||
         !state.depth_test || (state.depth_compare != D3DCMP_LESS && state.depth_compare != D3DCMP_LESSEQUAL &&
                               state.depth_compare != D3DCMP_ALWAYS) ||
-        (state.cull != D3DCULL_NONE && state.cull != D3DCULL_CW && state.cull != D3DCULL_CCW)) {
+        (state.cull != D3DCULL_NONE && state.cull != D3DCULL_CW && state.cull != D3DCULL_CCW) ||
+        (state.source_blend != D3DBLEND_ONE && state.source_blend != D3DBLEND_SRCALPHA) ||
+        (state.destination_blend != D3DBLEND_ZERO && state.destination_blend != D3DBLEND_INVSRCALPHA)) {
         return invalid;
     }
     const auto color_lease = acquire_surface(color);

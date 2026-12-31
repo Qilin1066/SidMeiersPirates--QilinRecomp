@@ -607,6 +607,24 @@ std::uint32_t set_draw_state(Win32D3d9DrawState& state, std::uint32_t selector, 
             return S_OK;
         }
         break;
+    case D3DRS_ALPHABLENDENABLE:
+        if (value <= 1) {
+            state.alpha_blend = value != 0;
+            return S_OK;
+        }
+        break;
+    case D3DRS_SRCBLEND:
+        if (value == D3DBLEND_ONE || value == D3DBLEND_SRCALPHA) {
+            state.source_blend = value;
+            return S_OK;
+        }
+        break;
+    case D3DRS_DESTBLEND:
+        if (value == D3DBLEND_ZERO || value == D3DBLEND_INVSRCALPHA) {
+            state.destination_blend = value;
+            return S_OK;
+        }
+        break;
     default: break;
     }
     return invalid_call;

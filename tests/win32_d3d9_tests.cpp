@@ -1713,9 +1713,13 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     guest.put(data + 2 * stride + 8, std::bit_cast<std::uint32_t>(expected.back().z));
     check(state(D3DRS_ZENABLE, D3DZB_FALSE) == invalid_call && state(D3DRS_ZWRITEENABLE, 2) == invalid_call &&
               state(D3DRS_ZFUNC, D3DCMP_NEVER) == invalid_call && state(D3DRS_CULLMODE, 0) == invalid_call &&
-              state(D3DRS_ALPHABLENDENABLE, 1) == invalid_call && draw() == S_OK && backend->draws == 1 &&
+              state(D3DRS_ALPHABLENDENABLE, 2) == invalid_call &&
+              state(D3DRS_SRCBLEND, D3DBLEND_DESTALPHA) == invalid_call &&
+              state(D3DRS_DESTBLEND, D3DBLEND_INVDESTALPHA) == invalid_call && draw() == S_OK && backend->draws == 1 &&
               backend->draw_state.depth_test && backend->draw_state.depth_write &&
               backend->draw_state.depth_compare == D3DCMP_LESSEQUAL && backend->draw_state.cull == D3DCULL_CCW &&
+              !backend->draw_state.alpha_blend && backend->draw_state.source_blend == D3DBLEND_ONE &&
+              backend->draw_state.destination_blend == D3DBLEND_ZERO &&
               backend->draw_state.viewport_clip == Win32D3d9Rect{1, 1, 3, 4},
           "Rejected render state mutated the default DrawPrimitiveUP state");
     check(backend->last_vertices.size() == expected.size(), "DrawPrimitiveUP changed the vertex count");
@@ -1730,15 +1734,24 @@ void verify_draw_primitive_up(std::uint32_t color_format) {
     check(configure_viewport(full_view) == S_OK &&
               state(D3DRS_ZENABLE, D3DZB_TRUE) == S_OK && state(D3DRS_ZWRITEENABLE, 1) == S_OK &&
               state(D3DRS_ZFUNC, D3DCMP_LESS) == S_OK && state(D3DRS_CULLMODE, D3DCULL_NONE) == S_OK &&
+              state(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA) == S_OK && state(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA) == S_OK &&
               draw() == backend->draw_result && backend->draws == 2 &&
               backend->draw_state.depth_compare == D3DCMP_LESS && backend->draw_state.cull == D3DCULL_NONE &&
+              !backend->draw_state.alpha_blend && backend->draw_state.source_blend == D3DBLEND_SRCALPHA &&
+              backend->draw_state.destination_blend == D3DBLEND_INVSRCALPHA &&
               !backend->draw_state.viewport_clip &&
               state(D3DRS_ZWRITEENABLE, 0) == S_OK && state(D3DRS_ZFUNC, D3DCMP_ALWAYS) == S_OK &&
+              state(D3DRS_ALPHABLENDENABLE, 1) == S_OK &&
               draw() == backend->draw_result && backend->draws == 3 && backend->draw_state.depth_test &&
               !backend->draw_state.depth_write && backend->draw_state.depth_compare == D3DCMP_ALWAYS &&
+              backend->draw_state.alpha_blend && backend->draw_state.source_blend == D3DBLEND_SRCALPHA &&
+              backend->draw_state.destination_blend == D3DBLEND_INVSRCALPHA &&
               state(D3DRS_ZWRITEENABLE, 1) == S_OK && state(D3DRS_CULLMODE, D3DCULL_CW) == S_OK &&
+              state(D3DRS_ALPHABLENDENABLE, 0) == S_OK &&
               draw() == backend->draw_result && backend->draws == 4 && backend->draw_state.depth_write &&
               backend->draw_state.depth_compare == D3DCMP_ALWAYS && backend->draw_state.cull == D3DCULL_CW &&
+              !backend->draw_state.alpha_blend && backend->draw_state.source_blend == D3DBLEND_SRCALPHA &&
+              backend->draw_state.destination_blend == D3DBLEND_INVSRCALPHA &&
               guest.method(device, 42, {}) == S_OK && draw() == invalid_call && backend->draws == 4,
           "DrawPrimitiveUP did not forward its exact render state or backend HRESULT");
     check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !backend->live,
