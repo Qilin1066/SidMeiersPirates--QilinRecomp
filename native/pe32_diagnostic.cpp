@@ -2997,18 +2997,16 @@ int wmain(int argc, wchar_t** argv) {
                         constexpr std::size_t capacity_offset = 24;
                         constexpr std::uint32_t inline_capacity = 15;
                         const auto object = guest.read(address, 28);
-                        const auto size = pirates::x86_abi::read32(object, size_offset);
-                        const auto capacity = pirates::x86_abi::read32(object, capacity_offset);
-                        if (capacity > inline_capacity) {
+                        if (pirates::x86_abi::read32(object, capacity_offset) > inline_capacity) {
                             unsupported = "external_storage";
-                        } else if (capacity != inline_capacity || size > inline_capacity ||
-                                   object[buffer_offset + size] != std::byte{}) {
-                            unsupported = "invalid_inline_layout";
                         } else {
+                            // The legacy destructor only uses capacity to choose inline or external storage.
                             const auto first = guest.write(address + buffer_offset, 1);
                             const auto length = guest.write(address + size_offset, sizeof(std::uint32_t));
+                            const auto capacity = guest.write(address + capacity_offset, sizeof(std::uint32_t));
                             first.front() = std::byte{};
                             pirates::x86_abi::write32(length, 0, 0);
+                            pirates::x86_abi::write32(capacity, 0, inline_capacity);
                         }
                         return current.eax;
                     });
