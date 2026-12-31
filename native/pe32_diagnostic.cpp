@@ -1338,6 +1338,36 @@ struct Observation {
     std::optional<StubAbi> abi;
 };
 
+void attach_com_creation(Json& event, const X86ThreadState& thread, const X86Memory& memory) {
+    static_assert(sizeof(GUID) == 16 && offsetof(GUID, Data4) == 8);
+    using pirates::x86_abi::read32;
+    std::span<const std::byte> frame;
+    try {
+        event["guest_return"] = hex32(read32(memory.read(thread.esp, sizeof(std::uint32_t))));
+        // Read through riid. The result pointer and the aggregation object's contents are irrelevant.
+        frame = memory.read(thread.esp, 5 * sizeof(std::uint32_t));
+    } catch (const X86MemoryFault&) {
+        return;
+    }
+    Json request{{"class_context", read32(frame, 12)}, {"aggregation_requested", read32(frame, 8) != 0}};
+    const std::array identifiers{std::pair{"class_id", read32(frame, 4)},
+                                 std::pair{"interface_id", read32(frame, 16)}};
+    for (const auto& [field, address] : identifiers) {
+        try {
+            const auto bytes = memory.read(address, sizeof(GUID));
+            GUID guid{};
+            std::memcpy(&guid, bytes.data(), sizeof(guid));
+            const auto& tail = guid.Data4;
+            request[field] = std::format("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                                         guid.Data1, guid.Data2, guid.Data3, tail[0], tail[1], tail[2], tail[3],
+                                         tail[4], tail[5], tail[6], tail[7]);
+        } catch (const X86MemoryFault&) {
+            // Omit only the unreadable identifier and preserve the missing-import stop.
+        }
+    }
+    event["com_create_instance"] = std::move(request);
+}
+
 class ImportTrace {
 public:
     ImportTrace(const DiagnosticCpu& cpu, std::span<const Pe32UnimplementedImport> missing, const AbiTable& abi,
@@ -1372,6 +1402,10 @@ bool ImportTrace::missing_call(X86ThreadState& thread, const X86Memory& memory) 
                    {"reason", strict_ ? "strict_stubs" : hit.abi ? "stubbed" : "missing_abi"}};
         if (strict_) {
             event.update(cpu_.snapshot());
+            if (name.first == "ole32.dll" && name.second == "CoCreateInstance") {
+                event["stack"].erase("bytes");
+                attach_com_creation(event, thread, memory);
+            }
         }
         if (hit.abi) {
             event["stack_bytes"] = hit.abi->stack_bytes;

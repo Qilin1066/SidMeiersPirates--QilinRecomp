@@ -2859,6 +2859,81 @@ def report_rows(path):
         r'StubHit\s*\{\s*"([^"]+)",\s*"([^"]+)",\s*(\d+)', path.read_text(encoding="utf-8"))]
 
 
+def test_com_creation_metadata(exe, root):
+    target = root / "com-creation.exe"
+    report = root / "com-creation.hpp"
+    class_id = "12345678-9abc-def0-1122-334455667788"
+    interface_id = "0badf00d-cafe-1234-9988-776655443322"
+    class_rva = IDATA_RVA + 0x140
+    interface_rva = IDATA_RVA + 0x160
+
+    def write_fixture(mode):
+        image = single_module_fixture(target, ("CoCreateInstance",), b"ole32.dll")
+        struct.pack_into("<IHH8B", image, IDATA_RAW + 0x140, 0x12345678, 0x9ABC, 0xDEF0,
+                         0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88)
+        struct.pack_into("<IHH8B", image, IDATA_RAW + 0x160, 0x0BADF00D, 0xCAFE, 0x1234,
+                         0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22)
+        code = bytearray()
+        relocations = []
+
+        def push(value, *, relocated=False):
+            code.append(0x68)
+            if relocated:
+                relocations.append(0x3000 | len(code))
+            code.extend(struct.pack("<I", value))
+
+        if mode in ("short-frame", "unmapped-frame"):
+            if mode == "unmapped-frame":
+                code.extend(bytes.fromhex("bc00000100"))  # Put ESP at an unmapped guest address.
+            code.extend(bytes.fromhex("ff25"))  # Jump without pushing a new return slot.
+        else:
+            push(0x10000)  # An invalid ppv does not affect diagnostics.
+            iid_rva = RELOC_RVA + 0xFF8 if mode == "split-interface" else interface_rva
+            push(IMAGE_BASE + iid_rva, relocated=True)
+            push(0x15)
+            push(0x10000 if mode == "bad-class" else 0)  # Presence, never dereference, indicates aggregation.
+            if mode == "bad-class":
+                push(0)
+            else:
+                push(IMAGE_BASE + class_rva, relocated=True)
+            code.extend(bytes.fromhex("ff15"))
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+        continuation = len(code)
+        code.extend(bytes.fromhex("31c0c3"))
+        write_kernel_fixture(target, image, code, relocations)
+        return continuation
+
+    for mode in ("valid", "bad-class", "split-interface", "short-frame", "unmapped-frame"):
+        continuation = write_fixture(mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [("ole32.dll", "CoCreateInstance", 1)], event
+        assert event["event"] == "unimplemented_iat" and event["reason"] == "strict_stubs", event
+        assert "bytes" not in event["stack"], event
+        if mode in ("short-frame", "unmapped-frame"):
+            assert "com_create_instance" not in event, event
+            assert event.get("guest_return") == ("0xf1100010" if mode == "short-frame" else None), event
+            continue
+        assert (int(event["guest_return"], 16) & 0xFFF) == continuation, event
+        expected = {"class_context": 0x15, "aggregation_requested": mode == "bad-class"}
+        if mode != "bad-class":
+            expected["class_id"] = class_id
+        if mode != "split-interface":
+            expected["interface_id"] = interface_id
+        assert event["com_create_instance"] == expected, event
+
+    write_fixture("valid")
+    abi = target.with_suffix(".json")
+    abi.write_text(json.dumps({"ole32.dll": {"CoCreateInstance": {"stack_bytes": 20}}}), encoding="utf-8")
+    result = invoke(exe, target, report, "--stub-abi", abi)
+    stubbed, complete = map(json.loads, result.stderr.splitlines())
+    assert result.returncode == 0 and report_rows(report) == [("ole32.dll", "CoCreateInstance", 1)], result.stderr
+    assert stubbed["reason"] == "stubbed" and "com_create_instance" not in stubbed, stubbed
+    assert complete == {"event": "execution_complete", "guest_exit_code": 0}, complete
+    print("PASS: diagnostic COM creation GUIDs, context, aggregation and safe missing-import metadata")
+
+
 def test_thunk_entry_trace(exe, root):
     target = root / "trace-message.exe"
     report = root / "trace-message.hpp"
@@ -3140,6 +3215,7 @@ def main():
         print("PASS: diagnostic budget and slice timeout remain distinct from strict imports and completion")
 
         test_thunk_entry_trace(exe, root)
+        test_com_creation_metadata(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)
