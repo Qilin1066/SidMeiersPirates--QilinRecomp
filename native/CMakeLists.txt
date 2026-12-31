@@ -544,11 +544,13 @@ if(WIN32)
             set_tests_properties(pirates-pe32-diagnostic pirates-pe32-diagnostic-crt
                 pirates-pe32-diagnostic-win32 PROPERTIES TIMEOUT 120)
             if(PIRATES_ENABLE_GPU_TEST)
-                add_test(NAME pirates-pe32-diagnostic-vulkan-d3d9
-                    COMMAND Python3::Interpreter "${pe32_diagnostic_test}"
-                        $<TARGET_FILE:PiratesPe32Diagnostic> --vulkan-d3d9)
-                set_tests_properties(pirates-pe32-diagnostic-vulkan-d3d9
-                    PROPERTIES LABELS gpu TIMEOUT 45 SKIP_RETURN_CODE 77)
+                foreach(suite IN ITEMS vulkan-d3d9 vulkan-d3d9-headless-fullscreen)
+                    add_test(NAME pirates-pe32-diagnostic-${suite}
+                        COMMAND Python3::Interpreter "${pe32_diagnostic_test}"
+                            $<TARGET_FILE:PiratesPe32Diagnostic> --${suite})
+                    set_tests_properties(pirates-pe32-diagnostic-${suite}
+                        PROPERTIES LABELS gpu TIMEOUT 45 SKIP_RETURN_CODE 77)
+                endforeach()
             endif()
         endif()
     endif()

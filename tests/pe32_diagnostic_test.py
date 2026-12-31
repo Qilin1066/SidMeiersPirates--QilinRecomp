@@ -4660,30 +4660,43 @@ def d3d9_headless_fullscreen_fixture(path, mode):
     path.write_bytes(image)
 
 
-def test_d3d9_headless_fullscreen(exe, target, report):
-    option = "--vulkan-d3d9-headless-fullscreen"
-    profile = (option, "800", "600", "60")
-    for args in ((option, "800", "600"), (option, "-1", "600", "60"), (option, "800", "600", "0"),
-                 (option, "4294967296", "600", "60"), (option, "3840", "2160", "60"),
-                 (*profile, *profile)):
-        result = invoke(exe, target, report, *args)
-        event, = map(json.loads, result.stderr.splitlines())
-        assert result.returncode == 2 and event["event"] == "diagnostic_error", (args, event)
-        detail = event["detail"]
-        assert detail == "Missing option value" or "fullscreen" in detail, (args, event)
+def no_vulkan_d3d9_adapter(result, events):
+    return (result.returncode == 2 and len(events) == 1 and events[0]["event"] == "diagnostic_error" and
+            events[0]["detail"] == "No Vulkan 1.3 graphics device supports D3D9 color surface transfers")
 
-    for mode in ("disabled", "foreign", "mismatched", "child", "destroyed", "stale-present", "live"):
-        d3d9_headless_fullscreen_fixture(target, mode)
-        flags = ("--vulkan-d3d9",) if mode == "disabled" else profile
-        result = invoke(exe, target, report, "--strict-stubs", *flags)
-        events = list(map(json.loads, result.stderr.splitlines()))
-        assert result.returncode == 0 and report_rows(report) == [], (mode, events)
-        expected = [{"event": "execution_complete", "guest_exit_code": 0}]
-        if mode != "disabled":
-            expected.insert(0, {"event": "headless_fullscreen_complete", "frames_delivered": 2 if mode == "live" else 0,
-                                "virtual_elapsed_ns": 33_333_334 if mode == "live" else 0})
-        assert events == expected, (mode, events)
-    print("PASS: explicit virtual fullscreen mode, live guest HWNDs, two lockable buffers, paced frames and shared QPC")
+
+def test_vulkan_d3d9_headless_fullscreen(exe):
+    with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-fullscreen-") as folder:
+        root = Path(folder)
+        target = root / "fullscreen.exe"
+        report = root / "stubs.hpp"
+        option = "--vulkan-d3d9-headless-fullscreen"
+        profile = (option, "800", "600", "60")
+        for args in ((option, "800", "600"), (option, "-1", "600", "60"), (option, "800", "600", "0"),
+                     (option, "4294967296", "600", "60"), (option, "3840", "2160", "60"),
+                     (*profile, *profile)):
+            result = invoke(exe, target, report, *args)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 2 and event["event"] == "diagnostic_error", (args, event)
+            detail = event["detail"]
+            assert detail == "Missing option value" or "fullscreen" in detail, (args, event)
+
+        for mode in ("disabled", "foreign", "mismatched", "child", "destroyed", "stale-present", "live"):
+            d3d9_headless_fullscreen_fixture(target, mode)
+            flags = ("--vulkan-d3d9",) if mode == "disabled" else profile
+            result = invoke(exe, target, report, "--strict-stubs", *flags)
+            events = list(map(json.loads, result.stderr.splitlines()))
+            if mode == "disabled" and no_vulkan_d3d9_adapter(result, events):
+                print(f"SKIP: {events[0]['detail']}")
+                return 77
+            assert result.returncode == 0 and report_rows(report) == [], (mode, events)
+            expected = [{"event": "execution_complete", "guest_exit_code": 0}]
+            if mode != "disabled":
+                expected.insert(0, {"event": "headless_fullscreen_complete", "frames_delivered": 2 if mode == "live" else 0,
+                                    "virtual_elapsed_ns": 33_333_334 if mode == "live" else 0})
+            assert events == expected, (mode, events)
+        print("PASS: explicit virtual fullscreen mode, live guest HWNDs, two lockable buffers, paced frames and shared QPC")
+        return 0
 
 
 def test_vulkan_d3d9(exe):
@@ -4694,8 +4707,7 @@ def test_vulkan_d3d9(exe):
         dynamic_library_fixture(target, mode="d3d9-enabled")
         result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9")
         events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
-        if (result.returncode == 2 and len(events) == 1 and events[0]["event"] == "diagnostic_error" and
-                events[0]["detail"] == "No Vulkan 1.3 graphics device supports D3D9 color surface transfers"):
+        if no_vulkan_d3d9_adapter(result, events):
             print(f"SKIP: {events[0]['detail']}")
             return 77
         assert result.returncode == 0 and report_rows(report) == [], result.stderr
@@ -4787,7 +4799,6 @@ def test_vulkan_d3d9(exe):
             ("Release", "0x00000000"), ("Release", "0x00000000"), ("Release", "0x00000000"),
         ], events
         print("PASS: 800x600 Vulkan X8/D24S8 backbuffer upload, exact 3200-byte pitch and read-only replay")
-        test_d3d9_headless_fullscreen(exe, target, report)
 
         return 0
 
@@ -5545,10 +5556,13 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--suite", choices=suites)
     selection.add_argument("--vulkan-d3d9", action="store_true")
+    selection.add_argument("--vulkan-d3d9-headless-fullscreen", action="store_true")
     options = parser.parse_args()
     exe = options.diagnostic.resolve()
     if options.vulkan_d3d9:
         return test_vulkan_d3d9(exe)
+    if options.vulkan_d3d9_headless_fullscreen:
+        return test_vulkan_d3d9_headless_fullscreen(exe)
     selected_suites = (suites[options.suite],) if options.suite else suites.values()
     for run in selected_suites:
         run(exe)
