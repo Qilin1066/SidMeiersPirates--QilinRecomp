@@ -2557,8 +2557,9 @@ def legacy_crt_data_fixture(path, *, execute=False):
     write_kernel_fixture(path, image, code, [0x3001])
 
 
-def invoke(exe, target, report, *options):
-    return subprocess.run([str(exe), *map(str, options), "--report", str(report), str(target)],
+def invoke(exe, target, report, *options, timed_slices=False):
+    timing = () if timed_slices else ("--instruction-budget-only",)
+    return subprocess.run([str(exe), *timing, *map(str, options), "--report", str(report), str(target)],
                           cwd=target.parent, capture_output=True, text=True, timeout=25, check=False)
 
 
@@ -2612,7 +2613,8 @@ def test_thunk_entry_trace(exe, root):
 
     continuation, = write_fixture(queue_quit=False)
     try:
-        subprocess.run([str(exe), "--strict-stubs", "--trace-thunk-entry", "--report", str(report), str(target)],
+        subprocess.run([str(exe), "--instruction-budget-only", "--strict-stubs", "--trace-thunk-entry",
+                        "--report", str(report), str(target)],
                        cwd=root, capture_output=True, timeout=2, check=False)
     except subprocess.TimeoutExpired as blocked:
         assert blocked.stderr, "GetMessageA entry was not flushed before timeout"
@@ -2788,7 +2790,8 @@ def main():
         ], result.stderr
 
         strict_report = root / "strict.hpp"
-        result = invoke(exe, target, strict_report, "--strict-stubs", "--stub-abi", abi, "--max-instructions", 3)
+        result = invoke(exe, target, strict_report, "--strict-stubs", "--stub-abi", abi, "--max-instructions", 3,
+                        timed_slices=True)
         assert result.returncode == 1, result.stderr
         assert [json.loads(line)["event"] for line in result.stderr.splitlines()] == ["unimplemented_iat"], result.stderr
         hits = import_records(result)
@@ -2824,13 +2827,31 @@ def main():
         loop_target = root / "budget-loop.exe"
         image = single_module_fixture(loop_target, ("GetLastError",))
         write_kernel_fixture(loop_target, image, b"\x90\xeb\xfd", [])  # nop / jmp back to nop
-        result = invoke(exe, loop_target, budget_report, "--strict-stubs", "--max-instructions", 3)
+        for timed_slices in (True, False):
+            result = invoke(exe, loop_target, budget_report, "--strict-stubs", "--max-instructions", 3,
+                            timed_slices=timed_slices)
+            stopped, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(budget_report) == [], result.stderr
+            assert stopped["event"] == "execution_stopped" and stopped["reason"] == "instruction_budget", stopped
+            assert stopped["severity"] == "fatal" and stopped["instructions_executed"] == stopped["instruction_limit"] == 3, stopped
+            assert int(stopped["eip"], 16) - int(stopped["last_executed_eip"], 16) == 1, stopped
+        result = invoke(exe, loop_target, budget_report, "--max-instructions", 0)
+        rejected, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 2 and rejected["event"] == "diagnostic_error", result.stderr
+        assert rejected["detail"] == "Instruction budget must be positive", rejected
+        result = invoke(exe, target, strict_report, "--strict-stubs", "--max-instructions", 3)
+        missing, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and missing["event"] == "unimplemented_iat" and missing["symbol"] == "Other", result.stderr
+        assert report_rows(strict_report) == [("fixture.dll", "Other", 1)], strict_report.read_text()
+
+        limit = 1 << 40
+        result = invoke(exe, loop_target, budget_report, "--strict-stubs", "--max-instructions", limit,
+                        timed_slices=True)
         stopped, = map(json.loads, result.stderr.splitlines())
         assert result.returncode == 1 and report_rows(budget_report) == [], result.stderr
-        assert stopped["event"] == "execution_stopped" and stopped["reason"] == "instruction_budget", stopped
-        assert stopped["severity"] == "fatal" and stopped["instructions_executed"] == stopped["instruction_limit"] == 3, stopped
-        assert int(stopped["eip"], 16) - int(stopped["last_executed_eip"], 16) == 1, stopped
-        print("PASS: diagnostic instruction cutoffs preserve ranked observations and distinguish budget, import and completion")
+        assert stopped["event"] == "execution_stopped" and stopped["reason"] == "slice_timeout", stopped
+        assert stopped["instruction_limit"] == limit and 0 < stopped["instructions_executed"] < limit, stopped
+        print("PASS: diagnostic budget and slice timeout remain distinct from strict imports and completion")
 
         test_thunk_entry_trace(exe, root)
 

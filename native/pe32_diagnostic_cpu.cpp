@@ -33,6 +33,7 @@ using Json = nlohmann::json;
 constexpr std::uint32_t page_size = 4096;
 constexpr std::uint32_t file_view_alignment = 64 * 1024;
 constexpr std::size_t max_file_views = 64;
+constexpr std::uint64_t default_slice_timeout_us = 5'000'000;
 constexpr std::uint32_t stack_size = 256 * 1024;
 constexpr std::uint32_t first_thunk_page = 0xf1000000;
 constexpr std::uint32_t media_thunk_base = 0xf2000000;
@@ -87,7 +88,7 @@ std::uint64_t segment(std::uint32_t base, std::uint8_t access) {
 class DiagnosticCpu::Impl {
 public:
     Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
-         bool vulkan_d3d9);
+         bool vulkan_d3d9, bool instruction_budget_only);
 
     X86Memory memory() const { return X86Memory(regions_, file_views_); }
     std::uint32_t map_read_only_file(std::span<const std::byte> contents);
@@ -133,6 +134,7 @@ private:
     std::set<std::uint32_t> traps_;
     X86ThreadState initial_{};
     std::uint64_t remaining_;
+    const std::uint64_t slice_timeout_us_;
     std::uint32_t stack_base_{};
     std::uint32_t media_address_{};
     std::uint32_t graphics_address_{};
@@ -159,7 +161,11 @@ private:
 };
 
 DiagnosticCpu::Impl::Impl(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
-                          std::uint64_t instruction_limit, bool vulkan_d3d9) : remaining_(instruction_limit) {
+                          std::uint64_t instruction_limit, bool vulkan_d3d9, bool instruction_budget_only)
+    : remaining_(instruction_limit), slice_timeout_us_(instruction_budget_only ? 0 : default_slice_timeout_us) {
+    if (!remaining_) {
+        throw std::invalid_argument("Instruction budget must be positive");
+    }
     uc_engine* raw{};
     checked(uc_open(UC_ARCH_X86, UC_MODE_32, &raw), "Open x86 emulator");
     engine_.reset(raw);
@@ -538,7 +544,8 @@ GuestStep DiagnosticCpu::Impl::step(X86ThreadState& thread, const X86Memory& mem
         last_prior_slice_instruction_ = last_instruction_;
     }
     last_instruction_ = 0;
-    const auto status = uc_emu_start(engine_.get(), thread.eip, 0, 5'000'000, 0);
+    // Unicorn skips its per-slice timer thread when the timeout is zero. The instruction hook still runs.
+    const auto status = uc_emu_start(engine_.get(), thread.eip, 0, slice_timeout_us_, 0);
     thread.eip = reg(UC_X86_REG_EIP);
     thread.eax = reg(UC_X86_REG_EAX);
     thread.esp = reg(UC_X86_REG_ESP);
@@ -632,8 +639,8 @@ Json DiagnosticCpu::Impl::snapshot() const {
 }
 
 DiagnosticCpu::DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports,
-                             std::uint64_t instruction_limit, bool vulkan_d3d9)
-    : impl_(std::make_unique<Impl>(image, imports, instruction_limit, vulkan_d3d9)) {}
+                             std::uint64_t instruction_limit, bool vulkan_d3d9, bool instruction_budget_only)
+    : impl_(std::make_unique<Impl>(image, imports, instruction_limit, vulkan_d3d9, instruction_budget_only)) {}
 
 DiagnosticCpu::~DiagnosticCpu() = default;
 X86Memory DiagnosticCpu::memory() const { return impl_->memory(); }

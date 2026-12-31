@@ -63,6 +63,7 @@ struct Options {
     bool strict{};
     bool vulkan_d3d9{};
     bool trace_thunk_entry{};
+    bool instruction_budget_only{};
     bool trace_d3d9_return{};
     bool help{};
 };
@@ -83,6 +84,8 @@ Options parse_args(int argc, wchar_t** argv) {
             options.vulkan_d3d9 = true;
         } else if (argument == L"--trace-thunk-entry") {
             options.trace_thunk_entry = true;
+        } else if (argument == L"--instruction-budget-only") {
+            options.instruction_budget_only = true;
         } else if (argument == L"--trace-d3d9-return") {
             options.trace_d3d9_return = true;
         } else if (argument == L"--report") {
@@ -1396,7 +1399,8 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
                          "                            [--data-dir DIR] [--max-instructions N]\n"
                          "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
-                         "                            [--vulkan-d3d9] [--trace-thunk-entry] [--trace-d3d9-return] TARGET\n";
+                         "                            [--instruction-budget-only] [--vulkan-d3d9]\n"
+                         "                            [--trace-thunk-entry] [--trace-d3d9-return] TARGET\n";
             return options.help ? 0 : 2;
         }
         if (options.report.empty() || (fs::exists(options.report) &&
@@ -1467,7 +1471,7 @@ int wmain(int argc, wchar_t** argv) {
         imports.push_back({"msvcr71.dll", std::string_view("_acmdln"), pirates::diagnostic_crt_data_exports});
         const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
         DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit,
-                          options.vulkan_d3d9);
+                          options.vulkan_d3d9, options.instruction_budget_only);
         DiagnosticResources resources(image);
         DiagnosticModules modules(std::span(imports).first(callable_import_count), options.vulkan_d3d9);
         auto thread = cpu.initial_state();

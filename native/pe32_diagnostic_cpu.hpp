@@ -22,7 +22,7 @@ public:
     };
 
     DiagnosticCpu(const Pe32Image& image, std::span<const Pe32ImportThunk> imports, std::uint64_t instruction_limit,
-                  bool vulkan_d3d9 = false);
+                  bool vulkan_d3d9 = false, bool instruction_budget_only = false);
     ~DiagnosticCpu();
 
     [[nodiscard]] X86Memory memory() const;
