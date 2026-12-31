@@ -879,6 +879,51 @@ void verify_factory_caps() {
     std::puts("PASS: factory and device GetDeviceCaps write exactly 304 checked guest bytes with truthful caps");
 }
 
+void verify_unbound_indices() {
+    constexpr std::uint32_t set_slot = 104;
+    constexpr std::uint32_t get_slot = 105;
+    constexpr std::uint32_t canary = 0xa5a5a5a5;
+    constexpr auto result = Fixture::scratch;
+    constexpr auto short_result = Fixture::scratch + 0xfe;
+    Fixture guest;
+    const auto factory = guest.factory();
+    const auto device = guest.device(factory);
+    const auto other_device = guest.device(factory);
+    guest.put(result - 4, canary);
+    guest.put(result + 4, canary);
+    guest.put(short_result - 2, canary);
+    const auto get_empty = [&](std::uint32_t object) {
+        guest.put(result, canary);
+        check(guest.method(object, get_slot, {result}) == S_OK && guest.get(result) == 0 &&
+                  guest.get(result - 4) == canary && guest.get(result + 4) == canary,
+              "GetIndices did not return exactly one null x86 pointer");
+    };
+    get_empty(device);
+    check(guest.method(device, set_slot, {0}) == S_OK &&
+              guest.method(device, set_slot, {0}) == S_OK &&
+              guest.method(device, set_slot, {other_device}) == invalid_call &&
+              guest.method(device, set_slot, {UINT32_MAX}) == invalid_call,
+          "SetIndices did not limit binding to the idempotent null unbind");
+    get_empty(device);
+    get_empty(other_device);
+    const auto vtable = guest.get(device);
+    check(guest.method(device, get_slot, {0}) == invalid_call &&
+              guest.method(device, get_slot, {short_result}) == bad_pointer &&
+              guest.method(device, get_slot, {Fixture::read_only}) == bad_pointer &&
+              guest.method(device, get_slot, {device}) == bad_pointer &&
+              guest.get(short_result - 2) == canary && guest.get(Fixture::read_only) == 0 && guest.get(device) == vtable,
+          "GetIndices wrote through a null, truncated, read-only or object-arena pointer");
+    const auto set_indices = guest.entry(device, set_slot);
+    const auto get_indices = guest.entry(device, get_slot);
+    guest.put(result, canary);
+    check(guest.invoke(set_indices, {factory, 0}) == invalid_call &&
+              guest.method(device, 2, {}) == 0 &&
+              guest.invoke(get_indices, {device, result}) == invalid_call && guest.get(result) == canary &&
+              guest.method(other_device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0 && !guest.backend->creations,
+          "Unbound index operations accepted a wrong or retired object, retained an object or allocated resources");
+    std::puts("PASS: D3D9 index unbind and default-null readback preserve checked guest state");
+}
+
 void verify_color_and_ownership() {
     Fixture guest;
     const auto create = Win32D3d9::imports().front();
@@ -1695,6 +1740,7 @@ int main() {
         verify_multisample_query();
         verify_depth_stencil_match();
         verify_factory_caps();
+        verify_unbound_indices();
         verify_color_and_ownership();
         verify_implicit_attachment_pair();
         verify_backbuffer_locks();

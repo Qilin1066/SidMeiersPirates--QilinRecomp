@@ -78,6 +78,8 @@ constexpr auto get_depth = offsetof(IDirect3DDevice9Vtbl, GetDepthStencilSurface
 constexpr auto stretch = offsetof(IDirect3DDevice9Vtbl, StretchRect) / sizeof(void*);
 constexpr auto begin_scene = offsetof(IDirect3DDevice9Vtbl, BeginScene) / sizeof(void*);
 constexpr auto end_scene = offsetof(IDirect3DDevice9Vtbl, EndScene) / sizeof(void*);
+constexpr auto set_indices = offsetof(IDirect3DDevice9Vtbl, SetIndices) / sizeof(void*);
+constexpr auto get_indices = offsetof(IDirect3DDevice9Vtbl, GetIndices) / sizeof(void*);
 constexpr auto get_device = offsetof(IDirect3DSurface9Vtbl, GetDevice) / sizeof(void*);
 constexpr auto get_type = offsetof(IDirect3DSurface9Vtbl, GetType) / sizeof(void*);
 constexpr auto get_desc = offsetof(IDirect3DSurface9Vtbl, GetDesc) / sizeof(void*);
@@ -85,6 +87,7 @@ constexpr auto lock_rect = offsetof(IDirect3DSurface9Vtbl, LockRect) / sizeof(vo
 constexpr auto unlock_rect = offsetof(IDirect3DSurface9Vtbl, UnlockRect) / sizeof(void*);
 constexpr std::size_t guest_locked_rect_size = 2 * sizeof(std::uint32_t);
 static_assert(lock_rect == 13 && unlock_rect == 14);
+static_assert(set_indices == 104 && get_indices == 105);
 
 struct Method {
     std::uint32_t slot;
@@ -111,6 +114,7 @@ constexpr std::array device_methods{
     Method{get_back_buffer, 5, "GetBackBuffer"}, Method{get_target, 3, "GetRenderTarget"},
     Method{get_depth, 2, "GetDepthStencilSurface"},
     Method{begin_scene, 1, "BeginScene"}, Method{end_scene, 1, "EndScene"},
+    Method{set_indices, 2, "SetIndices"}, Method{get_indices, 2, "GetIndices"},
 };
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
                                      Method{get_desc, 2, "GetDesc"}, Method{lock_rect, 4, "LockRect"},
@@ -1023,6 +1027,14 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         }
         case get_target: return args[1] == 0 ? get_attachment(object, 0, args[2], memory) : invalid_call;
         case get_depth: return get_attachment(object, 1, args[1], memory);
+        // The bridge has no index buffer objects, so the binding always stays unbound.
+        case set_indices: return args[1] ? invalid_call : S_OK;
+        case get_indices:
+            if (!args[1]) {
+                return invalid_call;
+            }
+            write32(output(memory, args[1], sizeof(std::uint32_t)), 0, 0);
+            return S_OK;
         case stretch: return stretch_rect(args[0], object.inside_scene, args, memory);
         case present_frame: {
             if (!work || object.inside_scene || !object.attachments[0] || is_locked(object.attachments[0]) ||

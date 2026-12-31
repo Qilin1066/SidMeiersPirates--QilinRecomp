@@ -261,6 +261,11 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
                     return get(source_out);
                 };
                 const auto buffers = std::array{get_buffer(0), get_buffer(1)};
+                put(description_out, 0xa5a5a5a5);
+                require(call(method(dual, 104), {dual, 0}) == S_OK &&
+                            call(method(dual, 104), {dual, buffers[0]}) == static_cast<std::uint32_t>(D3DERR_INVALIDCALL) &&
+                            call(method(dual, 105), {dual, description_out}) == S_OK && get(description_out) == 0,
+                        "Vulkan device did not retain an unbound index stream");
                 std::array<std::uint32_t, 2> locked_bits{};
                 for (std::uint32_t index = 0; index < buffers.size(); ++index) {
                     require(call(method(buffers[index], 13), {buffers[index], description_out, 0, 0}) == S_OK &&
