@@ -21,6 +21,8 @@ These ten items track the later project brief alongside the 46-ticket backlog.
 
 ## Checkpoint, 2026-12-31
 
+- H43 / F35 / G41. Exact dbe9227 passed the linked `--gpu --desktop` replay in 16.094 seconds, exit 0, with Khronos core and synchronization validation. Live resize, configured dimensions, frame-cap rejection and deterministic Vulkan replay passed. No access violation or validation diagnostic was reported. The SDK matched its four native archive outputs before and after replay. Git diff stat has no source changes for the verification run. Logs are windows-msvc-acab02e/{replay-dbe9227.log,replay-dbe9227.err,replay-dbe9227.result,sdk-dbe9227-post-replay-hashes.log}.
+
 - H43 / F35 / F37. Exact dbe9227 Windows x64 Release built all targets and ran the full serial CTest suite with Khronos core and synchronization validation. It recorded 73 passes, zero failures and one signed FSR hardware skip in 178.88 seconds. Win32 media, both recovery modes, presentation, replay, readback and the expanded D3D9 winding fixture passed. Git diff stat has no source changes for the full verification run. Logs are windows-msvc-acab02e/{build-dbe9227,ctest-dbe9227}.log.
 
 - F31 / G39. Exact dbe9227 accepted both installed cull calls. Default counterclockwise returned S_OK at 0x005DAF0D and the previously rejected clockwise call returned S_OK at 0x005D5597. SetRenderState rejections fell from 106 to 105. The installed run still stopped at the ANSI string constructor, with zero frames in 3.031 seconds. Git diff stat has no source changes for the probe. Logs are trace/pc2004-cull-vsnprintf-summary.json and draw-up-sdk-no-shaders/installed-cull-vsnprintf.log.
