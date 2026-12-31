@@ -718,6 +718,26 @@ private:
     std::optional<VersionResults> versions_;
 };
 
+std::optional<std::uint32_t> checked_image_return(const Pe32Image& image, const X86ThreadState& thread,
+                                                  const X86Memory& memory) {
+    std::uint32_t continuation{};
+    try {
+        continuation = pirates::x86_abi::read32(memory.read(thread.esp, sizeof(continuation)));
+    } catch (const X86MemoryFault&) {
+        return std::nullopt;
+    }
+    if (continuation < image.base() || continuation - image.base() >= image.size()) {
+        return std::nullopt;
+    }
+    MEMORY_BASIC_INFORMATION page{};
+    constexpr auto executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (!VirtualQuery(image.data() + (continuation - image.base()), &page, sizeof(page)) ||
+        page.State != MEM_COMMIT || !(page.Protect & executable) || (page.Protect & PAGE_GUARD)) {
+        return std::nullopt;
+    }
+    return continuation;
+}
+
 struct ThunkEntryTrace {
     DiagnosticCpu& cpu;
     const Win32Thunks& thunks;
@@ -790,15 +810,8 @@ private:
             return;
         }
         try {
-            const auto continuation = pirates::x86_abi::read32(memory.read(thread.esp, sizeof(std::uint32_t)));
-            if (continuation < image.base() || continuation - image.base() >= image.size()) {
-                return;
-            }
-            MEMORY_BASIC_INFORMATION page{};
-            constexpr auto executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-            if (VirtualQuery(image.data() + (continuation - image.base()), &page, sizeof(page)) &&
-                page.State == MEM_COMMIT && (page.Protect & executable) && !(page.Protect & PAGE_GUARD)) {
-                pending = D3d9Return{*symbol, identity->interface_name, thread.eip, continuation};
+            if (const auto continuation = checked_image_return(image, thread, memory)) {
+                pending = D3d9Return{*symbol, identity->interface_name, thread.eip, *continuation};
                 if (*symbol == "CreateDevice" && identity->interface_name == "IDirect3D9") {
                     pending->create_device_inputs = create_device_inputs(thread, memory);
                 }
@@ -3032,6 +3045,9 @@ int wmain(int argc, wchar_t** argv) {
                             event["symbol"] = std::get<std::string_view>(method->symbol);
                         }
                         if (options.strict) {
+                            if (const auto continuation = checked_image_return(image, current, guest)) {
+                                event["guest_return"] = hex32(*continuation);
+                            }
                             event.update(cpu.snapshot());
                         }
                         print_trace(event);

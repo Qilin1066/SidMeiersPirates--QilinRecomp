@@ -4370,9 +4370,22 @@ def d3d9_create_device_fixture(path, mode):
         if windowed:
             code.extend(bytes.fromhex("8b0789463c"))  # Keep the accepted device across the rejected call.
 
-    if mode == "unsupported":
-        # IDirect3DDevice9::Present slot 17 with four NULL arguments, then fail if execution resumed.
-        code.extend(bytes.fromhex("8b463c8b106a006a006a006a0050ff52440f0b"))
+    unsupported_return = None
+    if mode.startswith("unsupported"):
+        # IDirect3DDevice9::Present slot 17 is unsupported without a frame sink.
+        code.extend(bytes.fromhex("8b463c8b10"))
+        if mode == "unsupported":
+            code.extend(bytes.fromhex("6a006a006a006a0050ff5244"))
+            unsupported_return = TEXT_RVA + len(code)
+            code.extend(bytes.fromhex("0f0b"))
+        elif mode == "unsupported_nonexec":
+            code.append(0x68)
+            relocations.append(0x3000 | len(code))
+            code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
+            code.extend(bytes.fromhex("ff6244"))
+        else:
+            assert mode == "unsupported_missing"
+            code.extend(bytes.fromhex("bc00000100ff6244"))  # ESP = unmapped 0x10000.
     elif mode == "invalid_return":
         # Set up a normally supported GetAdapterCount with its return in the mapped, non-executable IAT.
         code.extend(bytes.fromhex("538b1368"))
@@ -4396,7 +4409,7 @@ def d3d9_create_device_fixture(path, mode):
         expect(bytes.fromhex("39ec"))
         code.extend(bytes.fromhex("31c0c3"))
     write_kernel_fixture(path, image, code, relocations)
-    return returns
+    return returns, unsupported_return
 
 
 def d3d9_lockable_backbuffer_fixture(path):
@@ -4721,8 +4734,8 @@ def test_vulkan_d3d9(exe):
         assert events[-1] == {"event": "execution_complete", "guest_exit_code": 0}, events
         print("PASS: diagnostic Vulkan D3D9 opt-in, module references, exact exports and callable COM factory")
 
-        for mode in ("complete", "unsupported", "invalid_return"):
-            returns = d3d9_create_device_fixture(target, mode)
+        for mode in ("complete", "unsupported", "unsupported_nonexec", "unsupported_missing", "invalid_return"):
+            returns, unsupported_return = d3d9_create_device_fixture(target, mode)
             failed = mode != "complete"
             trace_flags = ["--trace-d3d9-return"]
             if failed:
@@ -4767,11 +4780,29 @@ def test_vulkan_d3d9(exe):
                     entry = events[events.index(event) - 1]
                     assert entry["event"] == "iat_call_enter" and entry["symbol"] == "CreateDevice", events
                     assert (entry["eip"], entry["guest_return"]) == (event["eip"], event["guest_return"]), events
-            if mode == "unsupported":
+            if mode.startswith("unsupported"):
                 entry, failure = events[-2:]
                 assert entry["event"] == "iat_call_enter" and failure["event"] == "unsupported_d3d9_method", events
                 assert entry["slot"] == failure["slot"] == 17, events
                 assert entry["interface"] == failure["interface"] == "IDirect3DDevice9", events
+                assert failure["severity"] == "fatal" and failure["eip"] == entry["eip"], events
+                if unsupported_return is not None:
+                    assert failure["guest_return"] == entry["guest_return"], events
+                    assert (int(failure["guest_return"], 16) & 0xFFF) == unsupported_return - TEXT_RVA, events
+                    result = invoke(exe, target, report, "--strict-stubs", "--vulkan-d3d9")
+                    untraced, = map(json.loads, result.stderr.splitlines())
+                    assert result.returncode == 1 and report_rows(report) == [], untraced
+                    assert untraced["event"] == failure["event"], untraced
+                    assert (int(untraced["guest_return"], 16) & 0xFFF) == unsupported_return - TEXT_RVA, untraced
+                else:
+                    assert "guest_return" not in failure, events
+                    if mode == "unsupported_nonexec":
+                        assert failure["stack"]["mapped"], failure
+                        assert (int(entry["guest_return"], 16) & 0xFFF) == KERNEL_IAT - IDATA_RVA, entry
+                    else:
+                        assert "guest_return" not in entry and failure["stack"] == {
+                            "address": "0x00010000", "mapped": False,
+                        }, events
             elif mode == "invalid_return":
                 entry, failure = events[-2:]
                 assert entry["event"] == "iat_call_enter" and entry["symbol"] == "GetAdapterCount", events
@@ -4781,7 +4812,7 @@ def test_vulkan_d3d9(exe):
                 assert events[:-1] == returned and events[-1] == {
                     "event": "execution_complete", "guest_exit_code": 0,
                 }, events
-        print("PASS: exact CreateDevice HRESULTs and no trace for an unsupported slot or non-executable return")
+        print("PASS: exact CreateDevice HRESULTs and checked return addresses for strict unsupported D3D9 slots")
         print("PASS: exact scalar CreateDevice inputs, with fields omitted for an unreadable presentation record")
 
         d3d9_lockable_backbuffer_fixture(target)
