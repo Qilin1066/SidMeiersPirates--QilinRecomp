@@ -2361,6 +2361,23 @@ private:
     bool started_{};
 };
 
+void complete_input_enumeration(X86ThreadState& thread, const X86Memory& memory, std::uint32_t result) {
+    pirates::x86_abi::stdcall(thread, memory, 5, [result](auto) { return result; });
+}
+
+void invoke_input_enum_callback(DiagnosticCpu& cpu, X86ThreadState& thread, const X86Memory& memory,
+                                std::shared_ptr<const pirates::Win32InputEnumeration> plan, std::size_t index) {
+    cpu.begin_stdcall_callback(thread, memory, plan->callback, plan->devices[index], plan->reference,
+        [&cpu, plan, index](X86ThreadState& completed, const X86Memory& guest) {
+            const auto next = index + 1;
+            if (!completed.eax || next == plan->count) {
+                complete_input_enumeration(completed, guest, plan->status);
+                return;
+            }
+            invoke_input_enum_callback(cpu, completed, guest, plan, next);
+        });
+}
+
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -4243,6 +4260,19 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
                 return trace.missing_call(current, guest);
+            },
+            .begin_import_callback = [&](X86ThreadState& current, const X86Memory& guest) {
+                if (!Win32Media::is_input_enumeration(current.eip)) {
+                    return false;
+                }
+                auto plan = media->plan_input_enumeration(current, guest);
+                if (!plan.count) {
+                    complete_input_enumeration(current, guest, plan.status);
+                } else {
+                    invoke_input_enum_callback(cpu, current, guest,
+                                               std::make_shared<const pirates::Win32InputEnumeration>(std::move(plan)), 0);
+                }
+                return true;
             },
         }).run(thread, memory, executor, context);
         thunks.reset();

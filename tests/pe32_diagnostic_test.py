@@ -4493,6 +4493,110 @@ def headless_key_state_fixture(path):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def input_enumeration_fixture(path, mode):
+    image = single_module_fixture(path, ("DirectInput8Create",), b"dinput8.dll")
+    iid_rva = IDATA_RVA + 0x110
+    iid = bytes.fromhex("308079bf3a48a24daa995d64ed369700")
+    image[IDATA_RAW + 0x110:IDATA_RAW + 0x110 + len(iid)] = iid
+    code = bytearray()
+    relocations = []
+
+    def emit(instructions):
+        code.extend(bytes.fromhex(instructions))
+
+    def absolute(opcode, rva):
+        emit(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def expect(comparison):
+        emit(comparison)
+        emit("74020f0b")  # je next / ud2
+
+    # EBX keeps the interface, callback count, stop flag, cookie and expected device type.
+    cookie = 0x051a7e29
+    emit("5589e553565783ec1489e331c08903894304894308894310c7430c")
+    code.extend(struct.pack("<I", cookie))
+    emit("6a0053")
+    absolute("68", iid_rva)
+    emit("68000800006a00")
+    absolute("ff15", KERNEL_IAT)
+    expect("85c0")
+    expect("39dc")  # The factory consumed all five arguments.
+    callbacks = []
+
+    def enumerate_devices(selector, count, device_type=0, stop=False, failure=None):
+        emit("83630400c64308")
+        code.append(int(stop))
+        emit("c64310")
+        code.append(device_type)
+        code.extend((0x6a, 0x80 if failure == "invalid-flags" else 1, 0x53, 0x68))
+        if failure in ("invalid-callback", "unmapped-callback"):
+            code.extend(struct.pack("<I", 0 if failure == "invalid-callback" else 0x10000))
+        else:
+            callbacks.append(len(code))
+            relocations.append(0x3000 | len(code))
+            code.extend(bytes(4))
+        code.extend((0x6a, 0x7f if failure == "invalid-type" else selector))
+        emit("ff338b038b00ff5010")  # IDirectInput8A slot 4
+        if failure and failure.startswith("invalid-"):
+            expect("3d57000780")  # DIERR_INVALIDPARAM
+            count = 0
+        else:
+            expect("85c0")
+        expect("39dc")
+        expect(f"837b04{count:02x}")
+
+    enumerate_devices(3, 1, 0x13, failure=mode)
+    enumerate_devices(2, 1, 0x12)
+    enumerate_devices(0, 2)
+    enumerate_devices(0, 1, stop=True)
+    enumerate_devices(4, 0)
+    emit("ff338b038b00ff5008")  # Release the input object.
+    expect("85c0")
+    emit("83c4145f5e5b5d31c0c3")
+    for location in callbacks:
+        struct.pack_into("<I", code, location, IMAGE_BASE + TEXT_RVA + len(code))
+
+    # Receive a 580-byte instance plus pvRef, reenter CreateDevice/GetDeviceInfo,
+    # compare every byte of the published record, and release the nested device.
+    emit("5589e553565781ec500200008b75088b5d0c")
+    expect("817b0c" + struct.pack("<I", cookie).hex())
+    expect("813e44020000")
+    emit("8b431085c0740a0fb65624")
+    expect("39d0")
+    emit("8d560489e06a005052ff338b038b00ff500c")
+    expect("85c0")
+    emit("8b3c248d542404c7024402000052578b07ff503c")
+    expect("85c0")
+    emit("8d7c2404b991000000fcf3a7")
+    expect("")
+    emit("8b3c24578b07ff5008")
+    expect("85c0")
+    emit("ff430431c0837b08000f94c081c4500200005f5e5b5d")
+    emit("c3" if mode == "wrong-cleanup" else "c20800")
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+
+
+def test_input_enumeration(exe, root):
+    target, report = root / "input-enumeration.exe", root / "input-enumeration-stubs.hpp"
+    for mode in (None, "invalid-flags", "invalid-type", "invalid-callback"):
+        input_enumeration_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, result.stderr)
+    for mode, event_type, detail in (
+        ("unmapped-callback", "invalid_guest_memory", "outside executable image memory"),
+        ("wrong-cleanup", "runtime_error", "did not return with callee stack balance"),
+    ):
+        input_enumeration_fixture(target, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, result.stderr)
+        assert event["event"] == event_type and detail in event["detail"], (mode, event)
+    print("PASS: DirectInput enumeration filters, callback stop, reentrant device info and stdcall stack balance")
+
+
 def headless_send_input_fixture(path, mode):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -7628,6 +7732,7 @@ def test_diagnostic_win32(exe):
         assert result.returncode == 0 and report_rows(keys_report) == [], result.stderr
         print("PASS: deterministic headless GetKeyState for toggle and ordinary keys")
         test_headless_send_input(exe, root)
+        test_input_enumeration(exe, root)
 
         command_target = root / "x86 command line.exe"
         command_report = root / "command-line-stubs.hpp"

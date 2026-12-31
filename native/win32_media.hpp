@@ -26,6 +26,15 @@ struct Win32GamepadState {
     std::uint16_t buttons{}; // XINPUT_GAMEPAD button mask
 };
 
+struct Win32InputEnumeration {
+    static constexpr std::size_t instance_size = 580;
+    std::uint32_t status{};
+    std::uint32_t callback{};
+    std::uint32_t reference{};
+    std::size_t count{};
+    std::array<std::array<std::byte, instance_size>, 3> devices{};
+};
+
 struct Win32MediaConfig {
     std::uint32_t arena_address{};
     std::uint32_t arena_size{};
@@ -70,6 +79,9 @@ public:
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
     [[nodiscard]] static std::optional<Win32ThunkDescription> describe(std::uint32_t address) noexcept;
     [[nodiscard]] static std::string_view thunk_name(std::uint32_t address) noexcept;
+    [[nodiscard]] static bool is_input_enumeration(std::uint32_t address) noexcept;
+    [[nodiscard]] Win32InputEnumeration plan_input_enumeration(const X86ThreadState& thread,
+                                                                const X86Memory& memory);
     bool invoke(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented = nullptr,
                 Win32Trace* trace = nullptr);
     [[nodiscard]] Win32MilesMemoryHooks miles_memory_hooks() const;

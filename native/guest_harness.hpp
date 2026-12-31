@@ -55,6 +55,8 @@ struct GuestTraceOptions {
     std::span<const Pe32UnimplementedImport> unimplemented_imports{};
     // Return true after explicitly marshaling a replacement return. False terminates the run.
     std::function<bool(X86ThreadState&, const X86Memory&)> handle_unimplemented_import{};
+    // A callback may suspend the import before normal thunk stack cleanup.
+    std::function<bool(X86ThreadState&, const X86Memory&)> begin_import_callback{};
 };
 
 class GuestHarness {

@@ -52,6 +52,10 @@ public:
     using CallbackCompletion = std::function<void(X86ThreadState&, const X86Memory&)>;
     void begin_stdcall_callback(X86ThreadState& thread, const X86Memory& memory, std::uint32_t target,
                                 std::uint32_t argument, CallbackCompletion completion);
+    // The callback receives a pointer to the guest stack copy, followed by argument.
+    void begin_stdcall_callback(X86ThreadState& thread, const X86Memory& memory, std::uint32_t target,
+                                std::span<const std::byte> first_argument, std::uint32_t argument,
+                                CallbackCompletion completion);
     [[nodiscard]] nlohmann::json x87_operands() const;
     [[nodiscard]] nlohmann::json snapshot() const;
     static GuestStep step(void* instance, X86ThreadState& thread, const X86Memory& memory);

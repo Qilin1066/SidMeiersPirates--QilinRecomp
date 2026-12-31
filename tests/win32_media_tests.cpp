@@ -91,6 +91,17 @@ public:
         return invoke(get(get(object) + slot * 4), values);
     }
 
+    Win32InputEnumeration plan_input_enumeration(std::uint32_t input, std::uint32_t selector, std::uint32_t flags) {
+        constexpr std::uint32_t callback = 0x402000, reference = 0x12345678;
+        const std::array words{0x401000u, input, selector, callback, reference, flags};
+        copy(stack, std::span<const std::uint32_t>(words));
+        const auto entry = get(get(input) + 4 * 4);
+        check(Win32Media::is_input_enumeration(entry), "EnumDevices slot did not publish the expected thunk");
+        const auto plan = media->plan_input_enumeration(X86ThreadState{0, stack, entry, 0}, memory_);
+        check(plan.callback == callback && plan.reference == reference, "Enumeration lost the guest callback arguments");
+        return plan;
+    }
+
 private:
     std::uint32_t invoke(std::uint32_t entry, std::span<const std::uint32_t> args, bool preserve_last_error = false) {
         constexpr std::uint32_t return_to = 0x401000;
@@ -1729,6 +1740,41 @@ void directinput_device_properties() {
     std::puts("PASS: DirectInput per-device gain, acquired writes and native range checks");
 }
 
+void directinput_enumeration_inventory() {
+    std::optional<Win32GamepadState> pad;
+    std::uint32_t polls{};
+    Fixture guest(true, {}, [&] {
+        ++polls;
+        return pad;
+    });
+    guest.copy(format, std::span(&IID_IDirectInput8A, 1));
+    check(guest.call("DirectInput8Create", {0, 0x800, format, out, 0}) == DI_OK, "Could not open enumeration factory");
+    const auto input = guest.get(out);
+    const auto validate = [](const Win32InputEnumeration& plan, std::initializer_list<GUID> expected) {
+        check(plan.status == DI_OK && plan.count == expected.size(), "Unexpected synthetic input inventory");
+        std::size_t index{};
+        for (const auto& guid : expected) {
+            DIDEVICEINSTANCEA instance{};
+            std::memcpy(&instance, plan.devices[index++].data(), sizeof(instance));
+            check(instance.dwSize == sizeof(instance) && instance.guidInstance == guid &&
+                      instance.guidProduct == guid && instance.tszInstanceName[0],
+                  "Enumeration published an incorrect device identity");
+        }
+    };
+    validate(guest.plan_input_enumeration(input, DI8DEVCLASS_ALL, DIEDFL_ALLDEVICES),
+             {GUID_SysKeyboard, GUID_SysMouse, win32_gamepad_instance});
+    validate(guest.plan_input_enumeration(input, DI8DEVTYPE_MOUSE, DIEDFL_ATTACHEDONLY), {GUID_SysMouse});
+    validate(guest.plan_input_enumeration(input, DI8DEVCLASS_GAMECTRL, DIEDFL_FORCEFEEDBACK), {});
+    check(polls == 0, "Enumeration probed attachment for an installed inventory or an unrelated device class");
+    validate(guest.plan_input_enumeration(input, DI8DEVCLASS_ALL, DIEDFL_ATTACHEDONLY), {GUID_SysKeyboard, GUID_SysMouse});
+    pad = Win32GamepadState{};
+    validate(guest.plan_input_enumeration(input, DI8DEVTYPE_GAMEPAD, DIEDFL_ATTACHEDONLY), {win32_gamepad_instance});
+    pad.reset();
+    validate(guest.plan_input_enumeration(input, DI8DEVCLASS_GAMECTRL, DIEDFL_ATTACHEDONLY), {});
+    check(polls == 3 && guest.method(input, 2, {}) == 0, "Attachment was not sampled once per relevant enumeration");
+    std::puts("PASS: DirectInput virtual enumeration and injected attachment filters");
+}
+
 void directinput_gamepad(Fixture& guest, std::optional<Win32GamepadState>& source) {
     const auto hwnd = guest.call("CreateWindowExA", {0, 1, 0, 0, 0, 0, 320, 200, 0, 0, 0, 0});
     guest.copy(format, std::span(&IID_IDirectInput8A, 1));
@@ -2279,6 +2325,7 @@ int main(int argc, char* argv[]) {
         replay_legacy_buffered_input();
         directinput_device_info();
         directinput_device_properties();
+        directinput_enumeration_inventory();
         replay_gamepad();
         replay_custom_gamepad();
         replay_buffered_gamepad();

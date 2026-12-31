@@ -271,6 +271,9 @@ GuestRunResult GuestHarness::run(X86ThreadState& thread, const X86Memory& memory
                                    .source = "executor", .detail = invocation.result.instruction});
                 return GuestRunResult::fault;
             case GuestStepKind::import_call: {
+                if (options_.begin_import_callback && options_.begin_import_callback(thread, memory)) {
+                    continue;
+                }
                 const auto before = thread;
                 if (!thunks_.invoke(thread, memory)) {
                     if (options_.handle_unimplemented_import) {

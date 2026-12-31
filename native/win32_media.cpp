@@ -60,6 +60,17 @@ static_assert(sizeof(DIDEVCAPS_DX3) == 24 && sizeof(DIDEVCAPS) == 44);
 static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == 560 && sizeof(DIDEVICEINSTANCEA) == 580);
 static_assert(sizeof(DIDEVCAPS_DX3) == offsetof(DIDEVCAPS, dwFFSamplePeriod));
 static_assert(sizeof(DIDEVICEINSTANCE_DX3A) == offsetof(DIDEVICEINSTANCEA, guidFFDriver));
+static_assert(sizeof(DIDEVICEINSTANCEA) == Win32InputEnumeration::instance_size);
+
+DIDEVICEINSTANCEA input_device_instance(const InputIdentity& description, DWORD size) noexcept {
+    DIDEVICEINSTANCEA identity{};
+    identity.dwSize = size;
+    identity.guidInstance = identity.guidProduct = description.guid;
+    identity.dwDevType = description.type;
+    std::ranges::copy(description.name, identity.tszInstanceName);
+    std::ranges::copy(description.name, identity.tszProductName);
+    return identity;
+}
 
 enum Export : std::uint32_t {
     sound_create, sound_create8, time_get, time_begin, time_end, time_caps, input_create,
@@ -115,6 +126,8 @@ constexpr std::array<std::uint8_t, 24> buffer_args{
     3, 1, 1, 2, 3, 4, 2, 2, 2, 2, 3, 8, 4, 2, 2, 2, 2, 2, 1, 5, 1, 4, 4, 5,
 };
 constexpr std::array<std::uint8_t, 11> input_args{3, 1, 1, 4, 5, 2, 3, 3, 4, 6, 5};
+constexpr std::uint32_t enum_devices_slot = 4;
+static_assert(input_args[enum_devices_slot] == 5);
 constexpr std::array<std::uint8_t, 32> device_args{
     3, 1, 1, 2, 4, 3, 3, 1, 1, 3, 5, 2, 2, 3, 4, 2, 3, 4, 5, 4, 3, 2, 2, 4, 2, 1, 5, 5, 5, 4, 4, 2,
 };
@@ -740,6 +753,7 @@ public:
           })) {}
 
     std::uint32_t call(Interface type, std::uint32_t slot, Args args, const X86Memory& memory);
+    Win32InputEnumeration plan_input_enumeration(Args args);
 
     Win32MilesMemoryHooks miles_memory_hooks() {
         const std::lock_guard lock(mutex_);
@@ -1574,6 +1588,49 @@ std::uint32_t Win32Media::Impl::input(std::uint32_t slot, Args args, const X86Me
     return create(Object{.type = Interface::device, .device = Device{.kind = *kind}}, result, memory);
 }
 
+Win32InputEnumeration Win32Media::Impl::plan_input_enumeration(Args args) {
+    const std::lock_guard lock(mutex_);
+    Win32InputEnumeration result{.callback = args[2], .reference = args[3]};
+    const auto object = objects_.find(args[0]);
+    if (object == objects_.end() || object->second.type != Interface::input) {
+        result.status = static_cast<std::uint32_t>(E_POINTER);
+        return result;
+    }
+    const bool gamepad_registered = poll_gamepad_ || physical_gamepad_.available();
+
+    constexpr std::uint32_t supported_flags = DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK |
+                                              DIEDFL_INCLUDEALIASES | DIEDFL_INCLUDEPHANTOMS | DIEDFL_INCLUDEHIDDEN;
+    const auto selector = args[1];
+    const auto flags = args[4];
+    if (!result.callback || (flags & ~supported_flags) ||
+        (selector > DI8DEVCLASS_GAMECTRL && (selector < DI8DEVTYPE_DEVICE || selector > DI8DEVTYPE_SUPPLEMENTAL))) {
+        result.status = static_cast<std::uint32_t>(DIERR_INVALIDPARAM);
+        return result;
+    }
+    if (flags & DIEDFL_FORCEFEEDBACK) {
+        return result; // The virtual inventory has no force-feedback devices.
+    }
+
+    constexpr std::array<std::uint32_t, 3> device_classes{
+        DI8DEVCLASS_KEYBOARD, DI8DEVCLASS_POINTER, DI8DEVCLASS_GAMECTRL,
+    };
+    for (std::size_t index = 0; index < input_identities.size(); ++index) {
+        const auto& identity = input_identities[index];
+        if (selector != DI8DEVCLASS_ALL && selector != device_classes[index] &&
+            selector != GET_DIDEVICE_TYPE(identity.type)) {
+            continue;
+        }
+        if (index == static_cast<std::size_t>(InputDevice::gamepad) &&
+            (!gamepad_registered || ((flags & DIEDFL_ATTACHEDONLY) &&
+                                     !(poll_gamepad_ ? poll_gamepad_() : physical_gamepad_.poll())))) {
+            continue;
+        }
+        const auto instance = input_device_instance(identity, sizeof(DIDEVICEINSTANCEA));
+        std::memcpy(result.devices[result.count++].data(), &instance, sizeof(instance));
+    }
+    return result;
+}
+
 GamepadControls Win32Media::Impl::sample_gamepad(Device& device, std::optional<std::uint32_t> sequence) {
     const auto state = poll_gamepad_ ? poll_gamepad_() : physical_gamepad_.poll();
     if (!state) {
@@ -1788,12 +1845,7 @@ std::uint32_t Win32Media::Impl::device(Device& device, std::uint32_t slot, Args 
             reject(DIERR_INVALIDPARAM);
         }
         const auto& description = input_identities[static_cast<std::size_t>(device.kind)];
-        DIDEVICEINSTANCEA identity{};
-        identity.dwSize = size;
-        identity.guidInstance = identity.guidProduct = description.guid;
-        identity.dwDevType = description.type;
-        std::ranges::copy(description.name, identity.tszInstanceName);
-        std::ranges::copy(description.name, identity.tszProductName);
+        const auto identity = input_device_instance(description, size);
         std::memcpy(memory.write(args[1], size).data(), &identity, size);
         return DI_OK;
     }
@@ -1938,6 +1990,25 @@ Win32Media::Win32Media(Win32MediaConfig config) : impl_(std::make_unique<Impl>(s
 Win32Media::~Win32Media() = default;
 
 std::span<const Pe32ImportThunk> Win32Media::imports() noexcept { return import_table; }
+
+bool Win32Media::is_input_enumeration(std::uint32_t address) noexcept {
+    return address == token(Interface::input, enum_devices_slot);
+}
+
+Win32InputEnumeration Win32Media::plan_input_enumeration(const X86ThreadState& thread, const X86Memory& memory) {
+    constexpr auto arity = input_args[enum_devices_slot];
+    constexpr auto frame_size = sizeof(std::uint32_t) * (arity + 1);
+    if (std::uint64_t{thread.esp} + frame_size >= x86_abi::address_limit) {
+        throw X86MemoryFault("Guest enumeration frame wraps the address space",
+                             {X86MemoryAccess::read, thread.esp, frame_size});
+    }
+    const auto stack = memory.read(thread.esp, frame_size);
+    std::array<std::uint32_t, arity> args{};
+    for (std::size_t index = 0; index < args.size(); ++index) {
+        args[index] = read32(stack, (index + 1) * sizeof(std::uint32_t));
+    }
+    return impl_->plan_input_enumeration(args);
+}
 
 Win32MilesMemoryHooks Win32Media::miles_memory_hooks() const { return impl_->miles_memory_hooks(); }
 
