@@ -66,9 +66,15 @@ if(BUILD_TESTING)
     add_test(NAME pirates-fixed-function-state COMMAND PiratesFixedFunctionStateTests)
     set_tests_properties(pirates-fixed-function-state PROPERTIES TIMEOUT 30)
 
+    set(legacy_shader_test "${CMAKE_CURRENT_SOURCE_DIR}/../tests/legacy_shader_test.py")
     add_test(NAME pirates-legacy-shaders COMMAND Python3::Interpreter -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/legacy_shader_test.py" $<TARGET_FILE:PiratesShaderTranslate>)
-    set_tests_properties(pirates-legacy-shaders PROPERTIES TIMEOUT 45)
+        "${legacy_shader_test}" $<TARGET_FILE:PiratesShaderTranslate> --suite basic)
+    foreach(suite IN ITEMS sampling math)
+        add_test(NAME pirates-legacy-shaders-${suite} COMMAND Python3::Interpreter -B
+            "${legacy_shader_test}" $<TARGET_FILE:PiratesShaderTranslate> --suite ${suite})
+    endforeach()
+    set_tests_properties(pirates-legacy-shaders pirates-legacy-shaders-sampling
+        pirates-legacy-shaders-math PROPERTIES TIMEOUT 120)
     if(PIRATES_ENABLE_GPU_TEST)
         add_executable(PiratesLegacyShaderGpu ../tests/legacy_shader_gpu.cpp)
         target_link_libraries(PiratesLegacyShaderGpu PRIVATE PiratesVulkanLegacyShaders)

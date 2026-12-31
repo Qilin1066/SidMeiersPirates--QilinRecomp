@@ -820,7 +820,33 @@ def check_texkill(tool, root):
         assert not output.exists()
 
 
-def check(tool, root):
+def check_sampling(tool, root):
+    check_texture_controls(tool, root)
+    check_legacy_dependent_sampling(tool, root, 69, [3, 0], ((1, 66), (2, 66), (3, 66), (3, 64)))
+    check_legacy_dependent_sampling(tool, root, 70, [1, 2], ((2, 66), (3, 66), (2, 64), (3, 64)))
+    check_legacy_texture_dot(tool, root, 85, False)
+    check_legacy_texture_dot(tool, root, 83, True)
+    check_legacy_texture_matrix(tool, root)
+    check_legacy_texture_matrix_depth(tool, root)
+    check_legacy_texture_matrix_3x3(tool, root)
+    check_explicit_sampling(tool, root)
+
+
+def check_math(tool, root):
+    check_dp2add(tool, root)
+    check_vector_math(tool, root)
+    check_exp_log(tool, root)
+    check_distance_lighting(tool, root)
+    check_derivatives(tool, root)
+    check_power_trigonometry(tool, root)
+    check_partial_exponent_logarithm(tool, root)
+    check_shader_model_two_sincos(tool, root)
+    check_texkill(tool, root)
+    check_depth_output(tool, root)
+    check_sign(tool, root)
+
+
+def check(tool, root, *, full=True):
     vertex = root / "vertex.bin"
     vertex_words = (
         0xFFFE0200,
@@ -851,26 +877,9 @@ def check(tool, root):
     check_stage(instructions, 4)
     assert any(opcode == 87 for opcode, _ in instructions), "Missing texture sample"
     assert any(opcode == 71 and args[1:] == [33, 1] for opcode, args in instructions), "Missing sampler s1"
-    check_texture_controls(tool, root)
-    check_legacy_dependent_sampling(tool, root, 69, [3, 0], ((1, 66), (2, 66), (3, 66), (3, 64)))
-    check_legacy_dependent_sampling(tool, root, 70, [1, 2], ((2, 66), (3, 66), (2, 64), (3, 64)))
-    check_legacy_texture_dot(tool, root, 85, False)
-    check_legacy_texture_dot(tool, root, 83, True)
-    check_legacy_texture_matrix(tool, root)
-    check_legacy_texture_matrix_depth(tool, root)
-    check_legacy_texture_matrix_3x3(tool, root)
-    check_explicit_sampling(tool, root)
-    check_dp2add(tool, root)
-    check_vector_math(tool, root)
-    check_exp_log(tool, root)
-    check_distance_lighting(tool, root)
-    check_derivatives(tool, root)
-    check_power_trigonometry(tool, root)
-    check_partial_exponent_logarithm(tool, root)
-    check_shader_model_two_sincos(tool, root)
-    check_texkill(tool, root)
-    check_depth_output(tool, root)
-    check_sign(tool, root)
+    if full:
+        check_sampling(tool, root)
+        check_math(tool, root)
 
     binary(vertex, (0xFFFE0101, 1, register(4), register(1, source=True), 0xFFFF))
     run(tool, "d3d", vertex, vertex_spv)
@@ -914,10 +923,18 @@ def check(tool, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
+    parser.add_argument("--suite", choices=("basic", "sampling", "math"))
     options = parser.parse_args()
+    tool = options.tool.resolve()
     with tempfile.TemporaryDirectory(prefix="pirates-shader-") as folder:
-        check(options.tool.resolve(), Path(folder))
-    print("PASS: validated vertex, pixel and fixed-function SPIR-V and invalid-input diagnostics")
+        root = Path(folder)
+        if options.suite == "sampling":
+            check_sampling(tool, root)
+        elif options.suite == "math":
+            check_math(tool, root)
+        else:
+            check(tool, root, full=options.suite is None)
+    print(f"PASS: legacy D3D9 shader translation checks ({options.suite or 'all'})")
 
 
 if __name__ == "__main__":
