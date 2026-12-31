@@ -3338,7 +3338,7 @@ def variant_init_fixture(path, mode):
     image = bytearray(path.read_bytes())
     for offset, data in ((0xB0, b"oleaut32.dll\0"), (0x110, b"\0\0CloseHandle\0")):
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(data)] = data
-    ordinal = 9 if mode == "variant-clear" else 8
+    ordinal = 10 if mode == "adjacent-ordinal" else 8
     for table in (0x40, 0x80):
         struct.pack_into("<4I", image, IDATA_RAW + table, 0x80000000 | ordinal, 0, 0, 0)
     for table in (0x60, 0xA0):
@@ -3372,7 +3372,7 @@ def variant_init_fixture(path, mode):
     elif mode == "null":
         code.extend(bytes.fromhex("6a00"))
     else:
-        assert mode == "variant-clear"
+        assert mode == "adjacent-ordinal"
         code.extend(b"\x54")  # pass a valid writable scratch pointer
     code.extend(b"\xb8" + struct.pack("<I", REGISTER_MARKER))
     call(FIXTURE_IAT)
@@ -3403,12 +3403,97 @@ def test_variant_init(exe, root):
         if expected is None:
             expected = int(event["esp"], 16) + 40  # faulting ESP is below 32 locals, argument and return.
         assert int(event["guest_address"], 16) == expected and int(event["eax"], 16) == REGISTER_MARKER, event
-    variant_init_fixture(target, "variant-clear")
+    variant_init_fixture(target, "adjacent-ordinal")
     result = invoke(exe, target, report, "--strict-stubs")
     event, = map(json.loads, result.stderr.splitlines())
-    assert result.returncode == 1 and report_rows(report) == [("oleaut32.dll", "#9", 1)], event
-    assert (event["event"], event["module"], event["symbol"]) == ("unimplemented_iat", "oleaut32.dll", "#9"), event
+    assert result.returncode == 1 and report_rows(report) == [("oleaut32.dll", "#10", 1)], event
+    assert (event["event"], event["module"], event["symbol"]) == ("unimplemented_iat", "oleaut32.dll", "#10"), event
     print("PASS: diagnostic OleAut32 VariantInit ordinal, exact 16-byte write, guards and stdcall")
+
+
+
+def variant_clear_fixture(path, mode, tag):
+    variant_init_fixture(path, "ordinary")
+    image = bytearray(path.read_bytes())
+    for table in (0x40, 0x80):
+        struct.pack_into("<I", image, IDATA_RAW + table, 0x80000009)
+    readonly_address = IDATA_RVA + 0x150
+    struct.pack_into("<H", image, IDATA_RAW + 0x150, tag)
+    code = bytearray(bytes.fromhex("89e583ec20"))  # mov ebp,esp / sub esp,32
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def expect(comparison):
+        code.extend(comparison + bytes.fromhex("74020f0b"))
+
+    code.extend(bytes.fromhex("6a00"))
+    address(bytes.fromhex("ff15"), KERNEL_IAT + 4)  # Set LastError only in the guest.
+    if mode == "ordinary":
+        guards = {1: 0x13579BDF, 21: 0x2468ACE0}
+        fills = {5: 0xA5A50000 | tag, 9: 0x5A5A5A5A, 13: 0xBB223344, 17: 0xCCDDFF11}
+        for offset, value in (guards | fills).items():
+            code.extend(bytes.fromhex("c74424") + struct.pack("<BI", offset, value))
+        code.extend(bytes.fromhex("8d44240550"))  # Unaligned destination at [esp+5].
+    elif mode == "read-only":
+        address(b"\x68", readonly_address)
+    elif mode == "boundary":
+        code.extend(bytes.fromhex("8b7d008d450266c700") + struct.pack("<H", tag) + b"\x50")
+        # Save entry return address in EDI; the tag occupies the final two bytes of the mapped stack.
+    elif mode == "truncated":
+        code.extend(bytes.fromhex("8d450350"))  # Only one byte remains mapped.
+    else:
+        assert mode == "null"
+        code.extend(bytes.fromhex("6a00"))
+    address(bytes.fromhex("ff15"), FIXTURE_IAT)
+    continuation = IMAGE_BASE + TEXT_RVA + len(code)
+    expect(bytes.fromhex("85c0"))  # S_OK
+    if mode == "ordinary":
+        fills[5] = 0xA5A50000
+        for offset, value in (guards | fills).items():
+            expect(bytes.fromhex("817c24") + struct.pack("<BI", offset, value))
+    elif mode == "boundary":
+        expect(bytes.fromhex("66837d0200"))
+        code.extend(bytes.fromhex("897d00"))  # Restore the entry return address.
+    address(bytes.fromhex("ff15"), KERNEL_IAT)
+    expect(bytes.fromhex("83f806"))
+    code.extend(bytes.fromhex("83c420"))
+    expect(bytes.fromhex("39ec"))
+    code.extend(bytes.fromhex("31c0c3"))
+    write_kernel_fixture(path, image, code, relocations)
+    return continuation
+
+
+def test_variant_clear(exe, root):
+    target = root / "variant-clear.exe"
+    report = root / "variant-clear-stubs.hpp"
+    for mode, tag in (("ordinary", 0), ("ordinary", 19), ("read-only", 0), ("boundary", 0), ("boundary", 19)):
+        variant_clear_fixture(target, mode, tag)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (mode, tag, result.stderr)
+    for mode, tag, access, address in (("read-only", 19, "write", IMAGE_BASE + IDATA_RVA + 0x150),
+                                       ("null", 0, "read", 0), ("truncated", 19, "read", None)):
+        variant_clear_fixture(target, mode, tag)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], (mode, event)
+        assert event["event"] == "invalid_guest_memory" and event["access"] == access and event["size"] == 2, event
+        if address is None:
+            address = int(event["esp"], 16) + 43  # 32 locals + argument and return + 3 bytes.
+        assert int(event["guest_address"], 16) == address, event
+    for tag in (8, 13, 0x4013):
+        continuation = variant_clear_fixture(target, "ordinary", tag)
+        for options in (("--strict-stubs",), ()):
+            result = invoke(exe, target, report, *options)
+            event, = map(json.loads, result.stderr.splitlines())
+            assert result.returncode == 1 and report_rows(report) == [], event
+            assert event["event"] == "unsupported_variant_clear_type" and event["severity"] == "fatal", event
+            assert (event["module"], event["symbol"], event["ordinal"]) == ("oleaut32.dll", "VariantClear", 9), event
+            assert event["variant_type"] == tag and int(event["guest_return"], 16) == continuation, event
+    print("PASS: diagnostic OleAut32 VariantClear scalar tag, read-only EMPTY, exact boundaries and typed ownership stops")
 
 
 def test_thunk_entry_trace(exe, root):
@@ -3696,6 +3781,7 @@ def main():
         test_dxdiag(exe, root)
         test_dxdiag_major(exe, root)
         test_variant_init(exe, root)
+        test_variant_clear(exe, root)
 
         heap_target = root / "process-heap.exe"
         process_heap_fixture(heap_target)

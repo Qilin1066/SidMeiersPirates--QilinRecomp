@@ -1202,6 +1202,7 @@ constexpr Pe32ImportThunk crt_isspace{"msvcr71.dll", std::string_view("isspace")
 constexpr Pe32ImportThunk crt_atof{"msvcr71.dll", std::string_view("atof"), 0xf11002c0};
 constexpr Pe32ImportThunk crt_qsort{"msvcr71.dll", std::string_view("qsort"), 0xf11002d0};
 constexpr Pe32ImportThunk variant_init{"oleaut32.dll", std::uint16_t{8}, 0xf11002e0};
+constexpr Pe32ImportThunk variant_clear{"oleaut32.dll", std::uint16_t{9}, 0xf11002f0};
 constexpr std::size_t version_fixed_offset = 40;
 constexpr std::size_t version_fixed_end = version_fixed_offset + sizeof(VS_FIXEDFILEINFO);
 constexpr std::uint32_t version_ansi_marker = 0x58324546; // FE2X
@@ -1981,6 +1982,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_atof,
             crt_qsort,
             variant_init,
+            variant_clear,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
         if (options.vulkan_d3d9) {
@@ -2214,6 +2216,31 @@ int wmain(int argc, wchar_t** argv) {
                         std::ranges::fill(guest.write(args[0], 16), std::byte{});
                         return saved_eax;
                     });
+                    return true;
+                }
+                if (current.eip == variant_clear.guest_address) {
+                    auto result = current;
+                    std::optional<std::uint16_t> unsupported;
+                    pirates::x86_abi::stdcall(result, guest, 1, [&](auto args) {
+                        std::uint16_t type{};
+                        const auto tag = guest.read(args[0], sizeof(type));
+                        std::memcpy(&type, tag.data(), sizeof(type));
+                        if (type == VT_UI4) {
+                            // Only the type is cleared for this non-owning value.
+                            std::ranges::fill(guest.write(args[0], sizeof(type)), std::byte{});
+                        } else if (type != VT_EMPTY) {
+                            unsupported = type;
+                        }
+                        return static_cast<std::uint32_t>(S_OK);
+                    });
+                    if (unsupported) {
+                        print_trace(Json{{"event", "unsupported_variant_clear_type"}, {"severity", "fatal"},
+                                         {"module", variant_clear.module}, {"symbol", "VariantClear"}, {"ordinal", 9},
+                                         {"variant_type", *unsupported}, {"eip", hex32(current.eip)},
+                                         {"guest_return", hex32(result.eip)}});
+                        return false;
+                    }
+                    current = result;
                     return true;
                 }
                 if (current.eip == crt_atof.guest_address) {
