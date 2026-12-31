@@ -1519,6 +1519,57 @@ void guest_thread_calls(const std::filesystem::path& root) {
     std::puts("PASS: opt-in guest thread ID, bounded workers, wait, handle close and cooperative shutdown");
 }
 
+void cooperative_guest_thread_contexts(const std::filesystem::path& root) {
+    constexpr std::string_view thread_api = "GetCurrentThreadId";
+    constexpr std::uint32_t sentinel = 0x12345678u;
+    Guest guest;
+    Win32Thunks cooperative(root);
+    const auto main_id = guest.call(cooperative, thread_api, {});
+    const auto cooperative_tls = guest.call(cooperative, "TlsAlloc", {});
+    check(cooperative_tls != TLS_OUT_OF_INDEXES &&
+          guest.call(cooperative, "TlsSetValue", {cooperative_tls, sentinel}) == TRUE,
+          "Could not initialize main TLS for the cooperative fixture");
+    const auto slice_one = cooperative.create_guest_thread_context();
+    const auto slice_two = cooperative.create_guest_thread_context();
+    check(slice_one->id() != main_id && slice_two->id() != main_id && slice_one->id() != slice_two->id(),
+          "Cooperative guest IDs overlap");
+    struct InterruptedSlice {};
+    cooperative.with_guest_thread_context(*slice_one, [&] {
+        check(guest.call(cooperative, thread_api, {}) == slice_one->id() &&
+              guest.call(cooperative, "TlsGetValue", {cooperative_tls}) == 0 &&
+              guest.call(cooperative, "TlsSetValue", {cooperative_tls, 1}) == TRUE,
+              "A cooperative context inherited main TLS or identity");
+        try {
+            cooperative.with_guest_thread_context(*slice_two, [&] {
+                check(guest.call(cooperative, thread_api, {}) == slice_two->id() &&
+                      guest.call(cooperative, "TlsGetValue", {cooperative_tls}) == 0 &&
+                      guest.call(cooperative, "TlsSetValue", {cooperative_tls, 2}) == TRUE,
+                      "Nested cooperative context inherited another worker's TLS or identity");
+                throw InterruptedSlice{};
+            });
+            throw std::runtime_error("Interrupted slice returned normally");
+        } catch (const InterruptedSlice&) {
+            check(guest.call(cooperative, thread_api, {}) == slice_one->id() &&
+                  guest.call(cooperative, "TlsGetValue", {cooperative_tls}) == 1,
+                  "Interrupted slice did not restore the caller's state");
+        }
+    });
+    cooperative.with_guest_thread_context(*slice_two, [&] {
+        check(guest.call(cooperative, "TlsGetValue", {cooperative_tls}) == 2,
+              "A later slice lost its thread-local storage");
+    });
+    Win32Thunks unrelated(root);
+    try {
+        unrelated.with_guest_thread_context(*slice_one, [] {});
+        throw std::runtime_error("A different runtime accepted the cooperative context");
+    } catch (const std::invalid_argument&) {
+    }
+    check(guest.call(cooperative, thread_api, {}) == main_id &&
+          guest.call(cooperative, "TlsGetValue", {cooperative_tls}) == sentinel,
+          "Cooperative slices changed main TLS or identity");
+    std::puts("PASS: cooperative guest scopes preserve TLS, identity and nested restoration");
+}
+
 void interlocked_decrement_calls(Win32Thunks& runtime) {
     constexpr std::string_view api = "InterlockedDecrement";
     constexpr auto target = Guest::data;
@@ -3456,6 +3507,7 @@ int main(int argc, char** argv) {
         mutex_calls(runtime);
         dynamic_tls_calls(data.path);
         guest_thread_calls(data.path);
+        cooperative_guest_thread_contexts(data.path);
         interlocked_decrement_calls(runtime);
         user_language_calls(runtime);
         com_lifetime_calls(runtime, data.path);

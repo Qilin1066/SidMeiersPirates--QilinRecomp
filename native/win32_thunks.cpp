@@ -660,34 +660,49 @@ struct GuestTlsValue {
 
 using GuestTlsValues = std::array<GuestTlsValue, guest_tls_limit>;
 
-struct GuestThreadStart {
+struct GuestThreadLocalState {
     const void* owner;
-    std::shared_ptr<const Win32Thunks::GuestThreadExecutor> executor;
-    std::stop_token stop;
-    std::uint32_t entry;
-    std::uint32_t parameter;
     std::uint32_t id;
-    std::shared_ptr<SuspendedThreadStart> suspended_start;
     GuestTlsValues tls_values{};
     std::uint32_t crt71_random_state = 1;
     std::uint32_t cursor_handle{};
     std::uint32_t com_initializations{};
 };
 
-thread_local GuestThreadStart* active_guest_thread = nullptr;
+thread_local GuestThreadLocalState* active_guest_thread = nullptr;
+
+class ScopedGuestThread {
+public:
+    explicit ScopedGuestThread(GuestThreadLocalState& state) noexcept
+        : previous_(std::exchange(active_guest_thread, &state)) {}
+    ~ScopedGuestThread() { active_guest_thread = previous_; }
+    ScopedGuestThread(const ScopedGuestThread&) = delete;
+    ScopedGuestThread& operator=(const ScopedGuestThread&) = delete;
+
+private:
+    GuestThreadLocalState* previous_;
+};
+
+struct GuestThreadStart {
+    GuestThreadLocalState local;
+    std::shared_ptr<const Win32Thunks::GuestThreadExecutor> executor;
+    std::stop_token stop;
+    std::uint32_t entry;
+    std::uint32_t parameter;
+    std::shared_ptr<SuspendedThreadStart> suspended_start;
+};
 
 unsigned __stdcall run_guest_thread(void* context) noexcept {
     const std::unique_ptr<GuestThreadStart> start(static_cast<GuestThreadStart*>(context));
-    active_guest_thread = start.get();
+    const ScopedGuestThread scope(start->local);
     // A failing executor ends this worker and still signals its waitable handle.
     std::uint32_t exit_code = ERROR_UNHANDLED_EXCEPTION;
     try {
         exit_code = !start->suspended_start || start->suspended_start->wait(start->stop)
-            ? (*start->executor)(start->stop, start->entry, start->parameter, start->id)
+            ? (*start->executor)(start->stop, start->entry, start->parameter, start->local.id)
             : ERROR_CANCELLED;
     } catch (...) {
     }
-    active_guest_thread = nullptr;
     return exit_code;
 }
 
@@ -881,6 +896,7 @@ public:
     }
     void configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers);
     void shutdown_guest_threads() noexcept;
+    std::uint32_t next_guest_thread_context_id();
 
     std::optional<Win32ThunkDescription> describe_extension(std::uint32_t address) const noexcept {
         if (thread_executor_) {
@@ -1108,6 +1124,14 @@ void Win32Thunks::Impl::shutdown_guest_threads() noexcept {
     }
 }
 
+std::uint32_t Win32Thunks::Impl::next_guest_thread_context_id() {
+    const std::lock_guard lock(mutex_);
+    if (threads_stopping_ || next_thread_id_ == guest_process_id) {
+        throw std::logic_error("No further guest thread contexts can be allocated");
+    }
+    return next_thread_id_++;
+}
+
 std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32_t> args,
                                                      const X86Memory& memory) {
     if (headless_diagnostics_ || args[0] || args[1] || (args[4] & ~static_cast<std::uint32_t>(CREATE_SUSPENDED))) {
@@ -1134,7 +1158,7 @@ std::uint32_t Win32Thunks::Impl::create_guest_thread(std::span<const std::uint32
         worker->suspended_start = std::make_shared<SuspendedThreadStart>();
     }
     auto start = std::make_unique<GuestThreadStart>(
-        GuestThreadStart{this, thread_executor_, thread_stop_.get_token(), args[2], args[3], guest_id,
+        GuestThreadStart{{this, guest_id}, thread_executor_, thread_stop_.get_token(), args[2], args[3],
                          worker->suspended_start});
     // Publish the token only after the OS handle is valid. No allocations follow a successful start.
     const auto token = insert(worker);
@@ -2725,6 +2749,34 @@ std::span<const Pe32ImportThunk> Win32Thunks::guest_thread_imports() noexcept {
 
 void Win32Thunks::configure_wait_timeout_reporter(WaitTimeoutReporter reporter) {
     impl_->configure_wait_timeout_reporter(std::move(reporter));
+}
+
+class Win32Thunks::GuestThreadContext::Impl {
+public:
+    Impl(const void* owner, std::uint32_t id) : state{owner, id} {}
+
+    GuestThreadLocalState state;
+};
+
+Win32Thunks::GuestThreadContext::GuestThreadContext(const void* owner, std::uint32_t id)
+    : impl_(std::make_unique<Impl>(owner, id)) {}
+
+Win32Thunks::GuestThreadContext::~GuestThreadContext() = default;
+
+std::uint32_t Win32Thunks::GuestThreadContext::id() const noexcept {
+    return impl_->state.id;
+}
+
+std::unique_ptr<Win32Thunks::GuestThreadContext> Win32Thunks::create_guest_thread_context() {
+    return std::unique_ptr<GuestThreadContext>(new GuestThreadContext(impl_.get(), impl_->next_guest_thread_context_id()));
+}
+
+void Win32Thunks::with_guest_thread_context(GuestThreadContext& context, const std::function<void()>& execute) {
+    if (context.impl_->state.owner != impl_.get()) {
+        throw std::invalid_argument("Guest thread context belongs to a different runtime");
+    }
+    const ScopedGuestThread scope(context.impl_->state);
+    execute();
 }
 
 void Win32Thunks::configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers) {

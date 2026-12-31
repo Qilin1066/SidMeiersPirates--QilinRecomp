@@ -150,6 +150,25 @@ public:
     using GuestThreadExecutor = std::function<std::uint32_t(
         std::stop_token stop, std::uint32_t entry, std::uint32_t parameter, std::uint32_t guest_thread_id)>;
 
+    class GuestThreadContext {
+    public:
+        ~GuestThreadContext();
+        GuestThreadContext(const GuestThreadContext&) = delete;
+        GuestThreadContext& operator=(const GuestThreadContext&) = delete;
+        [[nodiscard]] std::uint32_t id() const noexcept;
+
+    private:
+        friend class Win32Thunks;
+        GuestThreadContext(const void* owner, std::uint32_t id);
+        class Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
+    // The executor serializes context use and destroys each context before the thunk table.
+    // Scopes select identity, TLS, CRT random state, cursor and COM depth during Win32 calls.
+    [[nodiscard]] std::unique_ptr<GuestThreadContext> create_guest_thread_context();
+    void with_guest_thread_context(GuestThreadContext& context, const std::function<void()>& execute);
+
     // Bind only when an executor is configured before dispatch. The executor owns guest
     // stack/CPU setup, is safe to invoke concurrently and must return on shutdown.
     // Workers keep their executor alive. Any borrowed state must outlive worker shutdown.
