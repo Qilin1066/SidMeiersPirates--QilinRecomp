@@ -95,6 +95,9 @@ std::optional<vk::Format> surface_format(const Win32D3d9SurfaceDesc& desc) noexc
     if (desc.format == D3DFMT_A8R8G8B8 || desc.format == D3DFMT_X8R8G8B8) {
         return vk::Format::eB8G8R8A8Unorm;
     }
+    if (desc.format == D3DFMT_R5G6B5 && !desc.implicit_color && !desc.lockable) {
+        return vk::Format::eR5G6B5UnormPack16;
+    }
     return std::nullopt;
 }
 
@@ -290,6 +293,38 @@ std::uint32_t VulkanD3d9TransferQueue::submit(VulkanD3d9Blit blit, bool source_i
     });
 }
 
+std::uint32_t VulkanD3d9TransferQueue::copy_rgb565(const VulkanSurface& source, const VulkanSurface& destination,
+                                                 bool source_initialized, bool destination_initialized) {
+    constexpr auto format = vk::Format::eR5G6B5UnormPack16;
+    constexpr auto source_layout = Layout::eTransferSrcOptimal;
+    constexpr auto destination_layout = Layout::eTransferDstOptimal;
+    const auto& src = source.description();
+    const auto& dst = destination.description();
+    if (source.image() == destination.image() || src.extent != dst.extent || src.format != format ||
+        dst.format != format || !(src.usage & Usage::eTransferSrc) || !(dst.usage & Usage::eTransferDst)) {
+        return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+    }
+    return submit_surface_work(device_, queue_, *pool_, [&](const vk::raii::CommandBuffer& command) {
+        const auto transition = [&](bool to_copy) {
+            const std::array barriers{
+                surface_barrier(source, source_layout, Stage::eCopy, Access::eTransferRead,
+                                !to_copy || source_initialized, to_copy),
+                surface_barrier(destination, destination_layout, Stage::eCopy, Access::eTransferWrite,
+                                !to_copy || destination_initialized, to_copy),
+            };
+            command.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers.data()});
+        };
+        transition(true);
+        constexpr vk::ImageSubresourceLayers layer{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1};
+        const vk::ImageCopy2 region{.srcSubresource = layer, .dstSubresource = layer,
+                                   .extent = {src.extent.width, src.extent.height, 1}};
+        command.copyImage2({.srcImage = source.image(), .srcImageLayout = source_layout,
+                            .dstImage = destination.image(), .dstImageLayout = destination_layout,
+                            .regionCount = 1, .pRegions = &region});
+        transition(false);
+    });
+}
+
 std::uint32_t VulkanD3d9TransferQueue::clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
     bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value,
     vk::ClearDepthStencilValue depth_value) try {
@@ -441,7 +476,8 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
     const auto surface_desc = surface_description(description);
     const bool standalone_x8 = !description.implicit_color && !description.depth_stencil &&
                                description.format == D3DFMT_X8R8G8B8;
-    if (!surface_desc || (standalone_x8 && (!transfer_queue_ || description.lockable))) {
+    const bool rgb565 = !description.depth_stencil && description.format == D3DFMT_R5G6B5;
+    if (!surface_desc || (standalone_x8 && (!transfer_queue_ || description.lockable)) || (rgb565 && !transfer_queue_)) {
         return nullptr;
     }
     auto surface = std::make_unique<OwnedSurface>(store_, description);
@@ -465,7 +501,7 @@ std::unique_ptr<Win32D3d9Surface> VulkanD3d9Surfaces::create_surface(const Win32
 }
 
 bool VulkanD3d9Surfaces::supports_surface_format(std::uint32_t format, bool depth_stencil) const {
-    if (!depth_stencil && format == D3DFMT_X8R8G8B8 && !transfer_queue_) {
+    if (!depth_stencil && (format == D3DFMT_X8R8G8B8 || format == D3DFMT_R5G6B5) && !transfer_queue_) {
         return false;
     }
     const auto description = surface_description({1, 1, format, depth_stencil});
@@ -586,12 +622,25 @@ std::uint32_t VulkanD3d9Surfaces::stretch_rect(Win32D3d9Surface& source, Win32D3
     if (!from || !to || from->store != store_ || to->store != store_) {
         return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
     }
+    const bool rgb565 = from->guest_format == D3DFMT_R5G6B5 || to->guest_format == D3DFMT_R5G6B5;
     if (from->guest_format != to->guest_format &&
-        (from->guest_format == D3DFMT_X8R8G8B8 || to->guest_format == D3DFMT_X8R8G8B8)) {
+        (from->guest_format == D3DFMT_X8R8G8B8 || to->guest_format == D3DFMT_X8R8G8B8 || rgb565)) {
         return static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE);
     }
 
     try {
+        if (rgb565) {
+            if (!transfer_queue_ || request.source_rect || request.destination_rect || request.filter != Win32D3d9Filter::none) {
+                return static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
+            }
+            const auto status = transfer_queue_->copy_rgb565(*store_->acquire(from->id), *store_->acquire(to->id),
+                                                               from->initialized, to->initialized);
+            if (status == S_OK) {
+                from->initialized = true;
+                to->initialized = true;
+            }
+            return status;
+        }
         auto work = store_->prepare_stretch_rect(from->id, to->id, {
             .source = rectangle(request.source_rect), .destination = rectangle(request.destination_rect),
             .filter = surface_filter(request.filter),

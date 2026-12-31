@@ -24,6 +24,8 @@ class VulkanD3d9TransferQueue {
 public:
     VulkanD3d9TransferQueue(const vk::raii::Device& device, std::uint32_t queue_family);
     [[nodiscard]] std::uint32_t submit(VulkanD3d9Blit blit, bool source_initialized, bool destination_initialized);
+    [[nodiscard]] std::uint32_t copy_rgb565(const VulkanSurface& source, const VulkanSurface& destination,
+                                            bool source_initialized, bool destination_initialized);
     [[nodiscard]] std::uint32_t clear_attachments(VulkanSurfaceLease color, VulkanSurfaceLease depth_stencil,
         bool color_initialized, bool depth_initialized, vk::ClearColorValue color_value = {},
         vk::ClearDepthStencilValue depth_value = {1.0f, 0});

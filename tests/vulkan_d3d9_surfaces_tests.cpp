@@ -435,10 +435,29 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
         std::puts("PASS: guest Vulkan D24X8 format query, standalone creation and depth copy");
     }
     const auto create = method(guest_device, 28); // IDirect3DDevice9::CreateRenderTarget
+    if (owning_bridge_validation &&
+        call(method(factory, 10), {factory, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_RENDERTARGET,
+                                  D3DRTYPE_SURFACE, D3DFMT_R5G6B5}) == S_OK) {
+        require(call(create, {guest_device, 4, 4, D3DFMT_R5G6B5, 0, 0, 0, source_out, 0}) == S_OK &&
+                    call(create, {guest_device, 4, 4, D3DFMT_R5G6B5, 0, 0, 0, destination_out, 0}) == S_OK,
+                "Vulkan advertised a standalone RGB565 color target it could not allocate");
+        const auto packed_source = get(source_out);
+        const auto packed_destination = get(destination_out);
+        require(call(method(packed_source, 12), {packed_source, description_out}) == S_OK &&
+                    get(description_out) == D3DFMT_R5G6B5 && get(description_out + 8) == D3DUSAGE_RENDERTARGET &&
+                    call(method(guest_device, 34),
+                         {guest_device, packed_source, 0, packed_destination, 0, D3DTEXF_NONE}) == S_OK &&
+                    call(method(packed_source, 2), {packed_source}) == 0 &&
+                    call(method(packed_destination, 2), {packed_destination}) == 0,
+                "Guest RGB565 descriptor, same-format copy or retirement failed");
+        std::puts("PASS: guest Vulkan RGB565 format query, standalone creation and color copy");
+    }
     if (!owning_bridge_validation) {
         require(call(create, {guest_device, 1, 1, D3DFMT_X8R8G8B8, 0, 0, 0, source_out, 0}) ==
-                    static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out),
-                "Injected Vulkan scheduler advertised standalone X8 initialization");
+                    static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out) &&
+                    call(create, {guest_device, 1, 1, D3DFMT_R5G6B5, 0, 0, 0, source_out, 0}) ==
+                        static_cast<std::uint32_t>(D3DERR_NOTAVAILABLE) && !get(source_out),
+                "Injected Vulkan scheduler advertised an owned-queue standalone format");
     }
     require(call(create, {guest_device, 1, 1, D3DFMT_A8R8G8B8, 0, 0, 0, source_out, 0}) == S_OK &&
                 call(create, {guest_device, output_size.width, output_size.height, D3DFMT_A8R8G8B8,
@@ -669,6 +688,73 @@ void verify_paired_clear(const vk::raii::PhysicalDevice& physical, const vk::rai
                           : "PASS: exact 16 BGRA and D16 texels from first-use and repeated depth-only paired clears");
 }
 
+void verify_rgb565_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
+                       std::uint32_t family) {
+    using Usage = vk::ImageUsageFlagBits;
+    constexpr auto aspect = vk::ImageAspectFlagBits::eColor;
+    constexpr VulkanSurfaceDesc desc{vk::Format::eR5G6B5UnormPack16, output_size,
+                                     Usage::eColorAttachment | Usage::eTransferSrc | Usage::eTransferDst};
+    VulkanSurfaceStore store(physical, device);
+    if (!store.supports(desc)) {
+        std::puts("SKIP: exact RGB565 readback requires R5G6B5_UNORM_PACK16 color transfers");
+        return;
+    }
+    const auto source = store.acquire(store.create(desc));
+    const auto destination = store.acquire(store.create(desc));
+    VulkanD3d9TransferQueue queue(device, family);
+    require(queue.copy_rgb565(*source, *source, false, false) == static_cast<std::uint32_t>(D3DERR_INVALIDCALL),
+            "RGB565 accepted an aliasing copy");
+    const auto pool = device.createCommandPool({.queueFamilyIndex = family});
+    constexpr std::array colors{
+        std::array{1.0f, 0.0f, 0.0f, 0.0f}, std::array{0.0f, 1.0f, 0.0f, 0.0f},
+        std::array{0.0f, 0.0f, 1.0f, 0.0f}, std::array{1.0f, 1.0f, 1.0f, 0.0f},
+    };
+    constexpr std::array<std::uint16_t, colors.size()> expected{0xf800, 0x07e0, 0x001f, 0xffff};
+    for (std::size_t turn = 0; turn < colors.size(); ++turn) {
+        const bool repeated = turn != 0;
+        const auto commands = device.allocateCommandBuffers({.commandPool = *pool, .commandBufferCount = 2});
+        const auto& clear = commands.front();
+        clear.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        image_barrier(clear, *source, repeated ? Layout::eGeneral : Layout::eUndefined, Layout::eTransferDstOptimal,
+                      repeated ? Stage::eAllCommands : Stage::eNone, repeated ? Access::eMemoryWrite : Access::eNone,
+                      Stage::eClear, Access::eTransferWrite);
+        clear.clearColorImage(source->image(), Layout::eTransferDstOptimal, {.float32 = colors[turn]}, source->range());
+        image_barrier(clear, *source, Layout::eTransferDstOptimal, Layout::eGeneral,
+                      Stage::eClear, Access::eTransferWrite, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+        clear.end();
+        submit(device, family, clear);
+        require(queue.copy_rgb565(*source, *destination, true, repeated) == S_OK,
+                "Production RGB565 copy failed");
+
+        std::array<std::uint16_t, output_size.width * output_size.height> pixels{};
+        const Readback readback(physical, device, sizeof(pixels));
+        const auto& copy = commands.back();
+        copy.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        image_barrier(copy, *destination, Layout::eGeneral, Layout::eTransferSrcOptimal,
+                      Stage::eAllCommands, Access::eMemoryWrite, Stage::eCopy, Access::eTransferRead);
+        constexpr vk::BufferImageCopy region{
+            .imageSubresource = {.aspectMask = aspect, .layerCount = 1},
+            .imageExtent = {output_size.width, output_size.height, 1},
+        };
+        copy.copyImageToBuffer(destination->image(), Layout::eTransferSrcOptimal, *readback.buffer, region);
+        image_barrier(copy, *destination, Layout::eTransferSrcOptimal, Layout::eGeneral,
+                      Stage::eCopy, Access::eTransferRead, Stage::eAllCommands, Access::eMemoryRead | Access::eMemoryWrite);
+        constexpr vk::MemoryBarrier2 host{
+            .srcStageMask = Stage::eCopy, .srcAccessMask = Access::eTransferWrite,
+            .dstStageMask = Stage::eHost, .dstAccessMask = Access::eHostRead,
+        };
+        copy.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &host});
+        copy.end();
+        submit(device, family, copy);
+        std::memcpy(pixels.data(), readback.storage.mapMemory(0, sizeof(pixels)), sizeof(pixels));
+        readback.storage.unmapMemory();
+        for (const auto word : pixels) {
+            require(word == expected[turn], "RGB565 copy changed an exact packed color word");
+        }
+    }
+    std::puts("PASS: standalone Vulkan RGB565 copies preserved 64 exact packed color words");
+}
+
 void verify_d24x8_copy(const vk::raii::PhysicalDevice& physical, const vk::raii::Device& device,
                        std::uint32_t family) {
     constexpr auto aspect = vk::ImageAspectFlagBits::eDepth;
@@ -829,6 +915,7 @@ void run(const std::shared_ptr<VulkanValidationLog>& validation) {
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD16Unorm);
             verify_paired_clear(physical, device, adapter->queue_family, vk::Format::eD24UnormS8Uint);
             verify_d24x8_copy(physical, device, adapter->queue_family);
+            verify_rgb565_copy(physical, device, adapter->queue_family);
             verify_implicit_color_alpha(physical, device, adapter->queue_family);
             return;
         }
