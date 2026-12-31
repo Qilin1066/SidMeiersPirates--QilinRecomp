@@ -47,6 +47,16 @@ struct Win32MilesSampleState {
     std::optional<std::uint32_t> playback_rate;
 };
 
+inline constexpr std::uint32_t win32_miles_max_wave_bytes = 8 * 1024 * 1024 + 64 * 1024;
+
+struct Win32MilesPcmWave {
+    PcmFormat format;
+    std::uint32_t data_offset;
+    std::uint32_t data_bytes;
+};
+
+[[nodiscard]] std::optional<Win32MilesPcmWave> inspect_miles_pcm_wave(std::span<const std::byte> bytes) noexcept;
+
 class Win32Media {
 public:
     // The caller registers this dedicated arena as writable in X86Memory.
@@ -77,6 +87,10 @@ public:
         std::uint32_t driver, std::uint32_t sample, Win32MilesSampleKind kind) const;
     [[nodiscard]] std::array<std::uint32_t, win32_miles_sample_capacity> miles_3d_sample_allocations(
         std::uint32_t driver) const;
+    [[nodiscard]] bool miles_pcm_stream_slot_available(std::uint32_t driver) const;
+    [[nodiscard]] bool open_miles_pcm_stream(std::uint32_t driver, std::uint32_t stream, std::span<const std::byte> wave);
+    [[nodiscard]] bool close_miles_pcm_stream(std::uint32_t driver, std::uint32_t stream);
+    [[nodiscard]] std::optional<Win32MilesPcmWave> miles_pcm_stream_info(std::uint32_t driver, std::uint32_t stream) const;
     void on_message(const X86WindowMessage& message);
     // Publish completed waveform header flags at a guest-memory synchronization point.
     void service(const X86Memory& memory);

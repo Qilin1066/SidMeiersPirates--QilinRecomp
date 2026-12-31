@@ -1732,6 +1732,9 @@ constexpr Pe32ImportThunk miles_init_2d{"mss32.dll", std::string_view("_AIL_init
 constexpr Pe32ImportThunk miles_status_2d{"mss32.dll", std::string_view("_AIL_sample_status@4"), 0xf11006c0};
 constexpr Pe32ImportThunk miles_status_3d{"mss32.dll", std::string_view("_AIL_3D_sample_status@4"), 0xf11006d0};
 constexpr Pe32ImportThunk miles_rate_2d{"mss32.dll", std::string_view("_AIL_sample_playback_rate@4"), 0xf11006e0};
+constexpr Pe32ImportThunk miles_open_stream{"mss32.dll", std::string_view("_AIL_open_stream@12"), 0xf11006f0};
+constexpr Pe32ImportThunk miles_close_stream{"mss32.dll", std::string_view("_AIL_close_stream@4"), 0xf1100700};
+constexpr Pe32ImportThunk miles_stream_ms{"mss32.dll", std::string_view("_AIL_stream_ms_position@12"), 0xf1100710};
 constexpr std::size_t crt_string_object_size = 28;
 constexpr std::uint32_t crt_string_buffer_offset = 4;
 constexpr std::uint32_t crt_string_size_offset = 20;
@@ -1747,7 +1750,10 @@ class DiagnosticMilesLifecycle {
 public:
     using SampleKind = pirates::Win32MilesSampleKind;
 
-    DiagnosticMilesLifecycle(DiagnosticCpu& cpu, Win32Media& media) : cpu_(cpu), media_(media) {}
+    DiagnosticMilesLifecycle(DiagnosticCpu& cpu, Win32Media& media, const Win32Thunks& files)
+        : cpu_(cpu), media_(media), files_(files) {
+        stream_order_.reserve(pirates::win32_miles_sample_capacity);
+    }
 
     void startup(X86ThreadState& thread, const X86Memory& memory) {
         require_idle();
@@ -1931,24 +1937,123 @@ public:
         });
     }
 
+    void open_stream(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        auto rejected = thread;
+        std::optional<std::string_view> path;
+        pirates::x86_abi::stdcall(rejected, memory, 3, [&](auto args) {
+            if (driver_.address && args[0] == driver_.address && !args[2]) {
+                path = memory.string(args[1]);
+            }
+            return 0u;
+        });
+        if (!path) {
+            thread = rejected;
+            return;
+        }
+
+        auto wave = files_.read_sandbox_file(*path, pirates::win32_miles_max_wave_bytes);
+        const auto info = wave ? pirates::inspect_miles_pcm_wave(*wave) : std::nullopt;
+        if (wave && !info) {
+            thread = rejected;
+            thread.last_error = ERROR_INVALID_DATA;
+            return;
+        }
+        if (info && (info->format.rate != rate || info->format.channels != 1 || info->format.bits != bits)) {
+            thread = rejected;
+            thread.last_error = ERROR_NOT_SUPPORTED;
+            return;
+        }
+        pending_stream_ = std::make_unique<Stream>();
+        if (!info) {
+            pending_stream_error_ = ERROR_FILE_NOT_FOUND;
+            begin(thread, memory, Operation::open_stream_header, {&pending_stream_->handle});
+            return;
+        }
+        pending_stream_error_ = ERROR_SUCCESS;
+        pending_stream_->wave = std::move(*wave);
+        if (info->data_bytes >= stream_buffer_threshold) {
+            for (auto& buffer : pending_stream_->buffers) {
+                buffer.bytes = stream_buffer_bytes;
+            }
+        } else {
+            pending_stream_->buffers.front().bytes = info->data_bytes;
+        }
+        begin(thread, memory, Operation::open_stream_header, {&pending_stream_->handle, &pending_stream_->metadata});
+    }
+
+    void close_stream(X86ThreadState& thread, const X86Memory& memory) {
+        require_idle();
+        auto rejected = thread;
+        std::uint32_t handle{};
+        pirates::x86_abi::stdcall(rejected, memory, 1, [&](auto args) {
+            handle = args[0];
+            return 0u;
+        });
+        const auto stream = streams_.find(handle);
+        if (stream == streams_.end()) {
+            thread = rejected;
+            return;
+        }
+        if (!media_.close_miles_pcm_stream(driver_.address, handle)) {
+            throw std::logic_error("Miles stream lost its PCM state");
+        }
+        closing_stream_ = handle;
+        const auto pools = stream->second->release_order();
+        begin(thread, memory, Operation::close_stream, Sequence(pools.begin(), pools.end()));
+    }
+
+    void stream_milliseconds(X86ThreadState& thread, const X86Memory& memory) const {
+        pirates::x86_abi::stdcall(thread, memory, 3, [&](auto args) {
+            const auto info = media_.miles_pcm_stream_info(driver_.address, args[0]);
+            if (info) {
+                const auto total = args[1] ? memory.write(args[1], sizeof(std::uint32_t)) : std::span<std::byte>{};
+                const auto position = args[2] ? memory.write(args[2], sizeof(std::uint32_t)) : std::span<std::byte>{};
+                const auto bytes_per_second = std::uint64_t{info->format.rate} * info->format.frame_bytes();
+                if (!total.empty()) {
+                    const auto duration = (std::uint64_t{info->data_bytes} * 1000 + bytes_per_second / 2) /
+                                          bytes_per_second;
+                    pirates::x86_abi::write32(total, 0, static_cast<std::uint32_t>(duration));
+                }
+                if (!position.empty()) {
+                    pirates::x86_abi::write32(position, 0, 0);
+                }
+            }
+            return 0u;
+        });
+    }
+
 private:
     enum class Operation {
         none, startup, shutdown, open, close, open_provider, close_provider,
-        allocate_sample, discard_sample, release_sample
+        allocate_sample, discard_sample, release_sample, open_stream_header, open_stream_buffers,
+        discard_stream, close_stream
     };
     struct Pool {
         std::uint32_t bytes;
         std::uint32_t address{};
         bool positional_sample{};
     };
+    struct Stream {
+        Pool handle{272};
+        Pool metadata{16};
+        std::array<Pool, 3> buffers{};
+        std::vector<std::byte> wave;
+
+        std::array<Pool*, 5> release_order() {
+            return {&buffers[0], &buffers[1], &buffers[2], &metadata, &handle};
+        }
+    };
     static constexpr auto voice_capacity = pirates::win32_miles_sample_capacity;
-    using Sequence = std::array<Pool*, voice_capacity + 8>;
+    using Sequence = std::vector<Pool*>;
     static constexpr std::uint32_t rate = 22050;
     static constexpr std::uint16_t bits = 16;
     static constexpr std::uint16_t channels = 2;
     static constexpr std::uint32_t primary_ring_bytes = 32768;
     static constexpr std::uint32_t fast_2d_provider = 21;
     static constexpr std::uint32_t positional_sample_bytes = 40;
+    static constexpr std::uint32_t stream_buffer_bytes = 16384;
+    static constexpr std::uint32_t stream_buffer_threshold = 61440;
 
     void require_idle() const {
         if (operation_ != Operation::none) {
@@ -1969,39 +2074,42 @@ private:
     void retire_driver_resources(X86ThreadState& thread, const X86Memory& memory, Operation operation,
                                  const Sequence& driver_pools) {
         const auto samples = media_.miles_3d_sample_allocations(driver_.address);
-        Sequence release_order{};
-        std::size_t count = 0;
-        for (const auto address : samples) {
+        Sequence release_order;
+        release_order.reserve(stream_order_.size() * 5 + samples.size() + driver_pools.size());
+        if (operation != Operation::close_provider) {
+            for (auto stream = stream_order_.rbegin(); stream != stream_order_.rend(); ++stream) {
+                const auto pools = streams_.at(*stream)->release_order();
+                release_order.insert(release_order.end(), pools.begin(), pools.end());
+            }
+        }
+        for (std::size_t slot = 0; slot < samples.size(); ++slot) {
+            const auto address = samples[slot];
             if (address) {
-                retiring_samples_[count] = {positional_sample_bytes, address, true};
-                release_order[count] = &retiring_samples_[count];
-                ++count;
+                retiring_samples_[slot] = {positional_sample_bytes, address, true};
+                release_order.push_back(&retiring_samples_[slot]);
             }
         }
-        for (auto* pool : driver_pools) {
-            if (pool) {
-                release_order[count++] = pool;
-            }
-        }
+        release_order.insert(release_order.end(), driver_pools.begin(), driver_pools.end());
         if (operation != Operation::close_provider) {
             close_media_driver();
         }
-        begin(thread, memory, operation, release_order);
+        begin(thread, memory, operation, std::move(release_order));
     }
 
     void begin(X86ThreadState& thread, const X86Memory& memory, Operation operation, Sequence pools) {
         operation_ = operation;
-        sequence_ = pools;
+        sequence_ = std::move(pools);
         next_pool_ = 0;
         invoke_next(thread, memory);
     }
 
     void invoke_next(X86ThreadState& thread, const X86Memory& memory) {
         const bool allocate = operation_ == Operation::startup || operation_ == Operation::open ||
-            operation_ == Operation::open_provider || operation_ == Operation::allocate_sample;
+            operation_ == Operation::open_provider || operation_ == Operation::allocate_sample ||
+            operation_ == Operation::open_stream_header || operation_ == Operation::open_stream_buffers;
         while (next_pool_ < sequence_.size()) {
             auto* pool = sequence_[next_pool_++];
-            if (!pool || allocate == (pool->address != 0)) {
+            if (!pool || !pool->bytes || allocate == (pool->address != 0)) {
                 continue;
             }
             const auto hooks = media_.miles_memory_hooks();
@@ -2027,25 +2135,77 @@ private:
 
     void record_allocation(Pool& pool, std::uint32_t address, const X86Memory& memory) {
         const pirates::X86FaultAccess access{X86MemoryAccess::write, address, pool.bytes};
+        const bool is_stream = operation_ == Operation::open_stream_header || operation_ == Operation::open_stream_buffers;
         if (!address) {
             const auto detail = operation_ == Operation::startup ? "Miles startup allocator returned null" :
                 operation_ == Operation::open_provider ? "Miles provider allocator returned null" :
+                is_stream ? "Miles stream allocator returned null" :
                 "Miles driver allocator returned null";
             throw X86MemoryFault(detail, access);
         }
         static_cast<void>(memory.write(address, pool.bytes));
         const std::array existing{&timer_pool_, &service_pool_, &driver_, &sample_pool_,
                                   &mix_pool_, &output_pool_, &shared_driver_cache_, &provider_};
-        for (const auto* current : existing) {
-            if (current->address && std::uint64_t{current->address} + current->bytes > address &&
-                std::uint64_t{address} + pool.bytes > current->address) {
-                const auto detail = operation_ == Operation::startup ? "Miles startup allocator returned overlapping pools" :
-                    operation_ == Operation::open_provider ? "Miles provider allocator returned overlapping pools" :
-                    "Miles driver allocator returned overlapping pools";
-                throw X86MemoryFault(detail, access);
-            }
+        const auto overlaps_range = [&](std::uint32_t active_address, std::uint32_t active_bytes) {
+            return active_address && std::uint64_t{active_address} + active_bytes > address &&
+                std::uint64_t{address} + pool.bytes > active_address;
+        };
+        const auto overlaps_pool = [&](const Pool* active) {
+            return overlaps_range(active->address, active->bytes);
+        };
+        const auto overlaps_stream = [&](Stream& stream) {
+            return std::ranges::any_of(stream.release_order(), overlaps_pool);
+        };
+        if (std::ranges::any_of(existing, overlaps_pool) ||
+            std::ranges::any_of(streams_, [&](const auto& entry) { return overlaps_stream(*entry.second); }) ||
+            (pending_stream_ && overlaps_stream(*pending_stream_)) ||
+            std::ranges::any_of(media_.miles_3d_sample_allocations(driver_.address), [&](std::uint32_t sample) {
+                return overlaps_range(sample, positional_sample_bytes);
+            })) {
+            const auto detail = operation_ == Operation::startup ? "Miles startup allocator returned overlapping pools" :
+                operation_ == Operation::open_provider ? "Miles provider allocator returned overlapping pools" :
+                is_stream ? "Miles stream allocator returned overlapping pools" :
+                "Miles driver allocator returned overlapping pools";
+            throw X86MemoryFault(detail, access);
         }
         pool.address = address;
+    }
+
+    void discard_stream(X86ThreadState& thread, const X86Memory& memory) {
+        const auto pools = pending_stream_->release_order();
+        begin(thread, memory, Operation::discard_stream, Sequence(pools.begin(), pools.end()));
+    }
+
+    void begin_stream_buffers(X86ThreadState& thread, const X86Memory& memory) {
+        if (pending_stream_error_ || !media_.miles_pcm_stream_slot_available(driver_.address)) {
+            return discard_stream(thread, memory);
+        }
+        auto& buffers = pending_stream_->buffers;
+        begin(thread, memory, Operation::open_stream_buffers, {&buffers[0], &buffers[1], &buffers[2]});
+    }
+
+    void publish_stream(X86ThreadState& thread, const X86Memory& memory) {
+        const auto handle = pending_stream_->handle.address;
+        const auto [entry, inserted] = streams_.try_emplace(handle);
+        if (!inserted) {
+            throw std::logic_error("Miles stream allocator reused a live handle");
+        }
+        bool opened{};
+        try {
+            opened = media_.open_miles_pcm_stream(driver_.address, handle, pending_stream_->wave);
+        } catch (...) {
+            streams_.erase(entry);
+            throw;
+        }
+        if (!opened) {
+            streams_.erase(entry);
+            return discard_stream(thread, memory);
+        }
+        std::vector<std::byte>{}.swap(pending_stream_->wave);
+        entry->second = std::move(pending_stream_);
+        stream_order_.push_back(handle);
+        complete(thread, memory, 3, handle);
+        thread.last_error = ERROR_SUCCESS;
     }
 
     void finish(X86ThreadState& thread, const X86Memory& memory) {
@@ -2056,6 +2216,8 @@ private:
             return;
         case Operation::shutdown:
             started_ = false;
+            streams_.clear();
+            stream_order_.clear();
             complete(thread, memory, 0, 1);
             return;
         case Operation::open:
@@ -2064,6 +2226,8 @@ private:
             complete(thread, memory, 4, driver_.address);
             return;
         case Operation::close:
+            streams_.clear();
+            stream_order_.clear();
             complete(thread, memory, 1, 0);
             return;
         case Operation::open_provider:
@@ -2087,6 +2251,22 @@ private:
         case Operation::release_sample:
             complete(thread, memory, 1, 1);
             return;
+        case Operation::open_stream_header:
+            begin_stream_buffers(thread, memory);
+            return;
+        case Operation::open_stream_buffers:
+            publish_stream(thread, memory);
+            return;
+        case Operation::discard_stream:
+            pending_stream_.reset();
+            complete(thread, memory, 3, 0);
+            thread.last_error = pending_stream_error_;
+            return;
+        case Operation::close_stream:
+            streams_.erase(closing_stream_);
+            std::erase(stream_order_, closing_stream_);
+            complete(thread, memory, 1, 1);
+            return;
         case Operation::none:
             throw std::logic_error("Missing Miles memory operation");
         }
@@ -2094,6 +2274,7 @@ private:
 
     DiagnosticCpu& cpu_;
     Win32Media& media_;
+    const Win32Thunks& files_;
     // Sizes and allocation order are from the installed 6.6a DLL's observed stereo PCM profile.
     Pool timer_pool_{37888};
     Pool service_pool_{19200};
@@ -2105,6 +2286,11 @@ private:
     Pool provider_{252};
     Pool pending_sample_{positional_sample_bytes, 0, true};
     std::array<Pool, voice_capacity> retiring_samples_{};
+    std::map<std::uint32_t, std::unique_ptr<Stream>> streams_;
+    std::vector<std::uint32_t> stream_order_;
+    std::unique_ptr<Stream> pending_stream_;
+    std::uint32_t pending_stream_error_{};
+    std::uint32_t closing_stream_{};
     Sequence sequence_{};
     std::size_t next_pool_{};
     Operation operation_{Operation::none};
@@ -2947,6 +3133,9 @@ int wmain(int argc, wchar_t** argv) {
             miles_status_2d,
             miles_status_3d,
             miles_rate_2d,
+            miles_open_stream,
+            miles_close_stream,
+            miles_stream_ms,
             variant_init,
             variant_clear,
             sys_string_len,
@@ -3018,7 +3207,7 @@ int wmain(int argc, wchar_t** argv) {
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), cpu.crt_heap_capacity()),
                                     cpu.crt_heap_address());
         std::map<std::uint32_t, CrtStringStorage> crt_string_storage;
-        DiagnosticMilesLifecycle miles(cpu, *media);
+        DiagnosticMilesLifecycle miles(cpu, *media, *thunks);
         ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
         ThunkEntryTrace thunk_entry{cpu, *thunks, image, std::span(imports).first(callable_import_count),
                                     image.unimplemented_imports(), options.trace_thunk_entry, options.trace_d3d9_return,
@@ -3266,6 +3455,18 @@ int wmain(int argc, wchar_t** argv) {
                     const auto kind = current.eip == miles_status_3d.guest_address
                         ? DiagnosticMilesLifecycle::SampleKind::positional : DiagnosticMilesLifecycle::SampleKind::ordinary;
                     miles.sample_value(current, guest, kind, current.eip == miles_rate_2d.guest_address);
+                    return true;
+                }
+                if (current.eip == miles_open_stream.guest_address) {
+                    miles.open_stream(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_close_stream.guest_address) {
+                    miles.close_stream(current, guest);
+                    return true;
+                }
+                if (current.eip == miles_stream_ms.guest_address) {
+                    miles.stream_milliseconds(current, guest);
                     return true;
                 }
                 if (current.eip == variant_init.guest_address) {

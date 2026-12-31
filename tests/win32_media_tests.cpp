@@ -310,6 +310,104 @@ void miles_shared_sample_pool() {
     std::puts("PASS: Miles shared 64-voice pool, 680-byte 2D slots, 40-byte 3D ownership and unloaded status");
 }
 
+void miles_pcm_wave_streams() {
+    constexpr std::array<std::uint8_t, 52> canonical{
+        'R', 'I', 'F', 'F', 44, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0, 0x22, 0x56, 0, 0, 0x44, 0xAC, 0, 0, 2, 0, 16, 0,
+        'd', 'a', 't', 'a', 8, 0, 0, 0, 0x10, 0, 0xF0, 0xFF, 0x20, 0, 0xE0, 0xFF,
+    };
+    constexpr std::array<std::uint8_t, 10> ancillary{'J', 'U', 'N', 'K', 1, 0, 0, 0, 0x55, 0};
+    const auto base = std::as_bytes(std::span(canonical));
+    auto padded = std::vector<std::byte>(base.begin(), base.end());
+    const auto junk = std::as_bytes(std::span(ancillary));
+    padded.insert(padded.begin() + 36, junk.begin(), junk.end());
+    const auto write_dword = [](std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    };
+    const auto align_riff_extent = [&](std::vector<std::byte>& bytes) {
+        write_dword(bytes, 4, static_cast<std::uint32_t>(bytes.size() - 8));
+    };
+    align_riff_extent(padded);
+
+    const auto inspected = inspect_miles_pcm_wave(padded);
+    check(inspected && inspected->format.rate == 22050 && inspected->format.channels == 1 &&
+              inspected->format.bits == 16 && inspected->data_offset == 54 && inspected->data_bytes == 8 &&
+              std::ranges::equal(std::span<const std::byte>(padded).subspan(inspected->data_offset, inspected->data_bytes),
+                                 base.subspan(44)),
+          "Miles RIFF parsing lost the native PCM format or payload after a padded chunk");
+
+    Fixture guest;
+    auto& media = *guest.media;
+    constexpr auto driver = Fixture::data;
+    constexpr auto stream_a = Fixture::data + 0x200;
+    constexpr auto stream_b = Fixture::data + 0x400;
+    constexpr auto output_pool = Fixture::arena_base + 0x4000;
+    check(!media.open_miles_pcm_stream(driver, stream_a, padded), "Miles opened a stream without a live driver");
+    media.open_miles_digital_driver(driver, {22050, 2, 16}, 32768, output_pool);
+    media.set_miles_fast_2d_provider(driver, Fixture::data + 0x100);
+
+    const auto reject_wave = [&](std::span<const std::byte> bytes) {
+        check(!inspect_miles_pcm_wave(bytes) && !media.open_miles_pcm_stream(driver, stream_a, bytes) &&
+                  !media.miles_pcm_stream_info(driver, stream_a),
+              "Miles accepted invalid RIFF framing or left a stream registered");
+    };
+    reject_wave(base.first(11));
+    reject_wave(base.first(base.size() - 1));
+    for (const auto& [offset, value] : {std::pair{4u, 0xFFFFFFFFu}, std::pair{16u, 18u},
+                                       std::pair{20u, 0x00010003u}, std::pair{28u, 1u},
+                                       std::pair{32u, 0x00100004u}, std::pair{40u, 7u},
+                                       std::pair{40u, 0xFFFFFFFFu}}) {
+        auto corrupt = std::vector<std::byte>(base.begin(), base.end());
+        write_dword(corrupt, offset, value);
+        reject_wave(corrupt);
+    }
+    auto corrupt = padded;
+    corrupt.erase(corrupt.begin() + 45); // Drop the odd ancillary chunk's pad byte.
+    align_riff_extent(corrupt);
+    reject_wave(corrupt);
+    corrupt.assign(base.begin(), base.end());
+    std::rotate(corrupt.begin() + 12, corrupt.begin() + 36, corrupt.end());
+    reject_wave(corrupt); // Data before the PCM format.
+    corrupt.assign(base.begin(), base.end());
+    corrupt.insert(corrupt.end(), base.begin() + 36, base.end());
+    align_riff_extent(corrupt);
+    reject_wave(corrupt); // Duplicate data chunk.
+
+    check(media.open_miles_pcm_stream(driver, stream_a, padded) &&
+              media.open_miles_pcm_stream(driver, stream_b, base) &&
+              !media.open_miles_pcm_stream(driver, stream_a, base),
+          "Miles PCM stream registration or duplicate rejection failed");
+    padded.clear(); // The live stream owns its format and PCM independently of the source bytes.
+    const auto live = media.miles_pcm_stream_info(driver, stream_a);
+    check(live && live->format.rate == 22050 && live->data_offset == 54 && live->data_bytes == 8 &&
+              !media.miles_pcm_stream_info(driver + 4, stream_a) &&
+              !media.release_miles_sample(driver, output_pool, Win32MilesSampleKind::ordinary),
+          "Miles changed a live stream's configuration or exposed its reserved ordinary slot");
+
+    for (std::uint32_t index = 2; index < win32_miles_sample_capacity; ++index) {
+        check(media.allocate_miles_2d_sample(driver) == output_pool + index * 680,
+              "Miles streams did not reserve the two lowest ordinary voice slots");
+    }
+    check(!media.miles_pcm_stream_slot_available(driver) && !media.allocate_miles_2d_sample(driver) &&
+              !media.open_miles_pcm_stream(driver, stream_b + 4, base) &&
+              !media.register_miles_3d_sample(driver, Fixture::arena_base + 0x10000),
+          "Miles streams did not participate in the shared 64-voice limit");
+
+    std::array<std::int16_t, 16> rendered;
+    rendered.fill(1234);
+    media.render_headless(rendered);
+    check(std::ranges::all_of(rendered, [](auto sample) { return sample == 0; }), "Opening Miles streams submitted PCM");
+    check(!media.close_miles_pcm_stream(driver + 4, stream_b) && media.close_miles_pcm_stream(driver, stream_b) &&
+              !media.close_miles_pcm_stream(driver, stream_b) && media.miles_pcm_stream_info(driver, stream_a) &&
+              media.miles_pcm_stream_slot_available(driver) && media.allocate_miles_2d_sample(driver) == output_pool + 680,
+          "Miles stream close did not restore exactly its owned slot");
+    check(media.release_miles_sample(driver, output_pool + 680, Win32MilesSampleKind::ordinary) &&
+              media.open_miles_pcm_stream(driver, stream_b, base) && media.close_miles_digital_driver(driver) &&
+              !media.miles_pcm_stream_info(driver, stream_a) && !media.miles_pcm_stream_info(driver, stream_b),
+          "Miles could not reopen a retired stream or clean its streams up with their owning driver");
+    std::puts("PASS: Miles bounded PCM RIFF decoding, silent streams, shared voice capacity and reopen");
+}
+
 std::uint32_t make_sound(Fixture& guest, std::uint32_t bytes) {
     check(guest.call("DirectSoundCreate8", {0, out, 0}) == DS_OK, "DirectSoundCreate8 failed");
     const auto sound = guest.get(out);
@@ -2121,6 +2219,7 @@ int main(int argc, char* argv[]) {
         miles_memory_hooks();
         miles_digital_driver();
         miles_shared_sample_pool();
+        miles_pcm_wave_streams();
         Fixture guest;
         sound_wrap(guest);
         Fixture waveform;

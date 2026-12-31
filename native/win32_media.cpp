@@ -175,15 +175,21 @@ GUID read_guid(const X86Memory& memory, std::uint32_t pointer) {
     return guid;
 }
 
-PcmFormat read_pcm(const X86Memory& memory, std::uint32_t pointer) {
-    const auto bytes = memory.read(pointer, 16);
+std::optional<PcmFormat> decode_pcm_format(std::span<const std::byte> bytes) noexcept {
     const PcmFormat format{read32(bytes, 4), read16(bytes, 2), read16(bytes, 14)};
     if (read16(bytes, 0) != WAVE_FORMAT_PCM || (format.channels != 1 && format.channels != 2) ||
         (format.bits != 8 && format.bits != 16) || format.rate < 8000 || format.rate > 192000 ||
         read16(bytes, 12) != format.frame_bytes() || read32(bytes, 8) != format.rate * format.frame_bytes()) {
-        reject(DSERR_BADFORMAT);
+        return std::nullopt;
     }
     return format;
+}
+
+PcmFormat read_pcm(const X86Memory& memory, std::uint32_t pointer) {
+    if (const auto format = decode_pcm_format(memory.read(pointer, 16))) {
+        return *format;
+    }
+    reject(DSERR_BADFORMAT);
 }
 
 void write_pcm(std::span<std::byte> bytes, PcmFormat format) {
@@ -287,6 +293,18 @@ struct MilesSampleSlot {
     std::uint32_t handle{};
     Win32MilesSampleKind kind{};
     Win32MilesSampleState state{};
+    std::uint32_t stream_owner{};
+};
+
+struct MilesPcmStream {
+    MilesPcmStream(const Win32MilesPcmWave& wave, std::span<const std::byte> bytes, std::size_t sample_slot)
+        : pcm(wave.format, wave.data_bytes), data_offset(wave.data_offset), slot(sample_slot) {
+        pcm.write(pcm.split(0, wave.data_bytes), bytes.subspan(wave.data_offset, wave.data_bytes), {});
+    }
+
+    PcmRing pcm;
+    std::uint32_t data_offset;
+    std::size_t slot;
 };
 
 struct MilesDigitalDriver {
@@ -296,6 +314,7 @@ struct MilesDigitalDriver {
     std::uint32_t output_pool;
     std::uint32_t fast_2d_provider{};
     std::array<MilesSampleSlot, win32_miles_sample_capacity> samples{};
+    std::unordered_map<std::uint32_t, MilesPcmStream> streams;
 };
 
 struct BufferedInputEvent {
@@ -658,6 +677,43 @@ struct InputState {
 
 } // namespace
 
+std::optional<Win32MilesPcmWave> inspect_miles_pcm_wave(std::span<const std::byte> bytes) noexcept {
+    constexpr std::size_t riff_header = 12;
+    constexpr std::size_t chunk_header = 8;
+    constexpr std::size_t pcm_format_size = 16;
+    if (bytes.size() < riff_header || bytes.size() > win32_miles_max_wave_bytes ||
+        std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0 ||
+        read32(bytes, 4) != bytes.size() - 8) {
+        return std::nullopt;
+    }
+
+    std::optional<PcmFormat> format;
+    std::optional<Win32MilesPcmWave> wave;
+    std::size_t offset = riff_header;
+    while (offset < bytes.size()) {
+        const auto chunk = bytes.subspan(offset);
+        if (chunk.size() < chunk_header) { return std::nullopt; }
+        const std::size_t length = read32(chunk, 4);
+        const auto padding = length & 1u;
+        const auto available = chunk.size() - chunk_header;
+        if (length > available || padding > available - length) { return std::nullopt; }
+
+        if (std::memcmp(chunk.data(), "fmt ", 4) == 0) {
+            if (format || length != pcm_format_size) { return std::nullopt; }
+            format = decode_pcm_format(chunk.subspan(chunk_header, length));
+            if (!format) { return std::nullopt; }
+        } else if (std::memcmp(chunk.data(), "data", 4) == 0) {
+            if (!format || wave || !length || length > max_audio_bytes || length % format->frame_bytes()) {
+                return std::nullopt;
+            }
+            wave = Win32MilesPcmWave{*format, static_cast<std::uint32_t>(offset + chunk_header),
+                                     static_cast<std::uint32_t>(length)};
+        }
+        offset += chunk_header + length + padding;
+    }
+    return wave;
+}
+
 class Win32Media::Impl {
     enum class Sink { endpoint, headless, headless_packet };
 
@@ -790,6 +846,60 @@ public:
         return result;
     }
 
+    bool miles_pcm_stream_slot_available(std::uint32_t handle) {
+        const std::lock_guard lock(mutex_);
+        const auto driver = miles_drivers_.find(handle);
+        if (driver == miles_drivers_.end() || !driver->second.output_pool) { return false; }
+        const auto& samples = driver->second.samples;
+        return std::ranges::find(samples, 0u, &MilesSampleSlot::handle) != samples.end();
+    }
+
+    bool open_miles_pcm_stream(std::uint32_t handle, std::uint32_t stream, std::span<const std::byte> bytes) {
+        const auto wave = inspect_miles_pcm_wave(bytes);
+        if (!wave || !stream) { return false; }
+
+        const std::lock_guard lock(mutex_);
+        const auto driver = miles_drivers_.find(handle);
+        if (driver == miles_drivers_.end() || !driver->second.output_pool ||
+            miles_sample_addresses_overlap(stream, 1) || std::ranges::any_of(miles_drivers_, [&](const auto& owner) {
+                return owner.second.streams.contains(stream);
+            })) {
+            return false;
+        }
+        auto& samples = driver->second.samples;
+        const auto slot = std::ranges::find(samples, 0u, &MilesSampleSlot::handle);
+        if (slot == samples.end()) { return false; }
+        const auto index = static_cast<std::uint32_t>(slot - samples.begin());
+        driver->second.streams.try_emplace(stream, *wave, bytes, index);
+        const auto address = driver->second.output_pool + index * miles_sample_slot_bytes;
+        *slot = {address, Win32MilesSampleKind::ordinary, miles_ordinary_sample, stream};
+        return true;
+    }
+
+    bool close_miles_pcm_stream(std::uint32_t handle, std::uint32_t stream) {
+        const std::lock_guard lock(mutex_);
+        const auto driver = miles_drivers_.find(handle);
+        if (driver == miles_drivers_.end()) { return false; }
+        const auto found = driver->second.streams.find(stream);
+        if (found == driver->second.streams.end()) { return false; }
+        driver->second.samples[found->second.slot] = {};
+        driver->second.streams.erase(found);
+        return true;
+    }
+
+    std::optional<Win32MilesPcmWave> miles_pcm_stream_info(std::uint32_t handle, std::uint32_t stream) {
+        const std::lock_guard lock(mutex_);
+        const auto driver = miles_drivers_.find(handle);
+        if (driver != miles_drivers_.end()) {
+            const auto found = driver->second.streams.find(stream);
+            if (found != driver->second.streams.end()) {
+                const auto& value = found->second;
+                return Win32MilesPcmWave{value.pcm.format, value.data_offset, value.pcm.size()};
+            }
+        }
+        return std::nullopt;
+    }
+
     void message(const X86WindowMessage& message) {
         const std::lock_guard lock(mutex_);
         if (focus_message(message)) { return; }
@@ -847,12 +957,20 @@ public:
     }
 
 private:
+    template<class Apply>
+    void for_each_miles_pcm(const Apply& apply) {
+        for (auto& [handle, driver] : miles_drivers_) {
+            apply(driver.pcm);
+            for (auto& [stream_handle, stream] : driver.streams) { apply(stream.pcm); }
+        }
+    }
+
     MilesSampleSlot* find_miles_sample(std::uint32_t driver, std::uint32_t handle, Win32MilesSampleKind kind) {
         const auto found = miles_drivers_.find(driver);
         if (!handle || found == miles_drivers_.end()) { return nullptr; }
         auto& samples = found->second.samples;
         const auto slot = std::ranges::find(samples, handle, &MilesSampleSlot::handle);
-        return slot != samples.end() && slot->kind == kind ? &*slot : nullptr;
+        return slot != samples.end() && slot->kind == kind && !slot->stream_owner ? &*slot : nullptr;
     }
 
     bool miles_sample_addresses_overlap(std::uint32_t address, std::uint32_t size) const {
@@ -1688,7 +1806,7 @@ void Win32Media::Impl::replace_audio_endpoint(std::uint64_t generation) noexcept
         for (auto& [handle, wave] : waves_) {
             for (auto& job : wave.jobs) { job.pcm.discard_unretired(); }
         }
-        for (auto& [handle, driver] : miles_drivers_) { driver.pcm.discard_unretired(); }
+        for_each_miles_pcm([](PcmRing& pcm) { pcm.discard_unretired(); });
         submitted_frames_ = 0;
     }
     endpoint_generation_ = generation;
@@ -1706,7 +1824,7 @@ void Win32Media::Impl::retire_audio(std::uint32_t padding, std::uint64_t generat
         if (object.buffer) { object.buffer->pcm.retire(played); }
     }
     for (auto& [handle, wave] : waves_) { retire_wave(wave, played); }
-    for (auto& [handle, driver] : miles_drivers_) { driver.pcm.retire(played); }
+    for_each_miles_pcm([played](PcmRing& pcm) { pcm.retire(played); });
 }
 
 template<class Submit>
@@ -1732,7 +1850,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         for (auto& [address, object] : objects_) {
             if (object.buffer) { mix(object.buffer->pcm, 0); }
         }
-        for (auto& [handle, driver] : miles_drivers_) { mix(driver.pcm, 0); }
+        for_each_miles_pcm([&](PcmRing& pcm) { mix(pcm, 0); });
         for (auto& [handle, wave] : waves_) {
             if (wave.paused) { continue; }
             std::size_t offset = 0;
@@ -1759,7 +1877,7 @@ void Win32Media::Impl::render(std::span<std::int16_t> samples, std::uint32_t pad
         for (auto& [address, object] : objects_) {
             if (object.buffer) { object.buffer->pcm.retire(submitted_frames_); }
         }
-        for (auto& [handle, driver] : miles_drivers_) { driver.pcm.retire(submitted_frames_); }
+        for_each_miles_pcm([this](PcmRing& pcm) { pcm.retire(submitted_frames_); });
     }
 }
 
@@ -1817,6 +1935,22 @@ std::optional<Win32MilesSampleState> Win32Media::miles_sample_state(
 std::array<std::uint32_t, win32_miles_sample_capacity> Win32Media::miles_3d_sample_allocations(
     std::uint32_t driver) const {
     return impl_->miles_3d_sample_allocations(driver);
+}
+
+bool Win32Media::miles_pcm_stream_slot_available(std::uint32_t driver) const {
+    return impl_->miles_pcm_stream_slot_available(driver);
+}
+
+bool Win32Media::open_miles_pcm_stream(std::uint32_t driver, std::uint32_t stream, std::span<const std::byte> wave) {
+    return impl_->open_miles_pcm_stream(driver, stream, wave);
+}
+
+bool Win32Media::close_miles_pcm_stream(std::uint32_t driver, std::uint32_t stream) {
+    return impl_->close_miles_pcm_stream(driver, stream);
+}
+
+std::optional<Win32MilesPcmWave> Win32Media::miles_pcm_stream_info(std::uint32_t driver, std::uint32_t stream) const {
+    return impl_->miles_pcm_stream_info(driver, stream);
 }
 
 std::optional<Win32ThunkDescription> Win32Media::describe(std::uint32_t address) noexcept {

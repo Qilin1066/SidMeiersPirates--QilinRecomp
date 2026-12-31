@@ -3615,6 +3615,211 @@ def test_miles_shared_voice_pool(exe, root):
     print("PASS: Miles shared sample capacity, checked guest ownership, ordinary reuse and shutdown cleanup")
 
 
+def miles_stream_fixture(path, mode, position_mask=3):
+    fixture(path)
+    image = bytearray(path.read_bytes())
+    image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
+    struct.pack_into("<I", image, 0x80 + 24 + 108, 80)
+    imported_strings = bytearray()
+    strings_offset = 0x80
+
+    def imported(value):
+        rva = RELOC_RVA + strings_offset + len(imported_strings)
+        imported_strings.extend(value + b"\0")
+        return rva
+
+    for index, (module, lookup, iat, names) in enumerate((
+        (b"mss32.dll", 0x50, 0x80, (
+            b"_AIL_mem_use_malloc@4", b"_AIL_mem_use_free@4", b"_AIL_startup@0", b"_AIL_shutdown@0",
+            b"_AIL_open_digital_driver@16", b"_AIL_open_stream@12", b"_AIL_close_stream@4",
+            b"_AIL_stream_ms_position@12", b"_AIL_allocate_sample_handle@4",
+        )),
+        (b"msvcr71.dll", 0xD0, 0xB0, (b"malloc", b"free")),
+        (b"kernel32.dll", 0xE0, 0xC0, (b"GetLastError", b"CloseHandle")),
+    )):
+        struct.pack_into("<5I", image, IDATA_RAW + index * 20, IDATA_RVA + lookup, 0, 0, imported(module),
+                         IDATA_RVA + iat)
+        for entry, name in enumerate(names):
+            name_rva = imported(b"\0\0" + name)
+            for table in (lookup, iat):
+                struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, name_rva)
+
+    def data(offset, value):
+        assert IDATA_RAW + offset + len(value) <= RELOC_RAW
+        image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
+        return IDATA_RVA + offset
+
+    short_path = data(0xF0, b"STREAM-SHORT.WAV\0")
+    threshold_path = data(0x108, b"STREAM-THRESHOLD.WAV\0")
+    long_path = data(0x120, b"STREAM-LONG.WAV\0")
+    missing_path = data(0x138, b"STREAM-MISSING.WAV\0")
+    sizes = [37888, 19200, 884, 1440, 58640, 43520, 448]
+    owner_releases = [5, 3, 4, 2, 0, 1, 6]
+    if mode == "missing":
+        sizes += [272]
+        releases = [7, *owner_releases]
+    elif mode == "full":
+        sizes += [272, 16]
+        releases = [8, 7, *owner_releases]
+    elif mode == "long":
+        sizes += [272, 16, 16384, 16384, 16384]
+        releases = [9, 10, 11, 8, 7, *owner_releases]
+    elif mode == "implicit":
+        sizes += [272, 16, 61438, 272, 16, 16384, 16384, 16384]
+        releases = [12, 13, 14, 11, 10, 9, 8, 7, *owner_releases]
+    else:
+        sizes += [272, 16, 61438]
+        releases = [9, 8, 7, *owner_releases]
+    sizes_rva = data(0x160, struct.pack(f"<{len(sizes)}I", *sizes))
+    frees_rva = data(0x1A0, bytes(releases))
+
+    # EBX holds allocation counters, callback addresses, and guarded position outputs.
+    code = bytearray(bytes.fromhex("89e583ec7089e389e7b91c000000b8a5a5a5a5fcf3ab31c08903894304"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        address(b"\xff\x15", FIXTURE_IAT + slot)
+
+    def expect(comparison, condition=0x74):
+        code.extend(comparison + bytes((condition, 2, 0x0F, 0x0B)))
+
+    def expect_eax(value):
+        expect(b"\x3d" + struct.pack("<I", value))
+
+    def expect_field(offset, value):
+        expect(bytes((0x81, 0x7B, offset)) + struct.pack("<I", value))
+
+    def set_callback(slot):
+        code.append(0x68)
+        offset = len(code)
+        relocations.append(0x3000 | offset)
+        code.extend(bytes(4))
+        call(slot)
+        return offset
+
+    def open_stream(filename, index):
+        code.extend(b"\x6a\0")
+        address(b"\x68", filename)
+        code.append(0x56)
+        call(20)
+        if index is None:
+            expect_eax(0)
+        else:
+            expect(bytes((0x3B, 0x43, 8 + 4 * index)))
+            code.extend(bytes.fromhex("89c7"))
+        expect(bytes.fromhex("39dc"))
+
+    def position(duration):
+        if mode == "bad-position":
+            code.extend(bytes.fromhex("6800000100"))
+        else:
+            code.extend(bytes.fromhex("8d435850") if position_mask & 2 else b"\x6a\0")
+        code.extend(bytes.fromhex("8d435050") if position_mask & 1 else b"\x6a\0")
+        code.append(0x57)
+        call(28)
+        expect_eax(0)
+        expect_field(0x50, duration if position_mask & 1 else 0xA5A5A5A5)
+        expect_field(0x54, 0xA5A5A5A5)
+        expect_field(0x58, 0 if position_mask & 2 else 0xA5A5A5A5)
+        expect_field(0x5C, 0xA5A5A5A5)
+
+    alloc_callback = set_callback(0)
+    free_callback = set_callback(4)
+    call(8)
+    expect_eax(1)
+    code.extend(bytes.fromhex("6a006a026a106822560000"))
+    call(16)
+    expect(bytes.fromhex("3b431089c6"))  # HDIGDRIVER is the 884-byte callback allocation.
+    if mode == "full":
+        code.extend(bytes.fromhex("31ff"))
+        loop = len(code)
+        code.append(0x56)
+        call(32)
+        expect(bytes.fromhex("69cfa8020000034b1c39c8"))
+        code.extend(bytes.fromhex("4783ff4072"))
+        code.extend(struct.pack("<b", loop - len(code) - 1))
+    if mode in ("missing", "full"):
+        code.extend(b"\x6a\0")
+        address(b"\xff\x15", IDATA_RVA + 0xC4)  # Seed LastError with CloseHandle(NULL).
+        open_stream(missing_path if mode == "missing" else short_path, None)
+        address(b"\xff\x15", IDATA_RVA + 0xC0)
+        expect_eax(2 if mode == "missing" else 0)
+        expect_field(0, len(sizes))
+        expect_field(4, 1 if mode == "missing" else 2)
+    else:
+        open_stream(long_path if mode == "long" else short_path, 7)
+        position(3183 if mode == "long" else 1393)
+        if mode == "implicit":
+            open_stream(threshold_path, 10)
+            expect_field(4, 0)
+        else:
+            code.append(0x57)
+            call(24)
+            expect_eax(1)
+            expect_field(4, 5 if mode == "long" else 3)
+            code.append(0x56)
+            call(32)
+            expect(bytes.fromhex("3b431c"))  # The closed stream returned ordinary slot zero.
+        expect_field(0, len(sizes))
+    call(12)
+    expect_eax(1)
+    expect_field(4, len(releases))
+    expect(bytes.fromhex("39dc"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+
+    struct.pack_into("<I", code, alloc_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes((0x8B, 0x0B, 0x83, 0xF9, len(sizes))), condition=0x72)
+    address(b"\xba", sizes_rva)
+    expect(bytes.fromhex("8b048a39442404"))
+    code.extend(bytes.fromhex("51ff742408"))
+    address(b"\xff\x15", IDATA_RVA + 0xB0)
+    code.extend(bytes.fromhex("83c4045989448b08ff03c20400"))
+
+    struct.pack_into("<I", code, free_callback, IMAGE_BASE + TEXT_RVA + len(code))
+    expect(bytes((0x8B, 0x4B, 0x04, 0x83, 0xF9, len(releases))), condition=0x72)
+    address(b"\xba", frees_rva)
+    expect(bytes.fromhex("0fb60c0a8b448b0839442404"))
+    code.append(0x50)
+    address(b"\xff\x15", IDATA_RVA + 0xB4)
+    code.extend(bytes.fromhex("83c404ff4304c20400"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    assert 8 + 2 * (len(relocations) + len(relocations) % 2) <= strings_offset
+    assert strings_offset + len(imported_strings) <= 0x200
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    start = RELOC_RAW + strings_offset
+    image[start:start + len(imported_strings)] = imported_strings
+    path.write_bytes(image)
+
+
+def test_miles_pcm_streams(exe, root):
+    for name, length in (("short", 61438), ("threshold", 61440), ("long", 140352)):
+        header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", length + 36, b"WAVE", b"fmt ", 16, 1, 1,
+                             22050, 44100, 2, 16, b"data", length)
+        (root / f"stream-{name}.wav").write_bytes(header + bytes(length))
+
+    target, report = root / "miles-stream.exe", root / "miles-stream-stubs.hpp"
+    cases = [("short", mask) for mask in range(4)]
+    cases.extend((mode, 3) for mode in ("long", "implicit", "missing", "full"))
+    for mode, mask in cases:
+        miles_stream_fixture(target, mode, mask)
+        result = invoke(exe, target, report, "--strict-stubs", "--data-dir", root)
+        assert result.returncode == 0 and report_rows(report) == [], (mode, mask, result.stderr)
+
+    miles_stream_fixture(target, "bad-position")
+    result = invoke(exe, target, report, "--strict-stubs", "--data-dir", root)
+    event, = map(json.loads, result.stderr.splitlines())
+    assert result.returncode == 1 and report_rows(report) == [], event
+    assert (event["event"], event["access"], event["size"], event["guest_address"]) == (
+        "invalid_guest_memory", "write", 4, "0x00010000"), event
+    print("PASS: Miles PCM stream callbacks, threshold, isolated close, sandbox failure and checked millisecond outputs")
+
+
 def legacy_string_import_fixture(path, length):
     fixture(path)
     image = bytearray(path.read_bytes())
@@ -6803,6 +7008,7 @@ def test_diagnostic_crt(exe):
         test_miles_digital_driver(exe, root)
         test_miles_provider(exe, root)
         test_miles_shared_voice_pool(exe, root)
+        test_miles_pcm_streams(exe, root)
 
         for symbol in ("isdigit", "isspace"):
             ctype_target = root / f"{symbol}.exe"
