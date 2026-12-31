@@ -227,6 +227,7 @@ public:
         }
         auto result = thread;
         bool unsupported = false;
+        std::optional<std::string> requested_name;
         pirates::x86_abi::stdcall(result, memory, thunk->method->arity, [&](auto args) -> std::uint32_t {
             auto* object = find_object(args[0], thunk->type);
             if (!object) {
@@ -246,6 +247,9 @@ public:
             }
             if (thunk->type == Interface::container) {
                 unsupported = true;
+                if (thunk->method->name == "GetChildContainer" || thunk->method->name == "GetProp") {
+                    requested_name = read_request_name(memory, args[1]);
+                }
                 return static_cast<std::uint32_t>(E_NOTIMPL);
             }
             if (thunk->slot == 3) {
@@ -270,9 +274,13 @@ public:
             return publish(Interface::container, output_pointer(memory, args[1]), memory);
         });
         if (unsupported) {
-            print_trace(Json{{"event", "unsupported_dxdiag_method"}, {"severity", "fatal"}, {"module", "dxdiagn.dll"},
-                             {"interface", interface_name(thunk->type)}, {"symbol", thunk->method->name},
-                             {"eip", hex32(thread.eip)}, {"guest_return", hex32(result.eip)}});
+            Json event{{"event", "unsupported_dxdiag_method"}, {"severity", "fatal"}, {"module", "dxdiagn.dll"},
+                       {"interface", interface_name(thunk->type)}, {"symbol", thunk->method->name},
+                       {"eip", hex32(thread.eip)}, {"guest_return", hex32(result.eip)}};
+            if (requested_name) {
+                event["requested_name"] = *requested_name;
+            }
+            print_trace(event);
             return false;
         }
         thread = result;
@@ -280,6 +288,43 @@ public:
     }
 
 private:
+    static std::optional<std::string> read_request_name(const X86Memory& memory, std::uint32_t address) {
+        static_assert(sizeof(wchar_t) == 2);
+        constexpr std::size_t max_name_units = 128;
+        std::array<wchar_t, max_name_units + 1> name{};
+        std::size_t units = 0;
+        try {
+            for (; units < name.size(); ++units) {
+                const auto cursor = std::uint64_t{address} + units * sizeof(wchar_t);
+                if (cursor > pirates::x86_abi::address_limit - sizeof(wchar_t)) {
+                    return std::nullopt;
+                }
+                const auto bytes = memory.read(static_cast<std::uint32_t>(cursor), sizeof(wchar_t));
+                std::memcpy(&name[units], bytes.data(), sizeof(wchar_t));
+                if (!name[units]) {
+                    break;
+                }
+            }
+        } catch (const X86MemoryFault&) {
+            return std::nullopt;
+        }
+        if (units == name.size()) {
+            return std::nullopt;
+        }
+        if (!units) {
+            return std::string{};
+        }
+        std::array<char, max_name_units * 4> utf8{};
+        const auto saved_error = GetLastError();
+        const auto length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), static_cast<int>(units),
+                                                utf8.data(), static_cast<int>(utf8.size()), nullptr, nullptr);
+        SetLastError(saved_error);
+        if (!length) {
+            return std::nullopt;
+        }
+        return std::string(utf8.data(), static_cast<std::size_t>(length));
+    }
+
     static GUID read_guid(const X86Memory& memory, std::uint32_t address) {
         GUID value{};
         const auto bytes = memory.read(address, sizeof(value));
