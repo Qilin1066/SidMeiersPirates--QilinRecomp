@@ -1710,6 +1710,9 @@ constexpr Pe32ImportThunk crt_vsnprintf{"msvcr71.dll", std::string_view("_vsnpri
 constexpr Pe32ImportThunk crt_string_construct_cstr{
     "msvcp71.dll", std::string_view("??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@PBD@Z"),
     0xf11003a0};
+constexpr Pe32ImportThunk crt_string_construct_copy{
+    "msvcp71.dll", std::string_view("??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@ABV01@@Z"),
+    0xf11003b0};
 constexpr std::size_t crt_string_object_size = 28;
 constexpr std::uint32_t crt_string_buffer_offset = 4;
 constexpr std::uint32_t crt_string_size_offset = 20;
@@ -2506,6 +2509,7 @@ int wmain(int argc, wchar_t** argv) {
             crt_setlocale,
             crt_string_construct,
             crt_string_construct_cstr,
+            crt_string_construct_copy,
             crt_string_destruct,
             crt_delete_array,
             crt_is_mb_lead,
@@ -3328,44 +3332,87 @@ int wmain(int argc, wchar_t** argv) {
                     return true;
                 }
                 const bool construct_from_cstr = current.eip == crt_string_construct_cstr.guest_address;
-                if (construct_from_cstr || current.eip == crt_string_construct.guest_address) {
+                const bool construct_copy = current.eip == crt_string_construct_copy.guest_address;
+                if (construct_copy || construct_from_cstr || current.eip == crt_string_construct.guest_address) {
                     // MSVCP71 x86 thiscall passes the object address in ECX.
                     const auto address = cpu.guest_ecx();
                     auto result = current;
-                    bool allocation_failed = false;
-                    pirates::x86_abi::stdcall(result, guest, construct_from_cstr ? 1u : 0u, [&](auto args) {
+                    std::string_view unsupported;
+                    const auto arity = construct_copy || construct_from_cstr ? 1u : 0u;
+                    pirates::x86_abi::stdcall(result, guest, arity, [&](auto args) {
                         const auto object = guest.write(address, crt_string_object_size);
-                        const auto source = construct_from_cstr ? guest.string(args[0]) : std::string_view("");
+                        std::span<const std::byte> source;
+                        if (construct_copy) {
+                            const auto source_address = args[0];
+                            const auto source_object = guest.read(source_address, crt_string_object_size);
+                            const auto size = pirates::x86_abi::read32(source_object, crt_string_size_offset);
+                            const auto capacity = pirates::x86_abi::read32(source_object, crt_string_capacity_offset);
+                            if (std::uint64_t{address} + crt_string_object_size > source_address &&
+                                std::uint64_t{source_address} + crt_string_object_size > address) {
+                                unsupported = "overlapping_objects";
+                                return current.eax;
+                            }
+                            if (size > capacity || capacity < crt_string_inline_capacity) {
+                                unsupported = "source_layout";
+                                return current.eax;
+                            }
+                            if (capacity == crt_string_inline_capacity) {
+                                source = source_object.subspan(crt_string_buffer_offset, size);
+                            } else {
+                                const auto pointer = pirates::x86_abi::read32(source_object, crt_string_buffer_offset);
+                                const auto storage = crt_string_storage.find(pointer);
+                                if (storage == crt_string_storage.end() || storage->second.owner != source_address ||
+                                    storage->second.capacity != capacity) {
+                                    unsupported = "source_external_storage";
+                                    return current.eax;
+                                }
+                                if (std::uint64_t{address} + crt_string_object_size > pointer &&
+                                    std::uint64_t{pointer} + capacity + 1 > address) {
+                                    unsupported = "overlapping_source_storage";
+                                    return current.eax;
+                                }
+                                source = guest.read(pointer, size);
+                            }
+                        } else if (construct_from_cstr) {
+                            const auto text = guest.string(args[0]);
+                            source = std::as_bytes(std::span(text.data(), text.size()));
+                        }
                         const auto length = static_cast<std::uint32_t>(source.size());
                         const auto capacity = length | crt_string_inline_capacity;
-                        if (capacity == crt_string_inline_capacity) {
-                            std::memmove(object.data() + crt_string_buffer_offset, source.data(), source.size() + 1);
-                        } else {
+                        auto buffer = object.subspan(crt_string_buffer_offset);
+                        std::uint32_t backing_address = 0;
+                        if (capacity > crt_string_inline_capacity) {
                             const auto allocation = crt_heap.allocate(capacity + 1);
                             if (allocation.status != pirates::GuestHeapStatus::ok) {
-                                allocation_failed = true;
+                                unsupported = "out_of_memory";
                                 return current.eax;
                             }
                             try {
                                 crt_string_storage.emplace(allocation.address, CrtStringStorage{address, capacity});
                             } catch (const std::bad_alloc&) {
                                 static_cast<void>(crt_heap.free(allocation.address));
-                                allocation_failed = true;
+                                unsupported = "out_of_memory";
                                 return current.eax;
                             }
-                            const auto backing = guest.write(allocation.address, source.size() + 1);
-                            std::memmove(backing.data(), source.data(), backing.size());
-                            pirates::x86_abi::write32(object, crt_string_buffer_offset, allocation.address);
+                            backing_address = allocation.address;
+                            buffer = guest.write(backing_address, source.size() + 1);
+                        }
+                        if (!source.empty()) {
+                            std::memmove(buffer.data(), source.data(), source.size());
+                        }
+                        buffer[source.size()] = std::byte{};
+                        if (backing_address) {
+                            pirates::x86_abi::write32(object, crt_string_buffer_offset, backing_address);
                         }
                         pirates::x86_abi::write32(object, crt_string_size_offset, length);
                         pirates::x86_abi::write32(object, crt_string_capacity_offset, capacity);
                         return address;
                     });
-                    if (allocation_failed) {
+                    if (!unsupported.empty()) {
+                        const auto& thunk = construct_copy ? crt_string_construct_copy : crt_string_construct_cstr;
                         print_trace(Json{{"event", "unsupported_crt_string_constructor"}, {"severity", "fatal"},
-                                         {"module", crt_string_construct_cstr.module},
-                                         {"symbol", std::get<std::string_view>(crt_string_construct_cstr.symbol)},
-                                         {"reason", "out_of_memory"}, {"eip", hex32(current.eip)},
+                                         {"module", thunk.module}, {"symbol", std::get<std::string_view>(thunk.symbol)},
+                                         {"reason", unsupported}, {"eip", hex32(current.eip)},
                                          {"guest_return", hex32(result.eip)}});
                         return false;
                     }

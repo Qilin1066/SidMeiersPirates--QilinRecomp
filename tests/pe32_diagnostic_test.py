@@ -2951,9 +2951,10 @@ def legacy_string_fixture(path, *, invalid=False):
 
 LEGACY_STRING_DESTRUCTOR = "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ"
 LEGACY_STRING_CSTR = "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@PBD@Z"
+LEGACY_STRING_COPY = "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@ABV01@@Z"
 
 
-def legacy_string_cstr_fixture(path, length, mode="valid"):
+def legacy_string_import_fixture(path, length):
     fixture(path)
     image = bytearray(path.read_bytes())
     image[IDATA_RAW:RELOC_RAW] = bytes(RELOC_RAW - IDATA_RAW)
@@ -2976,7 +2977,12 @@ def legacy_string_cstr_fixture(path, length, mode="valid"):
             for table in (lookup, iat):
                 struct.pack_into("<I", image, IDATA_RAW + table + 4 * entry, name_rva)
 
-    text_rva = data(0x1A8, bytes(65 + index % 26 for index in range(length)) + b"\0")
+    text = bytes(65 + index % 26 for index in range(length)) + b"\0"
+    return image, data(0x1A8, text), text
+
+
+def legacy_string_cstr_fixture(path, length, mode="valid"):
+    image, text_rva, _ = legacy_string_import_fixture(path, length)
     capacity = length | 15
     code = bytearray(bytes.fromhex("89e583ec488d7424046a00"))
     relocations = []
@@ -3061,6 +3067,98 @@ def legacy_string_cstr_fixture(path, length, mode="valid"):
     write_kernel_fixture(path, image, code, relocations)
 
 
+def legacy_string_copy_fixture(path, length, copied_length, mode="valid"):
+    image, text_rva, text = legacy_string_import_fixture(path, length)
+    copy_name_offset = 0x100
+    for table in (0x58, 0x88):
+        struct.pack_into("<I", image, IDATA_RAW + table, RELOC_RVA + copy_name_offset)
+    expected = bytearray(text[:copied_length] + b"\0")
+    if mode == "embedded":
+        expected[1] = 0
+    expected_offset = 0x1D0
+    image[IDATA_RAW + expected_offset:IDATA_RAW + expected_offset + len(expected)] = expected
+
+    code = bytearray(bytes.fromhex("89e583ec5089e7b914000000b8a5a5a5a5fcf3ab8d7424048d7c2424"))
+    relocations = []
+
+    def address(opcode, rva):
+        code.extend(opcode)
+        relocations.append(0x3000 | len(code))
+        code.extend(struct.pack("<I", IMAGE_BASE + rva))
+
+    def call(slot):
+        address(b"\xff\x15", slot)
+
+    def expect(comparison, condition=0x74):
+        code.extend(comparison + bytes((condition, 2, 0x0F, 0x0B)))
+
+    def expect_field(obj, offset, value):
+        expect(bytes((0x81, obj, offset & 0xFF)) + struct.pack("<I", value))
+
+    def expect_contents(obj, capacity):
+        expect_field(obj, 0, 0xA5A5A5A5)
+        expect_field(obj, 20, copied_length)
+        expect_field(obj, 24, capacity)
+        if obj == 0x7F:
+            expect_field(obj, 28, 0xA5A5A5A5)
+        opcode = 0x8B if capacity > 15 else 0x8D
+        code.extend(bytes((opcode, 0x56 if obj == 0x7E else 0x57, 4)))  # EDX = bytes.
+        address(b"\xbb", IDATA_RVA + expected_offset)
+        code.extend(b"\xb9" + struct.pack("<I", len(expected)))
+        code.extend(bytes.fromhex("8a023a0374020f0b4243e2f4"))
+
+    address(b"\x68", text_rva)
+    code.extend(bytes.fromhex("89f1"))
+    call(FIXTURE_IAT)  # Construct the source through the real const-char thunk.
+    if copied_length != length:
+        code.extend(b"\xc7\x46\x14" + struct.pack("<I", copied_length))
+        code.extend(bytes((0x8B, 0x5E, 4, 0xC6, 0x43, copied_length, 0)))
+    if mode == "embedded":
+        code.extend(bytes.fromhex("8d5e04c6430100"))
+    elif mode == "bad-layout":
+        code.extend(bytes.fromhex("c7461420000000"))
+    elif mode == "bad-ownership":
+        code.extend(bytes.fromhex("c746182f000000"))
+
+    code.extend(bytes.fromhex("6800000100") if mode == "bad-source" else b"\x56")
+    if mode == "overlap-object":
+        code.extend(bytes.fromhex("8d4e04"))
+    elif mode == "overlap-backing":
+        code.extend(bytes.fromhex("8b4e04"))
+    else:
+        code.extend(bytes.fromhex("89f9"))
+    call(FIXTURE_IAT + 8)
+    expect(bytes.fromhex("39f8"))  # EAX=this
+    expect(bytes.fromhex("8d45b039c4"))  # One callee-cleaned argument.
+    expect_contents(0x7E, length | 15)
+    expect_contents(0x7F, copied_length | 15)
+    if copied_length > 15:
+        expect(bytes.fromhex("8b46043b4704"), condition=0x75)
+
+    if mode == "reverse":
+        code.extend(bytes.fromhex("89f9"))
+        call(FIXTURE_IAT + 4)
+        expect_contents(0x7E, length | 15)
+        code.extend(bytes.fromhex("89f1"))
+    else:
+        code.extend(bytes.fromhex("89f1"))
+        call(FIXTURE_IAT + 4)
+        expect_contents(0x7F, copied_length | 15)
+        code.extend(bytes.fromhex("89f9"))
+    call(FIXTURE_IAT + 4)
+    for obj in (0x7E, 0x7F):
+        expect_field(obj, 20, 0)
+        expect_field(obj, 24, 15)
+    expect(bytes.fromhex("8d45b039c4"))
+    code.extend(bytes.fromhex("89ec31c0c3"))
+    assert len(code) <= IDATA_RAW - TEXT_RAW
+    write_kernel_fixture(path, image, code, relocations)
+    image = bytearray(path.read_bytes())
+    name = b"\0\0" + LEGACY_STRING_COPY.encode("ascii") + b"\0"
+    image[RELOC_RAW + copy_name_offset:RELOC_RAW + copy_name_offset + len(name)] = name
+    path.write_bytes(image)
+
+
 def test_legacy_string_cstr(exe, root):
     target, report = root / "legacy-string-cstr.exe", root / "legacy-string-cstr-stubs.hpp"
     for length in (0, 15, 16, 28, 31, 32, 48):
@@ -3086,6 +3184,34 @@ def test_legacy_string_cstr(exe, root):
         assert (event["event"], event["reason"], event["symbol"]) == (
             "unsupported_crt_string_destructor", reason, LEGACY_STRING_DESTRUCTOR), event
     print("PASS: legacy x86 thiscall C-string constructor, exact inline/external layout and guarded owned cleanup")
+
+
+def test_legacy_string_copy(exe, root):
+    target, report = root / "legacy-string-copy.exe", root / "legacy-string-copy-stubs.hpp"
+    for length, copied_length, mode in (
+        (0, 0, "valid"), (15, 15, "valid"), (16, 16, "valid"), (28, 28, "valid"),
+        (28, 28, "reverse"), (28, 5, "valid"), (32, 28, "valid"), (5, 5, "embedded"),
+    ):
+        legacy_string_copy_fixture(target, length, copied_length, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        assert result.returncode == 0 and report_rows(report) == [], (length, copied_length, mode, result.stderr)
+    for mode, reason in (
+        ("bad-layout", "source_layout"), ("bad-ownership", "source_external_storage"),
+        ("overlap-object", "overlapping_objects"), ("overlap-backing", "overlapping_source_storage"),
+    ):
+        legacy_string_copy_fixture(target, 28, 28, mode)
+        result = invoke(exe, target, report, "--strict-stubs")
+        event, = map(json.loads, result.stderr.splitlines())
+        assert result.returncode == 1 and report_rows(report) == [], event
+        assert (event["event"], event["reason"], event["symbol"]) == (
+            "unsupported_crt_string_constructor", reason, LEGACY_STRING_COPY), event
+    legacy_string_copy_fixture(target, 28, 28, "bad-source")
+    result = invoke(exe, target, report, "--strict-stubs")
+    event, = map(json.loads, result.stderr.splitlines())
+    assert result.returncode == 1 and report_rows(report) == [], event
+    assert (event["event"], event["guest_address"], event["access"], event["size"]) == (
+        "invalid_guest_memory", "0x00010000", "read", 28), event
+    print("PASS: legacy x86 thiscall string copy, counted bytes, independent ownership and source bounds")
 
 
 def legacy_string_destructor_fixture(path, mode):
@@ -6326,6 +6452,7 @@ def test_diagnostic_win32(exe):
         print("PASS: legacy x86 thiscall string construction, exact write footprint and invalid object rejection")
         test_legacy_string_destructor(exe, root)
         test_legacy_string_cstr(exe, root)
+        test_legacy_string_copy(exe, root)
 
         delete_target = root / "crt-delete.exe"
         delete_report = root / "delete-stubs.hpp"
