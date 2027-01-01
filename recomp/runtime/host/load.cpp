@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "game_file.hpp"
+#include "game_repairs.hpp"
 #include "image.hpp"
 #include "path.hpp"
 #include "sha256.hpp"
@@ -60,6 +61,7 @@ bool load_modules(rt::Context& c, std::span<const gen::BuildModule> wanted, cons
         }
     std::printf("qilin_run: %zu modules, %zu imports\n", images.size(), imports);
     if (missing) std::printf("qilin_run: %zu imports aren't there, and a call to one stops the game: %s\n", missing, names.c_str());
+    settle_spelling(c);  // (before the sentences can't be written to)
     for (const Image& image : images)
         for (const Section& s : image.sections)
             if (!s.writable() && s.vsize && !protect_guest_pages(s.va, s.vsize, error)) return fail("can't protect " + s.name + ": " + *error);

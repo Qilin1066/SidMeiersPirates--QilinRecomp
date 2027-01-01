@@ -92,6 +92,7 @@ inline constexpr NameField kNameFields[] = {
 // The word it is called with names the keys it looks for, and lies this far above the place it returns to. (None, for a
 // message or a story: any key will do.)
 inline constexpr uint32_t kInputKeys = 4;
+inline constexpr uint32_t kMapKeys = 0x6FED04;  // the map's, which moves by a fixed amount with every picture (0x448F29)
 struct KeysFor {
     uint32_t name;
     uint8_t scene;  // platform::Scene
@@ -126,6 +127,26 @@ inline constexpr StepWait kStepWaits[] = {
 // frame in the tavern and the governor's house (0x4842F0 and 0x484BD0), 30 ms.
 inline constexpr uint32_t kDanceAsked = 0x418629;
 inline constexpr StepWait kPolledWaits[] = {{0x484B48, 0, 30}, {0x485328, 0, 30}, {kDanceAsked, 0, 10}};
+// As it asks, its own variables above the stack's top: the beat, where it is in its table of steps (8 in a row), and two
+// that go on by a fixed amount with every picture, 25 (a partner that stumbles) and -5 or 10 (the camera's distance).
+inline constexpr uint32_t kDanceBeat = 0x50, kDanceRow = 0x64, kDanceColumn = 0x6C, kDanceStumble = 0xB8, kDanceCamera = 0x54;
+inline constexpr uint32_t kDanceBeats = 0x722AA0;  // in a measure: 3 or 4
+inline constexpr uint32_t kDanceTable = 0x722A50;  // steps of 1 to 6, a byte each
+// The step of this measure, the key pressed as a step, and whether it is made.
+inline constexpr uint32_t kDanceStep = 0x72C79C, kDancePressed = 0x72C7A4, kDanceRight = 0x72C778;
+// What the captain has seen: with kHasDanced the dance shows its steps on the lowest difficulty alone.
+inline constexpr uint32_t kSeenFlags = 0x869AAC, kHasDanced = 2;
+// The duel: what the captain does and what the opponent does (1 a high blow, 7 a low one, 8 a thrust, 9 a taunt), and for
+// how long already.
+inline constexpr uint32_t kCaptainDoes = 0x72CCD8, kFoeDoes = 0x72CD24, kFoeTime = 0x72CD2C;
+// Behind the Sleeps of scenes that are the same every time: a dance's beginning and end (0x418DD0), a duel's first views
+// (0x424F10), its turn (0x425AD0) and its end (0x426F50).
+inline constexpr uint32_t kSceneSleeps[] = {0x41922D, 0x425427, 0x426602, 0x427BBD};
+// Behind a Sleep of half a second once the map that a governor shows is closed: nothing happens in it.
+inline constexpr uint32_t kAfterGovernorsMap = 0x40D9F8;
+// The dolphins and the parrots at sea (0x496410): three numbers each, how many at most (0, and no Config.ini has another),
+// one in how many steps comes, and how far from land from or up to (0x72CD80's numbers).
+inline constexpr uint32_t kDolphins = 0x8CAB34, kParrots = 0x8CAB40;
 
 // ---- The career
 inline constexpr uint32_t kDifficulty = 0x85A158;  // 0 (Apprentice) to 4 (Swashbuckler)
@@ -146,6 +167,15 @@ inline constexpr uint32_t kSpecialists = 0x869B34, kCooper = 4, kQuartermaster =
 // wind: 16 bytes for each of nine (0x477450).
 inline constexpr uint32_t kWind = 0x7253BC, kShipKind = 0x8142F8, kHeading = 0x81430C, kWindTable = 0x724238;
 inline constexpr uint32_t kNearestShip = 0x8B9988, kNearestDistance = 0x8B9984;
+// At sea these letters read a save at once, without asking, and what was played since is gone: the one of the quick save
+// (Shift+S), and the one the game writes as it enters a port. (With Caps Lock on, the second is the key that attacks.)
+inline constexpr uint32_t kLoadsQuick = 'L', kLoadsArrival = 'A';
+// The towns: a row each for what the map has of it (its flags: kTownKnown, as 0x4456C0 asks before it shows its prices),
+// its prices (five words: food, luxuries, goods, spice, sugar) and its name, whose letters kTownName points at.
+inline constexpr uint32_t kTowns = 44;
+inline constexpr uint32_t kTownFlags = 0x860B70, kTownFlagsRow = 32, kTownKnown = 0x101;
+inline constexpr uint32_t kTownPrices = 0x85BFB6, kTownPricesRow = 148;
+inline constexpr uint32_t kTownName = 0x8DBD08 + 8, kTownNameRow = 12;
 // The message on paper at sea: its text, and for how many more steps it is shown (a byte), 100 from its start.
 inline constexpr uint32_t kSeaMessage = 0x876BF8, kSeaMessageSteps = 0x8CA9E8;
 // A month's end (0x460480) writes one of these two (of 3 months and less, and more) with the months of food left, and
@@ -155,6 +185,8 @@ inline constexpr uint32_t kFoodLow = 0x707C3C, kFoodMonths = 0x707C28;
 // The scene aboard a ship where a governor's daughter is held writes its first sentence into kTextWritten and then starts the
 // text anew; where that returns to from kShowText (0x487E90), which breaks its lines.
 inline constexpr uint32_t kShowText = 0x487E90, kDaughterText = 0x44E32E, kDaughterSentence = 0x703880;
+inline constexpr uint32_t kTextMost = 1000;  // bytes of kTextWritten
+inline constexpr uint32_t kCaptainsName = 0x726640;  // points at its letters
 inline constexpr uint32_t kFormat = 0x4F6090, kTexts = 0x8E9F58, kTextWritten = 0x869B48, kWrap = 0x4879F0;
 // (name, whether to ask before one is replaced, whether to say so): the game saved; whether it was, in al
 inline constexpr uint32_t kSave = 0x401EE0;

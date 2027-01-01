@@ -911,9 +911,11 @@ void app_away(bool away) {
 // however long it took.
 void pace() {
     if (g->quitting) return;
-    const float rate = clock::virtual_rate() && g->rate != 0 ? float(clock::virtual_rate())
-                       : g->rate == 0 || clock::is_virtual() ? 60.0f
-                                                             : g->rate;
+    float rate = clock::virtual_rate() && g->rate != 0 ? float(clock::virtual_rate())
+                 : g->rate == 0 || clock::is_virtual() ? 60.0f
+                                                       : g->rate;
+    // (The map moves as far with each picture, however many there are: no more of them than it was made for.)
+    if (win::on_map() && (rate < 0 || rate > 60)) rate = 60;
     if (rate < 0) return;
     const auto step = std::chrono::nanoseconds(int64_t(1e9 / double(rate)));
     const auto now = clock::now();

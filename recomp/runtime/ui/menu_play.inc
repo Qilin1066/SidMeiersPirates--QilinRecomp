@@ -77,6 +77,14 @@ void Menu::play_page() {
     level_list("Dances##level", &play.dance_level);
     play_note("For that part alone; the career keeps its own difficulty and its share of the plunder. As an Apprentice the dance shows its steps.");
 
+    ImGui::SeparatorText("Duels and dances");
+    if (ImGui::Checkbox("Duels: what answers the opponent's move, in large letters", &play.duel_hints)) changed();
+    if (ImGui::Checkbox("Dances show their steps at any difficulty", &play.dance_steps)) changed();
+    if (ImGui::Checkbox("Dances: this step and the next in large letters", &play.dance_words)) changed();
+    play_note("With the key of the number pad for each. The next step is there before the lady shows it.");
+    if (ImGui::Checkbox("A dance step pressed too early counts", &play.dance_early)) changed();
+    if (ImGui::Checkbox("The views before and after duels and dances pass in a moment", &play.quick_scenes)) changed();
+
     ImGui::SeparatorText("Autosave");
     if (ImGui::Checkbox("When I leave a port", &play.autosave_ports)) changed();
     static const char* const kEvery[] = {"Off", "5 minutes", "10 minutes", "15 minutes", "30 minutes", "60 minutes"};
@@ -98,6 +106,12 @@ void Menu::play_page() {
     if (ImGui::Checkbox("The first mate counts the food each month", &play.tell_food)) changed();
     play_note("A message the original game writes and never shows.");
     if (ImGui::Checkbox("Warn when the crew is less happy than before", &play.warn_mood)) changed();
+    if (ImGui::Checkbox("Dolphins far out, and parrots near land", &play.sea_life)) changed();
+    play_note("The original game has them and never lets them come.");
+    if (ImGui::Checkbox("Shift+L and Shift+A load a save only when pressed twice", &play.ask_load)) changed();
+    play_note("At sea they load at once: your quick save, or the save from your last port. With Caps Lock on, A does too.");
+    if (ImGui::Checkbox("Questions take no answer in their first half second", &play.calm_questions)) changed();
+    play_note("A key meant for the ship no longer answers one that just came up.");
     int shown = int(play.message_time);
     if (ImGui::SliderInt("How long messages stay", &shown, 100, 250, "%d%%", ImGuiSliderFlags_AlwaysClamp)) play.message_time = uint32_t(shown), changed();
 
@@ -105,6 +119,7 @@ void Menu::play_page() {
     static const char* const kFilms[] = {"All of them", "Without the makers' at the start", "None"};
     int films = int(play.films);
     if (list("Films", &films, kFilms, 3)) play.films = platform::Settings::Play::Films(films), changed();
+    if (ImGui::Checkbox("The game's small writing larger", &play.large_text)) changed();
     if (ImGui::Checkbox("A new career starts from my last choices", &play.keep_career)) changed();
     play_note("The difficulty, the skill and the time you chose last are marked already.");
     waited(bool(hooks_.play));
@@ -128,18 +143,32 @@ void Menu::journal_page() {
         ImGui::SeparatorText("Your crew");
         for (const std::string& each : crew) ImGui::TextWrapped("%s", each.c_str());
     }
+    if (const auto prices = hooks_.prices ? hooks_.prices() : std::vector<std::string>(); !prices.empty()) {
+        ImGui::SeparatorText("Prices in the towns I know");
+        static const char* const kHeads[] = {"Town", "Food", "Luxuries", "Goods", "Spice", "Sugar"};
+        if (ImGui::BeginTable("##prices", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+            for (const char* head : kHeads) ImGui::TableSetupColumn(head);
+            ::ImGui::TableHeadersRow();
+            for (const std::string& each : prices) ::ImGui::TableNextColumn(), ::ImGui::TextUnformatted(each.c_str());
+            ImGui::EndTable();
+        }
+        dim("(gold for a ton, as the map shows them for one town)");
+    }
     ImGui::SeparatorText("My notes");
     const float line = ImGui::GetTextLineHeight();
     if (::ImGui::InputTextMultiline("##notes", notes_.data(), notes_.size(), ImVec2(-FLT_MIN, 10 * line), ImGuiInputTextFlags_WordWrap)) notes_changed_ = true;
     dim("(kept when the menu closes, for all careers)");
-    ImGui::SeparatorText("Messages at sea");
-    const std::vector<std::string>* const log = hooks_.sea_log ? &hooks_.sea_log() : nullptr;
-    if (!log || log->empty()) return dim("None since the game was started.");
-    for (size_t k = log->size(); k-- > 0;) {
+    const auto list = [](const auto& hook) {  // the newest first
+        const std::vector<std::string>* const log = hook ? &hook() : nullptr;
+        if (!log || log->empty()) return dim("None yet.");
         ::ImGui::PushTextWrapPos(0);
-        ::ImGui::TextUnformatted((*log)[k].c_str());
+        for (size_t k = log->size(); k-- > 0;) ::ImGui::TextUnformatted((*log)[k].c_str());
         ::ImGui::PopTextWrapPos();
-    }
+    };
+    ImGui::SeparatorText("What I was told");
+    list(hooks_.talk_log);
+    ImGui::SeparatorText("Messages at sea");
+    list(hooks_.sea_log);
 }
 
 void Menu::keep_notes() {
@@ -164,14 +193,16 @@ bool Menu::pause_pressed(const SDL_Event& e) {
     return true;
 }
 
-// At sea: a few lines at the top, in the middle, where the game has nothing of its own.
-void Menu::draw_status(const std::string& text) {
+// At sea, and in large letters in a dance or a duel: a few lines at the top, in the middle, where the game has nothing of its own.
+void Menu::draw_status(const std::string& text, bool large) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + 8), ImGuiCond_Always, ImVec2(0.5f, 0));
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::Begin("##status", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    if (large) ::ImGui::PushFont(nullptr, ::ImGui::GetStyle().FontSizeBase * 2.5f);
     ImGui::TextUnformatted(text.c_str());
+    if (large) ::ImGui::PopFont();
     ImGui::End();
 }

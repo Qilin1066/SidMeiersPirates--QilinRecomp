@@ -245,6 +245,15 @@ struct Settings {
         bool tell_food = false;         // the game's own word about it at each month's end, which it never showed
         bool warn_mood = false;
         uint32_t message_time = 100;    // how long a message at sea stays, in percent; to 250
+        bool sea_life = false;          // the dolphins and parrots at sea that the game never lets come
+        bool dance_steps = false;       // a dance shows its steps on the number pad, whatever the difficulty
+        bool dance_words = false;       // this step and the next in large letters
+        bool dance_early = false;       // a step pressed before its beat counts
+        bool duel_hints = false;        // what answers the opponent's move, in large letters
+        bool quick_scenes = false;      // the views before and after duels and dances pass in a moment
+        bool ask_load = false;          // the keys that load a save at sea have to be pressed twice
+        bool calm_questions = false;    // a question that comes up in play takes no answer in its first half second
+        bool large_text = false;        // the game's small writing larger
         bool keep_career = false;       // the last career's choices stand on the next one's page
         bool operator==(const Play&) const = default;
     };

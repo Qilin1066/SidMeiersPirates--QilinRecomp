@@ -207,6 +207,8 @@ uint32_t send(rt::Context& c, uint32_t window, uint32_t message, uint32_t wparam
     return w && w->procedure ? call_guest(c, w->procedure, {window, message, wparam, lparam}) : 0;
 }
 uint32_t pair(int32_t low, int32_t high) { return uint32_t(low & 0xFFFF) | uint32_t(high) << 16; }
+bool (*g_letter_hook)(uint32_t) = nullptr;
+bool wanted_letter(uint32_t letter) { return !g_letter_hook || g_letter_hook(letter); }
 void post(uint32_t window, uint32_t message, uint32_t wparam, uint32_t lparam) {
     Message m{window, message, wparam, lparam, tick_count(), g_mouse_x, g_mouse_y};
     if (const Window* w = find(window)) m.x += w->client().left, m.y += w->client().top;
@@ -280,11 +282,11 @@ void take_event(rt::Context& c, const HostEvent& e) {
         if (!e.down) lparam |= 1u << 31;
         post(window, e.down ? (system ? kSysKeyDown : kKeyDown) : (system ? kSysKeyUp : kKeyUp), key, lparam);
         if (e.down && e.x && !system && g_hooks.sends_text)
-            if (const uint32_t typed = typed_by(key, g_now); typed >= 32 && typed != 127) post(window, kChar, typed, lparam);
+            if (const uint32_t typed = typed_by(key, g_now); typed >= 32 && typed != 127 && wanted_letter(typed)) post(window, kChar, typed, lparam);
         return;
     }
     case HostEvent::text:
-        if (window) post(window, kChar, e.a, 1);
+        if (window && wanted_letter(e.a)) post(window, kChar, e.a, 1);
         return;
     case HostEvent::move:
         g_mouse_x = e.x, g_mouse_y = e.y;
@@ -423,12 +425,32 @@ struct {
     int16_t across = 0;       // as the game has it
     uint32_t quiet = 0;       // looks that find no message
     uint16_t left = 0, right = 0;
+    bool map = false;  // what looked last was the map
+    // A question that came up in the middle of play: since when, and how often it has looked for its answer.
+    bool playing = false;
+    uint32_t questions = 0;
+    std::chrono::steady_clock::time_point asked{};
 } g_play;
 
 int16_t helm_as_stick(float helm) {
     if (helm == 0) return 0;
     const float push = game::at::kPadDeadZone + (1 - game::at::kPadDeadZone) * std::min(std::abs(helm) * 1.2f, 1.0f);  // (clear of the half)
     return int16_t((helm < 0 ? -1 : 1) * std::lround(push * 32767.0f));
+}
+
+// What was pressed as the question came up was meant for the ship: a question of half a second's age doesn't hear of it.
+// (Its first two looks find nothing and leave it where it is: in the middle of play a scene looks for any key too.)
+bool g_calm_questions = false;
+bool too_early(bool playing, std::chrono::steady_clock::time_point now) {
+    if (playing) return g_play.playing = true, g_play.questions = 0, false;
+    if (!g_play.playing || !g_calm_questions) return false;
+    if (!g_play.questions++) g_play.asked = now;
+    if (g_play.questions <= 2) return true;
+    if (now - g_play.asked > std::chrono::milliseconds(600)) return g_play.playing = false;
+    std::erase_if(g_posted, [](const Message& m) {
+        return m.message == kKeyDown || m.message == kSysKeyDown || m.message == kChar || m.message == kLeftDown || m.message == kLeftDown + 2;
+    });
+    return false;
 }
 
 // False: this look is to find nothing. The game answers one thing a look, and a stick that leaves its middle is one: the
@@ -439,10 +461,13 @@ bool note_play(rt::Context& c) {
     const auto now = std::chrono::steady_clock::now();
     g_play.looked = now;
     const uint32_t name = ld32(c, c.esp + at::kInputCaller + at::kInputKeys);
+    g_play.map = name == at::kMapKeys;
     if (const auto* const keys = std::ranges::find(at::kKeysFor, name, &at::KeysFor::name); keys != std::ranges::end(at::kKeysFor))
         g_play.scene = platform::Scene(keys->scene), g_play.named = now;
     else if (now - g_play.named > std::chrono::milliseconds(250))  // (a scene asks for any key too, for a moment)
         g_play.scene = platform::Scene::Screens;
+    const auto* const named = std::ranges::find(at::kKeysFor, name, &at::KeysFor::name);
+    if (too_early(named != std::ranges::end(at::kKeysFor) && platform::Scene(named->scene) != platform::Scene::Screens, now)) return false;
     const auto words = [&](uint32_t where, void* to, bool write) {
         write ? std::memcpy(c.mem + where, to, 2) : std::memcpy(to, c.mem + where, 2);
     };
@@ -1034,6 +1059,9 @@ void post_active(bool active) { add_event({HostEvent::active, 0, 0, active, fals
 void post_close() { add_event({HostEvent::close, 0, 0, false, false, 0, 0}); }
 
 platform::Scene scene() { return g_play.scene; }
+void set_calm_questions(bool on) { g_calm_questions = on; }
+void set_letter_hook(bool (*hook)(uint32_t)) { g_letter_hook = hook; }
+bool on_map() { return g_play.map; }
 void steer(float helm) { g_play.helm = helm; }
 std::pair<uint16_t, uint16_t> motors() {
     // (A game that stands still, as in a film, would leave them running.)

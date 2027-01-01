@@ -70,10 +70,15 @@ struct GameHooks {
     std::function<void(bool held)> hurry;
     // For the line at sea: the crew and the stores, in English; empty anywhere else.
     std::function<std::string()> status;
+    // What to press now and next in a dance or a duel, a line each; empty: nothing.
+    std::function<std::string()> hint;
     // The same crew's prospects, a line each; empty without a career.
     std::function<std::vector<std::string>()> crew;
-    // The messages the game has shown at sea in this run, the newest last, each with its month.
+    // What the merchants' wares cost where the captain has been: six to a town, its name and the five prices.
+    std::function<std::vector<std::string>()> prices;
+    // The messages the game has shown this captain at sea, the newest last, each with its month.
     std::function<const std::vector<std::string>&()> sea_log;
+    std::function<const std::vector<std::string>&()> talk_log;  // and what the captain was told in taverns and elsewhere
     // The game drives a controller's motors (in its ship battles: win::motors).
     bool rumble = false;
 };

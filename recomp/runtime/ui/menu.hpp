@@ -181,7 +181,7 @@ private:
     void journal_page();
     void keep_notes();
     bool pause_pressed(const SDL_Event& e);
-    void draw_status(const std::string& text);
+    void draw_status(const std::string& text, bool large);
     static constexpr int kPages = 5;
     static constexpr size_t kNotes = 16384;
     std::vector<char> notes_;

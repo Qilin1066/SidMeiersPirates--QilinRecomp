@@ -51,13 +51,20 @@ using namespace qilin;
 
 #if defined(QILIN_D3D9)
 #include "aspect.hpp"
+#include "comfort.hpp"
+#include "game_addresses.hpp"
 #include "game_picture.hpp"
+#include "game_repairs.hpp"
 #endif
 
 // The lifter calls these around the functions game.hpp names (Conventions).
 namespace qilin::rt {
 #if defined(QILIN_D3D9)
-void before_entry(Context& c, uint32_t function) { host::game_view().before(c, function); }
+void before_entry(Context& c, uint32_t function) {
+    if (function == game::at::kText) host::settle_one(c), host::comfort::text(c);
+    host::game_view().before(c, function);
+    if (function == game::at::kShowText) host::comfort::said(c);
+}
 void after_return(Context& c, uint32_t function) { host::game_view().after(c, function); }
 #else
 void before_entry(Context&, uint32_t) {}
@@ -333,8 +340,11 @@ int start(const Options& o) {
     host::game_hooks().play = host::comfort::choose;
     host::game_hooks().hurry = host::comfort::hurry;
     host::game_hooks().status = host::comfort::status;
+    host::game_hooks().hint = host::comfort::hint;
+    host::game_hooks().prices = host::comfort::prices;
     host::game_hooks().crew = host::comfort::crew;
     host::game_hooks().sea_log = host::comfort::sea_log;
+    host::game_hooks().talk_log = host::comfort::talk_log;
     host::comfort::choose(host::shell_settings().play);
 #endif
     if (!host::import_address("d3d9.dll", "Direct3DCreate9")) host::register_import("d3d9.dll", "Direct3DCreate9", no_direct3d);

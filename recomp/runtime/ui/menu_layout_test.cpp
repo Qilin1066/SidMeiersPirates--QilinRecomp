@@ -105,8 +105,13 @@ GameHooks all_hooks() {
         return std::vector<std::string>{"Crew: 240, unhappy", "Without more gold they stay content for months: 12",
                                         "Divided now, you keep 12500 gold and each of them has 104."};
     };
+    h.prices = [] {
+        std::vector<std::string> rows;
+        for (int k = 0; k < 20; ++k) rows.insert(rows.end(), {"Santiago de la Vega", "12", "118", "64", "45", "27"});
+        return rows;
+    };
     static const std::vector<std::string> log(3, "December 24, 1660: A Spanish treasure fleet has left Cartagena for Havana.");
-    h.sea_log = [] -> const std::vector<std::string>& { return log; };
+    h.talk_log = h.sea_log = [] -> const std::vector<std::string>& { return log; };
     return h;
 }
 

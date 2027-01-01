@@ -237,7 +237,8 @@ int main() {
             own.play = {.sail_speed = 250, .battle_speed = 50, .duel_speed = 75, .land_speed = 400, .sneak_speed = 25, .slow_near_ships = true, .hurry_key = ";", .pause_key = "Pause",
                         .battle_level = 0, .duel_level = 1, .land_level = 2, .sneak_level = 3, .dance_level = 4,
                         .films = Settings::Play::Films::None, .autosave_ports = true, .autosave_minutes = 15, .status = true, .warn_food = 3, .tell_food = true, .warn_mood = true,
-                        .message_time = 200, .keep_career = true};
+                        .message_time = 200, .sea_life = true, .dance_steps = true, .dance_words = true, .dance_early = true, .duel_hints = true,
+                        .quick_scenes = true, .ask_load = true, .calm_questions = true, .large_text = true, .keep_career = true};
             std::vector<std::string> said;
             CHECK(parse_settings(settings_text(own), said).play == own.play && said.empty());
             CHECK(parse_settings("[play]\nduel_level = 5\nfilms = some\nsailing_speed = 401\n", said).play == Settings::Play{} && said.size() == 3);

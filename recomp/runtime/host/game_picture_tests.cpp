@@ -5,8 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <functional>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <numbers>
 #include <vector>
@@ -19,7 +19,9 @@
 #include "game_repairs.hpp"
 #include "host.hpp"
 #include "hud_layout.hpp"
+#include "journal.hpp"
 #include "scene_motion.hpp"
+#include "scene_rules.hpp"
 #include "texture_decode.hpp"
 #include "texture_levels.hpp"
 #include "texture_packs.hpp"
@@ -293,6 +295,56 @@ void repairs(rt::Context& c) {
     }
 }
 
+// The game's sentences with a mistake: each put right, nothing behind its place touched, and another left alone.
+void spelling(rt::Context& c) {
+    CHECK(vm().reserve(0x6F0000, 0x20000, 4, false) && vm().commit(0x6F0000, 0x20000, 4));
+    const auto put = [&](uint32_t a, std::string_view text) {
+        for (const char ch : text) st8(c, a++, uint8_t(ch));
+    };
+    for (const Spelling& each : kSpellings) {
+        const uint32_t place = each.place + each.from;
+        const size_t longest = std::max(std::string_view(each.was).size(), std::string_view(each.is).size() + 1);
+        put(place, each.was), st8(c, uint32_t(place + longest), 0x7E);
+        settle_spelling(c);
+        CHECK(std::strcmp(reinterpret_cast<const char*>(c.mem + place), each.is) == 0 && ld8(c, uint32_t(place + longest)) == 0x7E);
+        put(place, "Eine andere Sprache");
+        settle_spelling(c);
+        CHECK(std::memcmp(c.mem + place, "Eine andere Sprache", 19) == 0);
+    }
+    const auto one = [&](std::string_view text) {
+        put(at::kTextWritten, text), st8(c, uint32_t(at::kTextWritten + text.size()), 0);
+        c.esp = 0x8D0000, st32(c, c.esp + 4, at::kTextWritten);
+        settle_one(c);
+        return std::string(reinterpret_cast<const char*>(c.mem + at::kTextWritten));
+    };
+    CHECK(one("1 months") == "1 month" && one("11 months") == "11 months" && one("(1 tons, 21 tons, 1 knots)") == "(1 ton, 21 tons, 1 knot)" && one("2,1 tons") == "2,1 tons");
+    using namespace scenes;
+    CHECK(dance_words(1, 6) == "Now: 4 (left)\nNext: 2 (back)" && dance_words(0, 2) == "Next: 6 (right)" && dance_words(0, 255).empty());
+    CHECK(duel_words(1, 0) == "Duck: 2" && duel_words(9, 5) == "Thrust: 4" && duel_words(1, 8).empty() && duel_words(3, 0).empty() && duel_words(0xFFFFFFFF, 0).empty());
+}
+
+void journal() {
+    std::error_code ec;
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "qilin_journal_test", file = folder / "journal.txt";
+    std::filesystem::remove_all(folder, ec), std::filesystem::create_directories(folder, ec);
+    CHECK(journal_text("  'Ahoy'\nCura\xE7" "ao ") == "'Ahoy' Cura\xC3\xA7" "ao" && journal_text(" \n").empty());
+    CHECK(before_the_answers("Go?\nNow\n Yes\n No\n") == "Go?\nNow");
+    {
+        Journal j;
+        j.read(file);
+        CHECK(j.note("Anne", "May 1660: a ship", false) && j.note("Anne", "May 1660: a tip", true) && j.note("Anne", "May 1660: a tip", true));
+        CHECK(j.sea().size() == 1 && j.told().size() == 1 && j.note("Mary", "June 1660: hello", true) && j.sea().empty() && j.told().size() == 1);
+    }
+    Journal j;
+    j.read(file), j.show("Anne");
+    CHECK(j.told() == std::vector<std::string>{"May 1660: a tip"} && j.sea() == std::vector<std::string>{"May 1660: a ship"});
+    for (int k = 0; k < 450; ++k) CHECK(j.note("Mary", std::to_string(k), true));
+    CHECK(j.told().size() == 400 && j.told().back() == "449");
+    j.show("Anne");
+    CHECK(j.told().empty());
+    std::filesystem::remove_all(folder, ec);
+}
+
 void cameras() {
     rt::Context c{};
     std::string why;
@@ -442,6 +494,7 @@ void cameras() {
     CHECK(g.view() == 1);
     g.set_open_view(1);
     repairs(c);
+    spelling(c);
 }
 
 void motion() {
@@ -721,6 +774,7 @@ void packs() {
 int main() {
     packs();
     levels();
+    journal();
     layout();
     shapes();
     motion();

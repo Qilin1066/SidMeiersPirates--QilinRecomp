@@ -249,9 +249,13 @@ void dump(Game& g) {
 // wait, by the same thread, which has nothing else to do; those the game has no time for are drawn beside it while it
 // goes on. The game's own clock and its step stay as they are: where there is no second thread for it, a picture that
 // would take longer than is left of the step is put off until the game's next frame is there.
+// (Also where the player made the game so fast that its steps come faster than the pictures: shown one by one, as at the
+// game's own rate, they would hold it back.)
+float pictures_rate() { return game_picture().rate() == 0 ? 60.0f : game_picture().rate(); }
 bool wants_between(const Game& g) {
     const float rate = game_picture().rate();
-    return rate != 0 && (rate < 0 || rate > 1000.0f / float(g.step) + 1) && g_options.present_between;
+    if (!g_options.present_between) return false;
+    return rate < 0 || (rate != 0 && rate > 1000.0f / float(g.step) + 1) || comfort::steps_crowd(pictures_rate());
 }
 
 // (Soon taken for more, slowly for less.)
@@ -397,7 +401,7 @@ void step_asked(rt::Context& c) {
     }
     if (first && polled && game_picture().keeps_steps() && game_picture().two_steps() && !g.presenter->lost()) {
         // (To the last millisecond, which the game finds by itself: its steps are as long as ever.)
-        const auto over = g.step_began + std::chrono::milliseconds(site->step);
+        const auto over = g.step_began + std::chrono::milliseconds(comfort::step_ms(site->step));
         if (const auto end = over - std::chrono::milliseconds(1); end > now) pictures_until(g, end, over);
     }
     g.pictures_ms = 0;
@@ -408,6 +412,7 @@ void step_asked(rt::Context& c) {
 // to load (0x4D147F). That one is to last no longer than asked for, so its pictures have to be done by its end.
 bool wait_for_step(rt::Context& c, uint32_t ms) {
     if (!g_game || !sched::on_main_thread()) return false;
+    if (comfort::sleeping(c)) return true;
     const auto* const site = step_wait(c, &game::at::StepWait::slept);
     if (!game_picture().keeps_steps() || g_game->presenter->lost()) return false;
     if (!site && (ms < 2 || ms > 1000 || !game_picture().two_steps())) return false;
@@ -430,7 +435,7 @@ bool step_over(Game& g, const d3d9::FinishedFrame& frame) {
     frame_shown();
     ++g.times.steps;
     const auto now = clock::now();
-    g.between.set_rate(game_picture().rate());
+    g.between.set_rate(pictures_rate());
     g.between.step(game_view().clocked(), now);
     // (The loop has ended, or this is its first step: as it is, now.)
     const bool goes_on = std::exchange(g.stepped, false) && wants_between(g);
@@ -702,6 +707,7 @@ void register_d3d9() {
     set_sleep_hook(wait_for_step);
     set_time_hook(step_asked);
     set_save_hook(comfort::saving);
+    set_letter_hook(comfort::letter);
     game_picture().set_kept(while_drawing);
 }
 

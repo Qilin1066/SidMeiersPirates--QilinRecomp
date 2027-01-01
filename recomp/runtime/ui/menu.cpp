@@ -947,7 +947,8 @@ void Menu::tick() {
         if (notices_.front().left <= gone) notices_.erase(notices_.begin());
         else notices_.front().left -= gone;
     }
-    const std::string status = !open_ && hooks_.status ? hooks_.status() : std::string();
+    const std::string what_to_press = !open_ && hooks_.hint ? hooks_.hint() : std::string();
+    const std::string status = !what_to_press.empty() ? what_to_press : !open_ && hooks_.status ? hooks_.status() : std::string();
     const bool hint = !open_ && ((now < hint_until_ && !name_keys) || !notices_.empty());  // (it lay over its keys)
     const bool counter = !open_ && s_.performance_overlay;
     if (name_keys) place_name_keys();
@@ -1010,7 +1011,7 @@ void Menu::tick() {
     if (name_keys) draw_name_keys(ImGui::GetBackgroundDrawList());
     if (pointer) draw_pointer(ImGui::GetForegroundDrawList());
     if (counter) draw_frame_times();
-    if (!status.empty()) draw_status(status);
+    if (!status.empty()) draw_status(status, !what_to_press.empty());
     if (hint || paused_) draw_hint();
     else if (open_ && !peek_ && arranging_) draw_arranging();
     else if (open_ && !peek_) draw_menu();

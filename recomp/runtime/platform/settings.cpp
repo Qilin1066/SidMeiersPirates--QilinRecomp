@@ -795,6 +795,23 @@ std::string settings_text(const Settings& s) {
          "tell_food = " << on(play.tell_food) << "\n"
          "# How long a message at sea stays, in percent: 100 to 250.\n"
          "message_time = " << play.message_time << "\n"
+         "# Dolphins far out and parrots near land, which the game has and never lets come.\n"
+         "sea_life = " << on(play.sea_life) << "\n"
+         "# Dances: the steps shown at any difficulty, this step and the next in large letters, and\n"
+         "# whether a step pressed before its beat counts.\n"
+         "dance_steps = " << on(play.dance_steps) << "\n"
+         "dance_words = " << on(play.dance_words) << "\n"
+         "dance_early = " << on(play.dance_early) << "\n"
+         "# Duels: what answers the opponent's move, in large letters.\n"
+         "duel_hints = " << on(play.duel_hints) << "\n"
+         "# The views before and after duels and dances pass in a moment.\n"
+         "quick_scenes = " << on(play.quick_scenes) << "\n"
+         "# At sea, Shift+L and Shift+A load a save only when pressed twice.\n"
+         "ask_load = " << on(play.ask_load) << "\n"
+         "# A question that comes up in play takes no key or click in its first half second.\n"
+         "calm_questions = " << on(play.calm_questions) << "\n"
+         "# The game's small writing larger.\n"
+         "large_text = " << on(play.large_text) << "\n"
          "# The last career's difficulty, skill and time are chosen on a new one's page.\n"
          "keep_career = " << on(play.keep_career) << "\n";
     kept("play");
@@ -1141,6 +1158,15 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "tell_food") ok = flag(&play.tell_food);
             else if (key == "warn_mood") ok = flag(&play.warn_mood);
             else if (key == "message_time") ok = number(100, 250, &play.message_time);
+            else if (key == "sea_life") ok = flag(&play.sea_life);
+            else if (key == "dance_steps") ok = flag(&play.dance_steps);
+            else if (key == "dance_words") ok = flag(&play.dance_words);
+            else if (key == "dance_early") ok = flag(&play.dance_early);
+            else if (key == "duel_hints") ok = flag(&play.duel_hints);
+            else if (key == "quick_scenes") ok = flag(&play.quick_scenes);
+            else if (key == "ask_load") ok = flag(&play.ask_load);
+            else if (key == "calm_questions") ok = flag(&play.calm_questions);
+            else if (key == "large_text") ok = flag(&play.large_text);
             else if (key == "keep_career") ok = flag(&play.keep_career);
             else ok = known = false;
         } else {

@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <optional>
 
@@ -10,9 +12,12 @@
 #include "../platform/saves.hpp"
 #include "comfort_rules.hpp"
 #include "game_addresses.hpp"
+#include "journal.hpp"
 #include "log.hpp"
 #include "path.hpp"
+#include "scenes.hpp"
 #include "sched.hpp"
+#include "win32_window.hpp"
 #include "winhost.hpp"
 
 namespace qilin::host::comfort {
@@ -24,7 +29,7 @@ using Play = platform::Settings::Play;
 enum class Part : uint8_t { None, Sailing, Duel, Land, Sneaking, Battle, Dance };
 
 constexpr uint32_t kHurry = 3;
-constexpr size_t kLogged = 200;  // messages kept
+constexpr uint32_t kPassing = 5000;  // percent: a view of several seconds in a few pictures
 constexpr int kFirstSlot = 13, kSlots = 3;
 
 Play g_play;
@@ -32,6 +37,7 @@ bool g_hurried = false;
 std::filesystem::path g_folder;
 
 Part g_part = Part::None;
+const uint8_t* g_memory = nullptr;  // the game's, once it shows pictures
 bool g_asked = false;  // since the last picture
 uint32_t g_percent = 100;
 
@@ -44,7 +50,7 @@ std::optional<std::string> g_arrival;  // the time of the save the game makes as
 std::string g_status;
 std::optional<Career> g_career;  // as of the last step at sea
 bool g_ship_near = false;
-std::vector<std::string> g_log;
+Journal g_journal;
 uint32_t g_message_steps = 0;
 int32_t g_food = -1, g_mood = -1, g_career_time = -1;
 uint64_t g_sea_ms = 0;
@@ -182,22 +188,28 @@ void autosave(rt::Context& c) {
     platform::saves::tell("Autosaved in slot " + std::to_string(kFirstSlot + slot) + ".");
 }
 
+// ---- The journal
+std::string letters_at(rt::Context& c, uint32_t from, size_t most) {
+    std::string text;
+    for (uint32_t k = 0; from >= 0x10000 && k < most; ++k) {
+        const uint8_t ch = ld8(c, from + k);
+        if (!ch) break;
+        text += char(ch);
+    }
+    return text;
+}
+std::string captain(rt::Context& c) { return journal_text(letters_at(c, ld32(c, at::kCaptainsName), 60)); }
+void note(rt::Context& c, const Career& now, const std::string& letters, bool told) {
+    const std::string text = journal_text(letters);
+    if (!text.empty() && !g_journal.note(captain(c), date(now) + ": " + text, told))
+        log_error("qilin_run: %s can't be written\n", utf8_path(g_journal.file()).c_str());
+}
+
 // ---- At sea
 void message(rt::Context& c, const Career& now) {
     const uint32_t steps = ld8(c, at::kSeaMessageSteps), before = std::exchange(g_message_steps, steps);
     if (!steps || steps <= before) return;
-    std::string text;
-    for (uint32_t a = at::kSeaMessage; text.size() < 400; ++a) {
-        const uint8_t ch = ld8(c, a);
-        if (!ch) break;
-        // (The game's letters are Windows' Latin ones.)
-        if (ch < 0x80) text += ch < 0x20 || ch == '|' ? ' ' : char(ch);
-        else text += char(0xC0 | ch >> 6), text += char(0x80 | (ch & 63));
-    }
-    if (!text.empty()) {
-        if (g_log.size() >= kLogged) g_log.erase(g_log.begin());
-        g_log.push_back(date(now) + ": " + text);
-    }
+    note(c, now, letters_at(c, at::kSeaMessage, 400), false);
     if (g_play.message_time > 100) {
         g_message_steps = std::min(steps * g_play.message_time / 100, 255u);
         st8(c, at::kSeaMessageSteps, uint8_t(g_message_steps));
@@ -213,8 +225,12 @@ void tell_food(rt::Context& c, const Career& now) {
     call_guest(c, at::kFormat, {months <= 3 ? at::kFoodLow : at::kFoodMonths, uint32_t(months)});
     call_guest(c, at::kWrap, {32, 0});
     c = was;
-    for (uint32_t k = 0; k < 1000; ++k) {
-        const uint8_t ch = ld8(c, at::kTextWritten + k);
+    for (uint32_t k = 0, skipped = 0; k + skipped < at::kTextMost; ++k) {
+        // ("1 months")
+        if (months == 1 && !skipped && k > 2 && ld8(c, at::kTextWritten + k) == 's' && ld8(c, at::kTextWritten + k - 1) == 'h' &&
+            ld8(c, at::kTextWritten + k - 2) == 't')
+            skipped = 1;
+        const uint8_t ch = ld8(c, at::kTextWritten + k + skipped);
         st8(c, at::kSeaMessage + k, ch);
         if (!ch) break;
     }
@@ -237,6 +253,7 @@ void warn(rt::Context& c, const Career& now) {
 }
 
 void at_sea(rt::Context& c) {
+    g_journal.show(captain(c));
     const uint32_t flags = ld32(c, at::kCareerFlags);
     const Career now = career(c);
     const uint32_t ms = win::tick_count(), passed = std::exchange(g_last_ms, ms);
@@ -304,9 +321,9 @@ void new_career(rt::Context& c) {
 
 }  // namespace
 
-void choose(const Play& play) { g_play = play; }
+void choose(const Play& play) { g_play = play, win::set_calm_questions(play.calm_questions); }
 void hurry(bool held) { g_hurried = held; }
-void set_data_dir(const std::filesystem::path& folder) { g_folder = folder; }
+void set_data_dir(const std::filesystem::path& folder) { g_folder = folder, g_journal.read(folder / "journal.txt"); }
 
 void time_asked(rt::Context& c) {
     if (!sched::on_main_thread()) return;
@@ -316,7 +333,9 @@ void time_asked(rt::Context& c) {
     // (A step's wait asks many times.)
     const bool first = !std::exchange(g_asked, true);
     enter(c, part);
-    if (first && part == Part::Sailing) at_sea(c);
+    if (first && part == Part::Sailing) scenes::sea(c, g_play), at_sea(c);
+    if (first && part == Part::Dance) scenes::dance(c, g_play);
+    if (first && part == Part::Duel) scenes::duel(c, g_play);
     set_percent(percent_of(part));
 }
 
@@ -327,14 +346,48 @@ void saving(rt::Context& c) {
 }
 
 void picture(rt::Context& c) {
+    g_memory = c.mem;
+    const bool passing = scenes::passing();  // (a view that led to this step is over)
     if (std::exchange(g_asked, false)) return;
     // No step since the last picture: another page is up, or the part is over.
     put_level_back(c);
+    scenes::left(c);
     g_part = Part::None;
     g_at_sea = false, g_away = true;
-    set_percent(percent_of(Part::None));
+    set_percent(passing ? kPassing : percent_of(Part::None));
     new_career(c);
 }
+
+// (The first number behind the text and its place is its size in percent; names and figures are written at 40 to 55.)
+void text(rt::Context& c) {
+    if (!g_play.large_text) return;
+    constexpr uint32_t kSize = 16, kSmall = 58;
+    if (const uint32_t size = ld32(c, c.esp + kSize); size >= 30 && size <= kSmall) st32(c, c.esp + kSize, size * 6 / 5);
+}
+
+void said(rt::Context& c) {
+    const Career now = career(c);
+    if (now.crew <= 0 || now.first_year <= 4) return;
+    constexpr size_t kShortest = 30;
+    if (const std::string said = before_the_answers(letters_at(c, at::kTextWritten, at::kTextMost)); said.size() >= kShortest) note(c, now, said, true);
+}
+
+bool letter(uint32_t typed) {
+    static uint32_t pressed = 0;
+    static std::chrono::steady_clock::time_point pressed_at{};
+    if (!g_play.ask_load || !g_at_sea || (typed != at::kLoadsQuick && typed != at::kLoadsArrival)) return true;
+    const auto now = std::chrono::steady_clock::now();
+    const auto passed = now - std::exchange(pressed_at, now);
+    const bool again = std::exchange(pressed, typed) == typed && passed < std::chrono::seconds(5);
+    if (again) return pressed = 0, true;
+    platform::saves::tell(typed == at::kLoadsQuick ? "This loads your quick save: press it again to go back to it."
+                                                   : "This loads the save from your last arrival in a port: press it again to go back to it.");
+    return false;
+}
+
+bool sleeping(rt::Context& c) { return scenes::slept(c, g_play); }
+bool steps_crowd(float rate) { return 1000.0f / float(step_ms(at::kStepWaits[0].step)) > rate; }
+const std::string& hint() { return scenes::hint(); }
 
 std::string status() { return g_at_sea && g_play.status ? g_status : std::string(); }
 std::vector<std::string> crew() {
@@ -350,7 +403,30 @@ std::vector<std::string> crew() {
                     std::to_string((s.gold - mine) / s.crew) + ".");
     return lines;
 }
-const std::vector<std::string>& sea_log() { return g_log; }
+std::vector<std::string> prices() {
+    std::vector<std::string> out;
+    if (!g_memory || !g_career) return out;
+    const auto read = [](uint32_t where, auto value) {
+        std::memcpy(&value, g_memory + where, sizeof value);
+        return value;
+    };
+    for (uint32_t town = 0; town < at::kTowns; ++town) {
+        if (!(read(at::kTownFlags + town * at::kTownFlagsRow, uint32_t()) & at::kTownKnown)) continue;
+        std::string name;
+        const uint32_t letters = read(at::kTownName + town * at::kTownNameRow, uint32_t());
+        for (uint32_t k = 0; letters >= 0x10000 && k < 40; ++k) {
+            if (!g_memory[letters + k]) break;
+            name += char(g_memory[letters + k]);
+        }
+        if (name.empty()) continue;
+        out.push_back(journal_text(name));
+        for (uint32_t ware = 0; ware < 5; ++ware)
+            out.push_back(std::to_string(read(at::kTownPrices + town * at::kTownPricesRow + 2 * ware, int16_t())));
+    }
+    return out;
+}
+const std::vector<std::string>& sea_log() { return g_journal.sea(); }
+const std::vector<std::string>& talk_log() { return g_journal.told(); }
 uint32_t step_ms(uint32_t step) { return std::max(step * 100 / g_percent, 1u); }
 
 }  // namespace qilin::host::comfort
