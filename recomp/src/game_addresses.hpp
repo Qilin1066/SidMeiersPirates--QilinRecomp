@@ -43,8 +43,17 @@ inline constexpr uint32_t kDissolve = 0x4AB800, kGlow = 0x4955D0;
 inline constexpr uint32_t kWindowInput = 0x42C170;
 inline constexpr uint32_t kPointerX = 0x8DC30C, kPointerY = 0x8DC310;  // in the 2D's units
 inline constexpr uint32_t kClickX = 0x86C33C, kClickY = 0x86C340;
-inline constexpr uint32_t kWorldToLayout = 0x4AE7D0;  // (x, y, z, &x, &y): where a place of the world is in the 2D
+// (camera in ecx; place, &x, &y): where a place of the world is in its picture, 0 to 1, y up. False: outside it, and x and
+// y are -1 to 1 within it, or not set for what is behind. All but one go on to the 2D's units; the sneaking asks at
+// kUnseenPlace whether a guard could be seen to appear.
+inline constexpr uint32_t kPlaceOf = 0x535B40, kUnseenPlace = 0x48BE7C;
 inline constexpr uint32_t kLayoutToWorld = 0x4AE900;  // (x, y, &x, &y): and the ground under a place in the 2D
+// (text, x, y, size, colour, alignment, -1, 0): a text at a place in the 2D. Where the calls return to that write beside
+// something in the world: the troops of a battle on land, the ways out of a town one sneaks in; and the one (0x428500)
+// that puts a town's name at the picture's rim, towards where it lies.
+inline constexpr uint32_t kText = 0x4B06C0;
+inline constexpr uint32_t kWorldTexts[] = {0x436100, 0x4361D0, 0x4377A3, 0x437801, 0x43A96A, 0x41280A, 0x48FF22, 0x490290, 0x4904B3};
+inline constexpr uint32_t kRimText = 0x428522;
 
 // ---- Its clock
 inline constexpr uint32_t kLandWait = 0x4E79FB;  // behind the Sleep of a loop that waits for a map's land (0x4E7950)

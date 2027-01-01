@@ -12,6 +12,7 @@
 // touches, so a panel, its frame and its text move as one; a panel in a corner
 // stays apart from what only reaches it. A piece the last frame didn't have
 // goes with what it touches of that frame or of this one's other new pieces.
+// A text at a place of the world is of no group.
 // Nothing here knows the game or Direct3D.
 #pragma once
 
@@ -70,52 +71,69 @@ public:
 
     // A frame ended: its pieces are what the next one's are grouped by.
     void next_frame() {
-        pages_ = page(), films_ = film_;
-        groups_ = options_.plain() || pages_ ? std::vector<Group>{} : grouped(pieces_, labels_);
+        end_copy();
+        pages_ = page() && !now_.page, films_ = now_.film;
+        groups_ = options_.plain() || page() || !now_.world ? std::vector<Group>{} : grouped(now_.pieces);
         place_groups();
-        fresh_.clear();
-        pieces_.clear();
+        last_pieces_.swap(now_.pieces);
         last_labels_.swap(labels_);
         labels_.clear();
-        page_ = false, film_ = false;
-        covered_ = {};
+        worlds_ = now_.world;
+        now_.clear();
+    }
+    // From here to end_copy the game draws its picture a second time, into a texture: what it has there, a page or a room,
+    // says nothing of the picture itself, which shows another view after a cut.
+    void begin_copy() {
+        if (std::exchange(copying_, true)) return;
+        aside_ = std::exchange(now_, {});
+    }
+    void end_copy() {
+        if (!std::exchange(copying_, false)) return;
+        now_ = std::exchange(aside_, {});
+        if (!now_.world && now_.pieces.empty()) pages_ = films_ = false;
     }
     // The world's camera drew a picture that fills just the plane: what is on that keeps to it, as on a film.
-    void painted() { page_ = film_ = true; }
-    // The world is drawn over the plane's page: a room's backdrop, which has to fit what stands in it.
-    void over_page() {
-        if (!film_ && page()) painted();
+    void painted() { now_.page = now_.film = true; }
+    // The world is drawn. Over the plane's page: a room's backdrop, which has to fit what stands in it. Its first picture
+    // after a page or a film has nothing of that.
+    void world() {
+        if (!std::exchange(now_.world, true) && !worlds_) pages_ = films_ = false;
+        if (!now_.film && page()) painted();
     }
     // A page, a backdrop or a film covers the plane in this frame: nothing of the picture is beside it.
     bool page() const {
         size_t covered = 0;
-        for (const uint32_t row : covered_) covered += size_t(std::popcount(row));
-        return page_ || covered * 100 >= kColumns * kRows * 95;
+        for (const uint32_t row : now_.covered) covered += size_t(std::popcount(row));
+        return now_.page || covered * 100 >= kColumns * kRows * 95;
     }
     // ... and has to have black beside it.
-    bool sides() const { return options_.widen > 1 && (film_ || (!options_.stretched() && page())); }
-    // A place of the world the game asked its 2D place of: what stands there belongs to it and not to a side.
-    void label(float x, float y) {
-        if (labels_.size() < kMost) labels_.push_back({x, y});
+    bool sides() const { return options_.widen > 1 && (now_.film || (!options_.stretched() && page())); }
+    // Where a text stands that belongs to something in the world, and not to a side: its left end, its middle or its
+    // right end.
+    enum class Anchor { Left, Middle, Right };
+    void label(float x, float y, Anchor anchor = Anchor::Middle) {
+        if (labels_.size() < kMost) labels_.push_back({x, y, anchor});
     }
 
     // Where the plane goes for this piece; nothing: it isn't to be seen (the game had it parked beside its picture).
     std::optional<View> place(const std::optional<Box>& bounds, Piece piece) {
         if (piece == Piece::Cover) return View{};
         if (piece == Piece::Film) {
-            page_ = film_ = true;
+            now_.page = now_.film = true;
             return film();
         }
-        const View plane = film_ || films_ ? film() : middle();
+        const View plane = now_.film || (films_ && !now_.world) ? film() : middle();
         if (!bounds) return plane;
         if (bounds->right <= 0 || bounds->left >= 1) {
             if (!options_.stretched() && !labelled(*bounds)) return std::nullopt;
             return plane;
         }
+        if (labelled(*bounds)) return plane;
         cover(*bounds);
-        if (backdrop(*bounds)) page_ = true;
-        else if (pieces_.size() < kMost && !options_.plain()) pieces_.push_back(*bounds);
-        if (page_ || pages_ || options_.plain()) return plane;
+        if (backdrop(*bounds)) now_.page = true;
+        else if (now_.pieces.size() < kMost && !options_.plain()) now_.pieces.push_back(*bounds);
+        // (Without the world behind it the 2D is a page, also one of pieces that don't cover the plane.)
+        if (now_.page || pages_ || !now_.world || options_.plain()) return plane;
         if (const Group* g = group_of(*bounds)) return moved(*g);
         return moved(fresh(*bounds));
     }
@@ -138,7 +156,7 @@ public:
     struct Group {
         Box box;
         float dx = 0, dy = 0;  // of the picture
-        bool stays = false, panel = false;
+        bool panel = false;
     };
     const std::vector<Group>& groups() const { return groups_; }
 
@@ -153,7 +171,7 @@ private:
         const size_t left = cell(b.left, kColumns), right = cell(b.right, kColumns);
         if (left >= right) return;
         const uint32_t cells = uint32_t((uint64_t(1) << right) - (uint64_t(1) << left));
-        for (size_t row = cell(b.top, kRows); row < cell(b.bottom, kRows); ++row) covered_[row] |= cells;
+        for (size_t row = cell(b.top, kRows); row < cell(b.bottom, kRows); ++row) now_.covered[row] |= cells;
     }
     static bool touch(const Box& a, const Box& b) {
         return a.left <= b.right + kGapX && b.left <= a.right + kGapX && a.top <= b.bottom + kGapY && b.top <= a.bottom + kGapY;
@@ -161,14 +179,22 @@ private:
     static Box joined(const Box& a, const Box& b) {
         return {std::min(a.left, b.left), std::min(a.top, b.top), std::max(a.right, b.right), std::max(a.bottom, b.bottom)};
     }
-    static bool near_label(const Box& b, const std::vector<std::pair<float, float>>& labels) {
-        return std::any_of(labels.begin(), labels.end(), [&](const auto& l) {
-            return l.first > b.left - 0.05f && l.first < b.right + 0.05f && l.second > b.top - 0.1f && l.second < b.bottom + 0.1f;
+    struct Label {
+        float x = 0, y = 0;
+        Anchor anchor = Anchor::Middle;
+    };
+    static bool near_label(const Box& b, const std::vector<Label>& labels) {
+        return b.height() <= 0.06f && std::ranges::any_of(labels, [&](const Label& l) {
+            const float at = l.anchor == Anchor::Left ? b.left : l.anchor == Anchor::Right ? b.right : 0.5f * (b.left + b.right);
+            return std::fabs(at - l.x) < 0.015f && l.y > b.top - 0.04f && l.y < b.bottom + 0.04f;
         });
     }
-    bool labelled(const Box& b) const { return near_label(b, labels_) || near_label(b, last_labels_); }
+    // (What was a piece of the HUD in the last frame stays one, when such a text passes it.)
+    bool labelled(const Box& b) const {
+        return (near_label(b, labels_) || near_label(b, last_labels_)) && std::ranges::find(last_pieces_, b) == last_pieces_.end();
+    }
 
-    static std::vector<Group> grouped(const std::vector<Box>& pieces, const std::vector<std::pair<float, float>>& labels) {
+    static std::vector<Group> grouped(const std::vector<Box>& pieces) {
         // A panel in a corner is a group with what lies on it, also where a piece from the middle reaches it (the duel's
         // crews and its keys). These come first, as group_of() takes the first that holds a place.
         std::vector<Group> groups;
@@ -196,7 +222,6 @@ private:
             }
             groups.push_back(next);
         }
-        for (size_t k = panels; k < groups.size(); ++k) groups[k].stays = near_label(groups[k].box, labels);
         return groups;
     }
 
@@ -218,7 +243,7 @@ private:
             for (auto& b : a) b[0] = b[1] = 1;
         for (const Group& g : groups_) {
             const int x = side(g.box.left, g.box.right), y = side(g.box.top, g.box.bottom);
-            if (g.stays || !x || !y) continue;
+            if (!x || !y) continue;
             float* const m = nearest[x > 0][y > 0];
             m[0] = std::min(m[0], std::max(0.0f, x < 0 ? g.box.left : 1 - g.box.right));
             m[1] = std::min(m[1], std::max(0.0f, y < 0 ? g.box.top : 1 - g.box.bottom));
@@ -233,7 +258,6 @@ private:
     // from the edges, the corner's others with it.
     void shift(Group& g) const {
         g.dx = g.dy = 0;
-        if (g.stays) return;
         const int x = side(g.box.left, g.box.right), y = side(g.box.top, g.box.bottom);
         const bool anchored = options_.side == HudOptions::Side::Edges && !options_.stretched();
         const View plane = middle();
@@ -246,24 +270,23 @@ private:
     }
     Group alone(const Box& b) const {
         Group g{b};
-        g.stays = labelled(b);
         shift(g);
         return g;
     }
     // A piece that wasn't there in the last frame: with what it touches, as it will be in the next.
     Group fresh(const Box& b) {
         Group g = alone(b);
-        if (!g.stays && !corner_panel(b)) {
+        if (!corner_panel(b)) {
             const auto with = [&](const Group& other) { return !other.panel && touch(other.box, b); };
-            if (const auto now = std::ranges::find_if(fresh_, with); now != fresh_.end()) {
+            if (const auto now = std::ranges::find_if(now_.fresh, with); now != now_.fresh.end()) {
                 now->box = joined(now->box, b);
                 return *now;
             }
             if (const auto last = std::ranges::find_if(groups_, with); last != groups_.end())
-                g.dx = last->dx, g.dy = last->dy, g.stays = last->stays;
+                g.dx = last->dx, g.dy = last->dy;
         }
         g.panel = corner_panel(b);
-        if (fresh_.size() < kMost) fresh_.push_back(g);
+        if (now_.fresh.size() < kMost) now_.fresh.push_back(g);
         return g;
     }
     const Group* group_of(const Box& b) const {
@@ -279,13 +302,26 @@ private:
     }
 
     HudOptions options_;
-    std::vector<Box> pieces_;
-    std::vector<Group> groups_, fresh_;  // the last frame's; this one's of pieces that had none
-    std::vector<std::pair<float, float>> labels_, last_labels_;
+    // What a frame has had so far.
+    struct Now {
+        std::vector<Box> pieces;
+        std::vector<Group> fresh;  // of pieces the last frame didn't have
+        std::array<uint32_t, kRows> covered{};
+        bool page = false, film = false;  // a page or a film covers the plane: what is on it stays on it
+        bool world = false;               // the world is drawn
+        void clear() {
+            pieces.clear(), fresh.clear();
+            covered = {}, page = film = world = false;
+        }
+    };
+    Now now_, aside_;
+    bool copying_ = false, worlds_ = false;  // worlds_: the last frame had the world
+    std::vector<Group> groups_;              // the last frame's
+    std::vector<Label> labels_, last_labels_;
+    std::vector<Box> last_pieces_;
     float corner_[2][2][2] = {};
-    std::array<uint32_t, kRows> covered_{};
-    bool page_ = false, film_ = false;  // a page or a film covers the plane: what is on it stays on it
-    bool pages_ = false, films_ = false;  // ... or did in the last frame, the page as one piece or many
+    bool pages_ = false, films_ = false;     // the last frame had a page of many pieces, which is known with the last of
+                                             // them; a film, or a room
 };
 
 }  // namespace qilin::host

@@ -23,7 +23,7 @@ The world has one camera (`0x8E9FD8`). Every mode puts its own view in it: saili
 
 **A frame** (`0x4D1240`): a 2D backdrop if there is one, the depth cleared, the mirror image, then the world in passes (sky, sea, land, ships, effects), then the depth cleared and the 2D, then the windows.
 
-**The pointer** is Windows' own. `0x42C170` takes the mouse's messages and keeps its place in 640x480 units (`0x8DC30C`, `0x8DC310`; a click's in `0x86C33C`, `0x86C340`), and the windows are asked first, with pixels (`0x5045A0`). `0x4AE7D0` says where a place of the world is in the 2D (names over ships and towns); `0x4AE900` the ground under a place in the 2D.
+**The pointer** is Windows' own. `0x42C170` takes the mouse's messages and keeps its place in 640x480 units (`0x8DC30C`, `0x8DC310`; a click's in `0x86C33C`, `0x86C340`), and the windows are asked first, with pixels (`0x5045A0`). `0x535B40` says where a place of the world is in the picture, for `0x4AE7D0` in the 2D's units; `0x4AE900` the ground under a place in the 2D. Every text of the 2D comes from `0x4B06C0`.
 
 ## How the options act
 
@@ -37,13 +37,13 @@ The game goes on drawing a 4:3 picture of its own size, and the presenter shows 
 
 `host/aspect.cpp` widens the frustum when one of the last five functions above reads it, and puts it back when the function returns. Nothing else in the game knows: a mode that copies, compares or animates its camera finds what it put there. Widened are cameras of the picture's own shape: one that draws into a texture (a portrait, a shadow) isn't, but for the water's mirror image, which lies over the picture, and for the game's second drawing of its whole picture at a cut from one view to another (`0x4AB800`, 1024x1024, faded out over the new view) and for a glow (`0x4955D0`). In those the 2D goes where it does in the picture, and black stays beside a page (`GamePicture::before_draw`); the first is made at the render resolution.
 
-The 2D's cameras aren't widened. Each 2D draw gets its place by its viewport (`host/hud_layout.hpp`), so nothing is stretched, and the plane's sides are no longer a border: the names of ships and towns are put, and seen, where the ship or town is, also past the plane's sides. What the game keeps parked beside its plane isn't drawn.
+The 2D's cameras aren't widened. Each 2D draw gets its place by its viewport (`host/hud_layout.hpp`), so nothing is stretched, and the plane's sides are no longer a border. A place in the picture that the game asks for (`0x535B40`) is given to it in its plane's units, so what it writes beside troops or a town's way out is seen there, also past the plane's sides (`kWorldTexts`); the names of towns out of sight, which it puts at its picture's rim towards them, go to the wider picture's (`kRimText`). What the game keeps parked beside its plane isn't drawn. (A card cuts off whatever lies outside its viewport, which is the plane: a piece that reaches past it is drawn within and its viewport moved as far, `DrawPlan::slide`.)
 
 A page or a backdrop that covers the plane, as one piece or many, has black beside it, whatever the world behind it shows there: the rooms people are met in are such a backdrop behind a few things of the world, and a town is a painting that the world's own camera sees, 2% larger than its view. A plain colour from one side of the plane to the other (a fade, a film's black bars) goes from side to side of the picture. A film, or anything else drawn from a texture written over and over, keeps its shape also with "Stretched".
 
 ### The HUD
 
-* **Edges**: pieces that touch form a group, by where the last frame's were. A group in the outer third goes to the picture's side with the margin it had. A panel in a corner is a group of its own with what lies on it, also where a piece from the middle reaches it. What lies on a page that covers the plane stays on it, and what stands at a place of the world stays there.
+* **Edges**: pieces that touch form a group, by where the last frame's were. A group in the outer third goes to the picture's side with the margin it had. A panel in a corner is a group of its own with what lies on it, also where a piece from the middle reaches it. What lies on a page that covers the plane stays on it, as does all of a 2D without the world behind it, and a text that stands at a place of the world stays there. The world's first picture after a page has its HUD at the sides at once.
 * **Middle**: the plane stays in the middle.
 * **Stretched**: the plane is as wide as the picture, but for a room's backdrop or a town's painting and what is on it: the things of the world in front have to fit it, and the places to click are its.
 * **Insets**: the piece nearest to each corner goes to the distance asked for, and the rest of that corner's pieces with it.
@@ -52,7 +52,7 @@ The mouse goes the other way: a message's place in the picture becomes the place
 
 ### The render resolution
 
-`gfx/d3d9/d3d9_picture_renderer.cpp` makes the picture's image, its depth and any texture of the picture's size so many times larger, and takes viewports, scissors, clears and copies along. The game's own sizes are all it ever reads; a readback gets the average. Changed while the game runs, the picture is resized and goes on. Without the memory for it the next lower one is used, and the menu says so.
+`gfx/d3d9/d3d9_picture_renderer.cpp` makes the picture's image, its depth and any texture of the picture's size so many times larger, and takes viewports, scissors, clears and copies along. The game's own sizes are all it ever reads; a readback gets the average. Direct3D 9's half a pixel, which the vertex programs add, is one of the game's: it is taken back, and what fills the picture is laid so that the first and last pixel show what they do at 1x, without the line that lies beside a page in its texture. Changed while the game runs, the picture is resized and goes on. Without the memory for it the next lower one is used, and the menu says so.
 
 ### Anisotropic filtering
 

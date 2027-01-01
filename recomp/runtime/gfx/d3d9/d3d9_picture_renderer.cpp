@@ -1,8 +1,10 @@
 #include "d3d9_picture_renderer.hpp"
 
+#include "d3d9_program_keys.hpp"
 #include "d3d9_state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -49,6 +51,11 @@ std::uint64_t bytes_hash(std::span<const std::byte> bytes) {
     h ^= h >> 33;
     h *= 0xc4ceb9fe1a85ec53ull;
     return h ^ h >> 33;
+}
+
+// From where to where a part of so many pixels goes, in whole ones.
+std::array<float, 2> whole_part(float from, float part, float pixels) noexcept {
+    return {std::round(from * pixels), std::round((from + part) * pixels)};
 }
 
 } // namespace
@@ -307,7 +314,8 @@ std::uint32_t PictureRenderer::copy_image(const ImageView& source, const Rect& s
     return inner_.copy_image(inner(source), from, inner(destination), to, resized ? CopyFilter::linear : filter);
 }
 
-// Where a part of the target goes, in the real image's pixels.
+// Where a part of the target goes, in the real image's pixels. The view's own sides are whole ones: what fills it meets
+// what is cleared beside it.
 PictureRenderer::Box PictureRenderer::place(const Wrapped& target, const Box& game,
                                             const PictureView& view) const noexcept {
     auto width = static_cast<float>(width_);
@@ -324,8 +332,12 @@ PictureRenderer::Box PictureRenderer::place(const Wrapped& target, const Box& ga
         x = static_cast<float>(scene_->width) / width;
         y = static_cast<float>(scene_->height) / height;
     }
-    return {(view.x * width + game.left * view.width) * x, (view.y * height + game.top * view.height) * y,
-            (view.x * width + game.right * view.width) * x, (view.y * height + game.bottom * view.height) * y};
+    const auto across = whole_part(view.x, view.width, width * x), down = whole_part(view.y, view.height, height * y);
+    const auto at = [](const auto& part, float value, float size) {
+        return part[0] + value / size * (part[1] - part[0]);
+    };
+    return {at(across, game.left, width), at(down, game.top, height), at(across, game.right, width),
+            at(down, game.bottom, height)};
 }
 
 void PictureRenderer::take_targets(const Targets& from) {
@@ -381,9 +393,9 @@ void PictureRenderer::black_sides(const std::shared_ptr<Image>& picture, const P
     }
     const auto width = static_cast<std::int32_t>(width_ * scale_x_);
     const auto height = static_cast<std::int32_t>(height_ * scale_y_);
-    const auto left = static_cast<std::int32_t>(std::lround(view.x * static_cast<float>(width)));
-    const auto right = static_cast<std::int32_t>(std::lround((view.x + view.width) * static_cast<float>(width)));
-    const std::array sides{Rect{0, 0, left, height}, Rect{right, 0, width, height}};
+    const auto part = whole_part(view.x, view.width, static_cast<float>(width));
+    const std::array sides{Rect{0, 0, static_cast<std::int32_t>(part[0]), height},
+                           Rect{static_cast<std::int32_t>(part[1]), 0, width, height}};
     release_call();
     call_.targets.color[0].image = wrapped(picture).image;
     (void)inner_.clear(call_.targets, sides, clear_target, 0xff000000u, 1.0f, 0);
@@ -415,6 +427,26 @@ void PictureRenderer::refine(SamplerState& sampler, const Wrapped& texture) cons
         sampler.minify = anisotropic;
         sampler.max_anisotropy = anisotropy_;
     }
+}
+
+bool PictureRenderer::slide(float viewports) {
+    if (!call_.vertex_program) {
+        return false;
+    }
+    for (const auto& slot : call_.vertex_program->layout) {
+        if (detail::Slot{slot.slot} != detail::Slot::viewport ||
+            slot.offset + sizeof(float) > call_.vertex_constants.size()) {
+            continue;
+        }
+        slid_.assign(call_.vertex_constants.begin(), call_.vertex_constants.end());
+        float x{};
+        std::memcpy(&x, slid_.data() + slot.offset, sizeof x);
+        x += 2 * viewports; // (A viewport is 2 wide in clip space.)
+        std::memcpy(slid_.data() + slot.offset, &x, sizeof x);
+        call_.vertex_constants = slid_;
+        return true;
+    }
+    return false;
 }
 
 std::uint32_t PictureRenderer::draw(const DrawCall& call) {
@@ -466,6 +498,12 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
         if (plan.refine) {
             refine(call_.samplers[i], wrapped(call.textures[i]));
         }
+        if (plan.edged && scale_x_ * scale_y_ > 1) {
+            constexpr std::uint32_t wrap = 1, clamp = 3; // D3DTEXTUREADDRESS
+            auto& sampler = call_.samplers[i];
+            sampler.address_u = sampler.address_u == wrap ? clamp : sampler.address_u;
+            sampler.address_v = sampler.address_v == wrap ? clamp : sampler.address_v;
+        }
     }
     const auto& first = call.targets.color[0].image ? call.targets.color[0].image : call.targets.depth.image;
     if (first && (wrapped(first).scaled || plan.view != PictureView{})) {
@@ -479,12 +517,31 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
             const Box whole{static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.x + v.width),
                             static_cast<float>(v.y + v.height)};
             const auto box = place(target, whole, plan.view);
-            call_.placement = Placement{box.left + (in_scene ? scene_->jitter_x : 0.0f),
-                                        box.top + (in_scene ? scene_->jitter_y : 0.0f), box.right - box.left,
-                                        box.bottom - box.top};
             const bool full = !v.x && !v.y && v.width >= width && v.height >= height;
+            // Direct3D 9's half a pixel to the right and down, which the vertex program adds, is half one of the
+            // guest's: taken back, or a line of what is behind a page shows at its left and top. Of what fills the
+            // picture the first and the last pixel show what they do at the guest's size.
+            constexpr float a_little = 1.0f / 64; // (Or the first lies just on the edge.)
+            const auto along = [&](float from, float to, std::uint32_t pixels, bool fills) {
+                const auto of_guest = static_cast<float>(pixels);
+                if (plan.exact) {
+                    return std::array{from, to - from};
+                }
+                if (fills && full && pixels > 1 && to - from > 1) {
+                    const float size = (to - from - 1) * of_guest / (of_guest - 1);
+                    return std::array{from + 0.5f - a_little - 0.5f * size / of_guest, size};
+                }
+                return std::array{from - 0.5f * (to - from) / of_guest, to - from};
+            };
+            const auto across = along(box.left, box.right, v.width, plan.fills_x);
+            const auto down = along(box.top, box.bottom, v.height, plan.fills_y);
+            call_.placement = Placement{across[0] + (in_scene ? scene_->jitter_x : 0.0f),
+                                        down[0] + (in_scene ? scene_->jitter_y : 0.0f), across[1], down[1]};
             Box clip = box;
             if (full && plan.spills) {
+                if (plan.slide && slide(plan.slide)) {
+                    call_.placement->x -= plan.slide * call_.placement->width;
+                }
                 clip = place(target, whole, {});
             }
             if (call.scissor) {

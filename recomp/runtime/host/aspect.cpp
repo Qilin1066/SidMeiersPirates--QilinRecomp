@@ -16,6 +16,7 @@ namespace {
 
 constexpr uint32_t kMouseFirst = 0x200, kMouseLast = 0x20D, kWheel = 0x20A;  // WM_MOUSEMOVE to WM_XBUTTONDBLCLK
 constexpr float kOwnShape = 4.0f / 3.0f;
+constexpr float kBehind = 1e5f;  // of the 2D's sizes beside it
 
 float ldf(const rt::Context& c, uint32_t a) { return std::bit_cast<float>(ld32(c, a)); }
 double ldd(const rt::Context& c, uint32_t a) {
@@ -138,6 +139,42 @@ void GameView::input_done(rt::Context& c) {
     if (pointer_) st32(c, at::kPointerX, uint32_t(plane_x_)), st32(c, at::kPointerY, uint32_t(plane_y_));
 }
 
+// Where something of the world is in the picture: on a wider one the game gets the place in its 2D's plane, which ends
+// before the picture does.
+void GameView::place(rt::Context& c) {
+    place_x_ = place_y_ = 0;
+    if (!layout_.narrower() || ld32(c, c.esp) == at::kUnseenPlace) return;
+    place_x_ = arg(c, 1), place_y_ = arg(c, 2);
+    st32(c, place_x_, std::bit_cast<uint32_t>(kBehind));
+}
+
+void GameView::place_done(rt::Context& c) {
+    const uint32_t to_x = std::exchange(place_x_, 0);
+    if (!to_x) return;
+    const float x = ldf(c, to_x);
+    // (Some write there even if it isn't to be seen: far beside the picture, then.)
+    if (x == kBehind) return st32(c, place_y_, std::bit_cast<uint32_t>(kBehind));
+    const float from_middle = c.eax & 0xFF ? x - 0.5f : 0.5f * x;
+    st32(c, to_x, std::bit_cast<uint32_t>(0.5f + from_middle * widen_));
+}
+
+// A text that goes with something in the world stays there, whatever of the HUD is near; a name at the rim of the game's
+// own picture goes to the rim of this one.
+void GameView::text(rt::Context& c) {
+    if (!layout_.narrower()) return;
+    const uint32_t from = ld32(c, c.esp);
+    const bool rim = from == at::kRimText;
+    if (!rim && std::ranges::find(at::kWorldTexts, from) == std::end(at::kWorldTexts)) return;
+    float x = float(int32_t(arg(c, 1))) / at::kLayoutWidth;
+    if (rim) {
+        x = 0.5f + (x - 0.5f) * widen_;
+        st32(c, c.esp + 8, uint32_t(int32_t(std::lround(x * at::kLayoutWidth))));
+    }
+    using Anchor = HudLayout::Anchor;
+    const uint32_t alignment = arg(c, 5);
+    layout_.label(x, float(int32_t(arg(c, 2))) / at::kLayoutHeight, alignment == 1 ? Anchor::Left : alignment == 2 ? Anchor::Right : Anchor::Middle);
+}
+
 // The cameras compute their planes when they are moved, and the 2D's never are.
 void GameView::refresh_cameras(rt::Context& c) {
     stale_ = false;
@@ -196,6 +233,8 @@ void GameView::before(rt::Context& c, uint32_t function) {
             widen_frustum(c, function, frustum);
         return;
     }
+    case at::kPlaceOf: place(c); return;
+    case at::kText: text(c); return;
     case at::kLayoutToWorld: {
         if (!layout_.narrower()) return;
         const float x = 0.5f + (float(int32_t(arg(c, 0))) / at::kLayoutWidth - 0.5f) / widen_;
@@ -217,17 +256,7 @@ void GameView::after(rt::Context& c, uint32_t function) {
     case at::kGlow: --copies_; return;
     case at::kWindowInput: input_done(c); return;
     case at::kClock: clock(c); return;
-    case at::kWorldToLayout: {
-        if (options_.plain() && !layout_.narrower()) return;
-        const uint32_t to_x = ld32(c, c.esp + 12), to_y = ld32(c, c.esp + 16);  // (the return address is popped)
-        float x = float(int32_t(ld32(c, to_x))) / at::kLayoutWidth;
-        if (layout_.narrower()) {
-            x = 0.5f + (x - 0.5f) * widen_;
-            st32(c, to_x, uint32_t(int32_t(std::lround(x * at::kLayoutWidth))));
-        }
-        layout_.label(x, float(int32_t(ld32(c, to_y))) / at::kLayoutHeight);
-        return;
-    }
+    case at::kPlaceOf: place_done(c); return;
     default: put_back(c, function); return;
     }
 }

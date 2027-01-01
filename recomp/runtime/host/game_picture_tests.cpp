@@ -5,11 +5,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <numbers>
 #include <vector>
 
 #include "aspect.hpp"
 #include "d3d9_picture_renderer.hpp"
+#include "d3d9_program_keys.hpp"
 #include "game_addresses.hpp"
 #include "game_repairs.hpp"
 #include "host.hpp"
@@ -57,9 +59,11 @@ bool near(float a, float b, float slack = 1e-4f) { return std::fabs(a - b) <= sl
 void layout() {
     HudLayout l;
     const Box corner{0.02f, 0.03f, 0.2f, 0.1f}, in_it{0.03f, 0.04f, 0.1f, 0.09f}, centre{0.4f, 0.8f, 0.6f, 0.9f}, right{0.8f, 0.9f, 0.98f, 0.97f};
+    const auto next_frame = [&] { l.next_frame(), l.world(); };
+    l.world();
     const auto frame = [&] {
         for (const Box& b : {corner, in_it, centre, right}) (void)l.place(b, Piece::Part);
-        l.next_frame();
+        next_frame();
     };
     frame();
     CHECK(l.place(corner, Piece::Part) == View{});  // 4:3: nothing moves
@@ -82,49 +86,93 @@ void layout() {
     CHECK(l.to_plane(0.0f, 0.5f).first < 0);
     // Parked beside the plane: not seen, unless the world has it there.
     CHECK(!l.place(Box{1.02f, 0.4f, 1.1f, 0.5f}, Piece::Part));
-    l.label(1.05f, 0.45f);
-    CHECK(l.place(Box{1.02f, 0.4f, 1.1f, 0.5f}, Piece::Part).has_value());
-    l.next_frame();
+    l.label(1.06f, 0.48f);
+    CHECK(l.place(Box{1.02f, 0.45f, 1.1f, 0.5f}, Piece::Part).has_value());
+    next_frame();
     // What stands at a place of the world doesn't go to the side.
-    l.label(0.1f, 0.06f);
+    l.label(0.1f, 0.36f);
+    l.label(0.05f, 0.46f, HudLayout::Anchor::Left);
+    CHECK(near(l.place(Box{0.02f, 0.33f, 0.18f, 0.37f}, Piece::Part)->x, side));
+    CHECK(near(l.place(Box{0.05f, 0.43f, 0.18f, 0.47f}, Piece::Part)->x, side));
+    CHECK(near(l.place(Box{0.05f, 0.63f, 0.18f, 0.67f}, Piece::Part)->x, 0));
     frame();
-    CHECK(near(l.place(corner, Piece::Part)->x, side));
     frame();
     // A panel in a corner goes to its side without the middle's pieces that reach it, whatever of the world is near.
     const Box keys{0.8f, 0.72f, 0.99f, 0.99f}, key{0.82f, 0.74f, 0.87f, 0.8f}, crew{0.25f, 0.85f, 0.81f, 0.95f};
     for (const Box& b : {crew, key, keys}) (void)l.place(b, Piece::Part);
     l.label(0.9f, 0.8f);
-    l.next_frame();
+    next_frame();
     CHECK(near(l.place(keys, Piece::Part)->x, 2 * side) && near(l.place(key, Piece::Part)->x, 2 * side));
     CHECK(near(l.place(crew, Piece::Part)->x, side));
-    l.next_frame();
+    next_frame();
     frame();
     // New lines under a text that stands in the middle stay with it in their first frame too, and so with an old one; a
     // new piece that touches nothing goes to its side.
     const Box text{0.24f, 0.7f, 0.7f, 0.75f}, line{0.24f, 0.755f, 0.34f, 0.79f}, next{0.24f, 0.795f, 0.3f, 0.83f}, lone{0.24f, 0.3f, 0.34f, 0.35f};
     for (const Box& b : {text, line, next}) CHECK(near(l.place(b, Piece::Part)->x, side));
     CHECK(near(l.place(lone, Piece::Part)->x, 0));
-    l.next_frame();
+    next_frame();
     for (const Box& b : {text, line}) (void)l.place(b, Piece::Part);
-    l.next_frame();
+    next_frame();
     CHECK(near(l.place(next, Piece::Part)->x, side) && near(l.place(lone, Piece::Part)->x, 0));
+    next_frame();
+    frame();
+    // A text at a place of the world leaves the HUD it passes alone.
+    l.label(0.1f, 0.35f), (void)l.place(Box{0.05f, 0.33f, 0.15f, 0.36f}, Piece::Part);
+    for (const Box& b : {corner, in_it, centre, right}) (void)l.place(b, Piece::Part);
+    next_frame();
+    l.label(0.1f, 0.06f), l.label(0.065f, 0.06f);
+    CHECK(near(l.place(Box{0.05f, 0.04f, 0.15f, 0.07f}, Piece::Part)->x, side) && near(l.place(in_it, Piece::Part)->x, 0));
+    CHECK(near(l.place(Box{0.02f, 0.03f, 0.2f, 0.25f}, Piece::Part)->x, 0));
+    next_frame();
+    next_frame();
+    frame();
+    // Without the world it is a page of its own, whatever it covers; the world's first picture after it has its HUD at the
+    // sides.
     l.next_frame();
+    CHECK(near(l.place(corner, Piece::Part)->x, side));
+    next_frame();
+    CHECK(near(l.place(corner, Piece::Part)->x, 0));
+    next_frame();
+    for (int part = 0; part < 4; ++part) (void)l.place(Box{0.25f * float(part), 0, 0.25f * float(part + 1), 1}, Piece::Part);
+    l.next_frame();
+    for (int part = 0; part < 4; ++part) (void)l.place(Box{0.25f * float(part), 0, 0.25f * float(part + 1), 1}, Piece::Part);
+    next_frame();
+    CHECK(near(l.place(corner, Piece::Part)->x, 0));
+    next_frame();
+    frame();
+    // So has it after a page that the world was behind, as a town's.
+    (void)l.place(Box{0, 0, 1, 1}, Piece::Part);
+    l.world();
+    next_frame();
+    CHECK(near(l.place(corner, Piece::Part)->x, 0) && !l.sides());
+    next_frame();
+    frame();
+    // The picture of a room drawn again into a texture, at the cut from it: the new view has no black beside it.
+    l.begin_copy();
+    (void)l.place(Box{0, 0, 1, 1}, Piece::Part);
+    l.world();
+    CHECK(l.sides() && near(l.place(corner, Piece::Part)->x, side));
+    l.end_copy();
+    l.world();
+    CHECK(!l.sides() && near(l.place(corner, Piece::Part)->x, 0));
+    next_frame();
     frame();
     // A page that covers the plane keeps what is on it.
     CHECK(near(l.place(Box{0, 0, 1, 1}, Piece::Part)->x, side) && near(l.place(corner, Piece::Part)->x, side));
-    l.next_frame();
+    next_frame();
     CHECK(near(l.place(Box{0, 0.1f, 1, 0.9f}, Piece::Film)->width, w));
-    l.next_frame();
+    next_frame();
     // So does one of many pieces, from its second frame on, and it has black beside it.
     frame();
     CHECK(!l.sides());
     for (int k = 0; k < 2; ++k) {
-        if (k) l.next_frame();
+        if (k) next_frame();
         for (int part = 0; part < 4; ++part) (void)l.place(Box{0.25f * float(part), 0, 0.25f * float(part + 1), 1}, Piece::Part);
         v = *l.place(corner, Piece::Part);
         CHECK(l.sides() && near(v.x, k ? side : 0));
     }
-    l.next_frame();
+    next_frame();
     frame();
     CHECK(!l.sides());
     // The corners' distance from the edges.
@@ -144,17 +192,17 @@ void layout() {
     frame();
     CHECK(*l.place(corner, Piece::Part) == View{} && near(l.film().width, w) && !l.sides());
     // A painted backdrop of the original's shape: even then its page keeps to it, and the pointer with it.
-    l.over_page();
+    l.world();
     CHECK(!l.sides());
     (void)l.place(Box{0, 0, 1, 1}, Piece::Part);
-    l.over_page();
+    l.world();
     CHECK(near(l.place(corner, Piece::Part)->x, side) && l.sides());
     l.next_frame();
     CHECK(near(l.to_plane(side, 0.5f).first, 0));
     // ... and so it stays with the next frames.
     for (int k = 0; k < 2; ++k) {
         CHECK(near(l.place(Box{0, 0, 1, 1}, Piece::Part)->x, side));
-        l.over_page();
+        l.world();
         CHECK(l.sides());
         l.next_frame();
     }
@@ -280,10 +328,27 @@ void cameras() {
 
     // Between the world and the 2D, there and back.
     const uint32_t x = room + 0x3000, y = x + 4;
-    st32(c, x, 600), st32(c, y, 200);
-    st32(c, c.esp + 12, x), st32(c, c.esp + 16, y);
-    g.after(c, at::kWorldToLayout);
-    CHECK(ld32(c, x) == 740 && ld32(c, y) == 200);
+    const auto place = [&](uint32_t from, uint32_t seen, float to_x) {
+        st32(c, c.esp, from), st32(c, c.esp + 8, x), st32(c, c.esp + 12, y);
+        g.before(c, at::kPlaceOf);
+        stf(c, x, to_x), stf(c, y, 0.25f), c.eax = seen;
+        g.after(c, at::kPlaceOf);
+        return ldf(c, x);
+    };
+    CHECK(near(place(0x43606F, 1, 0.9f), 1.1f) && ldf(c, y) == 0.25f && near(place(0x43606F, 1, 0.5f), 0.5f));
+    CHECK(near(place(0x43606F, 0, 1.2f), 1.4f) && near(place(0x43606F, 0, -1.2f), -0.4f));  // (beside the picture)
+    CHECK(place(at::kUnseenPlace, 1, 0.9f) == 0.9f);
+    // A text at such a place, and a name at the rim, which goes to the picture's.
+    const auto text = [&](uint32_t from, int32_t at_x, int32_t at_y) {
+        st32(c, c.esp, from), st32(c, c.esp + 8, uint32_t(at_x)), st32(c, c.esp + 12, uint32_t(at_y));
+        g.before(c, at::kText);
+        return int32_t(ld32(c, c.esp + 8));
+    };
+    const Box troops{0.05f, 0.3f, 0.15f, 0.33f}, name{1.125f, 0.5f, 1.225f, 0.53f};
+    g.layout().world();
+    CHECK(text(0x401000, 64, 150) == 64 && near(g.layout().place(troops, Piece::Part)->x, 0));
+    CHECK(!g.layout().place(name, Piece::Part) && text(at::kRimText, 608, 250) == 752 && g.layout().place(name, Piece::Part));
+    CHECK(text(0x436100, 64, 150) == 64 && near(g.layout().place(troops, Piece::Part)->x, 1.0f / 6));
     st32(c, c.esp + 4, 740);
     g.before(c, at::kLayoutToWorld);
     CHECK(ld32(c, c.esp + 4) == 600);
@@ -366,7 +431,11 @@ struct Recorder final : d3d9::Renderer {
         return copied = {a, b}, ++copies, 0;
     }
     uint32_t clear(const d3d9::Targets&, std::span<const d3d9::Rect> r, uint32_t, uint32_t, float, uint32_t) override { return cleared.assign(r.begin(), r.end()), 0; }
-    uint32_t draw(const d3d9::DrawCall& c) override { return last = c, ++draws, 0; }
+    uint32_t draw(const d3d9::DrawCall& c) override {
+        if (on_draw) on_draw(c);
+        return last = c, ++draws, 0;
+    }
+    std::function<void(const d3d9::DrawCall&)> on_draw;
     void forget_buffer(uint64_t) noexcept override {}
     std::vector<std::byte> save_pipelines() const override { return std::vector<std::byte>(3); }
     void prepare_pipelines(std::span<const std::byte> saved, const std::function<d3d9::ProgramRef(uint64_t)>&) override { prepared = saved.size(); }
@@ -402,6 +471,22 @@ void renderer() {
     r.plan({.refine = true});
     CHECK(r.draw(c) == 0 && inner.last.samplers[0].minify == 3 && inner.last.samplers[0].max_anisotropy == 8);
     CHECK(r.draw(c) == 0 && inner.last.samplers[0].minify == 2);  // (a plan is one draw's)
+    {  // What lies beside a narrower view is drawn within what the card cuts off at, and seen where it was asked for.
+        auto vertex = std::make_shared<d3d9::Program>();
+        vertex->constant_bytes = 32, vertex->layout = {{uint8_t(d3d9::detail::Slot::viewport), 0, 1, 16}};
+        const std::array<float, 8> constants{1, 2, 3, 4, 0.5f, 6, 7, 8};
+        d3d9::DrawCall beside = c;
+        beside.vertex_program = vertex, beside.vertex_constants = std::as_bytes(std::span(constants));
+        float slid[8] = {};
+        inner.on_draw = [&](const d3d9::DrawCall& d) { std::memcpy(slid, d.vertex_constants.data(), sizeof slid); };
+        r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true, .slide = -0.75f});
+        CHECK(r.draw(beside) == 0 && slid[4] == -1 && slid[3] == 4 && slid[5] == 6 && constants[4] == 0.5f);
+        CHECK(near(inner.last.placement->x, 200 - 0.25f + 0.75f * 400) && inner.last.placement->width == 400);
+        CHECK(inner.last.scissor == d3d9::Rect{0, 0, 800, 600});
+        r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
+        CHECK(r.draw(beside) == 0 && slid[4] == 0.5f && near(inner.last.placement->x, 199.75f));
+        inner.on_draw = {};
+    }
     r.plan({.skip = true});
     const int draws = inner.draws;
     CHECK(r.draw(c) == 0 && inner.draws == draws);
@@ -410,12 +495,24 @@ void renderer() {
     inner.copies = 0;
     CHECK(r.set_scale(2, 3) && inner.copies == 1 && inner.made.width == 1600 && inner.made.height == 1800);
     CHECK(color->description().width == 800);
-    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0, 0, 1600, 1800} && inner.last.scissor == d3d9::Rect{0, 0, 1600, 1800});
+    // (Half a pixel of the guest's is added by the vertex program: a page has to begin at the picture's own corner.)
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{-1, -1.5f, 1600, 1800} && inner.last.scissor == d3d9::Rect{0, 0, 1600, 1800});
     c.scissor = d3d9::Rect{10, 20, 110, 120};
     CHECK(r.draw(c) == 0 && inner.last.scissor == d3d9::Rect{20, 60, 220, 360});
     c.scissor.reset();
     r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
-    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{400, 0, 800, 1800} && inner.last.scissor == d3d9::Rect{0, 0, 1600, 1800});
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{399.5f, -1.5f, 800, 1800} && inner.last.scissor == d3d9::Rect{0, 0, 1600, 1800});
+    r.plan({.exact = true});  // (places in the guest's own pixels have taken it off already)
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0, 0, 1600, 1800});
+    // What fills the picture shows its own first and last column at the picture's sides, not what lies beside them.
+    r.plan({.fills_x = true});
+    CHECK(r.draw(c) == 0 && near(inner.last.placement->x + 0.5f * inner.last.placement->width / 800, 0.5f - 1.0f / 64, 1e-3f) &&
+          near(inner.last.placement->width * 799 / 800, 1599, 1e-3f) && inner.last.placement->height == 1800);
+    // A part's sides are whole pixels, as what is black beside it.
+    r.plan({.view = {0.2204f, 0, 0.5592f, 1}});
+    CHECK(r.draw(c) == 0 && inner.last.scissor == d3d9::Rect{353, 0, 1247, 1800} && inner.last.placement->width == 894);
+    r.black_sides(color, {0.2204f, 0, 0.5592f, 1});
+    CHECK(inner.cleared[0] == d3d9::Rect{0, 0, 353, 1800} && inner.cleared[1] == d3d9::Rect{1247, 0, 1600, 1800});
     const d3d9::Rect whole{0, 0, 800, 600}, part{0, 0, 400, 300};
     CHECK(r.clear(c.targets, std::array{whole, part}, 7, 0, 1, 0) == 0 && inner.cleared[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.cleared[1] == d3d9::Rect{0, 0, 800, 900});
     const auto other = r.create_image({.width = 256, .height = 256, .format = 22, .render_target = true});
@@ -428,26 +525,26 @@ void renderer() {
     again.targets.color[0] = {other};
     CHECK(r.draw(again) == 0 && !inner.last.placement);
     r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
-    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{64, 0, 128, 256} && inner.last.scissor == d3d9::Rect{0, 0, 256, 256});
+    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{63.75f, -0.5f, 128, 256} && inner.last.scissor == d3d9::Rect{0, 0, 256, 256});
     bool copying = true;
     r.set_copies([&] { return copying; });
     const auto second = r.create_image({.width = 1024, .height = 1024, .format = 22, .render_target = true});
     CHECK(inner.made.width == 2048 && inner.made.height == 3072 && second->description().width == 1024);
     again.targets.color[0] = {second}, again.viewport = {.width = 1024, .height = 1024};
     r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
-    CHECK(!r.draws_picture(again) && r.draw(again) == 0 && inner.last.placement == d3d9::Placement{512, 0, 1024, 3072} && inner.last.scissor == d3d9::Rect{0, 0, 2048, 3072});
+    CHECK(!r.draws_picture(again) && r.draw(again) == 0 && inner.last.placement == d3d9::Placement{511.5f, -1.5f, 1024, 3072} && inner.last.scissor == d3d9::Rect{0, 0, 2048, 3072});
     CHECK(r.clear(again.targets, std::array{d3d9::Rect{0, 0, 1024, 1024}, d3d9::Rect{0, 0, 800, 600}}, 1, 0, 1, 0) == 0);
     CHECK(inner.cleared[0] == d3d9::Rect{0, 0, 2048, 3072} && inner.cleared[1] == d3d9::Rect{0, 0, 1600, 1800});
     r.set_scene(d3d9::SceneTarget{400, 300, 0.25f, -0.5f, -1});
-    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{0, 0, 2048, 3072});
+    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{-1, -1.5f, 2048, 3072});
     r.set_scene(std::nullopt);
     copying = false;
     // FSR 3's scene, small, into the corner; then whole again.
     r.set_scene(d3d9::SceneTarget{400, 300, 0.25f, -0.5f, -1});
     r.plan({.refine = true});
-    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0.25f, -0.5f, 400, 300} && inner.last.samplers[0].lod_bias == -1);
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0, -0.75f, 400, 300} && inner.last.samplers[0].lod_bias == -1);
     r.set_scene(std::nullopt);
-    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0, 0, 1600, 1800} && inner.last.samplers[0].lod_bias == 0);
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{-1, -1.5f, 1600, 1800} && inner.last.samplers[0].lod_bias == 0);
     // No memory for more: as it was.
     inner.full = true;
     CHECK(!r.set_scale(4, 4) && r.scale_x() == 2 && r.scale_y() == 3);

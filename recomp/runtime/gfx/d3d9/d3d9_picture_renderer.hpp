@@ -25,7 +25,14 @@ struct DrawPlan {
     bool skip{};
     PictureView view{};
     bool spills{};   // Drawn past the sides of a viewport that is the whole picture, as far as the picture goes.
+    float slide{};   // For what lies past the sides of a whole viewport, where a card cuts everything off: how far to the
+                     // right, in viewports, it is drawn within, by a viewport that stands as much further left.
     bool refine{};   // A surface of the scene: more anisotropy may be used.
+    bool fills_x{};  // It reaches from side to side of a viewport that is the whole picture: its border is to look as at
+    bool fills_y{};  // the guest's own size, without a line of what lies beside it in its texture. And from top to bottom.
+    bool edged{};    // ... and shows its texture once at most: that is not to repeat at the border, where the game's own size
+                     // mixes the texture's other side into the first pixel.
+    bool exact{};    // Its vertices are the guest's own pixels, and allow for Direct3D 9's half a pixel themselves.
 };
 
 // FSR 3's way to draw a scene: in the top left of the picture, moved by less than a pixel.
@@ -135,6 +142,8 @@ public:
     }
 
 private:
+    // The draw's place in clip space moved to the right by `viewports`. False: its program has no such constant.
+    [[nodiscard]] bool slide(float viewports);
     class Wrapped;
     struct Box;
 
@@ -167,6 +176,7 @@ private:
     std::uint32_t held_{}; // Its textures that are set, a bit each.
     std::vector<std::byte> scratch_;
     std::vector<Rect> rects_;
+    std::vector<std::byte> slid_; // slide()'s constants.
 };
 
 } // namespace pirates::d3d9

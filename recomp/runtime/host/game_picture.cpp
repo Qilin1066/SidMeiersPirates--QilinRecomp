@@ -35,7 +35,31 @@ float float_at(std::span<const std::byte> bytes, size_t at) {
 
 d3d9::PictureView view_of(const View& v) { return {v.x, v.y, v.width, v.height}; }
 
-bool covers(const Box& b) { return b.left <= 0.004f && b.top <= 0.004f && b.right >= 0.996f && b.bottom >= 0.996f; }
+// Whether a piece of the 2D shows its texture, or a part of it, and doesn't repeat it.
+bool shown_once(const d3d9::DrawCall& call) {
+    constexpr uint8_t kFloat2 = 1, kTexture0 = 7;
+    const auto element = std::ranges::find(call.elements, kTexture0, &d3d9::VertexElement::location);
+    if (element == call.elements.end() || element->type != kFloat2 || call.vertex_count > 6) return false;
+    const d3d9::VertexStream& stream = call.streams[element->stream];
+    for (uint32_t k = 0; k < call.vertex_count; ++k) {
+        int64_t index = int64_t(call.first) + k;
+        if (!call.indices.empty()) {
+            const size_t size = call.indices_32 ? 4 : 2, from = size_t(index) * size;
+            if (from + size > call.indices.size()) return false;
+            uint32_t i = 0;
+            std::memcpy(&i, call.indices.data() + from, size);
+            index = int64_t(i) + call.base_vertex;
+        }
+        const int64_t at = index * stream.stride + element->offset;
+        if (at < 0 || uint64_t(at) + 8 > stream.bytes.size()) return false;
+        for (const size_t part : {size_t(at), size_t(at) + 4})
+            if (const float t = float_at(stream.bytes, part); !(t >= 0 && t <= 1)) return false;
+    }
+    return true;
+}
+
+bool spans(float from, float to) { return from <= 0.004f && to >= 0.996f; }
+bool covers(const Box& b) { return spans(b.left, b.right) && spans(b.top, b.bottom); }
 
 // A picture the world's camera sees, as wide as the original's view and no wider: a town's, behind its page. `box` is
 // in the widened picture.
@@ -257,6 +281,8 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
     const bool kept = between_.keeping(), picture = renderer_->draws_picture(call);
     const bool copy = !picture && game.copying() && call.targets.color[0].image;
     if (copy_.image && (!copy || copy_.image != call.targets.color[0].image)) blacken_copy();
+    if (copy) game.layout().begin_copy();
+    else if (picture) game.layout().end_copy();
     if (!picture && !copy && !kept) return;
     const auto kind = facts.pretransformed ? DrawingCamera::Kind::Other : game.camera().kind;
     Between::Facts& more = between_.next();
@@ -269,18 +295,24 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
     if (!picture && !copy) return;
     const bool scene = kind == DrawingCamera::Kind::Scene;
     if (picture && !kept && fsr3_) more.kind = kind, scene_draw(more, call, scene_motion::clip_matrix(facts.view, facts.projection));
-    if (picture && scene && game.widen() > 1) game.layout().over_page();
+    if (scene) game.layout().world();
     if (picture && scene && game.widen() > 1 && call.vertex_count <= kPainted && call.textures[0] && painted(bounds(call, facts, width_, height_))) game.layout().painted();
     d3d9::DrawPlan plan;
     plan.refine = scene;
+    plan.exact = facts.pretransformed;
     const HudOptions& hud = game.layout().options();
-    if (!scene && (game.widen() != 1 || !hud.plain())) {
+    const bool moved = game.widen() != 1 || !hud.plain();
+    if (!scene && (moved || renderer_->scale_x() * renderer_->scale_y() > 1)) {
         const auto& drawn = picture ? d3d9::ImageDesc{.width = width_, .height = height_} : call.targets.color[0].image->description();
         const auto box = bounds(call, facts, drawn.width, drawn.height);
-        const auto view = game.layout().place(box, piece(call, box));
+        const auto view = moved ? game.layout().place(box, piece(call, box)) : View{};
         plan.skip = !view;
         if (view) plan.view = view_of(*view);
-        plan.spills = true;
+        plan.spills = moved;
+        // (What is as wide as the plane or wider has nothing there to show.)
+        if (box && moved && (box->left < 0 || box->right > 1) && box->width() < 0.9f) plan.slide = 0.5f - 0.5f * (box->left + box->right);
+        if (box) plan.fills_x = spans(box->left, box->right), plan.fills_y = spans(box->top, box->bottom);
+        plan.edged = (plan.fills_x || plan.fills_y) && shown_once(call);
         const auto& v = call.viewport;
         if (view && picture && (v.width < width_ || v.height < height_)) between_.set_part_view(plan.view);
     }

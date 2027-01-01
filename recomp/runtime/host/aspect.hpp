@@ -66,6 +66,9 @@ private:
     void set_camera(rt::Context& c);
     void input(rt::Context& c);
     void input_done(rt::Context& c);
+    void place(rt::Context& c);
+    void place_done(rt::Context& c);
+    void text(rt::Context& c);
     void clock(rt::Context& c);
     void restore_background(rt::Context& c);
     void refresh_cameras(rt::Context& c);
@@ -76,6 +79,7 @@ private:
     DrawingCamera camera_;
     std::array<Kept, 16> kept_{};
     size_t kept_count_ = 0;
+    uint32_t place_x_ = 0, place_y_ = 0;  // where kPlaceOf puts what it finds; 0: as the game has it
     int mirrors_ = 0;       // inside kReflection
     int copies_ = 0;        // inside kDissolve or kGlow
     bool moved_ = false;    // this message's place was changed: the game's copies are set to the exact one
