@@ -44,7 +44,13 @@ bool quit_asked();
 // five seconds). A sign-out that is cancelled changes nothing. Once, after the
 // game's own window is made: SDL sets the program's DPI awareness as its video
 // starts, and Windows doesn't take that once the program has a window.
-void watch_session_end(std::chrono::milliseconds limit = std::chrono::milliseconds(4800));
+// By `folder`, the data folder, a second start finds it (show_running).
+void watch_session_end(std::chrono::milliseconds limit = std::chrono::milliseconds(4800), const std::filesystem::path& folder = {});
+// Another start of the game with that data folder has its window brought to the front: true once it was. Windows.
+bool show_running(const std::filesystem::path& folder);
+// The same from the other side, on the game's thread: whether it was asked to, and its word that it has.
+bool show_asked();
+void show_done();
 // The game's saves and settings are on the disk and it is about to end: the
 // system is let go. A game that ends without it (a crash) is fine too.
 void quit_done();

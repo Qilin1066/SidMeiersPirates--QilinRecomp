@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "auto_choice.hpp"
 #include "card_ease.hpp"
 #include "early_wait.hpp"
 #include "frame_times.hpp"
@@ -308,6 +309,11 @@ void card_easing() {
     CHECK(run(f, 9, 25, 24.5, full) == 1 && f.less() == 1);
     CHECK(run(f, 60, 16.6, 5, lower) == 0 && f.less() == 1);
     CHECK(run(f, 20, 16.6, 1, lower) == 1 && f.less() == 0 && f.sixty());
+    // A card that failed twice is spared both, for long.
+    f.spare(true);
+    CHECK(f.sixty() && f.less() == 1 && run(f, 600, 16.6, 1, lower) == 0);
+    f.spare(false);
+    CHECK(f.sixty() && f.less() == 0);
 }
 
 // The wait for the screen comes first only where the game's turn and the card's work surely fit one refresh.
@@ -765,11 +771,38 @@ void name_keys() {
 
 }  // namespace
 
+// The picture's settings found by trying them.
+void settings_found() {
+    using qilin::platform::Quality;
+    using qilin::ui::AutoChoice;
+    // The card's work for a picture with each of the three, in ms.
+    const auto found = [](double best, double balanced, double light, double shown_ms, double target) {
+        AutoChoice c;
+        c.begin();
+        int looks = 0;
+        while (c.running() && ++looks < 10000) {
+            const double work = c.quality() == Quality::Best ? best : c.quality() == Quality::Balanced ? balanced : light;
+            (void)c.picture(shown_ms, work, target);
+        }
+        return std::pair(c.quality(), looks);
+    };
+    CHECK(found(3, 2, 1, 16.7, 60).first == Quality::Best && found(15, 7, 3, 16.7, 60).first == Quality::Balanced);
+    CHECK(found(40, 20, 11, 20, 60).first == Quality::Light && found(40, 30, 25, 40, 60).first == Quality::Light);
+    CHECK(found(3, 2, 1, 40, 60).first == Quality::Best);  // (slow, and not for the card)
+    CHECK(found(0, 0, 0, 16.7, 60).first == Quality::Best && found(0, 0, 0, 40, 60).first == Quality::Light);  // (a card that doesn't tell)
+    CHECK(found(40, 20, 11, 20, 60).second < 900);
+    AutoChoice c;
+    c.begin();
+    for (int k = 0; k < 100; ++k) CHECK(c.picture(2000, 1, 60) == AutoChoice::Now::Goes);  // (pages loading)
+    CHECK(c.running());
+}
+
 int main() {
     touch_layouts();
     touch_moved_parts();
     what_holds_back();
     card_easing();
+    settings_found();
     waiting_early();
     touch_fingers();
     menu_touch();

@@ -16,11 +16,12 @@ namespace qilin::gfx {
 struct DeviceLost {
     std::string text;  // what the run would have ended with
     bool elsewhere = false;  // nothing is wrong with the card: the window went to a screen it can't show it on
+    bool well = false;       // nor is the device lost: a call failed for want of memory, or of a screen to show on
 };
 
 enum class Catches : unsigned char {
     None,
-    Loss,       // a lost device
+    Loss,       // a lost device, and any failure of the presenter's: it is made again
     AnyFailure  // whatever would end the run: a renderer being made, which can be tried again
 };
 inline thread_local Catches t_catches = Catches::None;

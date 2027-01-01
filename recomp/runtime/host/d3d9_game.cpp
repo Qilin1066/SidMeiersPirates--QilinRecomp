@@ -536,7 +536,7 @@ bool show(Game& g, const d3d9::FinishedFrame& frame) {
 void renew(Game& g, const rt::Context& c) {
     game_picture().wait();  // (the picture drawn beside this thread ends soon: nothing is drawn on a lost device)
     log_error("d3d9: %s: the graphics device is made again\n", g.presenter->lost_why().c_str());
-    if (g_options.lost) g_options.lost();
+    if (g_options.lost) g_options.lost(*g.presenter);
     const bool elsewhere = g.presenter->lost_elsewhere();
     const auto programs = g.engine->save_programs();
     g.engine->replace_renderer(nullptr);
@@ -549,7 +549,8 @@ void renew(Game& g, const rt::Context& c) {
     for (const auto began = Steady::now();;) {
         const auto gone = Steady::now() - began;
         if (g.presenter->renew(elsewhere || gone > std::chrono::seconds(8), &why) && g.device.start(*g.presenter, report, &why)) break;
-        if (gone > std::chrono::seconds(60)) stop(c, "no graphics device again: " + why);
+        if (const double seconds = std::chrono::duration<double>(gone).count(); g_options.waiting ? !g_options.waiting(seconds, why) : seconds > 60)
+            stop(c, "no graphics device again: " + why);
         std::this_thread::sleep_for(std::chrono::milliseconds(gone > std::chrono::seconds(1) ? 250 : 100));
     }
     g.gamma_set = false;

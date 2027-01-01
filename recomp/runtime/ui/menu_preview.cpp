@@ -7,6 +7,7 @@
 //   qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N]
 //                      [--size WxH] [--page 0-2] [--scroll 0-1] [--screen-scale S]
 //                      [--press KEY,KEY,...] [--shot FILE.png] [--phone] [--touch FRAME:FINGER:X:Y,...] [--connected]
+//                      [--welcome]
 //
 // --frames N stops after N frames (for checks without a person);
 // --open-menu opens the menu at start, as F1 would; --hidden never shows the
@@ -24,6 +25,7 @@
 // --connected: stand-ins for the game's side of the settings (game_hooks.hpp),
 // so the pages are as they will be; without it, what waits for the game is
 // greyed out.
+// --welcome: the first start's page, in a folder without settings.
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -80,7 +82,7 @@ int main(int argc, char** argv) {
     argv = command_line.values();
     std::filesystem::path folder = platform::default_data_folder();
     long frames = -1;
-    bool open_menu = false, hidden = false, phone = false, connected = false;
+    bool open_menu = false, hidden = false, phone = false, connected = false, welcome = false;
     struct Touch {
         uint64_t frame = 0;
         int finger = 0;
@@ -135,10 +137,11 @@ int main(int argc, char** argv) {
         else if (a == "--open-menu") open_menu = true;
         else if (a == "--hidden") hidden = true;
         else if (a == "--connected") connected = true;
+        else if (a == "--welcome") welcome = true;
         else {
             qilin::log_error("usage: qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N]\n"
                                  "  [--size WxH] [--page 0-2] [--scroll 0-1] [--screen-scale S] [--press KEY,KEY,...] [--shot FILE.png]\n"
-                                 "  [--phone] [--touch FRAME:FINGER:X:Y,...] [--connected]\n");
+                                 "  [--phone] [--touch FRAME:FINGER:X:Y,...] [--connected] [--welcome]\n");
             return 2;
         }
     }
@@ -177,6 +180,7 @@ int main(int argc, char** argv) {
     }
     qilin::log_out("qilin_menu_preview: %s\n", renderer->device_name().c_str());
     ui::GameHooks hooks;
+    hooks.welcome = welcome;
     if (connected) {
         hooks.aspect = [](float) {};
         hooks.resolution = [](uint32_t, uint32_t) {};

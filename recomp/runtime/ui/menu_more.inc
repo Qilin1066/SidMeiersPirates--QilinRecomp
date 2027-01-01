@@ -64,6 +64,10 @@ void Menu::quick_choices() {
         if (ImGui::RadioButton(name, platform::has_quality(s_, quality))) platform::choose_quality(s_, quality), changed();
     }
     dim("(resolution, edges and textures at once. Light: for a slow graphics card or a long battery; Best: for a fast one)");
+    if (hooks_.find_settings) {
+        if (ImGui::Button("Find the best for this computer")) close_asked_ = true, find_asked_ = true;
+        dim_beside("(the game goes on and tries them for some seconds each: best at sea)");
+    }
     ImGui::BeginDisabled(platform::has_least_delay(s_));
     if (ImGui::Button("Least delay")) platform::choose_least_delay(s_), changed();
     ImGui::EndDisabled();

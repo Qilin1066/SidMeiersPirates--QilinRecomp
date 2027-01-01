@@ -59,6 +59,10 @@ Journal g_journal;
 uint32_t g_message_steps = 0;
 int32_t g_food = -1, g_mood = -1, g_career_time = -1;
 uint64_t g_sea_ms = 0;
+bool g_save_soon = false;
+uint64_t g_unsaved_ms = 0;  // played since the last save
+int32_t g_unsaved_time = -1;  // the career's time as that was counted
+uint32_t g_counted_ms = 0;
 uint32_t g_last_ms = 0;
 
 int32_t g_hurt = -1, g_hands = -1;  // whether the ship was badly damaged, and the crew too small, when last looked
@@ -362,7 +366,10 @@ void at_sea(rt::Context& c) {
     constexpr uint32_t kNear = 300;
     g_ship_near = ld32(c, at::kNearestShip) != 0xFFFFFFFF && ld32(c, at::kNearestDistance) < kNear;
     message(c, now);
+    // (Another career, or an earlier save of this one, was loaded: nothing of it is lost yet.)
+    if (const int32_t was = std::exchange(g_unsaved_time, now.time); now.time < was || now.time - was > int32_t(at::kMonth)) g_unsaved_ms = 0;
     if ((flags & at::kPausedAtSea) || !g_at_sea) return;
+    if (std::exchange(g_save_soon, false)) return autosave(c);
     const bool same = warn(c, now);
     const int32_t this_month = now.time / int32_t(at::kMonth), last_month = std::exchange(g_month, this_month);
     const bool month = same && last_month >= 0 && last_month != this_month;
@@ -400,6 +407,14 @@ void films(rt::Context& c) {
     else if (std::exchange(logos, false)) st8(c, at::kSkipLogos, 0);
     if (none) st8(c, at::kSkipFilms, 1), all = true;
     else if (std::exchange(all, false)) st8(c, at::kSkipFilms, 0);
+}
+
+// ---- "Disable Shaders", which helped old graphics cards, often comes along with an original's Config.ini: told once.
+void shaders_off(rt::Context& c) {
+    static bool told = false;
+    if (told || !ld8(c, at::kShadersOff) || !ld8(c, at::kDisableShaders)) return;
+    told = true;
+    platform::saves::tell("The water and the light are plain: \"Disable Shaders\" is on in the game's own video settings. Turn it off there and start the game again.");
 }
 
 // ---- A new career's page: what was chosen last stands there.
@@ -466,6 +481,10 @@ void time_asked(rt::Context& c) {
     g_merchant = 0;
     // (A step's wait asks many times.)
     const bool first = !std::exchange(g_asked, true);
+    if (first) {
+        const uint32_t ms = win::tick_count(), passed = ms - std::exchange(g_counted_ms, ms);
+        if (passed < 1000) g_unsaved_ms += uint64_t(passed) * 100 / g_percent;
+    }
     enter(c, part);
     if (first && part == Part::Sailing) scenes::sea(c, g_play), at_sea(c);
     if (first && part == Part::Dance) scenes::dance(c, g_play);
@@ -477,6 +496,7 @@ void time_asked(rt::Context& c) {
 void saving(rt::Context& c) {
     put_level_back(c);
     g_part = Part::None;
+    g_unsaved_ms = 0;
 }
 
 void picture(rt::Context& c) {
@@ -488,6 +508,7 @@ void picture(rt::Context& c) {
     scenes::left(c);
     g_part = Part::None;
     g_at_sea = false, g_away = true;
+    if (!ld8(c, at::kNoMainMenu)) g_unsaved_ms = 0, g_career.reset(), shaders_off(c);  // (left, which the game asked about)
     set_percent(passing ? kPassing : percent_of(Part::None));
     new_career(c);
     merchant(c);
@@ -592,6 +613,9 @@ std::vector<std::string> crew() {
 }
 const std::vector<std::string>& sea_log() { return g_journal.sea(); }
 const std::vector<std::string>& talk_log() { return g_journal.told(); }
+uint32_t unsaved() { return uint32_t(std::min<uint64_t>(g_unsaved_ms / 1000, UINT32_MAX)); }
+bool save_now() { return g_save_soon = g_at_sea; }
+bool saves_soon() { return g_save_soon && g_at_sea; }
 uint32_t step_ms(uint32_t step) { return std::max(step * 100 / g_percent, 1u); }
 
 }  // namespace qilin::host::comfort

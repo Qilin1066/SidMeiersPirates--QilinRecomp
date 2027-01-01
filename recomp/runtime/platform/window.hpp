@@ -121,6 +121,13 @@ public:
     static bool fullscreen_keys(const SDL_Event& e);
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
+    // The window's close button, Alt+F4 or the taskbar asked for it: taken back, as the player is asked first. False: it
+    // was the system, or nobody.
+    bool forget_close() {
+        if (!closed_) return false;
+        quit_ = closed_ = false;
+        return true;
+    }
 
 #if defined(QILIN_IOS)
     // iPadOS allows no GPU work in the background: from SDL's "will enter
@@ -167,7 +174,7 @@ private:
     void* metal_view_ = nullptr;  // SDL's, made with the window
     bool vulkan_held_ = false;    // the Vulkan library, held past the view's making
 #endif
-    bool quit_ = false;
+    bool quit_ = false, closed_ = false;  // closed_: by the window's own button
     std::atomic<bool> cursor_wanted_{false};
     std::atomic<GameCursor> game_cursor_{GameCursor::Unsaid};
     std::atomic<bool> keep_pointer_{false};

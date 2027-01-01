@@ -11,10 +11,11 @@ namespace qilin::host {
 // In the log, and with `box` in a message of the system's.
 void tell_player(const std::string& text, bool box);
 
-// The folder for this run alone: two copies of the game would write over each other's saves and settings. False, the
-// player told, while another has it. What a stopped run left half written goes. Whether anything can be written there is
-// looked at meanwhile.
-bool claim_data_folder(const std::filesystem::path& data, bool box);
+// The folder for this run alone: two copies of the game would write over each other's saves and settings. Taken, the
+// player told, while another has it; Shown: that one was brought to the front. What a stopped run left half
+// written goes. Whether anything can be written there is looked at meanwhile.
+enum class Claim : unsigned char { Ours, Taken, Shown };
+Claim claim_data_folder(const std::filesystem::path& data, bool box);
 // Waits for that, and tells the player if nothing can.
 void tell_if_unwritable(bool box);
 

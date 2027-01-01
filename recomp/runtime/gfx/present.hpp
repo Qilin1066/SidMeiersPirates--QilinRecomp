@@ -201,6 +201,9 @@ public:
     virtual const std::vector<std::string>& cards() const = 0;
     // Why the card asked for (Config::card) isn't the one that draws; empty where it is, or none was.
     virtual const std::string& card_refused() const = 0;
+    // The processor draws, for want of a driver; and the window takes only the colours of an HDR screen.
+    virtual bool on_processor() const { return false; }
+    virtual bool hdr_only() const { return false; }
 
     // The frame copied, and shown in the window where there is one. With
     // `shown` false the window keeps the picture it has.
@@ -331,6 +334,8 @@ public:
     // Whether it is only the window that went, to a screen another card shows
     // (that card may be there at once, and no driver has failed).
     virtual bool lost_elsewhere() const = 0;
+    // Nothing is wrong with the card or its driver (that, or a call that failed for want of memory or a free screen).
+    virtual bool card_well() const { return false; }
     // The game's renderer met the loss first.
     virtual void lose(const std::string& why) = 0;
     // One try at another device, on the card there was or on `any_card`:

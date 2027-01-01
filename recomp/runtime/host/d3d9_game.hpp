@@ -33,7 +33,10 @@ struct D3D9Options {
     std::function<void(gfx::Presenter&, const gfx::Frame&)> present_between;
     std::function<void(gfx::Presenter&)> step_over;
     // The graphics device was lost: whatever else is on it has to go, before the presenter is renewed.
-    std::function<void()> lost;
+    std::function<void(gfx::Presenter&)> lost;
+    // None is there again yet, `seconds` after that, and why: called each time before another try. False: the run
+    // ends, with the reason. Without one it does after a minute.
+    std::function<bool(double seconds, const std::string& why)> waiting;
     uint32_t desktop_width = 1920, desktop_height = 1080;  // the display mode the game finds
     // Direct3D's own pointer (IDirect3DDevice9::SetCursorProperties, ShowCursor); null: none.
     std::function<void(std::shared_ptr<const CursorImage>)> cursor;

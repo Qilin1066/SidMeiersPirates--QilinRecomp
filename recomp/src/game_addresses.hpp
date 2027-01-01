@@ -114,6 +114,12 @@ inline constexpr KeysFor kKeysFor[] = {
     {0x6FBE38, 6}, {0x6FB8A8, 7},                                // "Duel", "Dance"
 };
 
+// A byte that is 0 while the main menu's page is up (0x42BB50), and 1 otherwise.
+inline constexpr uint32_t kNoMainMenu = 0x72540C;
+
+// "Disable Shaders" of the game's own options: as this start took it over (read from Config.ini), and as the page has it.
+inline constexpr uint32_t kShadersOff = 0x8CAD10, kDisableShaders = 0x8CAC35;
+
 // ---- A controller, which the game still has all the code for; only its look at the joystick (0x4F0BA0) is switched
 // off in this build. The first one's state, as that look would leave it: whether there is one, the left stick across
 // (16 bits), and the speeds it wants of the two motors (16 bits each; 0x4F0AF0 sets them).

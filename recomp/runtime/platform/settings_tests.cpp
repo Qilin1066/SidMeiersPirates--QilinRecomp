@@ -236,7 +236,7 @@ int main() {
             Settings own = default_settings();
             own.play = {.sail_speed = 250, .battle_speed = 50, .duel_speed = 75, .land_speed = 400, .sneak_speed = 25, .slow_near_ships = true, .hurry_key = ";", .pause_key = "Pause",
                         .battle_level = 0, .duel_level = 1, .land_level = 2, .sneak_level = 3, .dance_level = 4,
-                        .films = Settings::Play::Films::None, .autosave_ports = true, .autosave_minutes = 15, .status = true, .warn_food = 3, .tell_food = true, .warn_mood = true,
+                        .films = Settings::Play::Films::None, .autosave_ports = true, .autosave_minutes = 15, .autosave_quit = true, .status = true, .warn_food = 3, .tell_food = true, .warn_mood = true,
                         .message_time = 200, .sea_life = true, .dance_steps = true, .dance_words = true, .dance_early = true, .duel_hints = true,
                         .quick_scenes = true, .ask_load = true, .calm_questions = true, .large_text = true, .keep_career = true, .slow_near_course = true, .warn_damage = true, .warn_hands = true, .warn_undivided = 12, .tell_people = true,
                         .trade_hint = true, .trade_key = "Tab", .know_all = true};

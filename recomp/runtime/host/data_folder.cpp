@@ -25,6 +25,8 @@
 #include "platform/mods.hpp"
 #include "platform/saves.hpp"
 #include "questions.hpp"
+#include "start_up.hpp"
+#include "stop_advice.hpp"
 #include "strf.hpp"
 #include "trouble.hpp"
 
@@ -94,17 +96,8 @@ void tell_player(const std::string& text, bool box) {
 namespace {
 std::future<std::string> g_writable;  // why nothing can be written to the data folder; "": it can
 }
-bool claim_data_folder(const fs::path& data, bool box) {
-    std::error_code ec;
-    const fs::path whole = fs::absolute(data, ec);
-    const std::string shown = utf8_path(ec ? data : whole);
-    std::string note;
-    if (!platform::lock_folder(data, kLock, 3000, &note)) {
-        tell_player("The game is already running with the data folder " + shown +
-                        ". Close it first: two copies would write over each other's saves and settings.",
-                    box);
-        return false;
-    }
+// What can be told of the folder once it is this run's: whether it can be written to, and what an earlier one left.
+static void look_at_folder(const fs::path& data, const std::string& shown, const std::string& note) {
     if (!note.empty()) log_out("qilin_run: %s\n", note.c_str());
     // (A virus scanner that looks at the new file holds it for 50 to 250 ms: on a thread of its own, while the graphics
     // card's driver is loaded.)
@@ -127,11 +120,33 @@ bool claim_data_folder(const fs::path& data, bool box) {
     } catch (const std::system_error&) {  // (no thread to be had: when it is asked)
         g_writable = std::async(std::launch::deferred, look);
     }
-    if (!note.empty()) return true;
+    if (!note.empty()) return;
     if (const size_t stale = platform::remove_stale_temporaries(data) + saves::remove_unfinished(data))
         log_out("qilin_run: removed %zu unfinished file%s an earlier run left in the data folder\n", stale,
                 stale == 1 ? "" : "s");
-    return true;
+}
+
+Claim claim_data_folder(const fs::path& data, bool box) {
+    std::error_code ec;
+    const fs::path whole = fs::absolute(data, ec);
+    const std::string shown = utf8_path(ec ? data : whole);
+    std::string note;
+    if (!platform::lock_folder(data, kLock, 0, &note)) {
+        // (Started twice, or forgotten behind other windows: the one there is comes to the front.)
+        if (box && show_running(data)) {
+            log_out("qilin_run: the game is already running with the data folder %s: its window was brought to the front\n", shown.c_str());
+            return Claim::Shown;
+        }
+    } else return look_at_folder(data, shown, note), Claim::Ours;
+    // (One just closed is still writing.)
+    if (!platform::lock_folder(data, kLock, 3000, &note)) {
+        tell_player("The game is already running with the data folder " + shown +
+                        ". Close it first: two copies would write over each other's saves and settings.",
+                    box);
+        return Claim::Taken;
+    }
+    look_at_folder(data, shown, note);
+    return Claim::Ours;
 }
 
 void tell_if_unwritable(bool box) {
@@ -316,7 +331,8 @@ std::string watch_for_stops(const fs::path& data, bool box) {
                 (g_stop_details.empty() ? "qilin: " + std::string(message) + "\n" : std::string(g_stop_details)) +
                 std::string(trouble_report());
             const bool kept = kept_report::stopped(file, report);
-            const std::string text = "The game had to stop:\n\n" + std::string(message) +
+            const std::string advice(stop_advice(message));
+            const std::string text = "The game had to stop.\n\n" + advice + (advice.empty() ? "" : "\n\nWhat was reported: ") + std::string(message) +
                                      (kept ? "\n\nThe report is in " + utf8_path(file) + "." : "");
             questions::tell(true, std::string(game::kTitle), text);
         };

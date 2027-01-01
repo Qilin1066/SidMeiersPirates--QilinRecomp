@@ -137,6 +137,18 @@ std::atomic<HWND> g_session_window{nullptr};
 std::atomic<HANDLE> g_session_thread{nullptr};
 std::atomic<HANDLE> g_let_go{nullptr};  // an event: quit_done was called (made once, never closed)
 std::atomic<DWORD> g_session_limit{0};
+constexpr UINT kShowGame = WM_APP + 1;
+std::atomic<bool> g_show_asked{false};
+std::atomic<HANDLE> g_shown{nullptr};  // an event: show_done was called (made once, never closed)
+std::wstring& session_folder() {  // the window's title; set before its thread begins
+    static auto* const name = new std::wstring;
+    return *name;
+}
+std::wstring whole_folder(const std::filesystem::path& folder) {
+    std::error_code ec;
+    const auto whole = std::filesystem::weakly_canonical(folder, ec);
+    return (ec ? folder : whole).wstring();
+}
 
 LRESULT CALLBACK session_message(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
@@ -150,6 +162,11 @@ LRESULT CALLBACK session_message(HWND window, UINT message, WPARAM w, LPARAM l) 
                 WaitForSingleObject(g_let_go.load(), g_session_limit.load());
             }
             return 0;
+        case kShowGame:
+            if (!g_shown.load()) return 0;
+            ResetEvent(g_shown.load());
+            g_show_asked = true;
+            return WaitForSingleObject(g_shown.load(), 2500) == WAIT_OBJECT_0;
         case WM_CLOSE: return 0;  // (the game's own window gets one too, and answers it)
         default: return DefWindowProcW(window, message, w, l);
     }
@@ -173,7 +190,7 @@ DWORD WINAPI session_thread(void*) {
     // A top-level window (a message-only one doesn't get these messages),
     // never shown: no place in the taskbar, no focus.
     const HWND window =
-        CreateWindowExW(0, kSessionClass, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, program, nullptr);
+        CreateWindowExW(0, kSessionClass, session_folder().c_str(), WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, program, nullptr);
     if (!window) {
         no_session_window("no window", GetLastError());
         UnregisterClassW(kSessionClass, program);
@@ -255,8 +272,10 @@ void catch_quit_requests([[maybe_unused]] bool window) {
 }
 
 #if defined(_WIN32)
-void watch_session_end(std::chrono::milliseconds limit) {
+void watch_session_end(std::chrono::milliseconds limit, const std::filesystem::path& folder) {
     if (g_session_thread.load()) return;
+    session_folder() = folder.empty() ? std::wstring() : whole_folder(folder);
+    if (!g_shown.load()) g_shown = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_let_go.load()) g_let_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_let_go.load()) return no_session_window("no event", GetLastError());
     ResetEvent(g_let_go.load());
@@ -276,8 +295,30 @@ void quit_done() {
 }
 
 void* session_window() { return g_session_window.load(); }
+
+bool show_running(const std::filesystem::path& folder) {
+    const std::wstring wanted = whole_folder(folder);
+    for (HWND at = nullptr; (at = FindWindowExW(nullptr, at, kSessionClass, nullptr)) != nullptr;) {
+        std::wstring title(wanted.size() + 2, L'\0');
+        title.resize(size_t(GetWindowTextW(at, title.data(), int(title.size()))));
+        if (wanted.empty() || CompareStringOrdinal(title.c_str(), -1, wanted.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
+        DWORD process = 0;
+        GetWindowThreadProcessId(at, &process);
+        AllowSetForegroundWindow(process);  // (the player's double click was for this program)
+        DWORD_PTR shown = 0;
+        return SendMessageTimeoutW(at, kShowGame, 0, 0, SMTO_ABORTIFHUNG, 3000, &shown) != 0 && shown == 1;
+    }
+    return false;
+}
+bool show_asked() { return g_show_asked.exchange(false); }
+void show_done() {
+    if (g_shown.load()) SetEvent(g_shown.load());
+}
 #else
-void watch_session_end(std::chrono::milliseconds) {}
+void watch_session_end(std::chrono::milliseconds, const std::filesystem::path&) {}
+bool show_running(const std::filesystem::path&) { return false; }
+bool show_asked() { return false; }
+void show_done() {}
 void quit_done() {}
 void* session_window() { return nullptr; }
 #endif

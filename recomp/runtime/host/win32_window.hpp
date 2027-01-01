@@ -42,9 +42,11 @@ struct WindowHooks {
     void (*cursor)(std::shared_ptr<const CursorImage> image) = nullptr;  // null: no pointer
     // A message for the player, and the button pressed (Windows' IDOK 1, IDCANCEL 2, IDYES 6, IDNO 7).
     uint32_t (*message_box)(const std::string& title, const std::string& text, uint32_t type) = nullptr;
+    bool (*open_page)(const std::string& address) = nullptr;  // a page of the web, in the player's browser
     bool sends_text = false;  // whether post_text is called; else typed characters are made from a US keyboard's keys
 };
 void set_window_hooks(const WindowHooks& hooks);
+const WindowHooks& window_hooks();
 struct Size {
     uint32_t width, height;
 };

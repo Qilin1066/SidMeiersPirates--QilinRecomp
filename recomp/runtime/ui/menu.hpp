@@ -9,6 +9,7 @@
 #include "menu_touch.hpp"
 #include "menu_preview_input.hpp"
 #include "name_keys.hpp"
+#include "quick_choice.hpp"
 
 #include "frame_times.hpp"
 #include <array>
@@ -80,6 +81,11 @@ public:
         if (open_) save();
     }
     bool quit_requested() const { return quit_; }
+    // The settings that suit this computer were found, in `settings` already: kept, and said. `load`: how much of the
+    // card's time the pictures take (0: it doesn't tell); gone_over: more than there is.
+    void chosen(platform::Quality quality, double load, bool gone_over);
+    // The window was closed in the middle of a career: this menu opens with its question whether to quit.
+    void ask_quit();
 
     // An event from the window, first: true if the menu takes it (the game
     // doesn't see keys and buttons while the menu is up).
@@ -414,6 +420,11 @@ private:
     // The window's full screen as last seen: what the player changes (F11,
     // Alt+Enter, macOS's green button) is kept, a --fullscreen start alone isn't.
     bool window_full_ = false;
+    void welcome_page();
+    void menu_language_list();
+    bool welcome_ = false, focus_welcome_ = true;  // the first start's page is up; its first button is still to be highlighted
+    bool find_asked_ = false;   // the settings are to be looked for once the menu is shut
+    bool quit_wanted_ = false;  // ask_quit's question is still to be opened
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool textures_waiting_ = false;  // the last frame's overlay uploads ImGui's textures: the next waits for it
     uint64_t hint_until_ = 0;

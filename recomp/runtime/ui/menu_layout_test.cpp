@@ -121,7 +121,8 @@ GameHooks all_hooks() {
     h.texture_filter = [](bool, float, platform::Settings::TextureEnlarging) {};
     h.scene_effects = [](float, float) {};
     h.hide_2d = [](bool) {};
-    h.reload_textures = h.capture = [] {};
+    h.reload_textures = h.capture = h.find_settings = [] {};
+    h.unsaved = [] { return 754u; };
     h.languages = {1, 2, 3, 4, 5};
     h.rumble = true;
     h.reload_texts = [] {}, h.list_texts = [](bool) {};
@@ -345,6 +346,9 @@ struct MenuLayoutTest {
         menu.select_page_ = 1, menu.find_target_ = "Scanlines";
         page("Search, gone to", {});
         expect(menu.page_ == 1 && menu.find_target_.empty(), "an option found is gone to");
+        menu.welcome_ = true;
+        page("The first start", {});
+        menu.welcome_ = false;
         page("Quit?", press("Quit the game"));
         asked("quit");
         ::ImGui::DestroyContext();

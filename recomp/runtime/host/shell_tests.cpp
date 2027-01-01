@@ -1,10 +1,12 @@
 // The input script, and the saves' commands over a data folder of the test's own. No window and no game.
+#include <atomic>
 #include <chrono>
 #include <iterator>
 #include <cstdio>
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "data_folder.hpp"
@@ -17,7 +19,10 @@
 #include "guest.hpp"
 #include "questions.hpp"
 #include "shell.hpp"
+#include "start_up.hpp"
+#include "stop_advice.hpp"
 #include "text_field.hpp"
+#include "ui/menu_text.hpp"
 
 using namespace qilin;
 using namespace qilin::host;
@@ -101,7 +106,7 @@ void test_saves(const fs::path& at) {
     const fs::path data = at / "data", save = saves::game_folder(data) / "one.pirates_savegame";
     CHECK(run_saves_command({What::List, ""}, at / "nowhere", {}) != 0 && !fs::exists(at / "nowhere"));
     put(save, "first");
-    CHECK(claim_data_folder(data, false));
+    CHECK(claim_data_folder(data, false) == Claim::Ours);
     {
         const fs::path dropped = data.parent_path() / (data.filename().string() + "-dropped") / "Nevis.pirates_savegame";
         std::error_code ec;
@@ -250,12 +255,56 @@ void test_full_disk(const fs::path& at) {
 
 }  // namespace
 
+// What a stop's box says to do is found by the message, and there in every language.
+void test_advice() {
+    const auto says = [](std::string_view why, std::string_view word) {
+        const std::string_view advice = stop_advice(why);
+        for (const auto language : {text::Language::German, text::Language::French, text::Language::Spanish, text::Language::Italian})
+            if (text::translate(language, advice) == advice) return false;
+        return advice.contains(word);
+    };
+    CHECK(says("the game needs Vulkan 1.3: no graphics device can run the renderer (A card: its driver has Vulkan 1.2, not 1.3)", "too old"));
+    CHECK(says("the game needs Vulkan 1.3: no Vulkan library found: install a graphics driver", "no graphics driver"));
+    CHECK(says("the game needs Vulkan 1.3: Vulkan found no graphics device", "no graphics driver"));
+    CHECK(says("the game needs Vulkan 1.3: the graphics driver didn't start (A card): update or reinstall it", "anew"));
+    CHECK(says("The graphics driver failed: Vulkan: vkQueueSubmit2 failed: VK_ERROR_DEVICE_LOST (-4)", "overclocked"));
+    CHECK(says("The graphics driver failed: Vulkan: a staging buffer failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)", "memory is full"));
+    CHECK(says("the game ran out of memory (std::_Nomemory)", "ran out of memory"));
+    CHECK(says("a pure virtual function was called (_purecall)", "last save"));
+    CHECK(stop_advice("The graphics card hasn't finished a frame in 30 seconds: its driver has hung").empty());
+}
+
+// A second start finds the game that runs with the same folder, which comes forward; one of another folder's isn't it.
+void test_second_start(const fs::path& at) {
+#if defined(_WIN32)
+    const fs::path mine = at / "second";
+    fs::create_directories(mine);
+    watch_session_end(std::chrono::milliseconds(1000), mine);
+    for (int k = 0; k < 200 && !session_window(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(session_window() != nullptr);
+    CHECK(!show_running(at / "other") && !show_asked());
+    std::atomic<bool> shown = false;
+    std::thread second([&] { shown = show_running(mine); });
+    bool asked = false;
+    for (int k = 0; k < 200 && !asked; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(10)), asked = show_asked();
+    CHECK(asked);
+    show_done();
+    second.join();
+    CHECK(shown);
+    quit_done();
+#else
+    (void)at;
+#endif
+}
+
 int main() {
     test_script();
     test_keyboard();
     test_window();
+    test_advice();
     const fs::path at = fs::temp_directory_path() /
                         ("shell_tests_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    test_second_start(at);
     test_saves(at);
     test_other_folder(at);
     test_offer(at);

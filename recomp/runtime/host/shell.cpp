@@ -15,9 +15,11 @@
 #include <utility>
 #include <vector>
 
+#include "asleep.hpp"
 #include "build.hpp"
 #include "clock.hpp"
 #include "data_folder.hpp"
+#include "gfx/device_lost.hpp"
 #include "game_events.hpp"
 #include "host.hpp"
 #include "hud_layout.hpp"
@@ -42,6 +44,7 @@
 #include "start_up.hpp"
 #include "strf.hpp"
 #include "text_field.hpp"
+#include "ui/auto_choice.hpp"
 #include "ui/card_ease.hpp"
 #include "ui/early_wait.hpp"
 #include "ui/menu.hpp"
@@ -53,6 +56,11 @@ namespace {
 using namespace std::chrono_literals;
 using Steady = std::chrono::steady_clock;
 using win::CursorImage;
+
+struct Load {  // what a second of pictures took, in ms
+    uint32_t pictures = 0;
+    double ms = 0, card_ms = 0, cpu_ms = 0;
+};
 
 struct Shell {
     ShellOptions options;
@@ -75,7 +83,8 @@ struct Shell {
     bool pumping = false, in_menu = false, focused = true, asking = false;  // asking: a message box is up
     // The end asked for: the game is told once, and has until then to end by itself.
     bool quitting = false;
-    Steady::time_point quit_by{};
+    Steady::time_point quit_by{}, save_by{};  // save_by: until when the save before it is waited for
+    bool close_asked = false;                 // the window was closed, and the menu asks whether that was meant
     bool stopped = false;
     // The pointer: what user32 and Direct3D were last told, and the one on the screen.
     std::shared_ptr<const CursorImage> system_cursor, direct3d_cursor, shown_cursor;
@@ -84,7 +93,7 @@ struct Shell {
     bool cursor_set = false;
     // Frames.
     Steady::time_point last_shown{}, looked{};
-    std::chrono::system_clock::time_point looked_at{};
+    std::chrono::nanoseconds asleep{};  // how long the computer had slept by then
     clock::Clock::time_point next_frame{};
     float rate = 0;                   // frame_rate's: 0 the game's own, below 0 unlimited
     uint32_t seen_w = 0, seen_h = 0;  // the window as the settings were last applied to it
@@ -94,6 +103,10 @@ struct Shell {
     double target = 0;                     // the pictures a second asked for, as ease_card last saw it
     ui::CardEase ease;
     ui::EarlyWait early;
+    Load load, load_now;
+    double load_cpu = 0;  // the thread's time as of load_now's beginning
+    ui::AutoChoice choice;
+    platform::Settings before_choice;
     Steady::time_point turn_began{};     // when the last frame had been shown
     double turn_ms = 0;                  // the game's last turn
     uint32_t napped = 0;                 // of it, its nap as it was asked for (nap_length)
@@ -103,6 +116,12 @@ struct Shell {
     uint64_t name_done = 0;                      // until when the name just ended keeps its keyboard away
     bool back = false;                           // the window has the focus again, or the app is in front again
     uint64_t menu_rounds = 0;  // of the menu's loop: the script's time goes on there, the game's doesn't
+    // A lost graphics device: the last one's name, when it was lost, and whether the picture was made easier for that.
+    std::string card_before;
+    Steady::time_point card_lost_at{};
+    gfx::LossWatch losses;
+    bool spared = false;
+    uint32_t picture_lines = 1;  // the render resolution as of the last picture, in multiples of the game's lines
 };
 Shell* g = nullptr;
 // Whether the window's events are a player's: not for a hidden one, but where the script stands for the player whole.
@@ -139,6 +158,9 @@ constexpr bool kHandheld = true;
 #else
 constexpr bool kHandheld = false;
 #endif
+// While there is no graphics device: the time isn't taken from the game.
+std::unique_ptr<Pause> g_no_card;
+
 // ------------------------------------------------------------ settings
 void sound_settings(const platform::Settings& s) {
     const bool silent = s.muted || (s.mute_unfocused && !g->focused);
@@ -214,7 +236,8 @@ void apply_settings() {
     const uint32_t lines = shown.height ? shown.height : g->seen_h;
     // What a slow card is spared, of what the player left to the computer.
     platform::Settings eased = s;
-    g->hooks.eased_rate = g->ease.sixty() && s.frame_rate == platform::Settings::FrameRate::Display && !g->saving;
+    g->hooks.eased_rate = g->ease.sixty() && !g->saving &&
+                          (s.frame_rate == platform::Settings::FrameRate::Display || s.frame_rate == platform::Settings::FrameRate::Under);
     g->hooks.eased_size = g->ease.less() && !s.resolution;
     if (g->hooks.eased_rate) eased.frame_rate = platform::Settings::FrameRate::Sixty;
     if (g->resting && (s.frame_rate != platform::Settings::FrameRate::Limit || s.frame_rate_limit > 30))
@@ -237,23 +260,85 @@ void apply_settings() {
     follow_rate();
 }
 
+// What a second of pictures took of the graphics card's time and of the game's own thread's: for the frame times (F3).
+void count_load(double ms, double card_ms) {
+    Load& now = g->load_now;
+    if (ms > 500) return now = {}, g->load_cpu = thread_cpu_ms(), void();  // (a page loading, the menu)
+    ++now.pictures, now.ms += ms, now.card_ms += card_ms;
+    if (now.ms < 1000) return;
+    const double cpu = thread_cpu_ms();
+    now.cpu_ms = cpu - std::exchange(g->load_cpu, cpu);
+    g->load = std::exchange(now, {});
+}
+
+// What holds the pictures back, and what a player could do about it or still ask for.
+void load_lines(std::vector<std::string>& lines) {
+    const Load& s = g->load;
+    if (!s.pictures || s.ms <= 0) return;
+    const double card = s.card_ms / s.ms, core = s.cpu_ms / s.ms;
+    lines.push_back(s.card_ms > 0 ? strf("busy: the graphics card %.0f%%, the game's processor core %.0f%%", std::min(card, 1.0) * 100, std::min(core, 1.0) * 100)
+                                  : strf("busy: the game's processor core %.0f%%", std::min(core, 1.0) * 100));
+    const bool late = g->target > 0 && s.pictures * 1000.0 < 0.9 * g->target * s.ms;
+    const auto& set = g->settings;
+    if (g->hooks.eased_size || g->resting || g->saving) return;  // (said already)
+    if (late && card > 0.85) lines.push_back("The graphics card is the limit: a lower render resolution helps");
+    else if (late && core > 0.85) lines.push_back("The processor is the limit: close other programs, or ask for fewer frames");
+    else if (late && card < 0.6 && core < 0.6) lines.push_back("Neither is the limit: the display, vsync or another program holds the frames back");
+    else if (const double more = double(set.resolution + 1) / std::max(set.resolution, 1u);
+             !late && g->target > 0 && s.card_ms > 0 && set.resolution && set.resolution < 4 && card * more * more < 0.6)
+        lines.push_back(strf("The graphics card has room: a render resolution of %ux would do as well", unsigned(set.resolution + 1)));
+}
+
+// The settings that suit this computer, found while the game goes on (auto_choice.hpp).
+void find_settings() {
+    g->before_choice = g->settings;
+    g->choice.begin();
+    platform::choose_quality(g->settings, g->choice.quality());
+    log_out("qilin_run: looking for the settings that suit this computer\n");
+    apply_settings();
+    if (g->menu) g->menu->banner("Trying the picture's settings: play on for some seconds.", "choice");
+}
+void leave_choice() {  // the menu was opened meanwhile: all as it was
+    if (!g->choice.running()) return;
+    g->choice.stop();
+    g->settings = g->before_choice;
+    apply_settings();
+    if (g->menu) g->menu->banner("The search for the best settings was broken off: they are as they were.", "choice");
+}
+void look_for_settings(double ms, double card_ms) {
+    using Now = ui::AutoChoice::Now;
+    const Now now = g->choice.picture(ms, card_ms, g->target);
+    if (now == Now::Goes) return;
+    const double load = g->choice.load();
+    log_out("qilin_run: %s: the graphics card's work is %.0f%% of its time\n", now == Now::Done ? "these settings are taken" : "too much for this computer", load * 100);
+    if (now == Now::Done) {
+        g->ease.restart();
+        if (g->menu) g->menu->chosen(g->choice.quality(), load, load > 1);
+        return;
+    }
+    platform::choose_quality(g->settings, g->choice.quality());
+    apply_settings();
+}
+
 // A picture was shown `ms` after the last: whether the card can keep up with what it is asked.
 void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     const double card = frame.card_ms + p.card_ms(), spent = card - std::exchange(g->card_ms, card);
     const double showing = p.card_ms() - std::exchange(g->showing_ms, p.card_ms());
-    if (spent >= 0) g->early.turn(g->turn_ms, spent);
-    if (g->options.hidden || spent < 0 || g->resting) return;
+    if (spent >= 0) g->early.turn(g->turn_ms, spent), count_load(ms, spent);
     using Rate = platform::Settings::FrameRate;
     const platform::Settings& s = g->settings;
     const double refresh = g->seen_refresh > 0 ? double(g->seen_refresh) : 60;
     ui::CardEase::Asked asked;
-    asked.target = s.frame_rate == Rate::Display ? refresh : s.frame_rate == Rate::Limit ? double(s.frame_rate_limit)
-                   : s.frame_rate == Rate::Unlimited ? 0.0 : 60.0;
+    const bool displays = s.frame_rate == Rate::Display || s.frame_rate == Rate::Under;
+    asked.target = s.frame_rate == Rate::Display ? refresh : s.frame_rate == Rate::Under ? platform::Settings::rate_under(refresh)
+                   : s.frame_rate == Rate::Limit ? double(s.frame_rate_limit) : s.frame_rate == Rate::Unlimited ? 0.0 : 60.0;
     if (s.vsync) asked.target = std::min(asked.target, refresh);
     asked.wish = asked.target;
-    if (g->saving || (g->ease.sixty() && s.frame_rate == Rate::Display)) asked.target = std::min(asked.target, 60.0);
+    if (g->saving || (g->ease.sixty() && displays)) asked.target = std::min(asked.target, 60.0);
     g->target = asked.target;
-    asked.rate = s.frame_rate == Rate::Display && !g->saving;
+    if (g->choice.running()) return look_for_settings(ms, std::max(spent, 0.0));
+    if (g->options.hidden || spent < 0 || g->resting) return;
+    asked.rate = displays && !g->saving;
     asked.size = !s.resolution;
     asked.lines = p.resolution_scale_y();
     const bool was_sixty = g->ease.sixty();
@@ -451,10 +536,35 @@ void ask_to_quit(const char* who) {
     win::post_close();
 }
 
+// Before the game is closed at sea: saved first, where that is `wanted`. True: it is still to come, at the next step.
+bool saves_first(bool wanted) {
+    if (g->quitting || !g->hooks.save_now) return false;
+    if (g->save_by == Steady::time_point{}) {
+        if (!wanted || !g->hooks.save_now()) return false;
+        g->save_by = Steady::now() + 2s;
+        if (g->menu && g->menu->open()) g->menu->close_and_save();  // (the game stands still under it)
+    }
+    return g->hooks.saves_soon() && Steady::now() < g->save_by;
+}
+
+// The window closed by its button, a slip of the hand in the middle of a career: asked about, unless it is closed again.
+bool asks_first() {
+    if (!has_player() || g->quitting || !g->menu || !g->menu->ok() || !g->presenter || g->presenter->lost()) return false;
+    if (!g->menu->open()) g->close_asked = false;
+    if (g->close_asked || !g->hooks.unsaved || g->hooks.unsaved() < 60 || !g->window->forget_close()) return false;
+    log_out("qilin_run: the window was closed with %u s not saved: the player is asked\n", unsigned(g->hooks.unsaved()));
+    g->close_asked = true, g->save_by = {};
+    if (g->window->minimized()) SDL_RestoreWindow(g->window->sdl());  // (from the taskbar: nobody would see the question)
+    g->menu->ask_quit();
+    return true;
+}
+
 void look_at_quit() {
-    if (quit_asked()) ask_to_quit("the system asked the game to end,");
-    if (g->window && g->window->quit_requested()) ask_to_quit("the window was closed");
-    if (g->menu && g->menu->quit_requested()) ask_to_quit("the player quit from the menu");
+    const bool saved = g->settings.play.autosave_quit;
+    // (Windows ends, and there is no time for a question: what was sailed isn't lost.)
+    if (quit_asked() && !saves_first(has_player())) ask_to_quit("the system asked the game to end,");
+    else if (g->window && g->window->quit_requested() && !saves_first(saved) && !asks_first()) ask_to_quit("the window was closed");
+    else if (g->menu && g->menu->quit_requested() && !saves_first(saved)) ask_to_quit("the player quit from the menu");
     if (g->quitting && Steady::now() > g->quit_by) win::end_process(0);
 }
 
@@ -771,6 +881,14 @@ void pump() {
     g->game.set_scene(win::scene());
     const win::PointerOver over = win::pointer_over();
     g->game.set_pointer_over(over.world, over.page);
+    if (g->window && !g->quitting && show_asked()) {
+        log_out("qilin_run: started a second time: the window is brought to the front\n");
+        if (!g->options.hidden) {
+            if (g->window->minimized()) SDL_RestoreWindow(g->window->sdl());
+            SDL_RaiseWindow(g->window->sdl());
+        }
+        show_done();
+    }
     if (g->window && !g->quitting) {
         g->window->pump(&g->input, on_event);
         g->window->play_keys(g->settings.quiet_sticky && !g->in_menu && !g->asking, g->settings.keep_system_keys && !g->in_menu && !g->asking);
@@ -882,9 +1000,19 @@ uint32_t message_box(const std::string& title, const std::string& text, uint32_t
     return uint32_t(pressed);
 }
 
+// The main menu's page of the web. (It named the address to a browser the registry told it of, and nothing opened.)
+bool open_page(const std::string& address) {
+    if (questions::answered()) return log_out("qilin_run: the page %s would be opened\n", address.c_str()), true;
+    if (SDL_OpenURL(address.c_str())) return log_out("qilin_run: the page %s is opened\n", address.c_str()), true;
+    log_error("qilin_run: it couldn't be (SDL: %s)\n", SDL_GetError());
+    platform::saves::tell("No browser could be opened for " + address);
+    return true;
+}
+
 // ------------------------------------------------------------ frames
 // The menu is open: the game stands still under it, its last picture shown again with the menu over it.
 void menu_loop(gfx::Presenter& p) {
+    leave_choice();
     const Pause pause;
     g->in_menu = true;
     platform::phone::say(platform::phone::Say::Menu, 1);
@@ -953,16 +1081,13 @@ uint32_t nap_length(uint32_t ms) {
     return g->napped = uint32_t(std::clamp(left, 1.0, double(ms)));
 }
 
-// The computer slept since the last frame: its clock went on and the steady one may not have.
+// The computer slept since the last frame. (Two minutes without one are taken for that too: some laptops' sleep isn't one
+// to their own clock.)
 void look_at_sleep() {
     const auto now = Steady::now();
-    const auto at = std::chrono::system_clock::now();
-    if (g->looked != Steady::time_point{}) {
-        const auto gone = at - g->looked_at;
-        const auto steady = now - g->looked;
-        if (gone > 30s && (gone - steady > 20s || steady > 30s) && g->menu) g->menu->computer_slept();
-    }
-    g->looked = now, g->looked_at = at;
+    const auto asleep = time_asleep().value_or(0ns);
+    if (g->looked != Steady::time_point{} && (asleep - g->asleep > 2s || now - g->looked > 2min) && g->menu) g->menu->computer_slept();
+    g->looked = now, g->asleep = asleep;
 }
 
 }  // namespace
@@ -984,6 +1109,8 @@ bool start_shell(const ShellOptions& options, std::string* why) {
     g->hooks.computer = computer_line();
     g->began = clock::now();
     g->hooks.rumble = true;
+    if (options.window) g->hooks.find_settings = find_settings;
+    g->hooks.welcome = options.window && !options.hidden && !questions::answered();
     if (!g->hooks.frame_rate) g->hooks.frame_rate = [](float rate) { g->rate = rate, g->next_frame = {}; };
 
     gfx::tell_png_failures([](const std::string& path) {
@@ -1020,6 +1147,7 @@ bool start_shell(const ShellOptions& options, std::string* why) {
         if (has_player()) {
             hooks.message_box = message_box;  // (without one a question stops the run, which nobody would answer)
             hooks.sends_text = true;
+            hooks.open_page = open_page;
             if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(g->window->sdl())))
                 g->desktop = {uint32_t(std::lround(float(mode->w) * mode->pixel_density)),
                               uint32_t(std::lround(float(mode->h) * mode->pixel_density))};
@@ -1060,11 +1188,55 @@ void configure_presenter(gfx::Config& config) {
 void presenter_made(gfx::Presenter& presenter) {
     g->presenter = &presenter;
     kept_report::fact(kept_report::Fact::Card, "graphics: " + presenter.device_name());
+    g_no_card.reset();
     apply_settings();
 }
 
-void presenter_lost() {
+
+// What can only be decided by the player: whether to wait on. False: the game is to end.
+static bool keeps_trying(const char* const what) {
+    const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Close the game"},
+                                                {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Keep trying"}};
+    const std::string title(game::kTitle), text = std::string(what) + "\n\nAnything since the game last saved is lost if you close it now.";
+    const SDL_MessageBoxData box = {SDL_MESSAGEBOX_WARNING, g->window->sdl(), title.c_str(), text.c_str(), 2, buttons, nullptr};
+    int pressed = 1;
+    g->window->hold_pointer(false);
+    g->asking = true;
+    if (!questions::ask(box, &pressed)) pressed = 1;
+    g->asking = false;
+    return pressed != 0;
+}
+
+void presenter_lost(gfx::Presenter& presenter) {
     if (g->menu) g->menu->let_go();
+    g->card_before = presenter.device_name();
+    if (!g_no_card) g_no_card = std::make_unique<Pause>();
+    if (presenter.lost_elsewhere()) return;
+    const auto now = Steady::now();
+    const bool again = g->card_lost_at != Steady::time_point{} && now - g->card_lost_at < 2min;
+    g->card_lost_at = now;
+    if (again && !g->options.hidden) g->ease.spare(g->ease.less() || g->picture_lines > 1), g->spared = true;
+    if (!g->losses.goes_on(now) && has_player() &&
+        !keeps_trying("The graphics card failed three times in two minutes. Close other programs that use it, and bring its driver up to date; a card that is too hot fails as well."))
+        win::end_process(0);
+}
+
+bool wait_for_card(double seconds, const std::string& why) {
+    if (!has_player()) return seconds < 60;
+    // (The system takes a window for hung that doesn't look at its events for five seconds. They are kept for the game,
+    // but for the one that closes it.)
+    SDL_PumpEvents();
+    if (quit_asked() || SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
+        log_out("qilin_run: closed while there was no graphics device (%s)\n", why.c_str());
+        win::end_process(0);
+    }
+    static double asked = 0;
+    if (seconds < asked) asked = 0;  // (another loss)
+    if (seconds - asked < 60) return true;
+    if (!keeps_trying("The graphics card hasn't come back for a minute. Its driver may still be installing, or another program has the whole screen."))
+        win::end_process(0);
+    asked = seconds;
+    return true;
 }
 
 // A picture in the window, with the menu over it.
@@ -1093,6 +1265,7 @@ void show_picture(gfx::Presenter& p, const gfx::Frame& frame) {
                                    : r == Rate::Sixty   ? "60"
                                    : r == Rate::Display ? "the display's"
                                    : r == Rate::Limit   ? "your own"
+                                   : r == Rate::Under   ? "just under the display's"
                                                         : "unlimited";
         std::vector<std::string> lines{
             strf("target: %s  (display %.0f Hz)", target, double(g->window->refresh_rate())),
@@ -1102,8 +1275,7 @@ void show_picture(gfx::Presenter& p, const gfx::Frame& frame) {
         else if (g->saving) lines.push_back(g->window->hot() ? "60 at most: the device is too hot" : "60 at most: the battery is spared");
         else if (g->hooks.eased_rate) lines.push_back("60 at most: the graphics card is too slow for more");
         if (g->hooks.eased_size) lines.push_back("a lower resolution: the graphics card is too slow for the window's");
-        else if (const auto& s = g->ease.judged(); g->target > 0 && s.ms > 0 && double(s.pictures) * 1000 < 0.9 * g->target * s.ms && s.card_ms > 0.85 * s.ms)
-            lines.push_back("The graphics card is the limit: a lower render resolution helps");
+        load_lines(lines);
         g->menu->frame_shown(std::chrono::duration<double, std::milli>(now - g->last_shown).count(), std::move(lines));
     }
     g->last_shown = now;
@@ -1114,7 +1286,14 @@ void before_frame(gfx::Presenter& p) {
     follow_window();
     for (std::string& note : platform::saves::take_notes())
         if (g->menu) g->menu->banner(std::move(note));
-    if (g->menu && g->menu->let_go_of() && g->menu->take_up()) g->menu->card_back(p.lost_elsewhere());
+    if (g->menu && g->menu->let_go_of() && g->menu->take_up()) {
+        if (p.lost_elsewhere()) g->menu->card_changed();
+        else if (p.card_well()) g->menu->banner("The picture couldn't be shown for some seconds and was started again: the game goes on where it was.");
+        else g->menu->card_back(p.device_name() != g->card_before);
+        if (std::exchange(g->spared, false) && (g->hooks.eased_rate || g->hooks.eased_size))
+            g->menu->banner("The graphics card failed twice in a short while: the picture is made easier for it for some time. Your settings stay as they are.");
+    }
+    g->picture_lines = p.resolution_scale_y();
 }
 
 void after_frame(gfx::Presenter& p) {
@@ -1130,6 +1309,10 @@ void after_frame(gfx::Presenter& p) {
         if (menu->ok()) {
             g->menu = std::move(menu);
             if (!g->options.banner.empty()) g->menu->banner(std::move(g->options.banner));
+            // (Each only stood in the log, and the game was slow, or its colours wrong, for no reason a player could see.)
+            if (p.on_processor()) g->menu->banner("No graphics card draws the game, but the processor, slowly: install the newest driver from the card's maker (NVIDIA, AMD or Intel).");
+            if (!p.card_refused().empty()) g->menu->banner("The graphics card chosen in the menu can't be used now: another one draws. The Display page says why.");
+            if (p.hdr_only()) g->menu->banner("This screen takes only HDR colours, and the game's look wrong there: turn HDR off for it in the system's display settings.");
         }
     }
     look_at_sleep();

@@ -699,6 +699,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         const bool handled = hook && hook(e);
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             quit_ = true;
+            closed_ |= e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED;
             continue;
         }
         if (handled) continue;
@@ -760,7 +761,8 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
     // Minimised, the game kept the screen lit and the computer awake for a
     // picture nobody saw (SDL holds the screen saver off while video runs).
     // As it did under the open menu, where the game waits (screen_rest.hpp).
-    if (const bool sleep = screen_may_rest(waiting_) || minimized(); sleep != SDL_ScreenSaverEnabled()) sleep ? (void)SDL_EnableScreenSaver() : (void)SDL_DisableScreenSaver();
+    // So it does behind another window: whether the computer may rest is for the system to say then.
+    if (const bool sleep = screen_may_rest(waiting_ || !has_focus()) || minimized(); sleep != SDL_ScreenSaverEnabled()) sleep ? (void)SDL_EnableScreenSaver() : (void)SDL_DisableScreenSaver();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
     if (const bool keep = keep_pointer_ && !hidden_ && !cursor_wanted_ && fullscreen() && has_focus(); keep != pointer_kept_) {
         int screens = 0;

@@ -95,6 +95,15 @@ struct GameHooks {
     // The game's own texts in other words: the files with them read again; and each text it shows written down for one.
     std::function<void()> reload_texts;
     std::function<void(bool on)> list_texts;
+    // Seconds played in this career since it was last saved; 0: nothing to lose.
+    std::function<uint32_t()> unsaved;
+    // At sea: an autosave at the game's next step; false where there can be none now. And whether it is still to come.
+    std::function<bool()> save_now;
+    std::function<bool()> saves_soon;
+    // The settings that suit this computer are looked for while the game goes on (auto_choice.hpp).
+    std::function<void()> find_settings;
+    // A player's first start: the menu opens with the few things that matter.
+    bool welcome = false;
     // The game drives a controller's motors (in its ship battles: win::motors).
     bool rumble = false;
 };
@@ -150,6 +159,7 @@ inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, 
         using Rate = platform::Settings::FrameRate;
         const Rate rate = saving ? platform::Settings::saving_rate(s.frame_rate, s.frame_rate_limit) : s.frame_rate;
         hooks.frame_rate(rate == Rate::Original ? 0.0f : rate == Rate::Sixty ? 60.0f : rate == Rate::Limit ? float(s.frame_rate_limit)
+                         : rate == Rate::Under && refresh > 0 ? float(platform::Settings::rate_under(double(refresh)))
                          : rate == Rate::Display && refresh > 0 ? refresh : -1.0f);
     }
     if (hooks.anisotropy) hooks.anisotropy(std::min(s.anisotropy, presenter.max_anisotropy()));

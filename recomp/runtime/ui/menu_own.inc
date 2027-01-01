@@ -180,3 +180,34 @@ void Menu::controller_news(const SDL_Event& e) {
         banner("A controller is gone.", "controller");  // (with auto_pause the menu opens instead)
     }
 }
+
+// --------------------------------------------------- the first start
+// What matters before the game begins, on one page; the rest keeps its defaults.
+void Menu::welcome_page() {
+    ImGui::TextWrapped("Welcome aboard! A few things before the game begins. F1 (controller: Back + Start) opens the settings at any time to change them.");
+    ImGui::Spacing();
+    menu_language_list();
+    {
+        int size = int(s_.menu_size);
+        if (ImGui::SliderInt("Size of this menu", &size, 75, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.menu_size = uint32_t(size), changed();
+        if (!ImGui::IsItemActive()) menu_size_ = s_.menu_size;
+    }
+    if (!platform::Window::in_game_mode()) {
+        bool full = window_.fullscreen();
+        if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) window_.request_fullscreen(full);
+    }
+    ImGui::SeparatorText("The picture");
+    const bool original = s_.aspect_w == 4 && s_.aspect_h == 3;
+    if (ImGui::RadioButton("It fills the screen and shows more at the sides", !original)) s_.aspect_w = s_.aspect_h = 0, changed();
+    if (ImGui::RadioButton("4:3, as in the original game", original)) s_.aspect_w = 4, s_.aspect_h = 3, changed();
+    ImGui::SeparatorText("Autosave");
+    auto& play = s_.play;
+    bool saves = play.autosave_ports && play.autosave_quit;
+    if (ImGui::Checkbox("When I leave a port, and when I close the game at sea", &saves)) play.autosave_ports = play.autosave_quit = saves, changed();
+    play_note("In slots 13 to 15 of the game's Load page, one after the other. A save of your own there is left alone.");
+    ImGui::Spacing();
+    if (ImGui::Button("Play")) close_asked_ = true;
+    if (focus_welcome_) ImGui::SetKeyboardFocusHere(-1), focus_welcome_ = false;
+    ImGui::SameLine();
+    if (ImGui::Button("All settings")) welcome_ = false, focus_next_ = true;
+}

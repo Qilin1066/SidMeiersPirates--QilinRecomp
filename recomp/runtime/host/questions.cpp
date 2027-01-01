@@ -29,6 +29,11 @@ void answer_with(std::string_view answers) {
     }
 }
 
+bool answered() {
+    const std::lock_guard lock(g_lock);
+    return given().has_value();
+}
+
 bool ask(const SDL_MessageBoxData& box, int* pressed) {
     {
         const std::lock_guard lock(g_lock);

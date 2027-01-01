@@ -286,7 +286,12 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     if (!start_drawing(o)) return;
     ok_ = true;
     if (input_) input_->set_chord_filter([this](uint32_t id, unsigned physical) { return game_buttons(id, physical); });
-    if (std::exchange(s_.first_start, false)) hint_until_ = SDL_GetTicks() + 10000;
+    if (std::exchange(s_.first_start, false)) {
+        hint_until_ = SDL_GetTicks() + 10000;
+#if !defined(QILIN_MENU_HANDHELD)
+        if (hooks_.welcome) toggle(), welcome_ = true;
+#endif
+    }
     if (!s_.trouble.empty()) banner(std::exchange(s_.trouble, {}));
     if (s_.unread) told_unread_ = true, banner("The settings file couldn't be read at the start: changes last until the game is closed.");
     if (s_.muted) banner("The sound is off: Mute on the menu's Game page brings it back.", "sound");
@@ -669,7 +674,7 @@ void Menu::close() {
     save();
     keep_notes();
     if (open_) ImGui::SetWindowFocus(nullptr);
-    open_ = peek_ = paused_ = false;
+    open_ = peek_ = paused_ = welcome_ = false;
     pause_why_.clear();
     about_note_.clear(), saves_note_.clear(), sets_note_.clear();
     keep_save_note(), save_open_.clear();
@@ -687,6 +692,12 @@ void Menu::close() {
 
 void Menu::pause_for_phone() {
     if (ok_ && !open_ && s_.auto_pause) toggle();
+}
+
+void Menu::ask_quit() {
+    if (!ok_ || gone_) return;
+    if (!open_) toggle();
+    quit_wanted_ = true;
 }
 
 void Menu::computer_slept() {
@@ -1078,6 +1089,7 @@ void Menu::tick() {
         });
     }
     if (close_asked_) close_asked_ = false, close();
+    if (std::exchange(find_asked_, false) && hooks_.find_settings) hooks_.find_settings();
 }
 
 void Menu::hide_hud(bool hide) {
@@ -1364,7 +1376,11 @@ void Menu::draw_menu() {
     if (ImGui::Button(finger_menu_ ? "Close" : kCloseLabel)) close_asked_ = true;
     if (available >= buttons) ImGui::SameLine();
     // Asked first: it's beside Close, and a press meant for that lost the race under way.
-    const bool quit = confirmed_button("Quit the game", "Quit? Anything since the game last saved is lost.", "Quit");
+    if (std::exchange(quit_wanted_, false)) ImGui::OpenPopup("Quit the game");
+    const uint32_t unsaved = hooks_.unsaved ? hooks_.unsaved() : 0;
+    std::string question = "Quit? Anything since the game last saved is lost.";
+    if (unsaved >= 120) question += '\n', question += "Minutes played since then: " + std::to_string(unsaved / 60);
+    const bool quit = confirmed_button("Quit the game", question.c_str(), "Quit");
     // A controller alone: B closes the menu, as Start does, and the shoulder
     // buttons turn its pages, when they aren't a popup's, a list's or a value's.
     if (!nav_busy_ && capture_ < 0) {
@@ -1378,7 +1394,11 @@ void Menu::draw_menu() {
     }
     if (!pause_why_.empty()) warn(pause_why_);
     ImGui::Separator();
-    if (ImGui::BeginTabBar("pages")) {
+    if (welcome_) {
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
+        welcome_page();
+        ImGui::PopItemWidth();
+    } else if (ImGui::BeginTabBar("pages")) {
         const int wanted = std::exchange(select_page_, -1);
         for (int k = 0; k < kPages; ++k)
             if (ImGui::BeginTabItem(pages()[k].first, nullptr, k == wanted ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
@@ -1414,6 +1434,15 @@ void Menu::draw_menu() {
         close();
         quit_ = true;
     }
+}
+
+void Menu::chosen(platform::Quality quality, double load, bool gone_over) {
+    save();
+    std::string said = quality == platform::Quality::Best ? "Found: the best picture suits this computer." : quality == platform::Quality::Balanced
+                           ? "Found: the balanced picture suits this computer." : "Found: the light picture suits this computer.";
+    if (load > 0) said += ' ', said += "The graphics card is busy for " + std::to_string(int(std::min(load, 1.0) * 100 + 0.5)) + "% of the time with it.";
+    if (gone_over) said += " It is too slow for this frame rate: a lower one on the Display page helps.";
+    banner(std::move(said));
 }
 
 bool Menu::waits(bool connected) {
@@ -1642,10 +1671,10 @@ void Menu::display_page() {
     {
         const int hertz = int(window_.refresh_rate() + 0.5f);
         const std::string display = hertz > 0 ? "The display's refresh rate (" + std::to_string(hertz) + " Hz)" : "The display's refresh rate";
-        const char* const kRates[] = {"Original (the game's own)", "60", display.c_str(), "Unlimited", "A number of my own"};
+        const char* const kRates[] = {"Original (the game's own)", "60", display.c_str(), "Unlimited", "A number of my own", "Just under the display's (G-Sync, FreeSync)"};
         waits(bool(hooks_.frame_rate));
         int rate = int(s_.frame_rate);
-        if (list("Frame rate", &rate, kRates, 5)) s_.frame_rate = platform::Settings::FrameRate(rate), changed();
+        if (list("Frame rate", &rate, kRates, 6)) s_.frame_rate = platform::Settings::FrameRate(rate), changed();
         resets(&platform::Settings::frame_rate);
         waited(bool(hooks_.frame_rate));
         if (window_.saves_power()) dim("(60 at most while this device saves its battery)");
@@ -1660,6 +1689,7 @@ void Menu::display_page() {
             resets(&platform::Settings::frame_rate_limit);
             if (s_.vsync) dim("(with vsync, no more than the display's refresh rate)");
         }
+        if (s_.frame_rate == platform::Settings::FrameRate::Under) dim("(for a display whose refresh follows the game, with that and vsync on: no tearing and less delay)");
 #if !defined(QILIN_MENU_HANDHELD)
         if (s_.vsync && rate <= int(platform::Settings::FrameRate::Sixty)) {
             if (ImGui::Checkbox("Full screen at a multiple of 60 Hz", &s_.match_refresh)) changed();
@@ -2216,17 +2246,7 @@ void Menu::game_page() {
             end_list();
         }
     }
-    // The menu's own words, each language by its own name: who can't read the menu finds theirs.
-    const auto& languages = qilin::text::kLanguages;
-    const uint32_t mine = s_.menu_language <= languages.size() ? s_.menu_language : 0;
-    if (begin_list("The menu's language", mine ? languages[mine - 1].name : "As the system")) {
-        uint32_t wanted = mine;
-        if (ImGui::Selectable("As the system", mine == 0)) wanted = 0;
-        for (uint32_t k = 0; k < languages.size(); ++k)
-            if (ImGui::own_choice(languages[k].name, mine == k + 1)) wanted = k + 1;
-        end_list();
-        if (wanted != mine) qilin::text::choose_language(s_.menu_language = wanted), changed();
-    }
+    menu_language_list();
 
     if (confirmed_button("This page back to the defaults", "Every setting on this page goes back to its default.", "Reset")) {
         platform::set_original_display(s_, false);
@@ -2238,6 +2258,20 @@ void Menu::game_page() {
     sets_section();
     saves_section();
     about_section();
+}
+
+// The menu's own words, each language by its own name: who can't read the menu finds theirs.
+void Menu::menu_language_list() {
+    const auto& languages = qilin::text::kLanguages;
+    const uint32_t mine = s_.menu_language <= languages.size() ? s_.menu_language : 0;
+    if (begin_list("The menu's language", mine ? languages[mine - 1].name : "As the system")) {
+        uint32_t wanted = mine;
+        if (ImGui::Selectable("As the system", mine == 0)) wanted = 0;
+        for (uint32_t k = 0; k < languages.size(); ++k)
+            if (ImGui::own_choice(languages[k].name, mine == k + 1)) wanted = k + 1;
+        end_list();
+        if (wanted != mine) qilin::text::choose_language(s_.menu_language = wanted), changed();
+    }
 }
 
 // An earlier state of a save, put back at the next start (platform/earlier_saves.hpp).

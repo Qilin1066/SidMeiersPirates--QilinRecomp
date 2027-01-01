@@ -587,11 +587,13 @@ std::string settings_text(const Settings& s) {
          "vsync = " << on(s.vsync) << "\n"
          "# Frames per second: original (the game's own), 60, display (the\n"
          "# screen's refresh rate), unlimited (capped at the refresh rate with vsync),\n"
-         "# or limit: frame_rate_limit's number, 30-500.\n"
+         "# limit: frame_rate_limit's number, 30-500, or under: a little below the screen's\n"
+         "# rate, for a screen that follows the game (G-Sync, FreeSync).\n"
          "frame_rate = " << (s.frame_rate == Settings::FrameRate::Original ? "original"
                              : s.frame_rate == Settings::FrameRate::Sixty  ? "60"
                              : s.frame_rate == Settings::FrameRate::Display ? "display"
                              : s.frame_rate == Settings::FrameRate::Limit   ? "limit"
+                             : s.frame_rate == Settings::FrameRate::Under   ? "under"
                                                                             : "unlimited") << "\n"
          "frame_rate_limit = " << s.frame_rate_limit << "\n"
          "# on: full screen at a multiple of 60 Hz where the desktop's rate isn't one\n"
@@ -857,6 +859,7 @@ std::string settings_text(const Settings& s) {
          "# sea (0: not, to 60). Saves of your own there are left alone.\n"
          "autosave_ports = " << on(play.autosave_ports) << "\n"
          "autosave_minutes = " << play.autosave_minutes << "\n"
+         "autosave_quit = " << on(play.autosave_quit) << "\n"
          "# At sea, the crew's mood, their gold and how well the ship uses the wind.\n"
          "status_line = " << on(play.status) << "\n"
          "# Warnings: food for fewer months than this (0: none, to 12), and a crew less happy than before.\n"
@@ -1025,12 +1028,13 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "screenshot_hud") ok = flag(&s.screenshot_hud);
             else if (key == "vsync") ok = flag(&s.vsync);
             else if (key == "frame_rate") {
-                expect = "original, 60, display, unlimited or limit";
+                expect = "original, 60, display, unlimited, limit or under";
                 if (lv == "original") s.frame_rate = Settings::FrameRate::Original;
                 else if (lv == "60") s.frame_rate = Settings::FrameRate::Sixty;
                 else if (lv == "display") s.frame_rate = Settings::FrameRate::Display;
                 else if (lv == "unlimited") s.frame_rate = Settings::FrameRate::Unlimited;
                 else if (lv == "limit") s.frame_rate = Settings::FrameRate::Limit;
+                else if (lv == "under") s.frame_rate = Settings::FrameRate::Under;
                 else ok = false;
             } else if (key == "frame_rate_limit") ok = number(Settings::kLeastFrameRate, Settings::kMostFrameRate, &s.frame_rate_limit);
             else if (key == "match_refresh") ok = flag(&s.match_refresh);
@@ -1285,6 +1289,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             }
             else if (key == "autosave_ports") ok = flag(&play.autosave_ports);
             else if (key == "autosave_minutes") ok = number(0, 60, &play.autosave_minutes);
+            else if (key == "autosave_quit") ok = flag(&play.autosave_quit);
             else if (key == "status_line") ok = flag(&play.status);
             else if (key == "warn_food") ok = number(0, 12, &play.warn_food);
             else if (key == "tell_food") ok = flag(&play.tell_food);

@@ -10,6 +10,7 @@
 #include "clock.hpp"
 #include "path.hpp"
 #include "strf.hpp"
+#include "win32_window.hpp"
 #include "winhost.hpp"
 
 namespace qilin::host::win {
@@ -172,7 +173,10 @@ void shell_execute(rt::Context& c) {
     std::string what = arg(c, 2) ? guest_string(c, arg(c, 2)) : std::string();
     if (const std::string words = arg(c, 3) ? guest_string(c, arg(c, 3)) : std::string(); !words.empty())
         what += (what.empty() ? "" : " ") + words;
-    warn("the game would open %s; nothing outside it is opened\n", utf8_of_ansi(what).c_str());
+    what = utf8_of_ansi(what);
+    const size_t at = what.find("http://");
+    if (const auto open = window_hooks().open_page; open && at != std::string::npos && open(what.substr(at))) return ret(c, 33, 24);
+    warn("the game would open %s; nothing outside it is opened\n", what.c_str());
     ret(c, 31, 24);  // SE_ERR_NOASSOC
 }
 void sh_change_notify(rt::Context& c) { ret(c, c.eax, 16); }  // the file types it speaks of are in the game's registry

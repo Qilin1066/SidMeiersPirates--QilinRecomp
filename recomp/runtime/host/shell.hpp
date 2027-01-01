@@ -54,7 +54,8 @@ ui::GameHooks& game_hooks();
 // For Direct3D (d3d9_game.hpp's D3D9Options has a place for each).
 void configure_presenter(gfx::Config& config);
 void presenter_made(gfx::Presenter& presenter);  // the first, and each after a lost device
-void presenter_lost();
+void presenter_lost(gfx::Presenter& presenter);
+bool wait_for_card(double seconds, const std::string& why);
 // The frame in the window with the menu over it; the menu's own loop, the game standing still, while it is open; and
 // the wait that gives the frame rate.
 void show_frame(gfx::Presenter& presenter, const gfx::Frame& frame);

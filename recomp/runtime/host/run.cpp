@@ -290,7 +290,7 @@ int start(const Options& o) {
         host::tell_player("The data folder " + utf8_path(data) + " can't be made: " + ec.message(), seen);
         return 2;
     }
-    if (!host::claim_data_folder(data, seen)) return 3;
+    if (const host::Claim claimed = host::claim_data_folder(data, seen); claimed != host::Claim::Ours) return claimed == host::Claim::Shown ? 0 : 3;
     if (seen) {
         const std::string now = utf8_path(std::filesystem::absolute(*program, ec));
         std::string before;
@@ -317,7 +317,7 @@ int start(const Options& o) {
     c.mem = host::map_guest_ram(&error);
     c.mem_size = uint64_t(1) << 32;
     if (!c.mem) {
-        std::fprintf(stderr, "qilin_run: %s\n", error.c_str());
+        host::tell_player("There is no memory for the game. Close other programs, and start it again. What was reported: " + error, seen);
         return 3;
     }
     host::vm().init(c.mem, host::kUserLo, host::kUserHi, true);
@@ -352,7 +352,7 @@ int start(const Options& o) {
         }
         g_sound_recorded = true;
     }
-    if (seen) host::watch_session_end();
+    if (seen) host::watch_session_end(std::chrono::milliseconds(4800), data);
     g_asks = seen;
 #if defined(QILIN_D3D9)
     auto& video = host::win::d3d9_options();
@@ -365,6 +365,7 @@ int start(const Options& o) {
     video.present_between = host::show_between;
     video.step_over = host::step_over;
     video.lost = host::presenter_lost;
+    video.waiting = host::wait_for_card;
     video.cursor = host::show_direct3d_cursor;
     const host::win::Size desktop = host::desktop_size();
     video.desktop_width = desktop.width, video.desktop_height = desktop.height;
@@ -393,6 +394,9 @@ int start(const Options& o) {
     host::game_hooks().status = host::comfort::status;
     host::game_hooks().hint = host::comfort::hint;
     host::game_hooks().crew = host::comfort::crew;
+    host::game_hooks().unsaved = host::comfort::unsaved;
+    host::game_hooks().save_now = host::comfort::save_now;
+    host::game_hooks().saves_soon = host::comfort::saves_soon;
     host::game_hooks().sea_log = host::comfort::sea_log;
     host::game_hooks().talk_log = host::comfort::talk_log;
     host::game_hooks().book = host::comfort::captains_book;

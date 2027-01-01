@@ -94,6 +94,7 @@ void Menu::play_page() {
     for (int k = 0; k < 6; ++k)
         if (play.autosave_minutes >= kMinutes[k]) every = k;
     if (list("At sea, every", &every, kEvery, 6)) play.autosave_minutes = kMinutes[every], changed();
+    if (ImGui::Checkbox("When I close the game at sea", &play.autosave_quit)) changed();
     play_note("In slots 13 to 15 of the game's Load page, one after the other. A save of your own there is left alone.");
 
     ImGui::SeparatorText("At sea");

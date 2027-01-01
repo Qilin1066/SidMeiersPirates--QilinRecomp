@@ -104,7 +104,10 @@ struct Settings {
     // as many as the computer draws (capped at the refresh rate with vsync),
     // or a number of the player's own (frame_rate_limit; with vsync, no more
     // than the display's).
-    enum class FrameRate : uint8_t { Original, Sixty, Display, Unlimited, Limit } frame_rate = FrameRate::Display;
+    enum class FrameRate : uint8_t { Original, Sixty, Display, Unlimited, Limit, Under } frame_rate = FrameRate::Display;
+    // Under: a little below the display's, for one whose refresh follows the game's pictures (G-Sync, FreeSync): at its
+    // whole rate every picture waits for the display after all, a picture's more delay.
+    static constexpr double rate_under(double refresh) { return refresh - refresh * refresh / 3600; }
     // The rate while a phone saves its battery (power_saving.hpp): no more than 60 pictures a second.
     static constexpr FrameRate saving_rate(FrameRate chosen, uint32_t limit) {
         return chosen == FrameRate::Original || (chosen == FrameRate::Limit && limit <= 60) ? chosen : FrameRate::Sixty;
@@ -266,6 +269,7 @@ struct Settings {
         enum class Films : uint8_t { All, Story, None } films = Films::All;  // Story: without the makers' at the start
         bool autosave_ports = false;    // as a port is left
         uint32_t autosave_minutes = 0;  // and after so many at sea; 0: not
+        bool autosave_quit = false;     // and as the game is closed there
         bool status = false;            // a line at sea about the crew and the stores
         uint32_t warn_food = 0;         // months of food left; 0: no warning
         bool tell_food = false;         // the game's own word about it at each month's end, which it never showed

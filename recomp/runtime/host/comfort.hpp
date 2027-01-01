@@ -41,6 +41,9 @@ bool trade_all();          // all of the good under the pointer there; false: no
 std::vector<std::string> crew();  // the same crew's prospects, for the menu's journal; empty without a career
 const std::vector<std::string>& sea_log();
 const std::vector<std::string>& talk_log();  // what this captain was told
+uint32_t unsaved();  // seconds played in this career since it was last saved
+bool save_now();     // an autosave at the next step at sea; false: not at sea
+bool saves_soon();   // which hasn't come yet
 uint32_t step_ms(uint32_t step);  // how long a step of the game's that it takes so many ms for is now
 
 }  // namespace qilin::host::comfort

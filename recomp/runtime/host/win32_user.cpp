@@ -677,6 +677,8 @@ void show_window(rt::Context& c) {
     if (!w) return fail(c, kErrorInvalidWindowHandle, 8);
     const bool before = w->shown, minimized = how == 2 || how == 6 || how == 7, shown = how != 0;
     w->shown = shown;
+    // (The main one: the game minimises it for its page of the web, and the player's own never was. It isn't either.)
+    if (w->main && how == 6 && before) return ret(c, before, 8);
     w->style = (w->style & ~(kStyleVisible | kStyleMinimized)) | (shown ? kStyleVisible : 0) |
                (minimized ? kStyleMinimized : 0);
     const Size size = w->size();
@@ -1038,6 +1040,7 @@ void add_event(const HostEvent& e) {
 }  // namespace
 
 void set_window_hooks(const WindowHooks& hooks) { g_hooks = hooks; }
+const WindowHooks& window_hooks() { return g_hooks; }
 void set_desktop_size(Size size) { g_desktop = size; }
 bool window_exists() { return g_main != 0; }
 void post_key(uint32_t key, uint32_t scan, bool extended, bool down, bool types) {

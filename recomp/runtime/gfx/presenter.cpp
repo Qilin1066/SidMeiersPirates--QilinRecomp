@@ -178,9 +178,11 @@ std::string lost_reason();  // what the driver says of the loss, if it says anyt
     const bool lost = r == VK_ERROR_DEVICE_LOST || on_lost_device();
     const std::string text = std::string("Vulkan: ") + what + " failed: " + vk_result_text(r) +
                              (lost && r != VK_ERROR_DEVICE_LOST ? ", as the device is lost" : "") + (lost ? lost_reason() : "");
-    if (lost && t_catches != Catches::None) {
-        note_lost();
-        throw DeviceLost{text};
+    // (Of a device that is well, too, in the middle of a run: no memory left for a picture, the screen in another
+    // program's hands for long. Made again, the renderer starts with what there is then; it ended the game.)
+    if (t_catches != Catches::None) {
+        if (lost) note_lost();
+        throw DeviceLost{text, false, !lost};
     }
     stop_run(text);
 }
@@ -226,7 +228,7 @@ namespace {
 // After the caller's own message: ends the run at once, for fatal's reasons
 // (std::exit here, on the render thread, waited for that same thread).
 [[noreturn]] void give_up() {
-    if (t_catches == Catches::AnyFailure) throw DeviceLost{"the graphics card can't show the game's picture"};
+    if (t_catches != Catches::None) throw DeviceLost{"the graphics card can't show the game's picture", false, true};
     std::fflush(stdout);
     std::fflush(stderr);
     qilin::notify_stop("The graphics driver or the window failed, and the game can't go on drawing.");
@@ -389,6 +391,8 @@ public:
     const std::string& device_name() const { return device_name_; }
     const std::vector<std::string>& cards() const { return cards_; }
     const std::string& card_refused() const { return card_refused_; }
+    bool on_processor() const { return software_; }
+    bool hdr_only() const { return swapchain_ && swap_space_ != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; }
     std::string lost_reason() const;
     bool device_lost() const { return ask_fence_ && vkGetFenceStatus(device_, ask_fence_) == VK_ERROR_DEVICE_LOST; }  // (from any thread)
     void present(const Frame& frame, bool shown);
@@ -713,6 +717,7 @@ private:
     std::atomic<size_t> cache_written_{0};  // a hash of the bytes the cache file holds (0: unknown)
     std::string cache_file_;                // config_.pipeline_cache, or this card's own beside it (load_pipeline_cache)
     std::string card_refused_;              // why config_.card doesn't draw (card_refused())
+    bool software_ = false;                 // the processor draws
     VkFence ask_fence_ = VK_NULL_HANDLE;    // never submitted: only asked for its status (device_lost)
     bool given_up_ = false;                 // in destroy(), over a lost device: nothing is waited for or saved
     std::vector<std::string> cards_;        // those that can draw (cards())
@@ -1099,6 +1104,7 @@ bool VulkanPresenter::pick_device(std::span<const VkPhysicalDevice> refused, std
     }
     gpu_ = devices[*chosen];
     queue_family_ = queue_families[*chosen];
+    software_ = cards[*chosen].software;
     {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(gpu_, &props);
@@ -3794,6 +3800,8 @@ public:
     const std::string& device_name() const override { return device_name_; }
     const std::vector<std::string>& cards() const override { return cards_; }
     const std::string& card_refused() const override { return card_refused_; }
+    bool on_processor() const override { return !lost_ && p_->on_processor(); }
+    bool hdr_only() const override { return !lost_ && p_->hdr_only(); }
     void present(const Frame& frame, bool shown) override {
         ++frames_;
         on([&](VulkanPresenter& p) { p.present(frame, shown); });
@@ -3855,6 +3863,7 @@ public:
     bool lost() const override { return lost_; }
     std::string lost_why() const override { return lost_why_; }
     bool lost_elsewhere() const override { return elsewhere_; }
+    bool card_well() const override { return well_; }
     void lose(const std::string& why) override {
         if (lost_) return;
         note_lost();
@@ -3893,7 +3902,7 @@ private:
         max_anisotropy_ = p_->max_anisotropy();
     }
     void lost(const DeviceLost& l) {
-        lost_why_ = l.text, elsewhere_ = l.elsewhere;
+        lost_why_ = l.text, elsewhere_ = l.elsewhere, well_ = l.elsewhere || l.well;
         lost_ = true;  // (last: the game's thread may be looking while another has the presenter)
         qilin::log_error("qilin: the graphics device was lost: %s\n", l.text.c_str());
     }
@@ -3919,7 +3928,7 @@ private:
     uint64_t frames_ = 0;
     uint8_t gamma_[3][256] = {};
     std::atomic<bool> lost_{false};
-    bool gamma_set_ = false, elsewhere_ = false;
+    bool gamma_set_ = false, elsewhere_ = false, well_ = false;
 };
 
 }  // namespace

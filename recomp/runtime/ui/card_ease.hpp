@@ -60,6 +60,11 @@ public:
         return true;
     }
     void restart() { *this = {}; }
+    // The card failed twice in a short while: both, where the player left them to the computer, and for long.
+    void spare(bool size) {
+        *this = {};
+        sixty_ = true, less_ = size ? 1 : 0, long_ = kLongest, settling_ = 2;
+    }
 
     bool sixty() const { return sixty_; }
     uint32_t less() const { return less_; }  // multiples taken off the automatic resolution
