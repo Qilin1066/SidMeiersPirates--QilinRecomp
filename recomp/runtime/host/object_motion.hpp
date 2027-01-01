@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "d3d9_picture_renderer.hpp"
@@ -60,7 +61,7 @@ public:
 private:
     struct Item {
         Facts facts;
-        uint64_t key = 0;
+        uint64_t key = 0, surface = 0;
         uint32_t ordinal = 0;
         pirates::d3d9::DrawCall call;
         draw_copy::Range range;
@@ -84,6 +85,7 @@ private:
         std::unordered_map<uint64_t, uint32_t> ordinals;
         void clear();
     };
+    static uint64_t surface_of(const Facts& facts, const pirates::d3d9::DrawCall& call);
     Picture& now() { return pictures_[current_]; }
     Picture& before() { return pictures_[1 - current_]; }
     const Item* partner(const Item& item);
@@ -97,6 +99,7 @@ private:
     uint32_t current_ = 0;
     uint64_t turn_ = 1;
     draw_copy::Buffers buffers_;
+    std::unordered_set<uint64_t> solid_;  // the surfaces in this picture's depth
     Images images_;
     pirates::d3d9::ImageView depth_;
     std::vector<std::byte> vertex_constants_, pixel_constants_;

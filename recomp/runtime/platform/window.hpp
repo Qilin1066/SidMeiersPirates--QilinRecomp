@@ -7,12 +7,14 @@
 // thread, and the runtime runs the game there.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,6 +72,8 @@ public:
     // The refresh rate of the screen the window is on, in Hz (0: not known).
     float refresh_rate() const;
     static float main_screen_aspect();
+    // That screen's own colours, where its profile has others than an ordinary one's (screen_colours.hpp).
+    std::optional<std::array<float, 9>> screen_colours() const;
 
     // Dispatches this window's events and process-wide events to input
     // and then the hook. The hook can consume keys and buttons. Closing

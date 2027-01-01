@@ -58,6 +58,8 @@ public:
     const DrawingCamera& camera() const { return camera_; }
     // The game draws its whole picture into a texture that is laid over the picture: it has to look the same.
     bool copying() const { return copies_ > 0; }
+    // ... and reads it back, for what stands still behind a question.
+    bool freezing() const { return freezes_; }
     // When the game last took a frame's time.
     clock::Clock::time_point clocked() const { return clocked_; }
 
@@ -84,6 +86,8 @@ private:
     void text(rt::Context& c);
     void clock(rt::Context& c);
     void restore_background(rt::Context& c);
+    void set_background(rt::Context& c, uint32_t colour);
+    void clear_black(rt::Context& c);
     void refresh_cameras(rt::Context& c);
 
     float widen_ = 1;
@@ -98,7 +102,9 @@ private:
     int opens_ = 0;         // such a scene is played (frames)
     float open_view_ = 1, view_ = 1;  // what is asked for there, and what is in force
     int mirrors_ = 0;       // inside kReflection
-    int copies_ = 0;        // inside kDissolve or kGlow
+    int copies_ = 0;        // inside kDissolve, kGlow or kFreeze
+    bool freezes_ = false;  // inside kFreeze
+    bool division_ = false; // the plunder is divided
     bool moved_ = false;    // this message's place was changed: the game's copies are set to the exact one
     bool pointer_ = false;  // and it moves the pointer
     int32_t plane_x_ = 0, plane_y_ = 0;

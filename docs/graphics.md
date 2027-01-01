@@ -35,7 +35,11 @@ With each option at its default, every draw, clear and copy reaches the renderer
 
 The game goes on drawing a 4:3 picture of its own size, and the presenter shows that picture wider. So its cameras have to see more at the sides, and its 2D has to be drawn narrower.
 
-`host/aspect.cpp` widens the frustum when one of the last five functions above reads it, and puts it back when the function returns. Nothing else in the game knows: a mode that copies, compares or animates its camera finds what it put there. Widened are cameras of the picture's own shape: one that draws into a texture (a portrait, a shadow) isn't, but for the water's mirror image, which lies over the picture, and for the game's second drawing of its whole picture at a cut from one view to another (`0x4AB800`, 1024x1024, faded out over the new view) and for a glow (`0x4955D0`). In those the 2D goes where it does in the picture, and black stays beside a page (`GamePicture::before_draw`); the first is made at the render resolution.
+`host/aspect.cpp` widens the frustum when one of the last five functions above reads it, and puts it back when the function returns. Nothing else in the game knows: a mode that copies, compares or animates its camera finds what it put there. Widened are cameras of the picture's own shape: one that draws into a texture (a portrait, a shadow) isn't, but for the water's mirror image, which lies over the picture, and for the game's second drawing of its whole picture at a cut from one view to another (`0x4AB800`, 1024x1024, faded out over the new view), for a glow (`0x4955D0`) and for what stands still behind a question or a message (`0x4CDA50`). In those the 2D goes where it does in the picture, and what is beside a page is as in the picture (`GamePicture::finish_copy`).
+
+The last of them is read back and written to a plain texture of 1024x1024. `PictureRenderer::set_frozen` knows that texture again by its pixels and draws the picture itself in its place, as finely as it was rendered; it goes from side to side.
+
+The plunder's division has nothing behind it, and shows the colour the sea was cleared with at a wider picture's rim: there it is cleared black (`GameView::clear_black`).
 
 A picture narrower than 4:3 (5:4, an upright phone) sees as much more above and below instead, and its HUD goes to the top and the bottom. Shapes from 2:5 to 6:1 are filled; Auto is the window's own shape.
 
@@ -74,6 +78,18 @@ Textures with smaller levels that the world is drawn with are sampled with as ma
 
 Textures the game draws into (the ships' mirror images, shadows, portraits; 256 or 512 pixels wide) are made larger by the render resolution's multiple, and their depth with them.
 
+### Finer steps of colour
+
+`fine_colours` gives what the game draws into without alpha (its picture, the sea's mirror and the shadows, which have 5 and 6 bits) 10 bits a colour (`PictureRenderer::set_fine_colors`); what it reads back is as it asked for. FSR 1 and FSR 3 then write half floats. The window takes a 10-bit format where its screen has one. Where it has 8 bits, the level between two is made of both, by a sequence that no two neighbours are near each other in. SMAA's last image follows the picture's; frame generation stays at 8 bits.
+
+### The screen's own colours
+
+`screen_colours` reads the ICC profile of the window's screen (`platform/screen_colours.hpp`). From its red, green and blue the last pass mixes those of an ordinary screen, in light; greys stay as they are. A profile of ordinary colours, or none, changes nothing.
+
+### Films
+
+`enlarged_films` draws the game's `StretchRect` of a film (`FilmEnlarger`): `finer` by a cubic filter that never goes past the four pixels around a place, `cleaner` with the edges of the 8x8 squares and the grain smoothed first, where a pixel differs little from its neighbours.
+
 ### Over the 3D scene
 
 Soft shade in corners and a glow around what is bright (`gfx/d3d9/d3d9_scene_effects.hpp`) are laid over the finished scene, where FSR 3 would take it, before the 2D. The shade is worked out from the scene's depth with the projection most of it is drawn with, at every pixel from 16 places around it, and fades out towards the far plane. What is blended over the scene (smoke) is shaded with what is behind it.
@@ -86,7 +102,7 @@ The draws of the world's camera, up to the first of the 2D's or to where the gam
 
 The programs for it are variants of the draw's own (`Program::motion`): the vertex program places a point twice, and the pixel program drops what the draw's alpha test drops and, for what is blended and not in the depth, what covers less than half. They are made when they are first needed, and kept with the other pipelines. Further back than a quarter of the picture's width counts as a jump, and has the camera's motion.
 
-**What has no motion.** Particles and what adds light are drawn into a second image, of how much they cover. `fsr3_motion.comp` joins it all: the motion, and a mask of where FSR 3's history counts less, up to 0.9. The mask also has the places something fast has just left. FSR 3 sees those by itself for large things, but a sword's blade left a row of copies.
+**What has no motion.** Particles and what adds light are drawn into a second image, of how much they cover. (Not land's own textures, which are added to one another on the same triangles: those are in the depth.) `fsr3_motion.comp` joins it all: the motion, and a mask of where FSR 3's history counts less, up to 0.9. The mask also has the places something fast has just left. FSR 3 sees those by itself for large things, but a sword's blade left a row of copies.
 
 Shadows are not in it: they have the motion of the ground.
 

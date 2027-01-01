@@ -23,6 +23,9 @@ public:
     // size: true when they must be made (again), which the caller does with
     // the device idle (make_images, recorded into cmd).
     bool needs_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) const;
+    // What the output is made in, from the next images on: RGBA8, or RGBA16F for a picture with more than 8 bits a colour.
+    void set_output(VkFormat format) { output_format_ = format; }
+    VkFormat output_format() const { return made_format_; }
     bool has_images() const { return motion_.image || output_.image; }
     void drop_images() { drop(motion_), drop(reactive_), drop(movers_[0]), drop(movers_[1]), drop(output_); }  // with the device idle
     bool make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h);
@@ -61,6 +64,7 @@ private:
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets_;  // one for each submission slot
     Image motion_, reactive_, output_;
+    VkFormat output_format_ = VK_FORMAT_R8G8B8A8_UNORM, made_format_ = VK_FORMAT_UNDEFINED;
     Image movers_[2];  // the depth of what moved by itself, of this frame and the last in turn
     uint32_t mover_ = 0;
     float last_jitter_[2] = {};

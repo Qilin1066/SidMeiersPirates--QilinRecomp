@@ -80,6 +80,10 @@ public:
     [[nodiscard]] bool set_scale(std::uint32_t x, std::uint32_t y);
     [[nodiscard]] std::uint32_t scale_x() const noexcept { return scale_x_; }
     [[nodiscard]] std::uint32_t scale_y() const noexcept { return scale_y_; }
+    // What the guest draws into with 8 bits a color or fewer and no alpha (the picture, the sea's mirror, shadows) has 10
+    // from now on, or again what it asked for. False as above.
+    [[nodiscard]] bool set_fine_colors(bool fine);
+    [[nodiscard]] bool fine_colors() const noexcept { return fine_; }
     void set_anisotropy(std::uint32_t most) noexcept {
         const one_thread::Use use("set_anisotropy");
         anisotropy_ = most;
@@ -102,9 +106,18 @@ public:
     void set_textures(std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> change);
     // Whether the guest is about to draw its whole picture a second time: a target made then is scaled as the picture is.
     void set_copies(std::function<bool()> of_copy) { of_copy_ = std::move(of_copy); }
+    // Asked before the guest reads an image back: the shape of the picture if it is one that is to stand still behind
+    // something, and 0 of any other. The texture the guest then writes the same pixels to shows the picture as finely as
+    // it was drawn.
+    void set_frozen(std::function<float(const ImageView&)> shape) { freezes_ = std::move(shape); }
+    // The shape of the picture that such a texture holds, 0 of any other.
+    [[nodiscard]] static float frozen(const std::shared_ptr<Image>& image) noexcept;
     // Where a film goes that the guest copies over its whole picture: asked for each of its pictures. What of it lies past
     // the picture isn't shown.
     void set_films(std::function<PictureView(const Image&)> place) { film_ = std::move(place); }
+    // Draws a part of such a film in the copy's place, both of them the images of the renderer behind. False: it is copied.
+    using FilmDrawing = std::function<bool(Renderer&, const ImageView& film, const Rect& part, const ImageView& picture, const Rect& place)>;
+    void set_film_drawing(FilmDrawing draw) { film_drawing_ = std::move(draw); }
     // For the next draw, which takes it with it.
     void plan(const DrawPlan& plan) noexcept {
         const one_thread::Use use("plan");
@@ -120,6 +133,8 @@ public:
     [[nodiscard]] bool draws_picture(const DrawCall& call) const noexcept;
     // What is beside `view` in the picture, or above and below it, black; or what is in it, blurred.
     void black_sides(const std::shared_ptr<Image>& picture, const PictureView& view, bool blurred = false);
+    // The same of a texture the picture was drawn into.
+    void copy_sides(const std::shared_ptr<Image>& copy, const PictureView& view, bool blurred);
     // How often the guest wrote the image's first level: a film's grows with each frame.
     [[nodiscard]] static std::uint32_t writes(const std::shared_ptr<Image>& image) noexcept;
     // Whether the rows from one part of its height to another, 0 to 1, were black when it was last written. Known of an
@@ -168,10 +183,17 @@ private:
     [[nodiscard]] static Wrapped& wrapped(const std::shared_ptr<Image>& image) noexcept;
     [[nodiscard]] bool of_picture(const ImageDesc& description) const noexcept;
     [[nodiscard]] std::shared_ptr<Image> make(const ImageDesc& description, bool scaled, std::uint32_t x, std::uint32_t y);
+    [[nodiscard]] bool remake(std::uint32_t x, std::uint32_t y, bool fine);
+    // It isn't of the size or the format that the guest reads and writes.
+    [[nodiscard]] bool differs(const Wrapped& image) const noexcept;
     [[nodiscard]] bool is_picture(const Wrapped& image) const noexcept;
     [[nodiscard]] Rect scaled_rect(const Wrapped& image, const Rect& rect) const noexcept;
     [[nodiscard]] Box place(const Wrapped& target, const Box& game, const PictureView& view) const noexcept;
     [[nodiscard]] std::shared_ptr<Image> plain_copy(const Wrapped& image);
+    void fill_sides(const std::shared_ptr<Image>& image, std::int32_t width, std::int32_t height, const PictureView& view, bool blurred);
+    void freeze(const Wrapped& image, std::span<const std::byte> bytes, float shape);
+    [[nodiscard]] bool same_as_frozen(const ImageDesc& description, const ImageRegion& region, std::span<const std::byte> bytes,
+                                      std::uint32_t row_pitch) const;
     void take_targets(const Targets& from);
     const std::shared_ptr<Image>& drawn_texture(const std::shared_ptr<Image>& texture, bool scene, SamplerState& sampler);
     void refine(SamplerState& sampler, const Image& texture) const noexcept;
@@ -181,6 +203,7 @@ private:
     std::uint32_t height_{};
     std::uint32_t scale_x_{1};
     std::uint32_t scale_y_{1};
+    bool fine_{};
     std::uint32_t anisotropy_{1};
     std::optional<SceneTarget> scene_;
     SceneTap* tap_{};
@@ -194,6 +217,16 @@ private:
     std::vector<std::weak_ptr<Wrapped>> scaled_;
     std::function<bool()> of_copy_;
     std::function<PictureView(const Image&)> film_;
+    FilmDrawing film_drawing_;
+    std::function<float(const ImageView&)> freezes_;
+    struct Frozen { // The last picture read back to stand still, until it is written to its texture.
+        float shape{};
+        std::uint32_t width{};
+        std::uint32_t height{};
+        std::vector<std::uint32_t> some; // Of its pixels, as the guest got them.
+        std::shared_ptr<Image> image;    // As it was drawn; none at the guest's own size.
+    };
+    Frozen frozen_;
     DrawCall call_; // The last draw as it was passed on: shared pointers are only counted when they change.
     std::uint32_t held_{}; // Its textures that are set, a bit each.
     std::vector<std::byte> scratch_;

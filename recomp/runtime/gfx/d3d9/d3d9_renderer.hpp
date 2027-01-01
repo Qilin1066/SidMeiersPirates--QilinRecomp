@@ -13,6 +13,9 @@
 // carry the unmodified D3D9 constants. Results are raw 32-bit HRESULTs unless stated otherwise.
 namespace pirates::d3d9 {
 
+// No format of the guest's: 10 bits a color and no alpha, for what it draws into with fewer.
+inline constexpr std::uint32_t fine_color_format = 0x30315851; // 'QX10'
+
 inline constexpr std::size_t texture_stages = 8;
 inline constexpr std::size_t pixel_samplers = 16;
 inline constexpr std::size_t vertex_streams = 16;

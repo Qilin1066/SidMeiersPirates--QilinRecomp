@@ -5,6 +5,7 @@
 #include "input.hpp"
 #include "log.hpp"
 #include "power_saving.hpp"
+#include "screen_colours.hpp"
 #include "screen_rest.hpp"
 
 #if defined(_WIN32)
@@ -454,6 +455,15 @@ float desktop_aspect(SDL_DisplayID display) {
 }  // namespace
 
 float Window::screen_aspect() const { return desktop_aspect(SDL_GetDisplayForWindow(window_)); }
+
+std::optional<std::array<float, 9>> Window::screen_colours() const {
+    size_t size = 0;
+    void* const profile = SDL_GetWindowICCProfile(window_, &size);
+    if (!profile) return std::nullopt;
+    const auto colours = platform::screen_colours({static_cast<const std::byte*>(profile), size});
+    SDL_free(profile);
+    return colours;
+}
 
 float Window::refresh_rate() const {
     if (const float pretended = pretended_refresh_; pretended > 0) return pretended;

@@ -141,7 +141,8 @@ void Inputs::drop(Image& im) {
 }
 
 bool Inputs::needs_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) const {
-    return motion_.width != render_w || motion_.height != render_h || output_.width != out_w || output_.height != out_h;
+    return motion_.width != render_w || motion_.height != render_h || output_.width != out_w || output_.height != out_h ||
+           made_format_ != output_format_;
 }
 
 bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) {
@@ -150,10 +151,11 @@ bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render
         !make(reactive_, VK_FORMAT_R8_UNORM, kReactiveUsage, render_w, render_h) ||
         !make(movers_[0], VK_FORMAT_R32_SFLOAT, kMoversUsage, render_w, render_h) ||
         !make(movers_[1], VK_FORMAT_R32_SFLOAT, kMoversUsage, render_w, render_h) ||
-        !make(output_, VK_FORMAT_R8G8B8A8_UNORM, kOutputUsage, out_w, out_h)) {
+        !make(output_, output_format_, kOutputUsage, out_w, out_h)) {
         drop_images();
         return false;
     }
+    made_format_ = output_format_;
     // All in GENERAL from now on, as the upscaler takes them.
     const VkImage images[5] = {motion_.image, reactive_.image, movers_[0].image, movers_[1].image, output_.image};
     moved_before_ = false;

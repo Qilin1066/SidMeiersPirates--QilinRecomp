@@ -176,6 +176,90 @@ ProgramRef make_glow() {
     return done(c, block, ProgramStage::pixel, 1, 0x7368616465000004u);
 }
 
+// What is fetched of a film, held within it. Constants: its size and where its part begins in it; where that goes, and
+// how many of its pixels one of the picture's is.
+struct Film {
+    explicit Film(Code& code) : c(code), block(code, 1) {
+        const auto member = block.add(Slot::floats, 2);
+        image = c.b.op(op::Image, c.b.t_image2d(), {c.b.load(c.b.t_sampler2d(), c.b.sampler(c.b.t_sampler2d(), 0, 2))});
+        size = block.load(member, 0);
+        where = block.load(member, 1);
+        at = c.xy(c.load(c.builtin(spv::Storage::Input, c.v4, spv::builtin::FragCoord), 4));
+    }
+    Val fetch(Val place) {
+        const auto inside = c.call(glsl::FMax, c.call(glsl::FMin, place, c.sub(c.xy(size), c.num(0.5f))), c.num(0.5f, 2));
+        const Id texel = c.b.op(op::ConvertFToS, c.b.t_ivec(2), {inside.id});
+        return c.xyz({c.b.op(op::ImageFetch, c.v4, {image, texel, 2, c.b.c_int(0)}), 4});
+    }
+    ProgramRef done(std::uint64_t identity) { return pirates::d3d9::done(c, block, ProgramStage::pixel, 1, identity); }
+
+    Code& c;
+    Uniforms block;
+    Id image{};
+    Val size, where, at;
+};
+
+ProgramRef make_clean() {
+    Code c(ProgramStage::pixel);
+    Film film(c);
+    const auto here = film.fetch(film.at);
+    // More at the sides of its squares of eight by eight.
+    const auto in_square = c.sub(c.add(film.at, c.pick(film.size, 0x0e, 2)),
+                                 c.mul(c.call(glsl::Floor, c.mul(c.add(film.at, c.pick(film.size, 0x0e, 2)), c.num(0.125f))), c.num(8)));
+    const auto from_side = c.sub(c.num(4), c.call(glsl::FAbs, c.sub(in_square, c.num(4)))); // 0.5 at it, 3.5 in the middle
+    const auto nearest = c.call(glsl::FMin, c.lane(from_side, 0), c.lane(from_side, 1));
+    const auto beside = c.saturate(c.sub(c.num(1.75f), nearest));
+    const auto least = c.div(c.num(1), c.mix(c.num(8.0f / 255), c.num(20.0f / 255), beside));
+    Val sum = here;
+    Val weights = c.num(1);
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            if (!x && !y) {
+                continue;
+            }
+            const auto there = film.fetch(c.add(film.at, c.vec({static_cast<float>(x), static_cast<float>(y)})));
+            const auto apart = c.call(glsl::FAbs, c.sub(there, here));
+            const auto most = c.call(glsl::FMax, c.lane(apart, 0), c.call(glsl::FMax, c.lane(apart, 1), c.lane(apart, 2)));
+            const auto like = c.saturate(c.sub(c.num(1), c.mul(most, least)));
+            const auto weight = c.mul(c.mul(like, like), c.num(std::exp(-static_cast<float>(x * x + y * y) / 4)));
+            sum = c.add(sum, c.mul(weight, there));
+            weights = c.add(weights, weight);
+        }
+    }
+    c.store(c.output(0), c.join({c.div(sum, weights), c.num(1)}));
+    return film.done(0x7368616465000005u);
+}
+
+ProgramRef make_enlarge() {
+    Code c(ProgramStage::pixel);
+    Film film(c);
+    const auto place = c.sub(c.mul(c.sub(film.at, c.xy(film.where)), c.pick(film.where, 0x0e, 2)), c.num(0.5f));
+    const auto first = c.call(glsl::Floor, place);
+    const auto part = c.sub(place, first);
+    // The cubic through its two middle values, with the slopes of their neighbours.
+    const auto square = c.mul(part, part), cube = c.mul(square, part);
+    const std::array<Val, 4> parts{
+        c.mul(c.num(0.5f), c.sub(c.sub(c.mul(c.num(2), square), cube), part)),
+        c.mul(c.num(0.5f), c.add(c.sub(c.mul(c.num(3), cube), c.mul(c.num(5), square)), c.num(2))),
+        c.mul(c.num(0.5f), c.add(c.sub(c.mul(c.num(4), square), c.mul(c.num(3), cube)), part)),
+        c.mul(c.num(0.5f), c.sub(cube, square))};
+    Val sum{}, low{}, high{};
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const auto texel = film.fetch(c.add(first, c.vec({static_cast<float>(x) - 0.5f, static_cast<float>(y) - 0.5f})));
+            const auto weight = c.mul(c.lane(parts[static_cast<std::size_t>(x)], 0), c.lane(parts[static_cast<std::size_t>(y)], 1));
+            const auto add = c.mul(weight, texel);
+            sum = sum.id ? c.add(sum, add) : add;
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+                low = low.id ? c.call(glsl::FMin, low, texel) : texel;
+                high = high.id ? c.call(glsl::FMax, high, texel) : texel;
+            }
+        }
+    }
+    c.store(c.output(0), c.join({c.call(glsl::FMax, c.call(glsl::FMin, sum, high), low), c.num(1)}));
+    return film.done(0x7368616465000006u);
+}
+
 // A draw of the one triangle into the first pixels of a target.
 DrawCall over(const ImageView& target, std::uint32_t width, std::uint32_t height, const ProgramRef& vertex,
               const ProgramRef& pixel, std::span<const float> constants) {
@@ -270,6 +354,40 @@ bool SceneGlow::draw(Renderer& renderer, const ImageView& color, std::uint32_t w
     call.output.blend = true;
     call.output.source_blend = call.output.destination_blend = one;
     call.output.color_write = 7;
+    return !renderer.draw(call);
+}
+
+bool FilmEnlarger::draw(Renderer& renderer, const ImageView& film, const Rect& part, const ImageView& picture, const Rect& place,
+                        bool clean) {
+    constexpr std::uint32_t solid = 22; // D3DFMT_X8R8G8B8
+    const auto wide = part.right - part.left, high = part.bottom - part.top;
+    const auto across = place.right - place.left, down = place.bottom - place.top;
+    if (wide <= 0 || high <= 0 || across < wide || down < high || (across == wide && down == high && !clean)) return false;
+    const auto width = static_cast<std::uint32_t>(wide), height = static_cast<std::uint32_t>(high);
+    for (std::size_t i = 0; i < (clean ? 2u : 1u); ++i) {
+        auto& image = images_[i].image;
+        if (image && image->description().width == width && image->description().height == height) continue;
+        image = renderer.create_image({.width = width, .height = height, .format = solid, .render_target = true});
+        if (!image) return false;
+    }
+    if (renderer.copy_image(film, part, images_[0], {0, 0, wide, high}, CopyFilter::point)) return false;
+    if (!vertex_) vertex_ = make_vertex();
+    if (!enlarge_) enlarge_ = make_enlarge();
+    const auto w = static_cast<float>(wide), h = static_cast<float>(high);
+    if (clean) {
+        if (!clean_) clean_ = make_clean();
+        const std::array<float, 8> numbers{w, h, static_cast<float>(part.left), static_cast<float>(part.top), 0, 0, 1, 1};
+        auto call = over(images_[1], width, height, vertex_, clean_, numbers);
+        call.textures[0] = images_[0].image;
+        if (renderer.draw(call)) return false;
+    }
+    const std::array<float, 8> numbers{w, h, 0, 0, static_cast<float>(place.left), static_cast<float>(place.top),
+                                       w / static_cast<float>(across), h / static_cast<float>(down)};
+    auto call = over(picture, static_cast<std::uint32_t>(across), static_cast<std::uint32_t>(down), vertex_, enlarge_, numbers);
+    call.viewport.x = static_cast<std::uint32_t>(place.left);
+    call.viewport.y = static_cast<std::uint32_t>(place.top);
+    call.scissor = place;
+    call.textures[0] = images_[clean ? 1 : 0].image;
     return !renderer.draw(call);
 }
 

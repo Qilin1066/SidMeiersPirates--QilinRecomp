@@ -167,6 +167,25 @@ void covers() {
     s.call.output.source_blend = s.call.output.destination_blend = 2;  // light
     s.draw(1, 10);
     CHECK(s.end().cover && s.renderer.draws.size() == 1 && s.renderer.draws[0].output.color_write == 7);
+    // One more texture added to land that is in the depth covers nothing; other triangles over it do.
+    const auto added = s.call.output;
+    s.identity = 7;
+    s.call.output = {};
+    s.draw(2, 10);
+    s.call.output = added;
+    s.draw(2, 10);
+    CHECK(!s.end().cover.image);
+    s.call.output = {};
+    s.draw(2, 10);
+    s.call.output = added, s.call.first = 3;
+    s.draw(2, 10);
+    CHECK(s.end().cover.image != nullptr);
+    s.identity = 0, s.call.first = 0;  // (without a buffer nothing says they are the same)
+    s.call.output = {};
+    s.draw(2, 10);
+    s.call.output = added;
+    s.draw(2, 10);
+    CHECK(s.end().cover.image != nullptr);
 }
 
 // A buffer that goes, or is written anew, between two pictures.

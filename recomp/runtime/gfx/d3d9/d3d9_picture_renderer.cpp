@@ -20,6 +20,8 @@ constexpr std::uint32_t clear_target = 1;           // D3DCLEAR_TARGET
 constexpr std::uint32_t linear = 2;                 // D3DTEXF_LINEAR
 constexpr std::uint32_t anisotropic = 3;            // D3DTEXF_ANISOTROPIC
 constexpr std::uint32_t most_beside = 1024;        // A texture drawn to, no larger, grows with the picture.
+constexpr std::uint32_t a8r8g8b8 = 21;
+constexpr std::uint32_t x8r8g8b8 = 22;
 constexpr std::uint32_t most_writes = 8;            // A texture written more often than that is a film or a canvas.
 
 // Names of texture packs are made of it: a file format, the same everywhere (as the sisters' pack_bytes_hash).
@@ -62,8 +64,6 @@ std::array<float, 2> whole_part(float from, float part, float pixels) noexcept {
 // Which rows of what is written are black, or as near to it as a film's packing leaves them.
 void note_dark_rows(std::vector<bool>& dark, const ImageDesc& image, const ImageRegion& region,
                     std::span<const std::byte> bytes, std::uint32_t row_pitch) {
-    constexpr std::uint32_t x8r8g8b8 = 22;
-    constexpr std::uint32_t a8r8g8b8 = 21;
     constexpr std::uint32_t r5g6b5 = 23;
     constexpr int near_black = 24;
     dark.resize(image.height);
@@ -106,6 +106,8 @@ public:
     std::uint64_t change_epoch{};   // When that was asked for.
     std::shared_ptr<Image> levelled; // Itself with smaller levels, which it lacks, for the scene.
     std::uint64_t levels_epoch{};
+    std::shared_ptr<Image> frozen;  // The picture it holds, as it was drawn.
+    float frozen_shape{};
     std::uint64_t hash{};
     std::uint32_t writes{};
     std::vector<bool> dark;         // Its rows, from its second writing on.
@@ -135,6 +137,10 @@ bool PictureRenderer::dark(const Image& image, float from, float to) noexcept {
 
 std::shared_ptr<Image> PictureRenderer::inner(const std::shared_ptr<Image>& image) noexcept {
     return image ? wrapped(image).image : nullptr;
+}
+
+float PictureRenderer::frozen(const std::shared_ptr<Image>& image) noexcept {
+    return image ? wrapped(image).frozen_shape : 0.0f;
 }
 
 std::uint32_t PictureRenderer::writes(const std::shared_ptr<Image>& image) noexcept {
@@ -185,6 +191,10 @@ std::shared_ptr<Image> PictureRenderer::make(const ImageDesc& description, bool 
     if (scaled) {
         real.width *= x;
         real.height *= y;
+        constexpr std::uint32_t x1r5g5b5 = 24;
+        if (fine_ && real.render_target && real.format >= x8r8g8b8 && real.format <= x1r5g5b5) {
+            real.format = fine_color_format;
+        }
     }
     return inner_.create_image(real);
 }
@@ -194,15 +204,32 @@ bool PictureRenderer::set_scale(std::uint32_t x, std::uint32_t y) {
     if (!x || !y || (x == scale_x_ && y == scale_y_)) {
         return x && y;
     }
+    return remake(x, y, fine_);
+}
+
+bool PictureRenderer::set_fine_colors(bool fine) {
+    const one_thread::Use use("PictureRenderer::set_fine_colors");
+    return fine == fine_ || remake(scale_x_, scale_y_, fine);
+}
+
+bool PictureRenderer::differs(const Wrapped& image) const noexcept {
+    return image.scaled && (scale_x_ != 1 || scale_y_ != 1 || (scene_ && !image.sampled.load(std::memory_order_relaxed)) ||
+                            image.image->description().format != image.description().format);
+}
+
+bool PictureRenderer::remake(std::uint32_t x, std::uint32_t y, bool fine) {
+    const bool was_fine = std::exchange(fine_, fine);
     std::erase_if(scaled_, [](const auto& image) { return image.expired(); });
     std::vector<std::pair<std::shared_ptr<Wrapped>, std::shared_ptr<Image>>> made;
     for (const auto& weak : scaled_) {
         auto image = weak.lock();
-        if (!image) {
+        // (With the size as it is only what is drawn into changes.)
+        if (!image || (x == scale_x_ && y == scale_y_ && image->description().depth_stencil)) {
             continue;
         }
         auto real = make(image->description(), true, x, y);
         if (!real) {
+            fine_ = was_fine;
             return false;
         }
         made.emplace_back(std::move(image), std::move(real));
@@ -293,13 +320,70 @@ std::shared_ptr<Image> PictureRenderer::plain_copy(const Wrapped& image) {
     return copy;
 }
 
+namespace {
+constexpr std::uint32_t frozen_step = 61; // Between the pixels a picture is known again by, across and down.
+
+// (Their colour: the guest sets the alpha.)
+template <typename Take> void some_pixels(std::span<const std::byte> bytes, std::uint32_t width, std::uint32_t height,
+                                          std::size_t pitch, Take take) {
+    for (std::uint32_t y = 0; y < height; y += frozen_step) {
+        for (std::uint32_t x = 0; x < width; x += frozen_step) {
+            std::uint32_t pixel{};
+            const auto at = y * pitch + x * sizeof pixel;
+            if (at + sizeof pixel <= bytes.size()) {
+                std::memcpy(&pixel, bytes.data() + at, sizeof pixel);
+            }
+            take(pixel & 0xffffffu);
+        }
+    }
+}
+} // namespace
+
+// What the guest reads back of its picture, to show it again from a texture of its own.
+void PictureRenderer::freeze(const Wrapped& image, std::span<const std::byte> bytes, float shape) {
+    const auto& description = image.description();
+    frozen_ = {};
+    if (description.format != a8r8g8b8 && description.format != x8r8g8b8) {
+        return;
+    }
+    frozen_.shape = shape;
+    frozen_.width = description.width;
+    frozen_.height = description.height;
+    some_pixels(bytes, frozen_.width, frozen_.height, std::size_t{frozen_.width} * 4,
+                [&](std::uint32_t pixel) { frozen_.some.push_back(pixel); });
+    if (!image.scaled || scale_x_ * scale_y_ == 1) {
+        return;
+    }
+    auto real = image.image->description();
+    real.format = x8r8g8b8; // (Solid: what the target's alpha has is the scene's.)
+    const Rect whole{0, 0, static_cast<std::int32_t>(real.width), static_cast<std::int32_t>(real.height)};
+    auto copy = inner_.create_image(real);
+    if (copy && !inner_.copy_image({image.image}, whole, {copy}, whole, CopyFilter::point)) {
+        frozen_.image = std::move(copy);
+    }
+}
+
+bool PictureRenderer::same_as_frozen(const ImageDesc& description, const ImageRegion& region, std::span<const std::byte> bytes,
+                                     std::uint32_t row_pitch) const {
+    if (frozen_.some.empty() || description.width != frozen_.width || description.height != frozen_.height ||
+        (description.format != a8r8g8b8 && description.format != x8r8g8b8) || region.left || region.top ||
+        region.width < description.width || region.height < description.height) {
+        return false;
+    }
+    bool same = true;
+    std::size_t k = 0;
+    some_pixels(bytes, frozen_.width, frozen_.height, row_pitch,
+                [&](std::uint32_t pixel) { same = same && pixel == frozen_.some[k++]; });
+    return same;
+}
+
 std::uint32_t PictureRenderer::write_image(const ImageView& destination, const ImageRegion& region,
                                            std::span<const std::byte> bytes, std::uint32_t row_pitch,
                                            std::uint32_t slice_pitch) {
     const one_thread::Use use("PictureRenderer::write_image");
     auto& image = wrapped(destination.image);
     const auto& description = image.description();
-    if (image.scaled && (scale_x_ != 1 || scale_y_ != 1 || (scene_ && !image.sampled.load(std::memory_order_relaxed)))) {
+    if (differs(image)) {
         const auto copy = plain_copy(image);
         if (!copy) {
             return not_available;
@@ -320,6 +404,13 @@ std::uint32_t PictureRenderer::write_image(const ImageView& destination, const I
         image.change_epoch = 0;
         image.levelled = nullptr;
         image.levels_epoch = 0;
+        image.frozen = nullptr;
+        image.frozen_shape = 0;
+        if (same_as_frozen(description, region, bytes, row_pitch)) {
+            image.frozen = std::move(frozen_.image);
+            image.frozen_shape = frozen_.shape;
+            frozen_ = {};
+        }
         if (image.writes > 1) {
             note_dark_rows(image.dark, description, region, bytes, row_pitch);
         }
@@ -350,11 +441,18 @@ std::uint32_t PictureRenderer::write_image(const ImageView& destination, const I
 std::uint32_t PictureRenderer::read_image(const ImageView& source, std::span<std::byte> tight_bytes) {
     const one_thread::Use use("PictureRenderer::read_image");
     const auto& image = wrapped(source.image);
-    if (image.scaled && (scale_x_ != 1 || scale_y_ != 1 || (scene_ && !image.sampled.load(std::memory_order_relaxed)))) {
+    const float shape = freezes_ ? freezes_(source) : 0.0f;
+    std::uint32_t status{};
+    if (differs(image)) {
         const auto copy = plain_copy(image);
-        return copy ? inner_.read_image({copy}, tight_bytes) : not_available;
+        status = copy ? inner_.read_image({copy}, tight_bytes) : not_available;
+    } else {
+        status = inner_.read_image(inner(source), tight_bytes);
     }
-    return inner_.read_image(inner(source), tight_bytes);
+    if (shape > 0 && !status) {
+        freeze(image, tight_bytes, shape);
+    }
+    return status;
 }
 
 std::uint32_t PictureRenderer::copy_image(const ImageView& source, const Rect& source_rect,
@@ -367,7 +465,7 @@ std::uint32_t PictureRenderer::copy_image(const ImageView& source, const Rect& s
     const Rect whole{0, 0, static_cast<std::int32_t>(width_), static_cast<std::int32_t>(height_)};
     if (film_ && !film.scaled && !film.description().render_target && is_picture(wrapped(destination.image)) &&
         destination_rect == whole) {
-        if (const auto view = film_(film); view != PictureView{}) {
+        if (const auto view = film_(film); view != PictureView{} || film_drawing_) {
             const auto place = [](float at, float size, std::int32_t& first, std::int32_t& last, std::int32_t& to_first,
                                   std::int32_t& to_last) {
                 const auto pixels = static_cast<float>(to_last - to_first);
@@ -386,6 +484,9 @@ std::uint32_t PictureRenderer::copy_image(const ImageView& source, const Rect& s
             };
             place(view.x, view.width, from.left, from.right, to.left, to.right);
             place(view.y, view.height, from.top, from.bottom, to.top, to.bottom);
+            if (film_drawing_ && film_drawing_(inner_, inner(source), from, inner(destination), to)) {
+                return 0;
+            }
             return inner_.copy_image(inner(source), from, inner(destination), to, CopyFilter::linear);
         }
     }
@@ -474,8 +575,22 @@ void PictureRenderer::black_sides(const std::shared_ptr<Image>& picture, const P
     if (!picture || !is_picture(wrapped(picture))) {
         return;
     }
-    const auto width = static_cast<std::int32_t>(width_ * scale_x_);
-    const auto height = static_cast<std::int32_t>(height_ * scale_y_);
+    fill_sides(wrapped(picture).image, static_cast<std::int32_t>(width_ * scale_x_), static_cast<std::int32_t>(height_ * scale_y_),
+               view, blurred);
+}
+
+void PictureRenderer::copy_sides(const std::shared_ptr<Image>& copy, const PictureView& view, bool blurred) {
+    const one_thread::Use use("PictureRenderer::copy_sides");
+    if (!copy || !copy->description().render_target) {
+        return;
+    }
+    const auto& real = wrapped(copy).image;
+    fill_sides(real, static_cast<std::int32_t>(real->description().width), static_cast<std::int32_t>(real->description().height),
+               view, blurred);
+}
+
+void PictureRenderer::fill_sides(const std::shared_ptr<Image>& image, std::int32_t width, std::int32_t height,
+                                 const PictureView& view, bool blurred) {
     const bool tall = view.height < 1;
     const auto part = tall ? whole_part(view.y, view.height, static_cast<float>(height))
                            : whole_part(view.x, view.width, static_cast<float>(width));
@@ -485,7 +600,6 @@ void PictureRenderer::black_sides(const std::shared_ptr<Image>& picture, const P
                            tall ? Rect{0, to, width, height} : Rect{to, 0, width, height}};
     release_call();
     if (blurred) {
-        const auto& image = wrapped(picture).image;
         const Rect page{tall ? 0 : from, tall ? from : 0, tall ? width : to, tall ? to : height};
         if (blurred_.fill(inner_, image, {0, 0, width, height}, page, sides)) {
             return;
@@ -493,7 +607,7 @@ void PictureRenderer::black_sides(const std::shared_ptr<Image>& picture, const P
     } else {
         blurred_.release();
     }
-    call_.targets.color[0].image = wrapped(picture).image;
+    call_.targets.color[0].image = image;
     (void)inner_.clear(call_.targets, sides, clear_target, 0xff000000u, 1.0f, 0);
     release_call();
 }
@@ -503,6 +617,9 @@ const std::shared_ptr<Image>& PictureRenderer::drawn_texture(const std::shared_p
     auto& image = wrapped(texture);
     if (!image.sampled.load(std::memory_order_relaxed)) {
         image.sampled.store(true, std::memory_order_relaxed);
+    }
+    if (image.frozen) {
+        return image.frozen;
     }
     if (change_ && image.hash && image.change_epoch != change_epoch_) {
         auto change = change_(inner_, {image.description(), image.hash}, {image.image});

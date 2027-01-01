@@ -75,6 +75,7 @@ std::optional<FormatInfo> format_info(std::uint32_t format) noexcept {
     case 115: return color(8);       // G32R32F
     case 116: return color(16, true); // A32B32G32R32F
     case 117: return color(2);       // CxV8U8
+    case fine_color_format: return color(4);
     case four_cc('U', 'Y', 'V', 'Y'):
     case four_cc('Y', 'U', 'Y', '2'):
     case four_cc('R', 'G', 'B', 'G'):

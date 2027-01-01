@@ -33,6 +33,7 @@
 // built with different ones. Handles are void* (dispatchable) or uint64_t.
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -134,6 +135,11 @@ struct Picture {
     float sepia = 0;                   // 0..1, towards the brown of an old print
     // Sharpened at the size it is drawn at, where FSR doesn't: 0 not, above it as `sharpness`.
     float sharpening = 0;
+    // Frames come with 10 bits a colour: the window takes as many where its screen has them, and where it has 8 the
+    // levels between two are mixed out of both (a pattern finer than the eye sees), so that skies have no steps.
+    bool fine_colours = false;
+    // The screen's own red, green and blue: what light of theirs gives an ordinary screen's (rows; platform/screen_colours.hpp).
+    std::array<float, 9> screen{1, 0, 0, 0, 1, 0, 0, 0, 1};
     bool operator==(const Picture&) const = default;
 };
 

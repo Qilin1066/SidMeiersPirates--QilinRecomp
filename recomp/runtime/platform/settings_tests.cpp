@@ -2,7 +2,9 @@
 // there, and a line that can't be read is named and left at its default.
 // No window, no game files.
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -27,6 +29,7 @@
 #include "file_store.hpp"
 #include "path.hpp"
 #include "quick_choice.hpp"
+#include "screen_colours.hpp"
 #include "settings.hpp"
 
 using namespace qilin::platform;
@@ -75,7 +78,33 @@ bool has(const std::string& text, const char* what) { return text.find(what) != 
 
 }  // namespace
 
+// A screen's profile with its three colours, each as X, Y and Z.
+std::vector<std::byte> profile_of(const std::array<std::array<double, 3>, 3>& colours) {
+    std::vector<std::byte> p(128 + 4 + 3 * 12 + 3 * 20);
+    const auto put = [&](size_t at, uint32_t v) {
+        for (size_t k = 0; k < 4; ++k) p[at + k] = std::byte(v >> (24 - 8 * k));
+    };
+    put(16, 0x52474220), put(36, 0x61637370), put(128, 3);
+    for (size_t k = 0; k < 3; ++k) {
+        const size_t at = 168 + 20 * k;
+        put(132 + 12 * k, std::array{0x7258595Au, 0x6758595Au, 0x6258595Au}[k]), put(136 + 12 * k, uint32_t(at)), put(140 + 12 * k, 20);
+        put(at, 0x58595A20);
+        for (size_t n = 0; n < 3; ++n) put(at + 8 + 4 * n, uint32_t(int32_t(std::lround(colours[k][n] * 65536))));
+    }
+    return p;
+}
+
 int main() {
+    {  // Display P3 shows less of its own red for an ordinary one; an ordinary screen has nothing to change.
+        const auto wide = profile_of({{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}});
+        const auto rows = screen_colours(wide);
+        CHECK(rows.has_value());
+        const std::array<float, 9> wanted{0.8225f, 0.1774f, 0, 0.0332f, 0.9669f, 0, 0.0171f, 0.0724f, 0.9108f};
+        for (size_t k = 0; rows && k < 9; ++k) CHECK(std::fabs((*rows)[k] - wanted[k]) < 0.002f);
+        for (size_t k = 0; rows && k < 3; ++k) CHECK(std::fabs((*rows)[3 * k] + (*rows)[3 * k + 1] + (*rows)[3 * k + 2] - 1) < 1e-5f);
+        CHECK(!screen_colours(profile_of({{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}})));
+        for (const size_t part : {size_t(0), size_t(100), size_t(131), size_t(150), wide.size() - 1}) CHECK(!screen_colours(std::span(wide).first(part)));
+    }
     {
         std::vector<std::string> warnings;
         Settings s = parse_settings("[ sound ]\nvolume = +20\nvolume = -4294967276\n[display]\naspect = 16 : 9\n", warnings);
@@ -161,7 +190,7 @@ int main() {
         for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =", "scanlines =", "mask =",
                                 "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "dump_textures =", "aspect =", "resolution =", "hud =", "rumble =",
                                 "hud_placement =", "hud_inset_x =", "hud_inset_y =", "hud_size =", "open_view =", "beside_pages =", "volume =", "language =", "pointer_speed =",
-                                "graphics_card =", "pause_asleep =", "texture_levels =", "texture_detail =", "texture_enlarging =", "corner_shade =", "glow =",
+                                "graphics_card =", "pause_asleep =", "texture_levels =", "texture_detail =", "texture_enlarging =", "corner_shade =", "glow =", "fine_colours =", "screen_colours =", "enlarged_films =",
                                 "warmth =", "sepia =", "sharpening =", "colour_aid_strength =", "screenshot_large =", "screenshot_hud ="})
             CHECK(has(text, key));
         // Every control of the Xbox controller has a line, and the defaults give the keyboard the face buttons.
@@ -189,6 +218,7 @@ int main() {
         s.anisotropy = 16;
         s.texture_packs = false, s.dump_textures = true;
         s.texture_levels = true, s.texture_detail = 2, s.texture_enlarging = Settings::TextureEnlarging::All;
+        s.fine_colours = s.screen_colours = true, s.films = Settings::Films::Cleaner;
         s.corner_shade = 1, s.glow = 30, s.warmth = -20, s.sepia = 15, s.sharpening = 60, s.colour_aid_strength = 40;
         s.screenshot_large = true, s.screenshot_hud = false;
         s.aspect_w = 21, s.aspect_h = 9;
@@ -224,6 +254,7 @@ int main() {
         CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16);
         CHECK(!b.texture_packs && b.dump_textures);
         CHECK(b.texture_levels && b.texture_detail == 2 && b.texture_enlarging == Settings::TextureEnlarging::All);
+        CHECK(b.fine_colours && b.screen_colours && b.films == Settings::Films::Cleaner);
         CHECK(b.corner_shade == 1 && b.glow == 30 && b.warmth == -20 && b.sepia == 15 && b.sharpening == 60 && b.colour_aid_strength == 40);
         CHECK(b.screenshot_large && !b.screenshot_hud);
         CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
@@ -425,6 +456,7 @@ int main() {
         changed.vsync = changed.low_latency = changed.texture_packs = false, changed.performance_overlay = changed.dump_textures = true;
         changed.frame_rate = Settings::FrameRate::Unlimited, changed.anisotropy = 8, changed.aspect_w = 16, changed.aspect_h = 9;
         changed.texture_levels = changed.screenshot_large = true, changed.texture_detail = 1, changed.texture_enlarging = Settings::TextureEnlarging::Flat;
+        changed.fine_colours = changed.screen_colours = true, changed.films = Settings::Films::Finer;
         changed.corner_shade = 2, changed.glow = changed.sepia = changed.sharpening = changed.colour_aid_strength = 9, changed.warmth = 5, changed.screenshot_hud = false;
         changed.resolution = 2, changed.hud = Settings::Hud::Middle, changed.hud_placement = Settings::HudPlacement::Custom;
         changed.hud_inset_x = changed.hud_inset_y = 3;

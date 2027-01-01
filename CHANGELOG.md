@@ -11,6 +11,7 @@ To be 0.1.0, the first version of the recompiled game.
 - Vulkan 1.3 graphics, and the game's own films, sound and music.
 - A settings menu in the game (F1, or Back and Start on a controller), in five languages.
 - Pictures of any shape from an upright phone's to three screens in a row, which show more at the sides or above and below, with the HUD at the edges, in the middle or stretched, and as large as you like. Beside pages and films it is black, or the page itself, blurred.
+- Finer steps of colour (10 bits, no bands in the sky), films enlarged by a better filter, and the right colours on a wide-gamut screen: each an option.
 - Higher resolutions, anisotropic filtering, SMAA, AMD FSR 1, and FSR 3 with frame generation.
 - Frame rates above the original's: in the parts of the game that go by steps, pictures are drawn between them, and the game's speed stays as it was.
 - A Play page in the settings menu, all of it off until you choose: speeds and a difficulty for each part of the game, autosaves, a pause key, no films, and word of your food and crew. A Journal page keeps the messages at sea and your own notes.

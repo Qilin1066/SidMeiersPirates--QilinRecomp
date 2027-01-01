@@ -1513,6 +1513,12 @@ void Menu::aspect_combo() {
         resets(&platform::Settings::beside_pages);
     }
     waited(bool(hooks_.beside_pages));
+    if (hooks_.films) {
+        static const char* const kFilms[] = {"Original (the game's own)", "Finer", "Finer, without blocks and grain"};
+        int films = int(s_.films);
+        if (list("Enlarged films", &films, kFilms, 3)) s_.films = platform::Settings::Films(films), changed();
+        resets(&platform::Settings::films);
+    }
     waits(bool(hooks_.resolution));
     if (begin_list("Render resolution", names[std::min<uint32_t>(s_.resolution, 4)].c_str())) {
         for (uint32_t k = 0; k <= 4; ++k)
@@ -1662,6 +1668,11 @@ void Menu::display_page() {
         resets(&platform::Settings::warmth);
         dim_beside("(below 0 bluer, above it redder)");
         percent("Brown of an old print", &platform::Settings::sepia, 0, 100);
+#if !defined(QILIN_MENU_HANDHELD)
+        if (ImGui::Checkbox("By the screen's own colour profile", &s_.screen_colours)) changed();
+        resets(&platform::Settings::screen_colours);
+        dim_beside(s_.screen_colours && !hooks_.screen ? "(this screen's has nothing to change)" : "(for a wide-gamut screen, where all is too strong)");
+#endif
         if (ImGui::Button("Colours as the game's"))
             s_.brightness = s_.contrast = s_.gamma = s_.saturation = 100, s_.warmth = 0, s_.sepia = 0, changed();
         ImGui::TreePop();
@@ -1812,6 +1823,11 @@ void Menu::display_page() {
         int glow = int(s_.glow);
         if (ImGui::SliderInt("Glow of bright things", &glow, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.glow = uint32_t(glow), changed();
         resets(&platform::Settings::glow);
+    }
+    if (hooks_.fine_colours) {
+        if (ImGui::Checkbox("Finer steps of colour", &s_.fine_colours)) changed();
+        resets(&platform::Settings::fine_colours);
+        dim_beside("(no bands in the sky and the haze; 10 bits where the screen has them)");
     }
     if (hooks_.texture_filter) {
         if (ImGui::Checkbox("Less glitter far away", &s_.texture_levels)) changed();

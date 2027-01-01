@@ -392,6 +392,16 @@ void cameras() {
     stf(c, at::kBackground, 0), stf(c, at::kBackground + 4, 0.5f), stf(c, at::kBackground + 8, 1);
     g.after(c, at::kReflection);
     CHECK(ld32(c, renderer + at::kRendererBackground) == 0xFF007FFF);
+    // While the crew is asked about its plunder there is black behind everything, and no longer.
+    const uint32_t frame = c.esp, top = c.esp - 0x1000, background = renderer + at::kRendererBackground;
+    c.esp = top;
+    st32(c, top + 0x24, at::kQuestionFrame), st32(c, top + 0x24 + at::kQuestionReturn, at::kDivisionQuestions[1]);
+    g.after(c, at::kClock);
+    CHECK(ld32(c, background) == 0xFF000000);
+    st32(c, top + 0x24 + at::kQuestionReturn, 0x411BC9);
+    g.after(c, at::kClock);
+    CHECK(ld32(c, background) == 0xFF007FFF);
+    c.esp = frame;
     // ... and a second drawing of the picture, for a cut from one view to another: as wide as the picture.
     for (const uint32_t function : {at::kDissolve, at::kGlow}) {
         CHECK(!g.copying());
@@ -687,7 +697,34 @@ void renderer() {
     inner.full = true;
     CHECK(!r.set_scale(4, 4) && r.scale_x() == 2 && r.scale_y() == 3);
     inner.full = false;
+    {  // The picture read back to stand still behind a question: its texture shows what was drawn, another one what is written.
+        float shape = 2;
+        r.set_frozen([&](const d3d9::ImageView& image) { return image.image == second ? shape : 0.0f; });
+        std::vector<std::byte> pixels(1024 * 1024 * 4, std::byte{70});
+        CHECK(r.read_image({second}, pixels) == 0);
+        const d3d9::ImageRegion all_of{.width = 1024, .height = 1024};
+        const auto still = r.create_image({.width = 1024, .height = 1024, .format = 21}), next = r.create_image({.width = 1024, .height = 1024, .format = 21});
+        auto others = pixels;
+        others[0] = std::byte{1};
+        CHECK(r.write_image({next}, all_of, others, 4096, 4096 * 1024) == 0 && d3d9::PictureRenderer::frozen(next) == 0);
+        for (size_t k = 3; k < pixels.size(); k += 4) pixels[k] = std::byte{255};  // (the game sets the alpha)
+        CHECK(r.write_image({still}, all_of, pixels, 4096, 4096 * 1024) == 0 && d3d9::PictureRenderer::frozen(still) == 2);
+        c.textures[0] = still;
+        CHECK(r.draw(c) == 0 && inner.last.textures[0]->description().width == 2048 && inner.last.textures[0]->description().format == 22);
+        CHECK(r.write_image({still}, all_of, others, 4096, 4096 * 1024) == 0 && d3d9::PictureRenderer::frozen(still) == 0);
+        CHECK(r.draw(c) == 0 && inner.last.textures[0] == d3d9::PictureRenderer::inner(still));
+        c.textures[0] = texture;
+        r.set_frozen(nullptr);
+    }
+    // Ten bits a color for what has no alpha; the guest reads what it asked for.
+    const auto with_alpha = r.create_image({.width = 256, .height = 256, .format = 21, .render_target = true});
+    CHECK(r.set_fine_colors(true) && d3d9::PictureRenderer::inner(color)->description().format == d3d9::fine_color_format && color->description().format == 22);
+    CHECK(d3d9::PictureRenderer::inner(with_alpha)->description().format == 21 && d3d9::PictureRenderer::inner(depth)->description().format == 75);
     CHECK(r.set_scale(1, 1) && r.draw(c) == 0 && !inner.last.placement);
+    inner.copies = 0;
+    std::vector<std::byte> read(800 * 600 * 4);
+    CHECK(r.read_image({color}, read) == 0 && inner.copies == 1 && inner.made.format == 22);
+    CHECK(r.set_fine_colors(false) && d3d9::PictureRenderer::inner(color)->description().format == 22);
     // A texture in another's place, asked for until it is settled, and its own again.
     const auto fine = inner.create_image({.width = 64, .height = 64, .format = 21});
     int asked = 0;

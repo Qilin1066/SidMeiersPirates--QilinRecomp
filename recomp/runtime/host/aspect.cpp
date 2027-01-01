@@ -244,15 +244,33 @@ void GameView::clock(rt::Context& c) {
         }
     }
     if (stale_) refresh_cameras(c);
+    if (widen_ != 1 || division_) clear_black(c);
+}
+
+// The plunder's division has nothing behind it, which shows at a wider picture's rim: black there, as around it, and not
+// the colour the scene before it asked for.
+void GameView::clear_black(rt::Context& c) {
+    constexpr uint32_t kNear = 0x200;  // of the stack: the loop calls for its frame, and that asks for the time
+    bool divides = false;
+    for (uint32_t k = 0; widen_ != 1 && k < kNear; k += 4)
+        if (ld32(c, c.esp + k) == at::kQuestionFrame) {
+            divides = std::ranges::contains(at::kDivisionQuestions, ld32(c, c.esp + k + at::kQuestionReturn));
+            break;
+        }
+    if (divides) set_background(c, 0xFF000000);
+    else if (division_) restore_background(c);
+    division_ = divides;
 }
 
 // A wider picture sees past the end of a room's walls, as the ballroom's: there it is as black as the scene asked for.
 void GameView::restore_background(rt::Context& c) {
-    const uint32_t renderer = ld32(c, at::kRenderer);
-    if (!renderer) return;
     uint32_t colour = 0xFF;
     for (uint32_t k = 0; k < 3; ++k) colour = colour << 8 | uint32_t(std::clamp(ldf(c, at::kBackground + 4 * k), 0.0f, 1.0f) * 255);
-    st32(c, renderer + at::kRendererBackground, colour);
+    set_background(c, colour);
+}
+
+void GameView::set_background(rt::Context& c, uint32_t colour) {
+    if (const uint32_t renderer = ld32(c, at::kRenderer)) st32(c, renderer + at::kRendererBackground, colour);
 }
 
 void GameView::before(rt::Context& c, uint32_t function) {
@@ -261,6 +279,7 @@ void GameView::before(rt::Context& c, uint32_t function) {
     case at::kReflection: ++mirrors_; return;
     case at::kDissolve:
     case at::kGlow: ++copies_; return;
+    case at::kFreeze: ++copies_, freezes_ = true; return;
     case at::kWindowInput: input(c); return;
     case at::kCameraPlanes:
     case at::kCameraUpdate:
@@ -303,6 +322,7 @@ void GameView::after(rt::Context& c, uint32_t function) {
         return;
     case at::kDissolve:
     case at::kGlow: --copies_; return;
+    case at::kFreeze: --copies_, freezes_ = false; return;
     case at::kWindowInput: input_done(c); return;
     case at::kClock: clock(c); return;
     case at::kPlaceOf: place_done(c); return;

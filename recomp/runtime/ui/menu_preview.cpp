@@ -195,6 +195,8 @@ int main(int argc, char** argv) {
         hooks.textures = [](bool, bool) {};
         hooks.texture_filter = [](bool, float, platform::Settings::TextureEnlarging) {};
         hooks.scene_effects = [](float, float) {};
+        hooks.fine_colours = [](bool) {};
+        hooks.films = [](platform::Settings::Films) {};
         hooks.hide_2d = [](bool) {};
         hooks.reload_textures = hooks.capture = [] {};
         hooks.languages = {1, 2, 3, 4, 5};

@@ -3,6 +3,7 @@
 // headers. Addresses of the program at its own base, 0x400000.
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 namespace qilin::game::at {
@@ -37,6 +38,13 @@ inline constexpr uint32_t kBackground = 0x8CADE0, kRendererBackground = 0x288;
 // Two that have the whole picture drawn a second time (0x4D1240), into a texture that is then laid over the picture:
 // at a cut from one view to another, to fade from the old one, and for a glow.
 inline constexpr uint32_t kDissolve = 0x4AB800, kGlow = 0x4955D0;
+// (width, height): one more, drawn and read back into a plain texture: what stands still behind a question or a message.
+inline constexpr uint32_t kFreeze = 0x4CDA50;
+// Where a question's loop (0x430190) goes on after each of its frames, how far above that on the stack is where the
+// question goes back to, and where that is for the three of the plunder's division (0x4102A0), which asks for no colour
+// behind everything.
+inline constexpr uint32_t kQuestionFrame = 0x43106D, kQuestionReturn = 4 + 3 * 4 + 4 * 4 + 0xEB4;
+inline constexpr std::array<uint32_t, 3> kDivisionQuestions{0x410469, 0x4105CB, 0x410653};
 
 // ---- The pointer and the 2D layout
 // (message in eax, wParam in edi; lParam): the mouse and the keys

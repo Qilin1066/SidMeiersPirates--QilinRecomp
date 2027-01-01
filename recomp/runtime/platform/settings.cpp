@@ -227,6 +227,7 @@ constexpr std::string_view kFilms[] = {"all", "story", "none"};
 constexpr std::string_view kColourAids[] = {"off", "protanopia", "deuteranopia", "tritanopia"};
 constexpr std::string_view kCornerShades[] = {"off", "light", "strong"};
 constexpr std::string_view kTextureDetails[] = {"original", "sharper", "sharpest"};
+constexpr std::string_view kEnlargedFilms[] = {"original", "finer", "cleaner"};
 constexpr std::string_view kTextureEnlargings[] = {"off", "flat", "all"};
 // touch_controls' values, in Settings::Touch's order.
 constexpr std::string_view kCorners[] = {"top_left", "top_right", "bottom_left", "bottom_right"};  // overlay_corner's
@@ -391,6 +392,9 @@ void default_display(Settings& s) {
     s.texture_levels = d.texture_levels;
     s.corner_shade = d.corner_shade;
     s.glow = d.glow;
+    s.fine_colours = d.fine_colours;
+    s.screen_colours = d.screen_colours;
+    s.films = d.films;
     s.texture_detail = d.texture_detail;
     s.texture_enlarging = d.texture_enlarging;
     s.texture_packs = d.texture_packs;
@@ -480,6 +484,8 @@ void set_original_display(Settings& s, bool original) {
         s.anisotropy = 1;
         s.texture_levels = false;
         s.corner_shade = s.glow = 0;
+        s.fine_colours = false;  // (not screen_colours: that is the screen's)
+        s.films = Settings::Films::Original;
         s.texture_detail = 0;
         s.texture_enlarging = Settings::TextureEnlarging::Off;
         s.warmth = 0;
@@ -507,6 +513,8 @@ void set_original_display(Settings& s, bool original) {
     s.texture_levels = enhanced->texture_levels;
     s.corner_shade = enhanced->corner_shade;
     s.glow = enhanced->glow;
+    s.fine_colours = enhanced->fine_colours;
+    s.films = enhanced->films;
     s.texture_detail = enhanced->texture_detail;
     s.texture_enlarging = enhanced->texture_enlarging;
     s.warmth = enhanced->warmth;
@@ -627,6 +635,14 @@ std::string settings_text(const Settings& s) {
          "corner_shade = " << kCornerShades[std::min<size_t>(s.corner_shade, 2)] << "\n"
          "# A glow around what is bright in the 3D world, 0-100.\n"
          "glow = " << s.glow << "\n"
+         "# on: the picture has 10 bits a colour, and no steps in the sky and the haze.\n"
+         "fine_colours = " << on(s.fine_colours) << "\n"
+         "# on: for a screen that shows every colour too strong (a wide-gamut one, by its\n"
+         "# own colour profile).\n"
+         "screen_colours = " << on(s.screen_colours) << "\n"
+         "# The films: original, finer (a better filter enlarges them) or cleaner (with\n"
+         "# the blocks and the grain smoothed too).\n"
+         "enlarged_films = " << kEnlargedFilms[size_t(s.films)] << "\n"
          "# on: smaller sizes are made for textures that have none: less glitter far away.\n"
          "texture_levels = " << on(s.texture_levels) << "\n"
          "# The 3D world's textures: original, sharper or sharpest (finer far away).\n"
@@ -1078,6 +1094,14 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 expect = "off, light or strong";
             }
             else if (key == "glow") ok = number(0, 100, &s.glow);
+            else if (key == "fine_colours") ok = flag(&s.fine_colours);
+            else if (key == "screen_colours") ok = flag(&s.screen_colours);
+            else if (key == "enlarged_films") {
+                const auto at = std::ranges::find(kEnlargedFilms, std::string_view(lv));
+                ok = at != std::end(kEnlargedFilms);
+                if (ok) s.films = Settings::Films(at - std::begin(kEnlargedFilms));
+                expect = "original, finer or cleaner";
+            }
             else if (key == "texture_levels") ok = flag(&s.texture_levels);
             else if (key == "texture_detail") {
                 const auto at = std::ranges::find(kTextureDetails, std::string_view(lv));

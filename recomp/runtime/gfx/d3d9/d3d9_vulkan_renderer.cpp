@@ -168,6 +168,7 @@ std::optional<PixelFormat> color_format(std::uint32_t format, bool block_texture
     case 28: return mapped(F::eR8Unorm, 1, mapping(S::eZero, S::eZero, S::eZero, S::eR), true);
     case 30: return mapped(F::eB4G4R4A4UnormPack16, 2, mapping(S::eG, S::eR, S::eA, S::eOne), false);
     case 31: return plain(F::eA2B10G10R10UnormPack32, 4, true);
+    case fine_color_format: return plain(F::eA2B10G10R10UnormPack32, 4, false);
     case 32: return plain(F::eR8G8B8A8Unorm, 4, true, F::eR8G8B8A8Srgb);
     case 33: return plain(F::eR8G8B8A8Unorm, 4, false, F::eR8G8B8A8Srgb);
     case 34: return two_channels(F::eR16G16Unorm, 4);

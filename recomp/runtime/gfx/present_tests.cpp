@@ -112,6 +112,31 @@ int main(int argc, char** argv) {
     };
     option("smaa", [](gfx::Picture& q) { q.smaa = true; });
     option("fsr1", [](gfx::Picture& q) { q.fsr = true; });
+    // Finer colours: the same picture to a level or two, FSR 1's too.
+    gfx::Picture fine = plain;
+    fine.fine_colours = true;
+    p.set_picture(fine);
+    check(apart(shown("fine", kW, kH), want).most <= 1, "finer colours are the card's");
+    gfx::Picture upscaled = plain;
+    upscaled.fsr = true;
+    p.set_picture(upscaled);
+    const gfx::Image coarse_fsr = shown("fsr1_coarse", 1000, 750);
+    upscaled.fine_colours = true;
+    p.set_picture(upscaled);
+    check(apart(shown("fsr1_fine", 1000, 750), coarse_fsr).most <= 4, "FSR 1 with finer colours");
+    // A wide-gamut screen's own colours: greys stay, and a red is less of its red.
+    gfx::Picture managed = plain;
+    managed.screen = {0.82f, 0.19f, -0.01f, 0.03f, 0.97f, 0, 0.02f, 0.07f, 0.91f};
+    p.set_picture(managed);
+    const gfx::Image own = shown("managed", kW, kH);
+    bool tamer = true;
+    for (size_t k = 0; k < own.rgba.size(); k += 4)
+        if (want.rgba[k] > want.rgba[k + 1] + 60 && want.rgba[k] > want.rgba[k + 2] + 60) tamer &= own.rgba[k] < want.rgba[k] && own.rgba[k + 1] >= want.rgba[k + 1];
+    check(tamer && apart(own, want).most > 8, "a wide-gamut screen is told less red");
+    managed.saturation = 0;
+    p.set_picture(managed);
+    check(apart(shown("managed_grey", kW, kH), bw).most <= 1, "its greys stay as they are");
+
     option("crt", [](gfx::Picture& q) { q.look = gfx::Picture::Look::Crt; });
 
     // FSR 3: the scene asked for small and jittered, then made whole again.

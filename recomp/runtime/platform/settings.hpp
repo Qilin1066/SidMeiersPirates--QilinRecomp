@@ -145,6 +145,10 @@ struct Settings {
     bool texture_levels = false;       // smaller sizes made for the textures that have none (host/texture_levels.hpp)
     uint32_t corner_shade = 0;         // soft shade in the 3D world's corners: 0 none, 1 light, 2 strong
     uint32_t glow = 0;                 // around what is bright in the 3D world, 0-100 percent
+    bool fine_colours = false;         // the picture drawn with 10 bits a colour: no steps in the sky and the haze
+    bool screen_colours = false;       // for a screen with stronger colours than an ordinary one's (platform/screen_colours.hpp)
+    // The films: as the game enlarges them, by a better filter, or with the blocks and the grain of their packing smoothed too.
+    enum class Films : uint8_t { Original, Finer, Cleaner } films = Films::Original;
     uint32_t texture_detail = 0;       // the scene's textures from finer sizes: 0 the game's own, 1 half a size, 2 a whole one
     // Textures shown larger than they are, by a wider filter: none, those of the 2D (letters, pages, the map), or all.
     enum class TextureEnlarging : uint8_t { Off, Flat, All } texture_enlarging = TextureEnlarging::Off;

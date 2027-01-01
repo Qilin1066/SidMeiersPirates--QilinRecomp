@@ -20,9 +20,15 @@ namespace qilin::gfx {
 // picture lighter. Only in the sRGB colour space where there is one: a format
 // offered for HDR10 alone shows the picture's values as light levels far off
 // what they mean. `current`, the format in use, is kept while it's offered.
+// `fine`: one of 10 bits a channel first, where the screen has it.
+inline bool ten_bits(VkFormat f) { return f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f == VK_FORMAT_A2R10G10B10_UNORM_PACK32; }
 template <typename Blits>
-std::optional<VkSurfaceFormatKHR> choose_surface_format(std::span<const VkSurfaceFormatKHR> offered, VkSurfaceFormatKHR current, Blits&& blits) {
-    if (current.format != VK_FORMAT_UNDEFINED)
+std::optional<VkSurfaceFormatKHR> choose_surface_format(std::span<const VkSurfaceFormatKHR> offered, VkSurfaceFormatKHR current, Blits&& blits,
+                                                        bool fine = false) {
+    if (fine)
+        for (const VkSurfaceFormatKHR& f : offered)
+            if (ten_bits(f.format) && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && blits(f.format)) return f;
+    if (current.format != VK_FORMAT_UNDEFINED && !ten_bits(current.format))
         for (const VkSurfaceFormatKHR& f : offered)
             if (f.format == current.format && f.colorSpace == current.colorSpace) return f;
     for (const VkFormat want : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A8B8G8R8_UNORM_PACK32,

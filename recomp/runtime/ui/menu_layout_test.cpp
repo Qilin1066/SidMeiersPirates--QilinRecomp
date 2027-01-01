@@ -120,6 +120,8 @@ GameHooks all_hooks() {
     h.textures = [](bool, bool) {};
     h.texture_filter = [](bool, float, platform::Settings::TextureEnlarging) {};
     h.scene_effects = [](float, float) {};
+    h.fine_colours = [](bool) {};
+    h.films = [](platform::Settings::Films) {};
     h.hide_2d = [](bool) {};
     h.reload_textures = h.capture = h.find_settings = [] {};
     h.unsaved = [] { return 754u; };

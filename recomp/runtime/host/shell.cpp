@@ -227,6 +227,7 @@ void apply_settings() {
     if (!g->presenter) return;
     if (!g->window) return ui::apply_settings(s, g->hooks, *g->presenter, 0, 0, 60);
     g->window->request_even_refresh(s.even_refresh());
+    g->hooks.screen = s.screen_colours ? g->window->screen_colours() : std::nullopt;
     g->window->pixel_size(&g->seen_w, &g->seen_h);
     g->seen_refresh = g->window->refresh_rate();
     // (In full screen the screen's own; a window of another shape is filled as well.)
@@ -727,6 +728,7 @@ bool on_event(const SDL_Event& e) {
         win::post_active(g->focused);
         sound_settings(g->settings);
     }
+    if (g->settings.screen_colours && (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_WINDOW_ICCPROF_CHANGED)) apply_settings();
     if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && has_player())
         platform::file_writes().post([data = g->options.data, from = native_path(e.drop.data)] { return take_in_dropped(data, from); });
     const bool taken = g->menu && g->menu->handle(e);

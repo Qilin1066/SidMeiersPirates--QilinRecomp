@@ -93,6 +93,7 @@ void ObjectMotion::drawn(const d3d9::DrawCall& call) {
     Item& item = picture.items[picture.count];
     item.facts = facts_;
     item.key = key_of(facts_, call);
+    item.surface = surface_of(facts_, call);  // (before its vertices are copied)
     item.ordinal = picture.ordinals[item.key]++;
     item.call = call;
     draw_copy::keep_numbers(item.call, picture.store);
@@ -110,6 +111,16 @@ void ObjectMotion::forgotten(uint64_t identity) noexcept {
             item.range = draw_copy::detach(item.call, p.store);
             item.copied = true;
         }
+}
+
+// The triangles it is made of, and whose they are. 0: not known, without a buffer.
+uint64_t ObjectMotion::surface_of(const Facts& facts, const d3d9::DrawCall& call) {
+    if (!call.streams[0].identity) return 0;
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const uint64_t v : {uint64_t(facts.object), call.streams[0].identity, call.index_identity, uint64_t(call.first),
+                             uint64_t(call.vertex_count), uint64_t(uint32_t(call.base_vertex))})
+        h = (h ^ v) * 0x100000001B3ull, h ^= h >> 29;
+    return h;
 }
 
 const ObjectMotion::Item* ObjectMotion::partner(const Item& item) {
@@ -214,9 +225,14 @@ ObjectMotion::Images ObjectMotion::draw(d3d9::Renderer& renderer, const d3d9::Ta
     const Picture& picture = now();
     const float farthest = kFarthest * float(width);
     bool covered = false;
-    const auto cover = [](const Item& item) {
+    // (Land is drawn a texture at a time, each added to what the same triangles have put there: no light over it, but a
+    // surface as solid as any.)
+    solid_.clear();
+    for (size_t k = 0; k < picture.count; ++k)
+        if (const Item& item = picture.items[k]; item.surface && item.call.output.depth_write && !item.facts.particles) solid_.insert(item.surface);
+    const auto cover = [&](const Item& item) {
         const auto& o = item.call.output;
-        return item.facts.particles || (o.blend && !o.depth_write && o.destination_blend == kOne);
+        return item.facts.particles || (o.blend && !o.depth_write && o.destination_blend == kOne && !solid_.contains(item.surface));
     };
     for (size_t k = 0; k < picture.count; ++k) {
         const Item& item = picture.items[k];

@@ -108,6 +108,17 @@ int red_byte(VkFormat f) {
     }
 }
 
+// A shader that writes an RGBA8 image, for one of RGBA16F: the same but for the format its image types name.
+void write_half_floats(std::vector<uint32_t>& code) {
+    constexpr uint32_t kTypeImage = 25, kRgba16f = 2, kRgba8 = 4, kHeader = 5, kFormat = 8;
+    for (size_t at = kHeader; at < code.size();) {
+        const uint32_t words = code[at] >> 16;
+        if (!words) return;
+        if ((code[at] & 0xFFFF) == kTypeImage && words > kFormat && code[at + kFormat] == kRgba8) code[at + kFormat] = kRgba16f;
+        at += words;
+    }
+}
+
 // How long an acquire waits for a window image before the frame goes unshown.
 constexpr uint64_t kAcquireWaitNs = 250'000'000;
 // How long a present waits for the last one to reach the display (last_shown).
@@ -421,7 +432,7 @@ public:
         vkDeviceWaitIdle(device_);
     }
     void set_picture(const Picture& p) {
-        if (p.vsync != picture_.vsync || p.low_latency != picture_.low_latency) swap_stale_ = true;  // a new swapchain
+        if (p.vsync != picture_.vsync || p.low_latency != picture_.low_latency || p.fine_colours != picture_.fine_colours) swap_stale_ = true;  // a new swapchain
         const bool levels = p.brightness != picture_.brightness || p.contrast != picture_.contrast || p.gamma != picture_.gamma;
         if ((p.smaa && !picture_.smaa) || (p.fsr && !picture_.fsr) || (p.fsr3 && !picture_.fsr3) || (p.fsr3_fg && !picture_.fsr3_fg) ||
             p.fsr3_ratio > picture_.fsr3_ratio)
@@ -524,6 +535,7 @@ private:
     VkDescriptorSetLayout fsr_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout fsr_layout_ = VK_NULL_HANDLE;
     VkPipeline fsr_pipelines_[2] = {};  // EASU, RCAS
+    bool fsr_fine_ = false;             // ... for images of 16 bits a colour
     Target fsr_images_[2];              // their outputs
     VkResult fsr_objects(uint32_t width, uint32_t height);  // made, at this size, before the frame's commands
     bool fsr_ready(uint32_t width, uint32_t height);        // the same; false: the frame is shown without FSR 1
@@ -813,6 +825,7 @@ private:
     VkShaderModule present_vertex_ = VK_NULL_HANDLE;
     bool ramped_ = false;  // a gamma ramp, or the picture's settings, has changed a level
     uint32_t gamma_texture_ = 0;
+    bool managed() const { return picture_.screen != Picture{}.screen; }
     bool recoloured() const { return picture_.saturation != 1.0f || picture_.colour_aid != Picture::ColourAid::Off || picture_.warmth != 0.0f || picture_.sepia > 0.0f; }
     bool make_ramp(const uint8_t ramp[3][256]);  // gamma_texture_: the game's ramp, then the picture's brightness, contrast and gamma
     uint8_t gamma_[3][256] = {};
@@ -2019,7 +2032,8 @@ void VulkanPresenter::copy_frame(const Frame& frame) {
     config_.width = from.width / from.sx, config_.height = from.height / from.sy;
     config_.scale_x = from.sx, config_.scale_y = from.sy;
     if (refused_texels_ && uint64_t(from.width) * from.height < refused_texels_) try_again();
-    const bool kept = frame.again && from.view && from.format == VK_FORMAT_B8G8R8A8_UNORM;
+    const VkFormat own = ten_bits(from.format) ? from.format : VK_FORMAT_B8G8R8A8_UNORM;
+    const bool kept = frame.again && from.view && from.format == own;
     if (again_ || kept) {
         if (!again_ && frame_.image) dead_targets_.push_back(frame_);
         frame_ = {}, again_ = nullptr;
@@ -2028,9 +2042,9 @@ void VulkanPresenter::copy_frame(const Frame& frame) {
         frame_ = std::exchange(from, {}), again_ = frame.again;
         return;
     }
-    if (frame_.width != from.width || frame_.height != from.height) {
+    if (frame_.width != from.width || frame_.height != from.height || frame_.format != own) {
         if (frame_.image) dead_targets_.push_back(frame_), frame_ = {};
-        frame_ = create_image(VK_FORMAT_B8G8R8A8_UNORM,
+        frame_ = create_image(own,
                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               VK_IMAGE_ASPECT_COLOR_BIT, from.width, from.height);
     }
@@ -2203,7 +2217,7 @@ bool VulkanPresenter::make_swapchain(uint32_t width, uint32_t height) {
             VkFormatProperties fp{};
             vkGetPhysicalDeviceFormatProperties(gpu_, f, &fp);
             return (fp.optimalTilingFeatures & (present_pass_ ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : VK_FORMAT_FEATURE_BLIT_DST_BIT)) != 0;
-        });
+        }, picture_.fine_colours);
         if (!chosen) {
             qilin::log_error("qilin: Vulkan: the window has no image format the renderer can draw into\n");
             give_up();
@@ -2597,8 +2611,12 @@ std::array<float, 9> colour_rows(const Picture& p) {
 // ramped: through the gamma ramp, three more samples a pixel, each at a place
 // the last gave. Without (a ramp that changes nothing) the window's format
 // rounds as its table did.
+// managed: then for the screen's own red, green and blue, by the light of each (rows after the colour matrix's). Greys
+// stay as they are.
+// levels: the window's for a channel, where the frame has more: what lies between two is rounded up in as many of the
+// pixels as it is nearer to the upper one, which ones by a sequence that spreads them evenly. 0: the nearer.
 std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines, bool smooth, bool crt, uint32_t taps_x = 1,
-                                 uint32_t taps_y = 1, bool coloured = false, bool ramped = true) {
+                                 uint32_t taps_y = 1, bool coloured = false, bool ramped = true, bool managed = false, uint32_t levels = 0) {
     namespace op = spv::op;
     namespace glsl = spv::glsl;
     spv::Builder b{spv::Stage::Fragment};
@@ -2619,6 +2637,8 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
         const spv::Id moved = b.op(op::FAdd, f, {b.op(op::FMul, f, {b.op(op::FSub, f, {centre, held}), scale}), b.c_float(0.5f)});
         return b.op(op::FDiv, f, {b.op(op::FAdd, f, {base, moved}), b.c_float(size)});
     };
+    spv::Id frag_coord = 0;
+    if (crt || levels) io.push_back(frag_coord = b.builtin_var(spv::Storage::Input, v4, spv::builtin::FragCoord));
     spv::Id c = 0;
     if (taps_x * taps_y <= 1) {
         const spv::Id at = smooth ? b.shuffle(v2, uv, uv, {0, 1})
@@ -2653,10 +2673,9 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
     // frame's average level. Its settings come in as the vertices' second
     // attribute (crt, the mix towards it, is 1).
     if (crt) {
-        const spv::Id frag_coord = b.builtin_var(spv::Storage::Input, v4, spv::builtin::FragCoord);
         const spv::Id params_in = b.input(v4, 1);
         b.decorate(params_in, spv::deco::Flat);
-        io.push_back(frag_coord), io.push_back(params_in);
+        io.push_back(params_in);
         const spv::Id params = b.load(v4, params_in);
         const spv::Id mix = b.extract(f, params, 1), scanlines = b.extract(f, params, 2), mask = b.extract(f, params, 3);
         const spv::Id line = b.op(op::FSub, f, {b.ext(glsl::Fract, f, {b.op(op::FMul, f, {b.extract(f, uv, 1), b.c_float(float(lines))})}), b.c_float(0.5f)});
@@ -2678,14 +2697,18 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
                                   b.op(op::FMul, f, {b.extract(f, c, 2), b.op(op::FMul, f, {gain, stripe(2)})}), b.extract(f, c, 3));
         c = b.ext(glsl::FClamp, v4, {b.ext(glsl::FMix, v4, {c, tv, b.splat(mix)}), b.splat(b.c_float(0)), b.splat(b.c_float(1))});
     }
-    if (coloured) {
-        const spv::Id rows = b.uniform_vec4_array(3, 0, 2);
-        spv::Id out[3];
+    const spv::Id rows = coloured || managed ? b.uniform_vec4_array(6, 0, 2) : 0;
+    const auto matrix = [&](const std::array<spv::Id, 3>& of, int32_t first) {
+        std::array<spv::Id, 3> out{};
         for (uint32_t i = 0; i < 3; ++i) {
-            const spv::Id row = b.uniform_vec4(rows, b.c_int(int32_t(i)));
-            auto part = [&](uint32_t k) { return b.op(op::FMul, f, {b.extract(f, row, k), b.extract(f, c, k)}); };
+            const spv::Id row = b.uniform_vec4(rows, b.c_int(first + int32_t(i)));
+            auto part = [&](uint32_t k) { return b.op(op::FMul, f, {b.extract(f, row, k), of[k]}); };
             out[i] = b.ext(glsl::FClamp, f, {b.op(op::FAdd, f, {b.op(op::FAdd, f, {part(0), part(1)}), part(2)}), b.c_float(0), b.c_float(1)});
         }
+        return out;
+    };
+    if (coloured) {
+        const auto out = matrix({b.extract(f, c, 0), b.extract(f, c, 1), b.extract(f, c, 2)}, 0);
         c = b.vec4(out[0], out[1], out[2], b.c_float(1));
     }
     // (Without the CRT, c is the frame's texel, in 0..1 as its UNORM format
@@ -2697,8 +2720,25 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
     };
     const spv::Id out = b.output(v4, 0);
     io.push_back(out);
-    if (ramped) b.store(out, b.vec4(through(0), through(1), through(2), b.c_float(1)));
-    else b.store(out, b.vec4(b.extract(f, c, 0), b.extract(f, c, 1), b.extract(f, c, 2), b.c_float(1)));
+    std::array<spv::Id, 3> shown{};
+    for (uint32_t k = 0; k < 3; ++k) shown[k] = ramped ? through(k) : b.extract(f, c, k);
+    if (managed) {
+        constexpr float kScreen = 2.2f;  // (a screen's light for a level)
+        // (Never of less than nothing: a colour the screen hasn't got, or a contrast past black.)
+        const auto power = [&](spv::Id level, float of) { return b.ext(glsl::Pow, f, {b.ext(glsl::FMax, f, {level, b.c_float(0)}), b.c_float(of)}); };
+        for (spv::Id& level : shown) level = power(level, kScreen);
+        shown = matrix(shown, 3);
+        for (spv::Id& level : shown) level = power(level, 1 / kScreen);
+    }
+    if (levels) {
+        const spv::Id place = b.load(v4, frag_coord);
+        // (The powers of the plastic number's inverse: no two pixels near each other get near values.)
+        const spv::Id along = b.op(op::FAdd, f, {b.op(op::FMul, f, {b.extract(f, place, 0), b.c_float(0.7548776662f)}),
+                                                 b.op(op::FMul, f, {b.extract(f, place, 1), b.c_float(0.5698402910f)})});
+        const spv::Id off = b.op(op::FMul, f, {b.op(op::FSub, f, {b.ext(glsl::Fract, f, {along}), b.c_float(0.5f)}), b.c_float(0.99f / float(levels))});
+        for (spv::Id& level : shown) level = b.op(op::FAdd, f, {level, off});
+    }
+    b.store(out, b.vec4(shown[0], shown[1], shown[2], b.c_float(1)));
     return b.finish(io);
 }
 }  // namespace
@@ -2747,11 +2787,13 @@ VkPipeline VulkanPresenter::present_pipeline(VkFormat format, bool smooth, bool 
     // left sharp scaling snapping to the old mode's texels.)
     // (And only where the shader looks at it: smooth and plain, one will do for every size.)
     const bool sized = !smooth, lined = crt, coloured = recoloured();
+    const uint32_t levels = !picture_.fine_colours ? 0 : ten_bits(format) ? 1023 : red_byte(format) >= 0 && !encodes_srgb(format) ? 255 : 0;
     PresentPipeline wanted;
     wanted.format = format;
     if (sized) wanted.size[0] = config_.width * config_.scale_x, wanted.size[1] = config_.height * config_.scale_y;
     if (lined) wanted.size[2] = config_.height;
-    wanted.variant = uint32_t(smooth) | uint32_t(crt) << 1 | taps_x << 2 | taps_y << 5 | uint32_t(ramped_) << 8 | uint32_t(coloured) << 9;
+    wanted.variant = uint32_t(smooth) | uint32_t(crt) << 1 | taps_x << 2 | taps_y << 5 | uint32_t(ramped_) << 8 | uint32_t(coloured) << 9 |
+                     uint32_t(managed()) << 10 | levels << 11;
     for (auto it = present_pipelines_.begin(); it != present_pipelines_.end(); ++it)
         if (it->format == wanted.format && std::ranges::equal(it->size, wanted.size) && it->variant == wanted.variant) {
             std::rotate(present_pipelines_.begin(), it, it + 1);
@@ -2782,7 +2824,7 @@ VkPipeline VulkanPresenter::present_pipeline(VkFormat format, bool smooth, bool 
     // The fragment shader samples the frame at its size, and is made for the settings.
     VkShaderModule fragment = VK_NULL_HANDLE;
     {
-        const std::vector<uint32_t> fs = present_fs(wanted.size[0], wanted.size[1], wanted.size[2], smooth, crt, taps_x, taps_y, coloured, ramped_);
+        const std::vector<uint32_t> fs = present_fs(wanted.size[0], wanted.size[1], wanted.size[2], smooth, crt, taps_x, taps_y, coloured, ramped_, managed(), levels);
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = fs.size() * 4;
         mi.pCode = fs.data();
@@ -2889,11 +2931,12 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     const float sl = std::clamp(picture_.scanlines, 0.0f, 1.0f), mk = std::clamp(picture_.mask, 0.0f, 1.0f), on = crt ? 1.0f : 0.0f;
     const float tri[24] = {-1, -1, 0, 0, 0, on, sl, mk, 3, -1, 2, 0, 0, on, sl, mk, -1, 3, 0, 2, 0, on, sl, mk};
     const VkDeviceSize at = ring_alloc(sizeof tri, 16, tri);
-    float rows[12] = {};  // (std140: a vec4 each)
+    float rows[24] = {};  // (std140: a vec4 each)
     if (recoloured()) {
         const std::array<float, 9> colours = colour_rows(picture_);
         for (size_t i = 0; i < 9; ++i) rows[i / 3 * 4 + i % 3] = colours[i];
     }
+    for (size_t i = 0; i < 9; ++i) rows[12 + i / 3 * 4 + i % 3] = picture_.screen[i];
     const VkDescriptorBufferInfo block{ring_, ring_alloc(sizeof rows, 256, rows), sizeof rows};  // (no card's blocks are further apart)
     record();
     transition(frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2931,7 +2974,7 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     nearest.mag = nearest.min = Filter::Nearest;
     // A picture made smaller, larger or smoother has colours between two of the 256 levels: with a brightness, contrast
     // or gamma of the player's, they come out between the two as well. To the nearer one, skies had steps in them.
-    const bool between_levels = picture_.brightness != 1.0f || picture_.contrast != 1.0f || picture_.gamma != 1.0f;
+    const bool between_levels = picture_.fine_colours || picture_.brightness != 1.0f || picture_.contrast != 1.0f || picture_.gamma != 1.0f;
     const VkDescriptorImageInfo images[2] = {{sampler(exact ? nearest : linear), source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                              {sampler(between_levels ? linear : nearest), textures_.at(gamma_texture_).view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet writes[3]{};
@@ -2993,7 +3036,7 @@ Image VulkanPresenter::read_presented(uint32_t width, uint32_t height, bool with
     if (width == 0 || height == 0 || !frame_ready() || width > std::min(16384u, max_image_2d_) || height > std::min(16384u, max_image_2d_)) return {};
     // (A window format that isn't 4 bytes a pixel, 10-bit or half floats, is
     // drawn as B8G8R8A8 here: read() copies 4 bytes a pixel.)
-    const VkFormat format = swap_format_ != VK_FORMAT_UNDEFINED && red_byte(swap_format_) >= 0 ? swap_format_ : VK_FORMAT_B8G8R8A8_UNORM;
+    const VkFormat format = red_byte(swap_format_) >= 0 || ten_bits(swap_format_) ? swap_format_ : VK_FORMAT_B8G8R8A8_UNORM;
     Target t = create_image(format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, width, height, true);
     if (!t.image) return {};  // no memory for a screenshot: the caller says it couldn't be taken
     int32_t dx = 0, dy = 0;
@@ -3066,10 +3109,25 @@ VkResult VulkanPresenter::fsr_objects(uint32_t width, uint32_t height) {
         pl.pushConstantRangeCount = 1;
         pl.pPushConstantRanges = &push;
         if ((r = vkCreatePipelineLayout(device_, &pl, nullptr, &fsr_layout_)) != VK_SUCCESS) return r;
-        const std::span<const uint32_t> code[2] = {fsr_spirv::kFsr_easu, fsr_spirv::kFsr_rcas};
+    }
+    const bool fine = picture_.fine_colours;
+    if (fsr_fine_ != fine) {
+        wait_idle();
+        for (Target& t : fsr_images_) destroy_target(t), t = {};
+        for (VkPipeline& p : fsr_pipelines_) {
+            vkDestroyPipeline(device_, p, nullptr);
+            p = VK_NULL_HANDLE;
+        }
+        fsr_fine_ = fine;
+    }
+    if (!fsr_pipelines_[1]) {
+        std::vector<uint32_t> code[2] = {{std::begin(fsr_spirv::kFsr_easu), std::end(fsr_spirv::kFsr_easu)},
+                                         {std::begin(fsr_spirv::kFsr_rcas), std::end(fsr_spirv::kFsr_rcas)}};
         for (int i = 0; i < 2; ++i) {
+            if (fsr_pipelines_[i]) continue;
+            if (fine) write_half_floats(code[i]);
             VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            mi.codeSize = code[i].size_bytes();
+            mi.codeSize = code[i].size() * sizeof(uint32_t);
             mi.pCode = code[i].data();
             VkShaderModule module = VK_NULL_HANDLE;
             if ((r = vkCreateShaderModule(device_, &mi, nullptr, &module)) != VK_SUCCESS) return r;
@@ -3088,7 +3146,8 @@ VkResult VulkanPresenter::fsr_objects(uint32_t width, uint32_t height) {
     wait_idle();  // the old ones may still be read by a frame on its way
     for (Target& t : fsr_images_) destroy_target(t), t = {};
     for (Target& t : fsr_images_) {
-        t = create_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        t = create_image(fine ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT, width, height, true);
         if (!t.image) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
@@ -3363,6 +3422,7 @@ void VulkanPresenter::size_scene() {
 // its end, they left it as it was drawn, small in the picture's corner.
 bool VulkanPresenter::prepare_scene() {
     const Target& back = frame_;
+    fsr3_.set_output(picture_.fine_colours ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
     if (!fsr3_.needs_images(scene_.width, scene_.height, back.width, back.height)) return true;
     submit();
     wait_idle();  // the old ones may still be read by a frame on its way
@@ -3489,7 +3549,7 @@ void VulkanPresenter::finish_scene(const SceneEnd* s) {
         return;
     }
     scene_.reset = false;
-    // The output (RGBA8, GENERAL) into the frame's BGRA8, one to one.
+    // The output (GENERAL) into the frame's own format, one to one.
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT, b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
@@ -3532,7 +3592,9 @@ void VulkanPresenter::finish_scene(const SceneEnd* s) {
             VkImageCopy copy{};
             copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             copy.extent = {back.width, back.height, 1};
-            vkCmdCopyImage(cmd_, fsr3_.output_image(), VK_IMAGE_LAYOUT_GENERAL, fg_hudless_.image, fg_hudless_.layout, 1, &copy);
+            if (fsr3_.output_format() == fg_hudless_.format)
+                vkCmdCopyImage(cmd_, fsr3_.output_image(), VK_IMAGE_LAYOUT_GENERAL, fg_hudless_.image, fg_hudless_.layout, 1, &copy);
+            else vkCmdBlitImage(cmd_, fsr3_.output_image(), VK_IMAGE_LAYOUT_GENERAL, fg_hudless_.image, fg_hudless_.layout, 1, &blit, VK_FILTER_NEAREST);
             fg_due_ = true;
             fg_last_ = in;
             fg_last_.reset = in.reset || std::exchange(fg_gap_, false);
@@ -3666,6 +3728,15 @@ Image VulkanPresenter::read(Target& t, bool full) {
         std::memcpy(host.data() + size_t(row) * from, mapped, size_t(row) * rows);
         vkUnmapMemory(device_, readback_memory_);
     }
+    if (ten_bits(t.format))  // as BGRA8, each to the nearest
+        for (size_t at = 0; at + 4 <= host.size(); at += 4) {
+            uint32_t v = 0;
+            std::memcpy(&v, &host[at], 4);
+            const uint32_t low = v & 1023, middle = v >> 10 & 1023, high = v >> 20 & 1023;
+            const bool red_low = t.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            const auto byte = [](uint32_t ten) { return uint8_t((ten * 255 + 511) / 1023); };
+            host[at] = byte(red_low ? high : low), host[at + 1] = byte(middle), host[at + 2] = byte(red_low ? low : high), host[at + 3] = 255;
+        }
     const uint8_t* bgra = host.data();
     // The frame buffers' BGRA, or RGBA (FSR's and SMAA's images, and a
     // window's R8G8B8A8 or A8B8G8R8 images read by read_presented).

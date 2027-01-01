@@ -81,7 +81,7 @@ public:
 private:
     // (Of a picture of that size: the game's own, or a texture it draws its picture into again.)
     std::optional<Box> bounds(const pirates::d3d9::DrawCall& call, const pirates::d3d9::DrawFacts& facts, uint32_t width, uint32_t height) const;
-    void blacken_copy();
+    void finish_copy();
     Piece piece(const pirates::d3d9::DrawCall& call, const std::optional<Box>& box) const;
     // What FSR 3 has to be told as the picture is drawn.
     void scene_draw(const Between::Facts& facts, const pirates::d3d9::DrawCall& call, const scene_motion::Mat& clip);
@@ -92,6 +92,7 @@ private:
     void open_scene();
     void end_scene();
     void add_effects();
+    void enlarge_films();
     bool watches_scene() const { return fsr3_ || shade_ > 0 || glow_ > 0; }
     void keep_depth() { if (device_) device_->sample_depth(watches_scene()); }
     bool scale_settled() const;
@@ -107,7 +108,7 @@ private:
     std::shared_ptr<pirates::d3d9::Image> step_depth_;
     std::optional<pirates::d3d9::PictureView> sides_;  // black beside that
     bool blurred_sides_ = false;                       // ... or the page itself, blurred
-    // The texture the game drew its picture into again, and where black goes beside what it shows.
+    // The texture the game drew its picture into again, and where the page is that it shows, if it doesn't fill it.
     pirates::d3d9::ImageView copy_;
     std::optional<View> copy_sides_;
     gfx::Frame beside_;  // the picture start_between began
@@ -134,6 +135,9 @@ private:
     ObjectMotion motion_;
     pirates::d3d9::CornerShade corners_;
     pirates::d3d9::SceneGlow light_;
+    pirates::d3d9::FilmEnlarger enlarger_;
+    platform::Settings::Films films_ = platform::Settings::Films::Original;
+    bool fine_ = false;  // finer colours asked for
     float shade_ = 0, glow_ = 0;  // 0: none
     uint32_t scene_width_ = 0, scene_height_ = 0;  // as it is drawn
     clock::Clock::time_point scene_time_{};

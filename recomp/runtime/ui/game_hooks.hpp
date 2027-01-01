@@ -12,8 +12,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -54,6 +56,12 @@ struct GameHooks {
     std::function<void(bool levels, float finer, platform::Settings::TextureEnlarging)> texture_filter;
     // Over the 3D scene: soft shade in its corners, and a glow around what is bright. 0 none, about 1.5 the most.
     std::function<void(float shade, float glow)> scene_effects;
+    // What the game draws into has 10 bits a colour where it asked for 8 or fewer.
+    std::function<void(bool)> fine_colours;
+    // How its films are enlarged over the picture.
+    std::function<void(platform::Settings::Films)> films;
+    // The window's screen (Picture::screen); none: an ordinary one, or not known.
+    std::optional<std::array<float, 9>> screen;
     // The game's own 2D (the HUD, signs, texts) left out over a 3D scene, until told otherwise.
     std::function<void(bool)> hide_2d;
     // The 3D scene drawn for FSR 3 (Presenter::scene and end_scene): its size, jitter, depth and the camera's motion.
@@ -133,6 +141,8 @@ inline gfx::Picture picture_of(const platform::Settings& s, const GameHooks& hoo
     p.warmth = float(s.warmth) / 100.0f;
     p.sepia = float(s.sepia) / 100.0f;
     p.sharpening = float(s.sharpening) / 100.0f;
+    p.fine_colours = hooks.fine_colours && s.fine_colours;
+    if (s.screen_colours && hooks.screen) p.screen = *hooks.screen;
     const float own = float(std::max(hooks.width, 1u)) / float(std::max(hooks.height, 1u));
     p.aspect = hooks.aspect ? std::clamp(platform::aspect_ratio(s, screen_aspect > 0 ? screen_aspect : own), platform::kNarrowestAspect, platform::kWidestAspect) : own;
     return p;
@@ -165,6 +175,8 @@ inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, 
     if (hooks.anisotropy) hooks.anisotropy(std::min(s.anisotropy, presenter.max_anisotropy()));
     if (hooks.texture_filter) hooks.texture_filter(s.texture_levels, float(s.texture_detail) * 0.5f, s.texture_enlarging);
     if (hooks.scene_effects) hooks.scene_effects(s.corner_shade == 0 ? 0.0f : s.corner_shade == 1 ? 0.8f : 1.6f, float(s.glow) * 0.015f);
+    if (hooks.fine_colours) hooks.fine_colours(s.fine_colours);
+    if (hooks.films) hooks.films(s.films);
     if (hooks.scene) hooks.scene(s.fsr3);
     if (hooks.play) hooks.play(s.play);
     if (hooks.textures) hooks.textures(s.texture_packs, s.dump_textures);
