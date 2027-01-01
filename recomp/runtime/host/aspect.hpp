@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <utility>
 
 #include "clock.hpp"
 #include "guest.hpp"
@@ -54,6 +55,8 @@ public:
     void open_scene() { opens_ = 2; }
     void set_open_view(float more) { open_view_ = more; }
     float view() const { return view_; }
+    // The cameras see the same, but what stands around their picture is drawn too, for the photo mode to turn to.
+    void see_around(bool around) { if (std::exchange(around_, around) != around) stale_ = true; }
     HudLayout& layout() { return layout_; }
     const DrawingCamera& camera() const { return camera_; }
     // The game draws its whole picture into a texture that is laid over the picture: it has to look the same.
@@ -77,7 +80,7 @@ private:
     };
     void keep(rt::Context& c, uint32_t function, uint32_t address, uint32_t count);
     void put_back(rt::Context& c, uint32_t function);
-    void widen_frustum(rt::Context& c, uint32_t function, uint32_t frustum);
+    void widen_frustum(rt::Context& c, uint32_t function, uint32_t frustum, float times_more = 1);
     void set_camera(rt::Context& c);
     void input(rt::Context& c);
     void input_done(rt::Context& c);
@@ -100,6 +103,7 @@ private:
     float more_x_ = 0, more_y_ = 0;       // what its last place had beyond whole units of the 2D
     int scrolls_ = 0;       // a battle on land is fought (frames)
     int opens_ = 0;         // such a scene is played (frames)
+    bool around_ = false;
     float open_view_ = 1, view_ = 1;  // what is asked for there, and what is in force
     int mirrors_ = 0;       // inside kReflection
     int copies_ = 0;        // inside kDissolve, kGlow or kFreeze

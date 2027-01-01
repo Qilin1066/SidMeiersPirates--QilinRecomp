@@ -65,7 +65,8 @@ if(QILIN_PLAYER_KIT)
     if(kit_d3d9_sources)
         set(kit_d3d9 pirates_kit_d3d9)
         add_library(pirates_kit_d3d9 STATIC ${kit_d3d9_sources} ${PIRATES_ROOT}/recomp/runtime/host/comfort.cpp ${PIRATES_ROOT}/recomp/runtime/host/scenes.cpp ${PIRATES_ROOT}/recomp/runtime/host/fight_help.cpp ${PIRATES_ROOT}/recomp/runtime/host/port_desk.cpp ${PIRATES_ROOT}/recomp/runtime/host/aloud.cpp
-            ${PIRATES_ROOT}/recomp/runtime/host/captains_book.cpp ${PIRATES_ROOT}/recomp/runtime/host/game_texts.cpp)
+            ${PIRATES_ROOT}/recomp/runtime/host/captains_book.cpp ${PIRATES_ROOT}/recomp/runtime/host/chronicle.cpp
+            ${PIRATES_ROOT}/recomp/runtime/host/film.cpp ${PIRATES_ROOT}/recomp/runtime/host/pictures.cpp ${PIRATES_ROOT}/recomp/runtime/host/game_texts.cpp)
         target_link_libraries(pirates_kit_d3d9 PUBLIC qilin_windows qilin_gfx qilin_game_picture
             PRIVATE qilin_d3d9_device PiratesD3d9Guest PiratesD3d9Programs qilin_warnings)
         target_compile_definitions(pirates_kit_main PRIVATE QILIN_D3D9=1)

@@ -9,10 +9,15 @@
 #include "menu_touch.hpp"
 #include "menu_preview_input.hpp"
 #include "name_keys.hpp"
+#include "photo_dress.hpp"
+#include "photo_sight.hpp"
+#include "picture_words.hpp"
 #include "quick_choice.hpp"
 
 #include "frame_times.hpp"
 #include <array>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -54,6 +59,9 @@ namespace qilin::ui {
 
 // The language of everything shown, for a message before there is a menu: Settings::menu_language.
 void choose_language(uint32_t setting);
+
+struct Album;
+struct Shown;
 
 class Menu {
 public:
@@ -121,7 +129,9 @@ public:
     // For the preview's pictures of the pages: the page to open at, how far
     // down it is scrolled (0 to 1), and the screen's scale to lay it out for
     // in place of the window's own (0: that).
-    void preview_view(int page, float scroll, float screen_scale) { select_page_ = page, preview_scroll_ = scroll, screen_scale_ = screen_scale; }
+    void preview_view(int page, float scroll, float screen_scale, int part = 0) {
+        select_page_ = page, preview_scroll_ = scroll, screen_scale_ = screen_scale, book_part_ = part;  // (the Captain page's part)
+    }
     // The port's own keyboard for a name (name_keys.hpp), shown while its shown() says so and the menu is shut.
     NameKeys& name_keys() { return name_keys_; }
     // Each frame: whether the game waits for a name, and where on the window that ends. The controls on the screen are
@@ -141,6 +151,10 @@ public:
     };
     void show_pointer(Pointer p) { pointer_ = std::move(p); }
     void show_menu() { if (!open_) toggle(); }
+    // The photo mode (menu_photo.inc): after each of the game's steps, whether the one asked for is there; and the
+    // picture under its panel, in place of the last one again (false: there is none).
+    void look_for_photo();
+    bool show_photo();
     // A phone or tablet: the controls on the screen come up as it is touched (or the preview's --phone).
     void phone();
 
@@ -186,10 +200,63 @@ private:
     bool mute_pressed(const SDL_Event& e) const;
     void mute_settings();
     void quick_choices();
+    // menu_photo.inc:
+    void ask_photo(uint32_t later = 0);
+    void open_photo();
+    void photo_failed();
+    void leave_photo();
+    void photo_colours();
+    void shoot_photo();
+    void photo_taken(gfx::Image picture);
+    void write_on(gfx::Image& picture, const char* words);
+    void draw_photo_sheet();
+    void turn_photo();
+    void draw_photo();
+    void photo_options();
+    uint64_t photo_wait_ = 0;  // until when a step for it is waited for; 0: none is
+    bool photo_ = false, photo_panel_ = true, photo_shoot_ = false, photo_drag_ = false;
+    bool photo_goes_on_ = false, photo_later_ = false;  // the same camera once more, in a moment of the game's
+    uint32_t photo_left_ = 0;                           // pictures still to be drawn, for what smooths over several
+    PhotoSight sight_, sight_drawn_;
+    PhotoDress dress_;
+    PhotoLook look_;
+    std::string photo_note_, photo_words_;
+    std::array<char, 160> photo_line_{};
+    // menu_pictures.inc:
+    std::map<std::string, std::string> album_words() const;
+    void keep_album_words(const std::map<std::string, std::string>& words);
+    PictureWords picture_words() const;
+    std::string picture_name(const std::filesystem::path& folder, const char* ending);
+    std::string keep_picture(gfx::Image picture, std::string_view words);
+    static void to_clipboard(const gfx::Image& picture);
+    void look_for_moments(uint64_t now);
+    bool picture_key(const SDL_Event& e);
+    void save_film();
+    void record_film();
+    void picture_options();
+    void list_album();
+    void album_part();
+    void album_picture(Album& a);
+    void open_file_outside(const std::filesystem::path& file);
+    std::shared_ptr<Album> album_;
+    std::shared_ptr<Shown> album_small_, album_large_;  // what is seen of it
+    std::string moment_;
+    uint64_t moment_at_ = 0, moment_rest_ = 0;
+    // menu_records.inc:
+    const std::vector<Career>& careers();
+    void book_voyage(const CaptainsBook& book);
+    void book_goals();
+    void book_kinds(const CaptainsBook& book);
+    void careers_part();
+    void write_story(const CaptainsBook& book);
+    std::vector<Career> careers_;
+    bool careers_read_ = false, voyage_year_ = false;
+    int compared_ = 0;
     // menu_play.inc:
     static constexpr int kOwnCapture = 2000, kExtraCapture = 3000;  // ... for an action of the player's own keys (scene_actions.hpp), and for a paddle
     static constexpr int kHurryCapture = 1001, kPauseCapture = 1002, kTradeCapture = 1003;  // capture_ as for the mute's key
     static constexpr int kLouderCapture = 1004, kQuieterCapture = 1005, kAgainCapture = 1006, kWhereCapture = 1007, kFindCapture = 1008;
+    static constexpr int kPhotoCapture = 1009, kFilmCapture = 1010, kRecordCapture = 1011;
     std::string* play_key(int capture);
     void play_key_row(const char* label, int capture);
     void speed_slider(const char* label, uint32_t* percent);
@@ -286,6 +353,7 @@ private:
     void book_career(const CaptainsBook& book);
     static std::string book_text(const CaptainsBook& book);
     bool named_so(const CaptainsBook::Port& port) const;  // the letters looked for are in its name
+    static constexpr int kInPort = 10;  // (the last of the Captain page's parts)
     int book_part_ = 0, ports_of_ = 0;
     std::array<char, 32> find_port_{};
     // menu_port.inc:

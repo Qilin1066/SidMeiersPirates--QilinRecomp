@@ -165,14 +165,27 @@ std::optional<CaptainsBook::Person> person(const rt::Context& c, uint32_t which)
     return p;
 }
 
+int32_t deed_count(const rt::Context& c) { return std::clamp(whole(c, at::kDeedCount), 0, 999); }
+uint32_t deed(int32_t which) { return at::kDeeds + at::kDeedSize * uint32_t(which); }
+constexpr bool remembered(int32_t type) { return (type >= 36 && type <= 39) || (type >= 41 && type <= 46) || type == 48 || type == 49 || type == 51; }
+// One of its events as the game says it. (Within an AsItWas.)
+std::string deed_text(rt::Context& c, int32_t which) {
+    // (Its number, the three values of it, and a place for what the game thinks of it: one of its stack.)
+    const uint32_t a = deed(which);
+    c.esp -= 16;
+    c.eax = ld32(c, a + 4), c.ecx = uint32_t(which);
+    call_guest(c, at::kDeedText, {ld32(c, a + 8), ld32(c, a + 12), c.esp});
+    c.esp += 16;
+    return latin(c, at::kTextWritten, 200);
+}
+
 // The career's log: how often what happened, and the days worth remembering in the game's own words.
 void deeds(rt::Context& c, CaptainsBook& book) {
     static std::vector<CaptainsBook::Deed> said;
     static std::array<int32_t, 2> said_at{-1, -1};
-    const int32_t count = std::clamp(whole(c, at::kDeedCount), 0, 999);
+    const int32_t count = deed_count(c);
     const bool again = std::exchange(said_at, {count, book.time}) != std::array{count, book.time};
     if (again) said.clear();
-    const auto remembered = [](int32_t type) { return (type >= 36 && type <= 39) || (type >= 41 && type <= 46) || type == 48 || type == 49 || type == 51; };
     CaptainsBook::Counts& n = book.counts;
     for (int32_t k = 0; k < count; ++k) {
         const uint32_t a = at::kDeeds + at::kDeedSize * uint32_t(k);
@@ -198,13 +211,7 @@ void deeds(rt::Context& c, CaptainsBook& book) {
         const AsItWas after(c);
         for (int32_t k = 0; k < count; ++k) {
             const uint32_t a = at::kDeeds + at::kDeedSize * uint32_t(k);
-            if (!remembered(int8_t(ld8(c, a)))) continue;
-            // (Its number, the three values of it, and a place for what the game thinks of it: one of its stack.)
-            c.esp -= 16;
-            c.eax = ld32(c, a + 4), c.ecx = uint32_t(k);
-            call_guest(c, at::kDeedText, {ld32(c, a + 8), ld32(c, a + 12), c.esp});
-            c.esp += 16;
-            said.push_back({latin(c, at::kTextWritten, 200), whole(c, a + 16)});
+            if (remembered(int8_t(ld8(c, a)))) said.push_back({deed_text(c, k), whole(c, a + 16)});
         }
     }
     book.milestones = said;
@@ -272,7 +279,7 @@ CaptainsBook read(rt::Context& c, bool all) {
     book.date = comfort::date(when);
     book.crew = whole(c, at::kCrew), book.gold = whole(c, at::kGold);
     book.specialists = ld32(c, at::kSpecialists);
-    book.upgrade_names = own.upgrades, book.upgrade_effects = own.effects, book.specialist_names = own.specialists, book.rank_names = own.ranks;
+    book.upgrade_names = own.upgrades, book.upgrade_effects = own.effects, book.kind_names = own.ships, book.specialist_names = own.specialists, book.rank_names = own.ranks;
     for (uint32_t k = 0; k < at::kTownCount; ++k) {
         const int32_t kind = whole(c, town(k) + at::kTownKind);
         if (kind < 0 || kind > 7 || whole(c, town(k) + at::kTownX) <= 0) continue;
@@ -310,6 +317,28 @@ CaptainsBook read(rt::Context& c, bool all) {
     }
     deeds(c, book);
     return book;
+}
+
+std::vector<ui::Career::Event> great_events(rt::Context& c, const std::vector<ui::Career::Event>& known) {
+    std::vector<ui::Career::Event> fresh;
+    constexpr int32_t kSacked = 47, kUnit = int32_t(at::kMapUnit);
+    std::optional<AsItWas> after;
+    for (int32_t k = 0, count = deed_count(c); k < count; ++k) {
+        const uint32_t a = deed(k);
+        const int32_t type = int8_t(ld8(c, a)), time = whole(c, a + 16);
+        if (!remembered(type) && type != kSacked) continue;
+        if (std::ranges::any_of(known, [&](const ui::Career::Event& e) { return e.time == time && e.type == type; })) continue;
+        if (!after) after.emplace(c);
+        fresh.push_back({time, type, whole(c, a + 20) / kUnit, whole(c, a + 24) / kUnit, deed_text(c, k)});
+    }
+    return fresh;
+}
+
+uint32_t kinds_taken(const rt::Context& c) {
+    uint32_t kinds = 0;
+    for (int32_t k = 0, count = deed_count(c); k < count; ++k)
+        if (const uint32_t a = deed(k), kind = ld32(c, a + 4) & 0xFF; int8_t(ld8(c, a)) == 33 && kind < at::kShipKindCount) kinds |= 1u << kind;
+    return kinds;
 }
 
 uint32_t merchants_window(const rt::Context& c) {

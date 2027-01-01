@@ -816,12 +816,156 @@ uint32_t Between::replay_now(float at) {
     return result;
 }
 
+// ------------------------------------------------------------ the photo mode
+void Between::set_photo(const std::optional<ui::PhotoSight>& sight) {
+    wait();
+    photo_ = sight;
+    if (!sight) photo_cameras_.clear(), photo_seen_ = {};
+}
+
+// Where a program keeps the matrix to the picture, told by a single step: registers that, taken back out of the picture,
+// place an object in the world: nothing else there does.
+void Between::find_clip(const Op& op, const Camera& camera) {
+    Clip& clip = clip_registers_[op.call.vertex_program->identity];
+    if (clip.at >= 0 || clip.tries >= kTries) return;
+    Mat back{};
+    if (!scene_motion::invert(camera.clip, &back)) return;
+    const size_t registers = op.call.vertex_constants.size() / kRegister;
+    for (size_t first = 0; first + 4 <= registers; ++first) {
+        const std::byte* const from = op.call.vertex_constants.data() + first * kRegister;
+        Mat m{};
+        for (size_t k = 0; k < 16; ++k) m[k] = double(float_at(from + k * 4));
+        // (w grows with the way ahead alone: a third of what one of these has to be, and looked at before the rest.)
+        if (!(std::abs(m[12]) + std::abs(m[13]) + std::abs(m[14]) > 1e-6)) continue;
+        const Mat world = scene_motion::mul(back, m);  // for column vectors
+        std::array<double, 3> length{};
+        for (size_t c = 0; c < 3; ++c) length[c] = std::hypot(world[c], world[4 + c], world[8 + c]);
+        const double least = std::min({length[0], length[1], length[2]}), most = std::max({length[0], length[1], length[2]});
+        if (!(least > 1e-5) || !(most < 1e5) || most > 50 * least) continue;
+        const auto across = [&](size_t a, size_t b) {
+            return std::abs(world[a] * world[b] + world[4 + a] * world[4 + b] + world[8 + a] * world[8 + b]) / (length[a] * length[b]);
+        };
+        if (across(0, 1) > 0.01 || across(0, 2) > 0.01 || across(1, 2) > 0.01) continue;
+        if (std::abs(world[12]) + std::abs(world[13]) + std::abs(world[14]) > 1e-3 * most || std::abs(world[15] - 1) > 0.02) continue;
+        clip.at = int32_t(first);
+        return;
+    }
+}
+
+void Between::begin_photo(const Step& step) {
+    photo_seen_ = {};
+    photo_cameras_.assign(step.cameras.size(), {});
+    // The scene's own camera is the one most of it is drawn with; a sky's gives directions alone.
+    std::vector<uint32_t> draws(step.cameras.size());
+    std::vector<double> away;
+    for (size_t n = 0; n < step.count; ++n) {
+        const Op& op = step.ops[n];
+        if (op.is_clear || !op.facts.picture || op.facts.kind != Kind::Scene || op.camera < 0) continue;
+        ++draws[size_t(op.camera)];
+        if (op.facts.vertex_shader) find_clip(op, step.cameras[size_t(op.camera)]);
+    }
+    const auto most = std::ranges::max_element(draws);
+    if (most == draws.end() || !*most) return;
+    const size_t main = size_t(most - draws.begin());
+    for (size_t n = 0; n < step.count; ++n) {
+        const Op& op = step.ops[n];
+        if (op.is_clear || !op.facts.picture || op.camera != int32_t(main) || op.facts.vertex_shader || op.facts.pretransformed) continue;
+        const auto &w = op.facts.world, &v = op.facts.view;
+        const double z = std::abs(double(w[12] * v[2] + w[13] * v[6] + w[14] * v[10] + v[14]));
+        if (std::isfinite(z) && z > 1e-3) away.push_back(z);
+    }
+    double distance = 10 * std::max(1.0, std::abs(double(step.cameras[main].projection[14])));  // (many times the near plane)
+    if (!away.empty()) {
+        const auto middle = away.begin() + std::ptrdiff_t(away.size() / 2);
+        std::ranges::nth_element(away, middle);
+        distance = *middle;
+    }
+    const Mat view = wide(step.cameras[main].view), lens = wide(step.cameras[main].projection);
+    for (size_t k = 0; k < step.cameras.size(); ++k) {
+        const Camera& c = step.cameras[k];
+        if (!draws[k]) continue;
+        PhotoCamera& p = photo_cameras_[k];
+        p.scene = true;
+        p.change = photo::change(*photo_, view, lens, distance, c.view != step.cameras[main].view);
+        p.view = photo::product(wide(c.view), p.change.turn);
+        p.lens = photo::product(wide(c.projection), p.change.lens);
+        p.both = photo::product(p.view, p.lens);
+        Mat back{};
+        if (!scene_motion::invert(wide(c.projection), &back)) {
+            p.scene = false;
+            continue;
+        }
+        p.carry = photo::product(photo::product(back, p.change.turn), p.lens);
+        if (!scene_motion::invert(p.carry, &p.carry_back)) p.scene = false;
+        for (size_t i = 0; i < 16; ++i) p.projection[i] = float(p.lens[i]);
+        for (size_t r = 0; r < 4; ++r)
+            for (size_t col = 0; col < 4; ++col) p.clip[r * 4 + col] = p.both[col * 4 + r];
+    }
+}
+
+// The draw's numbers as the photo's camera has them. False: they stay.
+bool Between::turn_photo(Op& op, int32_t index) {
+    const PhotoCamera& p = photo_cameras_[size_t(index)];
+    if (!p.scene || op.facts.pretransformed) return false;
+    const auto now = op.call.vertex_constants;
+    vertex_constants_.resize(now.size());
+    if (!now.empty()) std::memcpy(vertex_constants_.data(), now.data(), now.size());
+    const auto& layout = op.call.vertex_program->layout;
+    if (op.facts.vertex_shader) {
+        const auto clip = clip_registers_.find(op.call.vertex_program->identity);
+        if (clip == clip_registers_.end() || clip->second.at < 0) {
+            ++photo_seen_.stuck;
+            return false;
+        }
+        Mat carry{};
+        for (size_t r = 0; r < 4; ++r)
+            for (size_t c = 0; c < 4; ++c) carry[r * 4 + c] = p.carry[c * 4 + r];
+        photo::carry_rows(vertex_constants_.data() + size_t(clip->second.at) * kRegister, carry);
+        for (const auto& s : layout)
+            if (Slot(s.slot) == Slot::clip_planes)
+                for (size_t k = 0; k < s.count; ++k) photo::turn_plane(vertex_constants_.data() + s.offset + k * kRegister, p.carry_back);
+        ++photo_seen_.turned;
+        return true;
+    }
+    const Mat world = wide(op.facts.world);
+    for (const auto& s : layout) {
+        std::byte* const out = vertex_constants_.data() + s.offset;
+        switch (Slot(s.slot)) {
+        case Slot::world_view_projection: put_columns(out, product(world, p.both), 4); break;
+        case Slot::world_view: put_columns(out, product(world, p.view), 3); break;
+        case Slot::view: put_columns(out, p.view, 3); break;
+        case Slot::projection: put_columns(out, p.lens, 4); break;
+        case Slot::normal: photo::turn_normals(out, p.change); break;
+        case Slot::eye_planes:
+            for (size_t k = 0; k < s.count; ++k) photo::turn_plane(out + k * kRegister, p.change.back);
+            break;
+        case Slot::lighting:
+            for (size_t light = 0; light < d3d9::detail::lighting_registers / d3d9::detail::light_registers - 1; ++light) {
+                std::byte* const at = out + (6 + light * d3d9::detail::light_registers) * kRegister;
+                photo::turn_point(at + 3 * kRegister, p.change.turn, true);
+                photo::turn_point(at + 4 * kRegister, p.change.rotation, false);
+            }
+            break;
+        case Slot::texture_matrix:
+            // (What lies on the world by where the camera sees it, a shore's foam or a shadow: it stays there.)
+            if (op.facts.made_coords >> s.first & 1) put_columns(out, photo::product(p.change.back, photo::from_columns(out, 4)), 4);
+            break;
+        default: break;
+        }
+    }
+    ++photo_seen_.turned;
+    return true;
+}
+
 uint32_t Between::run(Step& step, float at, bool textures_only) {
     uint32_t result = 0;
+    const bool photo = photo_ && !textures_only && at >= 1;
+    if (photo) begin_photo(step);
     const Step& old = before_last();
     const bool whole = at >= 1;
     sights_.resize(step.cameras.size());
     for (Sight& s : sights_) s.seen = s.looks = false;
+    bool scene_drawn = false;
     for (size_t n = 0; n < step.count; ++n) {
         Op& op = step.ops[n];
         if (textures_only && op.facts.picture) continue;
@@ -834,11 +978,20 @@ uint32_t Between::run(Step& step, float at, bool textures_only) {
             continue;
         }
         const Camera* const camera = op.camera >= 0 ? &step.cameras[size_t(op.camera)] : nullptr;
+        const bool seen = photo && op.facts.picture && op.facts.kind == Kind::Scene && camera && photo_cameras_[size_t(op.camera)].scene;
         if (before_ && op.facts.picture) {
             static constexpr Mat kNone{};
-            before_(op.facts, op.call, camera ? clip_at(*camera, op.camera, at) : kNone);
+            if (seen) {
+                Facts facts = op.facts;
+                facts.projection = photo_cameras_[size_t(op.camera)].projection;
+                before_(facts, op.call, photo_cameras_[size_t(op.camera)].clip);
+            } else {
+                before_(op.facts, op.call, camera ? clip_at(*camera, op.camera, at) : kNone);
+            }
         }
         auto plan = op.facts.plan;
+        if (photo && op.facts.picture && op.facts.kind != Kind::Scene && !photo_->signs && scene_drawn) plan.skip = true;
+        scene_drawn |= op.facts.picture && op.facts.kind == Kind::Scene;
         if (!whole && op.facts.kind == Kind::Plane && op.partner >= 0 && op.mix != Mix::Alone)
             plan.view = between(old.ops[size_t(op.partner)].facts.plan.view, plan.view, at);
         inner_->plan(plan);
@@ -847,12 +1000,27 @@ uint32_t Between::run(Step& step, float at, bool textures_only) {
             d3d9::DrawCall& call;
             std::span<const std::byte> vertex = call.vertex_constants, pixel = call.pixel_constants, places = {};
             d3d9::VertexStream* moved = nullptr;
+            std::optional<std::array<d3d9::SamplerState, d3d9::pixel_samplers>> samplers = {};
             ~Kept() {
+                if (samplers) call.samplers = *samplers;
                 call.vertex_constants = vertex, call.pixel_constants = pixel;
                 if (moved) moved->bytes = places;
             }
         } kept{op.call};
         const auto pixel = kept.pixel;
+        if (seen && turn_photo(op, op.camera)) {
+            op.call.vertex_constants = vertex_constants_;
+            // (What the game drew of the world for the water to mirror ends with its own camera's picture, and a broad
+            // dark wedge lay on the sea beyond: there it goes on the other way round.)
+            for (size_t k = 0; op.facts.vertex_shader && k < op.call.textures.size(); ++k) {
+                constexpr uint32_t kMirror = 2, kClamp = 3, kBorder = 4;
+                const auto& image = op.call.textures[k];
+                if (!image || !image->description().render_target) continue;
+                if (!kept.samplers) kept.samplers = op.call.samplers;
+                for (uint32_t* const each : {&op.call.samplers[k].address_u, &op.call.samplers[k].address_v})
+                    if (*each == kClamp || *each == kBorder) *each = kMirror;
+            }
+        }
         const Op* const partner = op.partner >= 0 && op.mix == Mix::Moves ? &old.ops[size_t(op.partner)] : nullptr;
         if (!whole && op.mix != Mix::Still) {
             mix_constants(op, partner, camera, step, at);

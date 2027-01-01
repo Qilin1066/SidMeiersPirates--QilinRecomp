@@ -89,6 +89,7 @@ struct CaptainsBook {
     // The game's own words, in its language; empty where it couldn't be asked.
     std::array<std::string, 8> upgrade_names, upgrade_effects, specialist_names;
     std::array<std::string, 11> rank_names;
+    std::array<std::string, 27> kind_names;  // of ships
 };
 
 }  // namespace qilin::ui

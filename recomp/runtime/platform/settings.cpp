@@ -269,7 +269,7 @@ bool read_touch_moves(const std::string& text, TouchMoves* out) {
 }
 
 bool known_section(std::string_view section) {
-    return section == "display" || section == "controls" || section == "keyboard" || section == "sound" || section == "game" || section == "play" || section == "access";
+    return section == "display" || section == "controls" || section == "keyboard" || section == "sound" || section == "game" || section == "play" || section == "access" || section == "pictures";
 }
 // "auto" (0:0), or W:H with both 1-10000.
 bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
@@ -440,11 +440,13 @@ void default_game(Settings& s) {
 }
 
 void default_play(Settings& s) { s.play = {}, s.access = {}; }
+void default_pictures(Settings& s) { s.pictures = {}; }
 void default_all(Settings& s) {
     default_display(s);
     default_controls(s);
     default_game(s);
     default_play(s);
+    default_pictures(s);
 }
 
 float aspect_ratio(const Settings& s, float screen) {
@@ -1031,6 +1033,36 @@ std::string settings_text(const Settings& s) {
          "# on: the pointer held in the top left corner opens the menu.\n"
          "corner_menu = " << on(access.corner_menu) << "\n";
     kept("access");
+    const Settings::Pictures& pics = s.pictures;
+    o << "\n[pictures]\n"
+         "# Screenshots and photos as JPEG files, and how good those are (50 to 100); films too.\n"
+         "jpeg = " << on(pics.jpeg) << "\n"
+         "quality = " << pics.quality << "\n"
+         "# The captain, the place and the date in the files' names.\n"
+         "names = " << on(pics.names) << "\n"
+         "# A copy of each goes to the clipboard.\n"
+         "clipboard = " << on(pics.clipboard) << "\n"
+         "# A picture by itself as something great is done.\n"
+         "moments = " << on(pics.moments) << "\n"
+         "# The photo mode: its key by its name (\"P\"; \"\" for none), its photos' size (1, 2, 4 or 8 times\n"
+         "# the game's picture), the line under them, and lines to compose by.\n"
+         "photo_key = " << write_string(pics.photo_key) << "\n"
+         "photo_size = " << pics.photo_size << "\n"
+         "photo_caption = " << on(pics.photo_caption) << "\n"
+         "photo_thirds = " << on(pics.photo_thirds) << "\n"
+         "# The last seconds of the game kept (5 to 60) for film_key to save as a film: its pictures a\n"
+         "# second (15, 30 or 60), its lines (480, 720 or 1080) and its sound. record_key begins and ends one.\n"
+         "film = " << on(pics.film) << "\n"
+         "film_seconds = " << pics.film_seconds << "\n"
+         "film_rate = " << pics.film_rate << "\n"
+         "film_lines = " << pics.film_lines << "\n"
+         "film_sound = " << on(pics.film_sound) << "\n"
+         "film_key = " << write_string(pics.film_key) << "\n"
+         "record_key = " << write_string(pics.record_key) << "\n"
+         "# A goal of the menu's Captain page reached, and a record of all your careers broken, are said.\n"
+         "tell_goals = " << on(pics.tell_goals) << "\n"
+         "tell_records = " << on(pics.tell_records) << "\n";
+    kept("pictures");
     // Sections this version doesn't have, in the order the file had them.
     std::vector<std::string_view> others;
     for (const auto& [where, line] : s.unknown)
@@ -1073,7 +1105,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         // Names and words are read whatever their case ("Scaling = Fit", as a
         // hand edit may have it); the keyboard keys and the sound device keep theirs.
         const std::string key = lower(trim(line.substr(0, eq))), written = trim(line.substr(eq + 1));
-        const bool text_value = (section == "sound" && (key == "device" || key == "mute_key")) || (section == "play" && (key == "hurry_key" || key == "pause_key" || key == "trade_key")) || (section == "display" && key == "graphics_card") ||
+        const bool text_value = (section == "sound" && (key == "device" || key == "mute_key")) || (section == "play" && (key == "hurry_key" || key == "pause_key" || key == "trade_key")) || (section == "display" && key == "graphics_card") || (section == "pictures" && key.ends_with("_key")) ||
                                 (section == "controls" && std::ranges::any_of(std::views::iota(0u, uint32_t(kControlCount)), [&](uint32_t c) {
                                      return key == control_name(Control(c));
                                  })) || (section == "controls" && key.ends_with("_keys")) || section == "keyboard";
@@ -1527,6 +1559,32 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "sign_time") ok = number(100, 400, &access.sign_time);
             else if (key == "rest_clicks") ok = number(0, 5000, &access.dwell) && (!access.dwell || access.dwell >= 300 || (access.dwell = 0, false));
             else if (key == "corner_menu") ok = flag(&access.corner_menu);
+            else ok = known = false;
+        } else if (section == "pictures") {
+            Settings::Pictures& pics = s.pictures;
+            const auto one_of = [&](std::initializer_list<uint32_t> all, const char* said, uint32_t* out) {
+                uint32_t n = 0;
+                expect = said;
+                return std::ranges::any_of(all, [&](uint32_t each) { return lv == std::to_string(each) && (n = each, true); }) && (*out = n, true);
+            };
+            if (key == "jpeg") ok = flag(&pics.jpeg);
+            else if (key == "quality") ok = number(50, 100, &pics.quality);
+            else if (key == "names") ok = flag(&pics.names);
+            else if (key == "clipboard") ok = flag(&pics.clipboard);
+            else if (key == "moments") ok = flag(&pics.moments);
+            else if (key == "photo_key") ok = read_string(v, pics.photo_key), expect = "a key's name, any quotes closed";
+            else if (key == "photo_size") ok = one_of({1, 2, 4, 8}, "1, 2, 4 or 8", &pics.photo_size);
+            else if (key == "photo_caption") ok = flag(&pics.photo_caption);
+            else if (key == "photo_thirds") ok = flag(&pics.photo_thirds);
+            else if (key == "film") ok = flag(&pics.film);
+            else if (key == "film_seconds") ok = number(Settings::Pictures::kShortest, Settings::Pictures::kLongest, &pics.film_seconds);
+            else if (key == "film_rate") ok = one_of({15, 30, 60}, "15, 30 or 60", &pics.film_rate);
+            else if (key == "film_lines") ok = one_of({480, 720, 1080}, "480, 720 or 1080", &pics.film_lines);
+            else if (key == "film_sound") ok = flag(&pics.film_sound);
+            else if (key == "film_key") ok = read_string(v, pics.film_key), expect = "a key's name, any quotes closed";
+            else if (key == "record_key") ok = read_string(v, pics.record_key), expect = "a key's name, any quotes closed";
+            else if (key == "tell_goals") ok = flag(&pics.tell_goals);
+            else if (key == "tell_records") ok = flag(&pics.tell_records);
             else ok = known = false;
         } else {
             ok = known = false;

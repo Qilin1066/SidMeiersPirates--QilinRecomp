@@ -359,10 +359,12 @@ using Renderer = Presenter;
 
 // Writes an image as a PNG (deflated). False if the file can't be written.
 bool write_png(const std::string& path, const Image& image);
+std::vector<uint8_t> png(const Image& image);  // such a file's bytes; none where there can't be one
 // The same on a worker thread, in the order queued; a write that fails is
 // reported on stderr. finish_png_writes waits until every queued image is
 // written, or `limit` is over, and returns how many aren't.
 void write_png_later(std::string path, Image image);
+void write_jpeg_later(std::string path, Image image, uint32_t quality);  // in the same order (jpeg.hpp)
 // Who else hears of one that failed, on that thread.
 void tell_png_failures(void (*to)(const std::string& path));
 size_t finish_png_writes(std::chrono::milliseconds limit);

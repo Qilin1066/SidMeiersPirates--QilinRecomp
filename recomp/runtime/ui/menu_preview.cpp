@@ -22,6 +22,7 @@
 // window), or FRAME:FINGER:up, or :cancel (the system took it), or FRAME:0:leave
 // (the app goes to the background). What the controller reads, and what the
 // game would get, is then printed whenever it changes.
+// --part N: of the Captain page, 0 and more.
 // --connected: stand-ins for the game's side of the settings (game_hooks.hpp),
 // so the pages are as they will be; without it, what waits for the game is
 // greyed out.
@@ -35,7 +36,9 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <cmath>
 #include <string>
+#include <tuple>
 #include <thread>
 #include <vector>
 
@@ -90,7 +93,7 @@ int main(int argc, char** argv) {
         std::string what;  // empty: at x, y
     };
     std::vector<Touch> touches;
-    int gpu = -1, page = -1, width = 0, height = 0;
+    int gpu = -1, page = -1, part = 0, width = 0, height = 0;
     float scroll = -1, screen_scale = 0;
     std::string shot;
     std::vector<std::string> presses;
@@ -100,6 +103,7 @@ int main(int argc, char** argv) {
         else if (a == "--frames" && k + 1 < argc) frames = std::atol(argv[++k]);
         else if (a == "--gpu" && k + 1 < argc) gpu = std::atoi(argv[++k]);
         else if (a == "--page" && k + 1 < argc) page = std::atoi(argv[++k]);
+        else if (a == "--part" && k + 1 < argc) part = std::atoi(argv[++k]);
         else if (a == "--scroll" && k + 1 < argc) scroll = float(std::atof(argv[++k]));
         else if (a == "--screen-scale" && k + 1 < argc) screen_scale = float(std::atof(argv[++k]));
         else if (a == "--shot" && k + 1 < argc) shot = argv[++k];
@@ -200,6 +204,39 @@ int main(int argc, char** argv) {
         hooks.hide_2d = [](bool) {};
         hooks.reload_textures = hooks.capture = [] {};
         hooks.languages = {1, 2, 3, 4, 5};
+        hooks.photo = [](uint32_t) {}, hooks.photo_ready = [] { return true; };
+        hooks.photo_draw = [](gfx::Presenter& p, const ui::PhotoSight&, bool) { return p.present_again(), true; };
+        // A career of 24 years to look at on the Captain page.
+        hooks.career = [] {
+            static const ui::Career one = [] {
+                ui::Career c;
+                c.captain = "Anne Bonny", c.first_year = 1660, c.file = "Anne Bonny 1660", c.kinds = 0x5A5A5, c.seconds = 200000;
+                for (int32_t k = 0; k < 290; ++k) {
+                    c.sail({k * ui::kGameMonth, 220 + int32_t(180 * std::sin(k * 0.11)), 120 + int32_t(90 * std::cos(k * 0.17))});
+                    ui::Counted n{};
+                    for (size_t m = 0; m < n.size(); ++m) n[m] = k * int32_t(m % 5 + 1) / 4;
+                    n[0] = 400 * k, n[size_t(ui::Measure::Leagues)] = c.leagues;
+                    c.count(k * ui::kGameMonth, n), (void)ui::reach_goals(c, k * ui::kGameMonth, n);
+                }
+                c.events = {{90000, 47, 400, 110, "Sacked Montserrat"}, {500000, 44, 90, 60, "Found a treasure"}};
+                return c;
+            }();
+            return &one;
+        };
+        hooks.book = []() -> const ui::CaptainsBook& {
+            static const ui::CaptainsBook book = [] {
+                ui::CaptainsBook b;
+                b.under_way = true, b.captain = "Anne Bonny", b.date = "January 1684", b.first_year = 1660, b.wealth = 115000;
+                for (const auto& [name, x, y] : {std::tuple("Montserrat", 410, 112), std::tuple("Port Royal", 210, 90), std::tuple("Havana", 90, 30), std::tuple("Cartagena", 190, 200)}) {
+                    ui::CaptainsBook::Port p;
+                    p.name = name, p.x = x, p.y = y, p.visited = p.known = true, p.way.leagues = 20;
+                    b.ports.push_back(p);
+                }
+                for (size_t k = 0; k < b.kind_names.size(); ++k) b.kind_names[k] = "Ship kind " + std::to_string(k + 1);
+                return b;
+            }();
+            return book;
+        };
     }
     platform::GameInput game;
     apply(*renderer, input, game, settings, hooks, *window);
@@ -341,7 +378,7 @@ int main(int argc, char** argv) {
                 return 4;
             }
             menu = std::move(m);
-            menu->preview_view(page, scroll, screen_scale);
+            menu->preview_view(page, scroll, screen_scale, part);
             if (phone) menu->phone();
             if (open_menu) key_event("F1", true);
         }

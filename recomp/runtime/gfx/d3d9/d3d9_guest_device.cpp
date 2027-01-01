@@ -1563,8 +1563,12 @@ std::uint32_t GuestEngine::draw(Device& device, const DrawRequest& request, cons
     const bool visible = !call.scissor || call.scissor->left < call.scissor->right;
     if (visible && config_.before_draw) {
         const auto& set = device.registers;
+        constexpr std::uint32_t texcoord_index = 11, eye_position = 2; // D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_* >> 16
+        std::uint8_t made = 0;
+        for (std::uint32_t stage = 0; stage < texture_stages; ++stage)
+            if (set.stage_states[stage][texcoord_index] >> 16 == eye_position) made = static_cast<std::uint8_t>(made | 1u << stage);
         config_.before_draw(call, {set.view, set.projection, set.world[0], device.layout->pretransformed,
-                                   set.vertex_shader != 0});
+                                   set.vertex_shader != 0, made});
     }
     const auto status = visible ? renderer_->draw(call) : ok;
     forget_streams(device); // The spans end with the call.

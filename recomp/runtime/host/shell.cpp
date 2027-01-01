@@ -1196,7 +1196,7 @@ void menu_loop(gfx::Presenter& p) {
         follow_window();
         if (g->menu->wants_frame() && !g->window->minimized()) {
             g->menu->tick();
-            p.present_again();
+            if (!g->menu->show_photo()) p.present_again();
             take_shots();
         }
         std::this_thread::sleep_for(15ms);
@@ -1209,6 +1209,7 @@ void menu_loop(gfx::Presenter& p) {
     g->cursor_set = false;
     g->input.hold_until_released();  // the press that closed the menu isn't also the game's
     g->menu->restart_frame_times();
+    if (g->hooks.stood_still) g->hooks.stood_still();
 }
 
 #if defined(__ANDROID__)
@@ -1432,6 +1433,7 @@ void show_picture(gfx::Presenter& p, const gfx::Frame& frame) {
         start_done();
         platform::phone::say(platform::phone::Say::Started);
     }
+    if (g->hooks.shown) g->hooks.shown(p);
     take_shots();
     const auto now = Steady::now();
     ease_card(p, frame, g->last_shown == Steady::time_point{} ? 1e9 : std::chrono::duration<double, std::milli>(now - g->last_shown).count());
@@ -1511,6 +1513,7 @@ void after_frame(gfx::Presenter& p) {
     }
     look_at_sleep();
     if (g->window->minimized()) std::this_thread::sleep_for(30ms);
+    if (g->menu) g->menu->look_for_photo();
     if (g->menu && g->menu->open()) menu_loop(p);
 }
 

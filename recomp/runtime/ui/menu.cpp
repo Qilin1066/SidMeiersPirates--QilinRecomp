@@ -7,6 +7,13 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <system_error>
+#include <thread>
 #include <bit>
 #include <cctype>
 #include <chrono>
@@ -40,6 +47,10 @@
 #include "phone.hpp"
 #include "quick_choice.hpp"
 #include "refused_text.hpp"
+#include "career_story.hpp"
+#include "jpeg.hpp"
+#include "photo_dress.hpp"
+#include "picture_words.hpp"
 #include "screenshot_name.hpp"
 #include "text_size.hpp"
 #include "turned_draw.hpp"
@@ -477,7 +488,7 @@ bool Menu::handle(const SDL_Event& e) {
         io.ClearInputMouse();
     }
     if (preview_event.consume) return true;
-    if (pause_pressed(e) || trade_pressed(e) || access_pressed(e)) return true;
+    if (pause_pressed(e) || trade_pressed(e) || access_pressed(e) || picture_key(e)) return true;
     if (mute_pressed(e) && !(e.type == SDL_EVENT_KEY_DOWN && platform::key_reserved(s_.mute_key))) {  // (F1 written there by hand kept the menu shut)
         mute(!s_.muted);
         return true;
@@ -575,7 +586,7 @@ bool Menu::handle(const SDL_Event& e) {
                 return true;
             }
             if (!e.key.repeat && e.key.key == SDLK_F12) {
-                screenshot_wanted_ = true;
+                (photo_ ? photo_shoot_ : screenshot_wanted_) = true;
                 return true;
             }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame rate counter, kept in the settings
@@ -676,6 +687,8 @@ void Menu::close() {
     keep_notes();
     if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = peek_ = paused_ = welcome_ = false;
+    leave_photo();
+    album_.reset(), careers_read_ = false;
     pause_why_.clear();
     about_note_.clear(), saves_note_.clear(), sets_note_.clear();
     keep_save_note(), save_open_.clear();
@@ -940,6 +953,7 @@ void Menu::tick() {
     if (input_ && open_) input_->keep_rumbling();  // (the rumble tried on the controls page ends; in play the game's Swap calls it)
     if (std::exchange(screenshot_wanted_, false)) take_screenshot();
     if (screenshot_at_ && now >= screenshot_at_) save_screenshot(true);
+    look_for_moments(now);
     // The game paused by itself, under this menu, as the player has asked:
     // the race went on while they were at another window, or with a flat
     // battery (the game never sees controller 1 go: the keyboard is there).
@@ -1007,7 +1021,7 @@ void Menu::tick() {
     // ImGui's textures, uploaded by the last frame's overlay at its present
     // (on the render thread), stay as they are until that's done.
     if (std::exchange(textures_waiting_, false)) renderer_.finish_overlay();
-    if ((touch || touch_try_until_ || arranging_ || name_keys) && !touch_font_) {
+    if ((touch || touch_try_until_ || arranging_ || photo_ || name_keys) && !touch_font_) {
         auto* const fonts = ImGui::GetIO().Fonts;
         if (fonts->Fonts.empty()) fonts->AddFontDefault();  // (the menu's stays the first)
         touch_font_ = fonts->AddFontDefaultVector();
@@ -1061,6 +1075,7 @@ void Menu::tick() {
     if (!help.empty() && !hint) draw_help(help);
     if (hint || paused_) draw_hint();
     else if (open_ && !peek_ && arranging_) draw_arranging();
+    else if (open_ && !peek_ && photo_) draw_photo();
     else if (open_ && !peek_) draw_menu();
     ImGui::Render();
     // The frame's draw lists, copied: the overlay draws them at the present,
@@ -1100,7 +1115,10 @@ void Menu::tick() {
             ImGui_ImplVulkan_RenderDrawData(&snap->data, static_cast<VkCommandBuffer>(cmd));
         });
     }
-    if (close_asked_) close_asked_ = false, close();
+    if (close_asked_) {
+        close_asked_ = false, close();
+        if (std::exchange(photo_later_, false)) ask_photo(150);
+    }
     if (std::exchange(find_asked_, false) && hooks_.find_settings) hooks_.find_settings();
 }
 
@@ -1133,26 +1151,13 @@ void Menu::save_screenshot(bool drawn_for_it) {
         const uint32_t lines = hooks_.height * renderer_.resolution_scale_y();
         if (lines > height) height = lines, width = uint32_t(std::lround(float(lines) * renderer_.picture().aspect));
     }
-    const std::filesystem::path folder = folder_ / "screenshots";
-    std::error_code ec;
-    std::filesystem::create_directories(folder, ec);
     gfx::Image picture = renderer_.read_presented(width, height);
     for (size_t k = 3; k < picture.rgba.size(); k += 4) picture.rgba[k] = 255;  // as a window shows it: its bars are black, not see-through
-    std::string file;
-    if (SDL_Time now = 0; !ec && !picture.rgba.empty() && SDL_GetCurrentTime(&now)) {
-        SDL_DateTime at{};
-        if (SDL_TimeToDateTime(now, &at, true))
-            file = screenshot_name(at.year, at.month, at.day, at.hour, at.minute, at.second, [&](const std::string& name) {
-                std::error_code none;
-                return name == last_screenshot_ || std::filesystem::exists(folder / name, none);  // (the last may still be being written)
-            });
-    }
+    const std::string file = keep_picture(std::move(picture), picture_words().line());
     if (file.empty()) {
-        qilin::log_out("qilin_run: the screenshot can't be saved to %s\n", qilin::utf8_path(folder).c_str());
+        qilin::log_out("qilin_run: the screenshot can't be saved to %s\n", qilin::utf8_path(folder_ / "screenshots").c_str());
         screenshot_note_ = "The screenshot couldn't be saved.";
     } else {
-        last_screenshot_ = file;
-        gfx::write_png_later(qilin::utf8_path(folder / file), std::move(picture));  // on a thread of its own: the game isn't held up
         screenshot_note_ = "Screenshot: screenshots/" + file + " in the data folder.";
     }
     banner(screenshot_note_, "screenshot");
@@ -1782,6 +1787,8 @@ void Menu::display_page() {
         dim("(both for F12 in play, not a screenshot from this menu)");
 #endif
     }
+
+    picture_options();
 
     ImGui::SeparatorText("HUD");
     waits(bool(hooks_.hud_placement));
@@ -2436,6 +2443,9 @@ void Menu::as_the_game_reads(int16_t* x, int16_t* y) const {
 #include "menu_port.inc"
 #include "name_keys.inc"
 #include "menu_own.inc"
+#include "menu_photo.inc"
+#include "menu_pictures.inc"
+#include "menu_records.inc"
 #include "menu_help.inc"
 #include "menu_find.inc"
 #include "menu_mods.inc"

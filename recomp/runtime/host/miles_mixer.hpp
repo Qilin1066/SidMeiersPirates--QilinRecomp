@@ -83,6 +83,7 @@ std::vector<Voice> take_ended();
 // ---- The mix.
 using Output = void (*)(const float* frames, uint32_t count);  // interleaved, on the mixing thread
 void start_output(Output output);   // null: nothing hears it, the clock runs all the same
+void also_to(Output output);         // the same frames, for a film of the game; null: nobody else
 void stop_output();                 // the thread has ended on return
 void catch_up();                    // mixes up to now
 void pause(bool paused);            // the menu: everything stands still

@@ -334,6 +334,8 @@ void Menu::book_career(const CaptainsBook& book) {
         ::ImGui::TextWrapped("%s", deed.text.c_str());
     }
     if (book.milestones.empty()) dim("None yet.");
+    book_kinds(book);
+    if (hooks_.career && ImGui::Button("Write this career's story as a page")) write_story(book);
 }
 
 // The whole book as a text, in the player's language.
@@ -358,19 +360,23 @@ std::string Menu::book_text(const CaptainsBook& book) {
 void Menu::captain_page() {
     if (!hooks_.book) return dim("(not connected to the game yet)");
     const Book& book = hooks_.book();
-    if (!book.under_way) return dim("Your captain's book opens once a career is under way.");
-    static const char* const kParts[] = {"Prices", "Ports", "Nations", "Fleet", "Quests", "Career", "In port"};
+    static const char* const kParts[] = {"Prices", "Ports", "Nations", "Fleet", "Quests", "Career", "The voyage", "Goals", "All careers", "Pictures", "In port"};
     const PortDesk desk = hooks_.port ? hooks_.port() : PortDesk{};
-    look_at_port(desk);
-    (void)list("Show", &book_part_, kParts, 7);
+    if (book.under_way) look_at_port(desk);
+    (void)list("Show", &book_part_, kParts, 11);
+    if (book_part_ == 8) return careers_part();
+    if (book_part_ == 9) return album_part();
+    if (!book.under_way) return dim("Your captain's book opens once a career is under way.");
     switch (book_part_) {
     case 0: book_prices(book), book_port(book); break;
     case 1: book_ports(book), book_port(book); break;
     case 2: book_nations(book); break;
     case 3: book_fleet(book); break;
     case 4: book_quests(book); break;
-    case 5: book_career(book); break;
-    default: book_desk(book, desk); break;
+    case 6: return book_voyage(book);
+    case 7: return book_goals();
+    case kInPort: book_desk(book, desk); break;
+    default: book_career(book); break;
     }
     if (std::exchange(desk_ordered_, false)) close_asked_ = true;
     ImGui::Separator();

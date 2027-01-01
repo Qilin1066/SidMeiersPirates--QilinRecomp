@@ -78,7 +78,7 @@ add_library(qilin_file_store STATIC ${PIRATES_ROOT}/recomp/runtime/platform/file
 target_include_directories(qilin_file_store PUBLIC ${PIRATES_ROOT}/host/include ${PIRATES_ROOT}/recomp/runtime/platform)
 target_link_libraries(qilin_file_store PUBLIC qilin_thread_priority PRIVATE qilin_warnings)
 add_library(qilin_gfx STATIC ${PIRATES_ROOT}/recomp/runtime/gfx/presenter.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/fsr/fsr_constants.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/fsr3/fsr3_inputs.cpp
-    ${PIRATES_ROOT}/recomp/runtime/gfx/fsr3/fsr3_upscale.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/fsr3/fsr3_fg.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/png.cpp)
+    ${PIRATES_ROOT}/recomp/runtime/gfx/fsr3/fsr3_upscale.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/fsr3/fsr3_fg.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/png.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/jpeg.cpp)
 target_include_directories(qilin_gfx PUBLIC ${PIRATES_ROOT}/recomp/runtime/gfx PRIVATE ${PIRATES_ROOT}/recomp/runtime)
 target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store qilin_spirv PRIVATE qilin_warnings)
 if(ANDROID)

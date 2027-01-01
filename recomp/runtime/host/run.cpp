@@ -55,12 +55,14 @@ using namespace qilin;
 #if defined(QILIN_D3D9)
 #include "aspect.hpp"
 #include "aloud.hpp"
+#include "chronicle.hpp"
 #include "comfort.hpp"
 #include "game_addresses.hpp"
 #include "game_picture.hpp"
 #include "game_repairs.hpp"
 #include "game_texts.hpp"
 #include "original_faults.hpp"
+#include "pictures.hpp"
 #endif
 
 namespace qilin::host {
@@ -261,6 +263,11 @@ void ask_for_room() {
     ask_for_room();
     host::begin_leaving(int(code), true);
     host::stop_shell();
+#if defined(QILIN_D3D9)
+    host::leaving_at("the career's record and the films");
+    host::chronicle::finish();
+    host::finish_pictures();
+#endif
     host::leaving_at("the sound");
     finish_sound();
     host::leaving_at("the settings' files");
@@ -398,6 +405,11 @@ int start(const Options& o) {
     host::game_picture().set_data_dir(config.user);
     host::game_picture().connect(host::game_hooks());
     host::comfort::set_data_dir(config.user);
+    host::connect_pictures(host::game_hooks());
+    host::chronicle::set_data_dir(config.user);
+    host::game_hooks().moment = host::chronicle::take_moment;
+    host::game_hooks().career = host::chronicle::now;
+    host::game_hooks().pictures = [films = host::game_hooks().pictures](const platform::Settings::Pictures& s) { films(s), host::chronicle::choose(s); };
     host::game_hooks().play = host::comfort::choose;
     host::game_hooks().hurry = host::comfort::hurry;
     host::game_hooks().status = host::comfort::status;

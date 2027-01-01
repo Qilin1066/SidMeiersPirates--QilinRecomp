@@ -341,6 +341,7 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
         more.kind = kind, more.picture = picture;
         more.pretransformed = facts.pretransformed, more.vertex_shader = facts.vertex_shader;
         more.object = drawn_object(&more.particles);
+        more.made_coords = facts.made_coords;
     }
     if (!picture && !copy) return;
     const bool scene = kind == DrawingCamera::Kind::Scene;
@@ -508,12 +509,31 @@ void GamePicture::keep_steps(bool keep) {
 }
 
 bool GamePicture::end_step(const d3d9::FinishedFrame& frame) {
+    step_scene_ = scene_seen_;
     if (!between_.end_step()) return false;
     step_color_ = frame.color, step_depth_ = frame.depth;
     sides_.reset();
     if (game_view().layout().sides()) sides_ = view_of(game_view().layout().kept());
     next_layout();
     return true;
+}
+
+void GamePicture::want_photo(bool want) {
+    photo_wanted_ = want;
+    game_view().see_around(want);
+    if (want) keep_steps(true);
+    else end_photo();
+}
+bool GamePicture::photo_there() const { return photo_wanted_ && between_.ready() && step_scene_ && step_color_; }
+
+// (Any other picture of the step is the game's again: what it drew last stays in the window until then.)
+void GamePicture::end_photo() { between_.set_photo(std::nullopt); }
+
+gfx::Frame GamePicture::draw_photo(const ui::PhotoSight& sight) {
+    if (!renderer_ || !step_color_) return {};
+    between_.set_photo(sight);
+    between_.replay(1);
+    return finish(step_color_, step_depth_);
 }
 
 gfx::Frame GamePicture::draw_between(float at) {

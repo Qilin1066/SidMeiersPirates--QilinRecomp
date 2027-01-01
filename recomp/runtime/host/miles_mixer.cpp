@@ -398,6 +398,7 @@ void finish_block(float* out, uint32_t frames) {
     g_sides[0] = to[0], g_sides[1] = to[1], g_other = other;
 }
 
+std::atomic<Output> g_also{nullptr};
 // The next block, to whoever wants it.
 void give_block(bool fade_out) {
     const auto began = std::chrono::steady_clock::now();
@@ -415,6 +416,7 @@ void give_block(bool fade_out) {
     }
     g_statistics.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     if (g_output) g_output(block, kBlock);
+    if (const Output also = g_also; also && g_output) also(block, kBlock);
     g_mixed += kBlock;
 }
 
@@ -842,6 +844,7 @@ void start_output(Output output) {
     }
     if (!clock::is_virtual()) g_thread = std::thread(run);
 }
+void also_to(Output output) { g_also = output; }
 void stop_output() {
     {
         const std::lock_guard lock(g_mutex);

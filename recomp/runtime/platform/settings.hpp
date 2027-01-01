@@ -355,6 +355,30 @@ struct Settings {
         bool operator==(const Access&) const = default;
     };
     Access access;
+    // [pictures]: screenshots, the photo mode, films and what is kept of the careers.
+    struct Pictures {
+        static constexpr uint32_t kShortest = 5, kLongest = 60;  // a film's seconds kept
+        bool jpeg = false;           // screenshots and photos as JPEG files
+        uint32_t quality = 90;       // of those, and of films; 50 to 100
+        bool names = false;          // the captain, the place and the date in the file's name
+        bool clipboard = false;      // a copy goes to the clipboard too
+        bool moments = false;        // a picture by itself as something great is done
+        std::string photo_key;       // opens the photo mode; by SDL's name, empty: none
+        uint32_t photo_size = 2;     // times the game's picture: 1, 2, 4 or 8
+        bool photo_caption = false;  // who, where and when under it
+        bool photo_thirds = false;   // lines to compose by
+        bool film = false;           // the last seconds are kept, for a key to save them
+        uint32_t film_seconds = 15;
+        uint32_t film_rate = 30;     // pictures a second: 15, 30 or 60
+        uint32_t film_lines = 720;   // 480, 720 or 1080
+        bool film_sound = true;
+        std::string film_key;        // saves the last seconds
+        std::string record_key;      // begins a film, and ends it
+        bool tell_goals = false;     // a goal reached is said
+        bool tell_records = false;   // and a record broken
+        bool operator==(const Pictures&) const = default;
+    };
+    Pictures pictures;
     // Lines this version doesn't know (a setting a newer version wrote, or a
     // section of its own), by their section's name: written back as they
     // were, in their section, so saving here doesn't drop them.
@@ -393,6 +417,7 @@ void default_controls(Settings& s);
 void default_display(Settings& s);
 void default_game(Settings& s);
 void default_play(Settings& s);  // [play]
+void default_pictures(Settings& s);  // [pictures]
 void default_all(Settings& s);  // all four
 
 // pirates.ini in `folder`: read it, or write the defaults there if it's missing.

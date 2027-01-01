@@ -12,7 +12,7 @@ void desk_headers() {
 
 // The part opens as one of them does, and the port the game's map shows is the one chosen here.
 void Menu::look_at_port(const PortDesk& desk) {
-    if (std::exchange(desk_was_, desk.who) != desk.who && desk.who != PortDesk::Who::Nobody) book_part_ = 6, desk_ships_ = 0;
+    if (std::exchange(desk_was_, desk.who) != desk.who && desk.who != PortDesk::Who::Nobody) book_part_ = kInPort, desk_ships_ = 0;
     const int32_t shown = hooks_.shown_port ? hooks_.shown_port() : -1;
     if (std::exchange(map_port_, shown) == shown || shown < 0) return;
     chosen_port_ = shown;

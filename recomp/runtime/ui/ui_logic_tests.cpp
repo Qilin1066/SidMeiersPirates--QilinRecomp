@@ -13,6 +13,8 @@
 
 #include "auto_choice.hpp"
 #include "card_ease.hpp"
+#include "career_story.hpp"
+#include "careers.hpp"
 #include "early_wait.hpp"
 #include "processor_ease.hpp"
 #include "frame_times.hpp"
@@ -814,6 +816,37 @@ void settings_found() {
     CHECK(c.running());
 }
 
+// What is kept of a career: written and read, taken back with an earlier save, its goals each once.
+void careers() {
+    using namespace qilin::ui;
+    Career c;
+    c.captain = "Ann Böe", c.first_year = 1660, c.kinds = 0x80001, c.seconds = 77;
+    Counted some{};
+    for (int32_t month = 0; month < 5; ++month) {
+        some[size_t(Measure::Taken)] = month * 4, some[size_t(Measure::Leagues)] = c.leagues;
+        c.count(month * kGameMonth + 10, some), c.count(month * kGameMonth + 20, some);
+        c.sail({month * kGameMonth + 20, 100 + 10 * month, 100});
+        CHECK(reach_goals(c, month * kGameMonth + 20, some).size() == (month == 1 || month == 3 ? 1u : 0u));
+    }
+    c.sail({5 * kGameMonth, 500, 100});  // (another save's place: no way sailed)
+    CHECK(c.months.size() == 5 && c.track.size() == 6 && c.leagues == 200);
+    c.events.push_back({9000, 47, 3, 4, "Sacked <Havana>"});
+    Career back;
+    CHECK(read_career(career_text(c), back) && career_text(back) == career_text(c) && back.events == c.events && back.track == c.track && back.goals == c.goals);
+    CHECK(!read_career("something else", back));
+    CHECK(read_career("pirates career 1\ncaptain\tX\nmonth\t12\tq\nat\t1\t2\n", back) && back.months.empty() && back.track.empty());
+    const std::vector<Career> all{c};
+    CHECK(best_of(all, Measure::Taken).value == 16 && !best_of(all, Measure::Sunk).career && best_of(all, Measure::Taken, &all[0]).value == 0);
+    CHECK(c.at(2 * kGameMonth + 30) && of(*c.at(2 * kGameMonth + 30), Measure::Taken) == 8 && !c.at(0));
+    c.go_back(2 * kGameMonth);
+    CHECK(c.months.size() == 2 && c.track.size() == 2 && c.goals.size() == 1 && c.events.size() == 1 && c.leagues <= 50);
+    CHECK(begins_anew(all[0], 0) == false && game_date(c, 13 * kGameMonth).year == 1661 && game_date(c, 13 * kGameMonth).month == 1);
+    StoryWords words;
+    words.title = "A & B";
+    const std::string page = story_page(all[0], {}, words);
+    CHECK(page.find("A &amp; B") != page.npos && page.find("<Havana>") == page.npos && html_link("a b\xC3\xB6.png") == "a%20b%C3%B6.png");
+}
+
 int main() {
     touch_layouts();
     touch_moved_parts();
@@ -831,6 +864,7 @@ int main() {
     refused_options();
     screenshot_names();
     frame_times();
+    careers();
     if (failures) {
         std::fprintf(stderr, "qilin_ui_logic_tests: %d failure(s)\n", failures);
         return 1;

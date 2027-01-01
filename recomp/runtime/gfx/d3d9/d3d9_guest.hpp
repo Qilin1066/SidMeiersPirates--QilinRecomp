@@ -51,6 +51,7 @@ struct DrawFacts {
     const Matrix& world;
     bool pretransformed{};
     bool vertex_shader{};
+    std::uint8_t made_coords{}; // The stages whose texture coordinates are the eye's position, a bit each.
 };
 
 struct GuestConfig {

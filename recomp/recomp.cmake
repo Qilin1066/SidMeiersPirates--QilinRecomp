@@ -208,7 +208,7 @@ if(QILIN_GEN_DIR)
     list(FILTER qilin_d3d9_sources EXCLUDE REGEX "_tests\\.cpp$")
     if(qilin_d3d9_sources)
         add_library(qilin_d3d9 STATIC ${qilin_d3d9_sources} ${qilin_host_dir}/comfort.cpp ${qilin_host_dir}/scenes.cpp ${qilin_host_dir}/fight_help.cpp ${qilin_host_dir}/port_desk.cpp ${qilin_host_dir}/aloud.cpp
-            ${qilin_host_dir}/captains_book.cpp ${qilin_host_dir}/game_texts.cpp)
+            ${qilin_host_dir}/captains_book.cpp ${qilin_host_dir}/chronicle.cpp ${qilin_host_dir}/film.cpp ${qilin_host_dir}/pictures.cpp ${qilin_host_dir}/game_texts.cpp)
         target_link_libraries(qilin_d3d9 PUBLIC qilin_windows qilin_gfx qilin_game_picture
             PRIVATE qilin_d3d9_device PiratesD3d9Guest PiratesD3d9Programs qilin_warnings)
         target_compile_definitions(qilin_run PRIVATE QILIN_D3D9=1)

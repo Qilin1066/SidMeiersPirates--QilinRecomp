@@ -260,7 +260,7 @@ platform::TouchLayout Menu::touch_layout_now(bool moved) const {
 // pictures while something goes on in it, else four times a second.
 bool Menu::wants_frame() {
     const uint64_t now = SDL_GetTicks();
-    const bool busy = !drawn_at_ || now - used_at_ < 2000 || capture_ >= 0 || pad_quiet_ || close_asked_ || textures_waiting_ || screenshot_wanted_ ||
+    const bool busy = !drawn_at_ || now - used_at_ < 2000 || capture_ >= 0 || pad_quiet_ || close_asked_ || textures_waiting_ || screenshot_wanted_ || photo_left_ || photo_shoot_ ||
                       now < touch_try_until_ || direct_pads_there() || pad_held();
     if (!busy && now - drawn_at_ < 250) return false;
     drawn_at_ = std::max<uint64_t>(now, 1);

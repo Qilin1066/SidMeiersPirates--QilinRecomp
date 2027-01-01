@@ -39,6 +39,7 @@
 #include "d3d9_picture_renderer.hpp"
 #include "d3d9_programs.hpp"
 #include "draw_copy.hpp"
+#include "photo.hpp"
 #include "scene_motion.hpp"
 #include "turning.hpp"
 
@@ -54,6 +55,7 @@ public:
         bool picture = false;     // it goes to the picture, and not to a texture
         bool particles = false;   // its vertices are quads that come and go
         uint32_t object = 0;      // the engine's object, 0: not known
+        uint8_t made_coords = 0;  // the texture coordinate sets made of what the camera sees, a bit each
         bool between = false;     // a replay's: its world is another's in the step before, and it stands between both
         pirates::d3d9::DrawPlan plan;
     };
@@ -89,6 +91,12 @@ public:
     void start_replay(float at, std::function<void()> then = {});
     bool replaying() const { return aside_.busy(); }
     bool end_replay();  // (throws here what was thrown there)
+    // The last step seen by the photo mode's camera, as it was drawn but for that (photo.hpp); drawn by replay(1).
+    void set_photo(const std::optional<ui::PhotoSight>& sight);
+    struct Seen {
+        uint32_t turned = 0, stuck = 0;  // the scene's draws that go with the photo's camera, and those nobody knows how to
+    };
+    const Seen& photo_seen() const { return photo_seen_; }
     double replay_ms() const { return replay_ms_; }  // what the last one that start_replay began took
     // Nothing is being drawn beside this thread any more. Whatever uses the renderer without this class calls it first.
     void wait() const;
@@ -206,6 +214,9 @@ private:
     uint32_t replay_now(float at);
     uint32_t run(Step& step, float at, bool textures_only = false);
     void detach(Op& op, Step& step);
+    void begin_photo(const Step& step);
+    void find_clip(const Op& op, const Camera& camera);
+    bool turn_photo(Op& op, int32_t camera);
 
     pirates::d3d9::PictureRenderer* inner_ = nullptr;
     std::function<void()> kept_call_;
@@ -248,6 +259,17 @@ private:
     uint64_t round_ = 0;
     std::vector<std::byte> mixed_;
     Counts counts_;
+    // The photo's camera for each of the step's.
+    struct PhotoCamera {
+        bool scene = false;
+        photo::Change change;
+        scene_motion::Mat view{}, lens{}, both{}, clip{};
+        scene_motion::Mat carry{}, carry_back{};  // from the picture to the photo, row vectors, and back
+        pirates::d3d9::Matrix projection{};
+    };
+    std::optional<ui::PhotoSight> photo_;
+    std::vector<PhotoCamera> photo_cameras_;
+    Seen photo_seen_;
     // What start_replay began. Buffers that go meanwhile are told to the renderer after it.
     bool begun_ = false, spoilt_ = false;
     std::exception_ptr error_;

@@ -15,6 +15,7 @@
 #include "between_clock.hpp"
 #include "cache_seal.hpp"
 #include "clock.hpp"
+#include "chronicle.hpp"
 #include "comfort.hpp"
 #include "port_desk.hpp"
 #include "d3d9_device.hpp"
@@ -460,7 +461,7 @@ bool step_over(Game& g, const d3d9::FinishedFrame& frame) {
     g.began = false;
     if (!goes_on || !game_picture().two_steps()) show_between(g, 1);
     else if (g.between.due() <= now && !(beside = step_is_long(g) && game_picture().can_start_between())) show_between(g, g.between.at(g.between.moment(now)));
-    if (!goes_on) {
+    if (!goes_on && !game_picture().photo_wanted()) {
         game_picture().keep_steps(false);
         g.between.reset();
     }
@@ -524,7 +525,7 @@ bool show(Game& g, const d3d9::FinishedFrame& frame) {
     dump(g);
     if (g.drawn_live) --g.drawn_live;
     g.began = false;
-    if (std::exchange(g.stepped, false) && wants_between(g) && !g.drawn_live) {
+    if ((std::exchange(g.stepped, false) && wants_between(g) && !g.drawn_live) || game_picture().photo_wanted()) {
         g.pictures_ms = 0;
         game_picture().keep_steps(true);
     }
@@ -681,6 +682,7 @@ void method(rt::Context& c) {
         settled = settled || settle_effects(c);
         settle_piracopedia(c);
         comfort::picture(c);
+        chronicle::picture(c);
     }
     const auto start = g_options.times ? Steady::now() : Steady::time_point{};
     // (What the call itself took: no pictures between steps that were made in it, and no log of the state.)

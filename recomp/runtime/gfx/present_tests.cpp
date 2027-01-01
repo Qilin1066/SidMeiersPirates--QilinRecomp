@@ -4,8 +4,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <vector>
 
+#include "avi.hpp"
+#include "file_store.hpp"
+#include "jpeg.hpp"
 #include "log.hpp"
 #include "present.hpp"
 #include "test_card.hpp"
@@ -46,7 +51,45 @@ gfx::Image clockwise(const gfx::Image& from) {
 
 }  // namespace
 
+// Our own JPEG and AVI files: a picture comes back nearly as it was, and a film says what is in it.
+void jpeg_and_film() {
+    gfx::Image want;
+    want.width = 53, want.height = 37, want.rgba.resize(53 * 37 * 4, 255);
+    for (uint32_t y = 0; y < 37; ++y)
+        for (uint32_t x = 0; x < 53; ++x) want.rgba[(y * 53 + x) * 4] = uint8_t(4 * x), want.rgba[(y * 53 + x) * 4 + 1] = uint8_t(6 * y), want.rgba[(y * 53 + x) * 4 + 2] = uint8_t(200 - 3 * x);
+    std::string file;
+    for (const uint32_t quality : {60u, 90u, 100u}) {
+        file = gfx::jpeg(want.rgba.data(), want.width, want.height, quality);
+        gfx::Image got;
+        check(gfx::jpeg_pixels(file, got.width, got.height, got.rgba) && got.width == 53 && got.height == 37, "a JPEG is read again");
+        int64_t off = 0;
+        for (size_t k = 0; k < std::min(got.rgba.size(), want.rgba.size()); ++k) off += std::abs(int(got.rgba[k]) - int(want.rgba[k]));
+        check(off < int64_t(want.rgba.size()) * (quality > 90 ? 1 : 4), "and is nearly the same");
+    }
+    gfx::Image none;
+    check(!gfx::jpeg_pixels(file.substr(0, 200), none.width, none.height, none.rgba) && !gfx::jpeg_pixels("", none.width, none.height, none.rgba), "half a JPEG is refused");
+    const auto path = std::filesystem::temp_directory_path() / "qilin_present_tests.avi";
+    {
+        gfx::Avi film;
+        check(film.open(path, 53, 37, 30, 48000), "a film is begun");
+        const std::vector<int16_t> quiet(3200, 5);
+        for (int k = 0; k < 3; ++k) film.picture(k == 1 ? std::string() : file), film.sound(quiet);
+        check(film.pictures() == 3 && film.sound_frames() == 4800 && film.close(), "and ended");
+    }
+    std::string bytes;
+    check(platform::read_file(path, bytes), "it is there");
+    const auto le32 = [&](size_t at) { return uint32_t(uint8_t(bytes[at])) | uint32_t(uint8_t(bytes[at + 1])) << 8 | uint32_t(uint8_t(bytes[at + 2])) << 16 | uint32_t(uint8_t(bytes[at + 3])) << 24; };
+    const size_t movie = bytes.find("movi"), index = bytes.rfind("idx1");
+    check(bytes.size() > 400 && le32(4) == bytes.size() - 8 && le32(movie - 4) == index - movie && le32(index + 4) == 16 * 6, "its sizes are right");
+    const size_t header = bytes.find("hdrl");
+    check(header + le32(header - 4) == movie - 8 && le32(bytes.find("avih") + 8 + 16) == 3, "and its header's");
+    for (size_t k = 0; k < 6; ++k) check(bytes.compare(movie + le32(index + 8 + 16 * k + 8), 4, bytes, index + 8 + 16 * k, 4) == 0, "each part is where the index says");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 int main(int argc, char** argv) {
+    jpeg_and_film();
     const std::string folder = argc > 1 ? std::string(argv[1]) + "/" : "";  // the pictures, to look at
     std::string why;
     const auto presenter = gfx::Presenter::create({}, &why);

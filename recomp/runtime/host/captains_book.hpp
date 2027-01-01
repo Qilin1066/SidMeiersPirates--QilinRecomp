@@ -5,14 +5,20 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "../ui/captains_book.hpp"
+#include "../ui/careers.hpp"
 #include "host.hpp"
 
 namespace qilin::host::book {
 
 // As things stand now; not under way while no career is. `all`: also what the captain can't know.
 ui::CaptainsBook read(rt::Context& c, bool all);
+// For the chronicle: what is worth remembering in the career's log that isn't `known` yet, in the game's words and with
+// its place on the map; and the kinds of ships taken, a bit each.
+std::vector<ui::Career::Event> great_events(rt::Context& c, const std::vector<ui::Career::Event>& known);
+uint32_t kinds_taken(const rt::Context& c);
 bool career(const rt::Context& c);  // one is under way, and the numbers looked at are what they should be
 
 ui::CaptainsBook::Way way_to(const rt::Context& c, uint32_t place);

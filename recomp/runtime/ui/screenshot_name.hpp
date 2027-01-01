@@ -7,13 +7,14 @@
 
 namespace qilin {
 
-// `taken` says whether a name is in use. Empty when there is none left.
+// `words` come after the time, as where it was taken. `taken` says whether a name is in use. Empty when there is none left.
 template <class Taken>
-std::string screenshot_name(int year, int month, int day, int hour, int minute, int second, const Taken& taken) {
+std::string screenshot_name(int year, int month, int day, int hour, int minute, int second, const Taken& taken, const std::string& words = {},
+                            const char* ending = ".png") {
     char time[64];
     std::snprintf(time, sizeof time, "%04d-%02d-%02d %02d-%02d-%02d", year, month, day, hour, minute, second);
     for (int n = 1; n < 1000; ++n) {
-        std::string name = time + (n > 1 ? " (" + std::to_string(n) + ")" : std::string()) + ".png";
+        std::string name = time + (words.empty() ? "" : " " + words) + (n > 1 ? " (" + std::to_string(n) + ")" : std::string()) + ending;
         if (!taken(name)) return name;
     }
     return {};

@@ -147,6 +147,24 @@ GameHooks all_hooks() {
     h.talk_log = h.sea_log = [] -> const std::vector<std::string>& { return log; };
     static const CaptainsBook book = long_book();
     h.book = [] -> const CaptainsBook& { return book; };
+    h.photo = [](uint32_t) {}, h.photo_ready = [] { return false; };
+    h.photo_draw = [](gfx::Presenter&, const PhotoSight&, bool) { return true; };
+    h.film_save = [](const std::filesystem::path&) { return false; };
+    h.film_record = [](const std::filesystem::path&) {};
+    h.moment = [] { return std::string(); };
+    static const Career career = [] {
+        Career c;
+        c.captain = "Bartholomew Roberts", c.first_year = 1660, c.file = "Bartholomew Roberts 1660", c.kinds = 0x5A5A5, c.seconds = 200000, c.leagues = 31000;
+        for (int32_t k = 0; k < 290; ++k) {
+            Counted n{};
+            n.fill(k * 20);
+            c.count(k * kGameMonth, n), c.sail({k * kGameMonth, 10 * (k % 30), k % 40});
+        }
+        c.events.push_back({9000, 47, 30, 20, "January 1661: Sacked Santiago de los Caballeros."});
+        (void)reach_goals(c, 9000, c.last());
+        return c;
+    }();
+    h.career = [] { return &career; };
     h.course = [](int32_t) {};
     h.port = [] { return g_desk; };
     h.trade = [](int32_t, int32_t) { return true; };
@@ -161,6 +179,8 @@ GameHooks all_hooks() {
     h.forget = [](size_t) {};
     return h;
 }
+
+const Career& career_there(const GameHooks& hooks) { return *hooks.career(); }
 
 struct Screen {
     const char* name;
@@ -348,10 +368,33 @@ struct MenuLayoutTest {
         static const char* const kParts[] = {"Captain, prices", "Captain, ports", "Captain, nations", "Captain, fleet", "Captain, quests", "Captain, career"};
         for (int part = 0; part < 6; ++part) page(kParts[part], [&] { menu.book_part_ = part; });
         g_desk = a_desk(PortDesk::Who::Merchant);
-        page("Captain, at a merchant's", [&] { menu.book_part_ = 6; });
+        page("Captain, at a merchant's", [&] { menu.book_part_ = 10; });
         g_desk = a_desk(PortDesk::Who::Shipwright), menu.desk_ships_ = 0xFE;
-        page("Captain, at a shipwright's", [&] { menu.book_part_ = 6, menu.desk_ships_ = 0xFE; });
+        page("Captain, at a shipwright's", [&] { menu.book_part_ = 10, menu.desk_ships_ = 0xFE; });
         g_desk = {};
+        page("Captain, the voyage", [&] { menu.book_part_ = 6; });
+        page("Captain, goals", [&] { menu.book_part_ = 7; });
+        menu.careers_read_ = true, menu.careers_ = {career_there(hooks), career_there(hooks)}, menu.careers_[1].file = "another";
+        page("Captain, all careers", [&] { menu.book_part_ = 8; });
+        menu.album_ = std::make_shared<Album>("no such folder");
+        menu.album_->listed = true, menu.album_->in_bin = 2, menu.album_->binned = "2026-12-24 18-03-22.png", menu.album_->films = {"2026-12-24 18-03-22 Bartholomew Roberts, Santiago de los Caballeros.avi"};
+        for (int k = 0; k < 30; ++k) menu.album_->files.push_back("2026-12-24 18-03-22 Bartholomew Roberts, near Santiago de los Caballeros (" + std::to_string(k) + ").png");
+        menu.album_->want_page();
+        page("Captain, pictures", [&] { menu.book_part_ = 9; });
+        menu.album_->open = menu.album_->files[3];
+        page("Captain, one picture", {});
+        menu.album_.reset(), menu.book_part_ = 0;
+        settings.pictures.photo_caption = settings.pictures.photo_thirds = settings.pictures.film = settings.pictures.jpeg = true;
+        settings.pictures.photo_key = settings.pictures.film_key = "Keypad Enter";
+        page("Display, films and photos", tab(1));
+        menu.photo_ = true, menu.photo_note_ = "Photo: screenshots/2026-12-24 18-03-22 Bartholomew Roberts, near Santiago de los Caballeros.png";
+        for (int k = 0; k < PhotoDress::kFrames; ++k) {
+            menu.dress_ = {PhotoDress::Shape(k), PhotoDress::Frame(k), uint32_t(20 * k)};
+            page("the photo mode", {}, &Menu::draw_photo);
+        }
+        menu.photo_ = false;
+        settings.pictures = {};
+        page("Captain", tab(4));
         page("Journal", tab(5));
         menu.mods_listed_ = true;
         page("Mods, none", tab(6));

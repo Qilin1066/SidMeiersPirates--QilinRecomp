@@ -75,6 +75,15 @@ public:
     double between_ms() const { return between_.replay_ms(); }
     void wait() const { between_.wait(); }  // for the renderer, before it is used by another way
     void picture_done();  // and shown
+
+    // ---- The photo mode: the game stands still, and its last step is seen by another camera (photo.hpp)
+    // Steps are kept, and what stands beside the picture is drawn too, until false.
+    void want_photo(bool want);
+    bool photo_wanted() const { return photo_wanted_; }
+    bool photo_there() const;  // there is a step with a scene in it
+    gfx::Frame draw_photo(const ui::PhotoSight& sight);
+    void end_photo();
+    const Between::Seen& photo_seen() const { return between_.photo_seen(); }
     const Between::Counts& between_counts() const { return between_.counts(); }
     const ObjectMotion::Counts& motion_counts() const { return motion_.counts(); }
 
@@ -114,6 +123,7 @@ private:
     gfx::Frame beside_;  // the picture start_between began
     std::optional<clock::Clock::time_point> beside_time_;  // when it did, while it is drawn
     float rate_ = 0;
+    bool photo_wanted_ = false, step_scene_ = false;  // step_scene_: the last step has one
     ui::GameHooks* hooks_ = nullptr;
     std::filesystem::path folder_;
     GameTextures textures_;

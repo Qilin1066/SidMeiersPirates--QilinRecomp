@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "gfx.hpp"
+#include "jpeg.hpp"
 #include "path.hpp"
 #include "log.hpp"
 #include "file_store.hpp"
@@ -468,12 +469,12 @@ std::vector<uint8_t> zlib(const std::vector<uint8_t>& data) {
 
 }  // namespace
 
-bool write_png(const std::string& path, const Image& image) try {
+std::vector<uint8_t> png(const Image& image) {
     constexpr uint32_t kMaxPngDimension = 0x7fffffffu;
-    if (!image.width || !image.height || image.width > kMaxPngDimension || image.height > kMaxPngDimension) return false;
+    if (!image.width || !image.height || image.width > kMaxPngDimension || image.height > kMaxPngDimension) return {};
     const uint64_t row = uint64_t(image.width) * 4;
     // The deflater indexes its input with 32-bit offsets and a sentinel.
-    if ((row + 1) * image.height >= UINT32_MAX || row * image.height != image.rgba.size()) return false;
+    if ((row + 1) * image.height >= UINT32_MAX || row * image.height != image.rgba.size()) return {};
     std::vector<uint8_t> out{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
     std::vector<uint8_t> ihdr;
     be32(ihdr, image.width);
@@ -492,6 +493,12 @@ bool write_png(const std::string& path, const Image& image) try {
         remaining = remaining.subspan(size);
     }
     chunk(out, "IEND", {});
+    return out;
+}
+
+bool write_png(const std::string& path, const Image& image) try {
+    const std::vector<uint8_t> out = png(image);
+    if (out.empty()) return false;
     // Written beside it under another name, then renamed over it: a full
     // disk or a failed write leaves no truncated PNG (nor spoils the one
     // there before), only nothing.
@@ -526,6 +533,19 @@ void not_written(const std::string& path) {
     if (const auto tell = g_told.load()) tell(path);
 }
 
+struct Waiting {
+    std::string path;
+    Image image;
+    uint32_t quality = 0;  // a JPEG's; 0: a PNG
+};
+bool write(const Waiting& each) try {
+    if (!each.quality) return write_png(each.path, each.image);
+    const std::string bytes = jpeg(each.image.rgba.data(), each.image.width, each.image.height, each.quality);
+    return !bytes.empty() && qilin::platform::atomic_write(qilin::native_path(each.path), bytes);
+} catch (const std::bad_alloc&) {
+    return false;
+}
+
 // One thread that writes queued images in order. Whoever queues waits only
 // when the next image would exceed the byte or image queue budget. A
 // single oversized frame can be written while the queue is otherwise idle.
@@ -533,25 +553,25 @@ class Writer {
 public:
     static constexpr size_t kMaxQueued = size_t(256) << 20;
 
-    void add(std::string path, Image image) {
+    void add(Waiting each) {
         std::unique_lock lock(mutex_);
         if (!thread_.joinable()) {
             try {
                 thread_ = std::thread([this] { run(); });
             } catch (const std::system_error&) {  // no thread to be had: written here, not the game's end
                 lock.unlock();
-                if (!write_png(path, image)) not_written(path);
+                if (!write(each)) not_written(each.path);
                 return;
             }
         }
         constexpr size_t kMaxImages = 64;
-        const size_t bytes = image.rgba.size();
+        const size_t bytes = each.image.rgba.size();
         done_.wait(lock, [&] {
             if (queue_.empty() && !busy_) return true;
             return queue_.size() + size_t(busy_) < kMaxImages &&
                    queued_bytes_ <= kMaxQueued && bytes <= kMaxQueued - queued_bytes_;
         });
-        queue_.emplace_back(std::move(path), std::move(image));
+        queue_.push_back(std::move(each));
         queued_bytes_ += bytes;
         work_.notify_one();
     }
@@ -575,13 +595,13 @@ private:
         for (;;) {
             work_.wait(lock, [&] { return stop_ || !queue_.empty(); });
             if (queue_.empty()) return;
-            auto [path, image] = std::move(queue_.front());
+            const Waiting each = std::move(queue_.front());
             queue_.pop_front();
             busy_ = true;
             lock.unlock();
-            if (!write_png(path, image)) not_written(path);
+            if (!write(each)) not_written(each.path);
             lock.lock();
-            queued_bytes_ -= image.rgba.size();
+            queued_bytes_ -= each.image.rgba.size();
             busy_ = false;
             done_.notify_all();
         }
@@ -589,7 +609,7 @@ private:
 
     std::mutex mutex_;
     std::condition_variable work_, done_;
-    std::deque<std::pair<std::string, Image>> queue_;
+    std::deque<Waiting> queue_;
     size_t queued_bytes_ = 0;
     bool busy_ = false, stop_ = false;
     std::thread thread_;
@@ -602,7 +622,8 @@ Writer& writer() {
 
 }  // namespace
 
-void write_png_later(std::string path, Image image) { writer().add(std::move(path), std::move(image)); }
+void write_png_later(std::string path, Image image) { writer().add({std::move(path), std::move(image)}); }
+void write_jpeg_later(std::string path, Image image, uint32_t quality) { writer().add({std::move(path), std::move(image), std::max(quality, 1u)}); }
 
 void tell_png_failures(void (*to)(const std::string& path)) { g_told = to; }
 

@@ -19,6 +19,7 @@ constexpr uint32_t kMouseFirst = 0x200, kMouseLast = 0x20D, kWheel = 0x20A;  // 
 constexpr int32_t kScrollRim = 3;  // (0x4398D5: 2 and less, and the same at the other end)
 constexpr float kOwnShape = 4.0f / 3.0f;
 constexpr float kNarrowest = 0.3f, kWidest = 4.5f;  // of the game's own shape: a phone held upright, three screens in a row
+constexpr float kAround = 4;  // times the picture's sides: two thirds of a half turn
 constexpr float kBehind = 1e5f;  // of the 2D's sizes beside it
 
 // -1 and 1: at the picture's first and its last pixels, as many as two units of the game's 2D.
@@ -99,8 +100,8 @@ void GameView::put_back(rt::Context& c, uint32_t function) {
 }
 
 // Called only for a picture of another shape than the game's own, or a wider view.
-void GameView::widen_frustum(rt::Context& c, uint32_t function, uint32_t frustum) {
-    const float more = plane_frustum(frustum_at(c, frustum), parallel_at(c, frustum)) ? 1 : view_;  // (not of the 2D)
+void GameView::widen_frustum(rt::Context& c, uint32_t function, uint32_t frustum, float times_more) {
+    const float more = plane_frustum(frustum_at(c, frustum), parallel_at(c, frustum)) ? 1 : view_ * times_more;  // (not of the 2D)
     keep(c, function, frustum, 4);
     for (uint32_t k = 0; k < 4; ++k)
         if (const float times = (k < 2 ? across() : along()) * more; times != 1)
@@ -285,14 +286,15 @@ void GameView::before(rt::Context& c, uint32_t function) {
     case at::kCameraUpdate:
     case at::kCameraRay:
     case at::kCameraProjection: {
-        if (widen_ == 1 && view_ == 1) return;
+        const bool around = around_ && function == at::kCameraPlanes;
+        if (widen_ == 1 && view_ == 1 && !around) return;
         const uint32_t frustum = function == at::kCameraPlanes ? arg(c, 0)
                                  : (function == at::kCameraProjection ? arg(c, 0) : c.ecx) + at::kCameraFrustum;
         const auto f = frustum_at(c, frustum);
         const bool parallel = parallel_at(c, frustum);
         // (The 2D's planes too: what the game puts at a place of the world past the plane's sides is there to be seen.)
         if (picture_frustum(f, parallel) || ((function == at::kCameraUpdate || function == at::kCameraPlanes) && plane_frustum(f, parallel) && !options_.stretched()))
-            widen_frustum(c, function, frustum);
+            widen_frustum(c, function, frustum, around && picture_frustum(f, parallel) ? kAround : 1);
         return;
     }
     case at::kPlaceOf: place(c); return;

@@ -274,6 +274,12 @@ int main() {
                         .trade_hint = true, .trade_key = "Tab", .trade_tens = true, .hire_most = Settings::Play::Hire::Room, .ask_leave = true, .save_names = true, .know_all = true};
             std::vector<std::string> said;
             CHECK(parse_settings(settings_text(own), said).play == own.play && said.empty());
+            CHECK(default_settings().pictures == Settings::Pictures{});
+            own.pictures = {.jpeg = true, .quality = 75, .names = true, .clipboard = true, .moments = true, .photo_key = "P", .photo_size = 4, .photo_caption = true, .photo_thirds = true,
+                            .film = true, .film_seconds = 40, .film_rate = 60, .film_lines = 1080, .film_sound = false, .film_key = "#", .record_key = "]", .tell_goals = true, .tell_records = true};
+            CHECK(parse_settings(settings_text(own), said).pictures == own.pictures && said.empty());
+            CHECK(parse_settings("[pictures]\nfilm_rate = 29\n", said).pictures.film_rate == 30 && said.size() == 1);
+            said.clear();
             CHECK(parse_settings("[play]\nduel_level = 5\nfilms = some\nsailing_speed = 401\n", said).play == Settings::Play{} && said.size() == 3);
         }
         {  // The sound's further settings and [access]: as the game has it, and kept.

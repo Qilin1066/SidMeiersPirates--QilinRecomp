@@ -14,14 +14,17 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "captains_book.hpp"
+#include "careers.hpp"
 #include "gfx.hpp"
 #include "port_desk.hpp"
+#include "photo_sight.hpp"
 #include "settings.hpp"
 
 namespace qilin::ui {
@@ -69,6 +72,23 @@ struct GameHooks {
     std::function<void(bool)> hide_2d;
     // The 3D scene drawn for FSR 3 (Presenter::scene and end_scene): its size, jitter, depth and the camera's motion.
     std::function<void(platform::Settings::Fsr3)> scene;
+    // The photo mode: the next steps of the game are kept, for no sooner than so many milliseconds on; whether there is
+    // one to turn the camera in, asked after each; that step drawn from there, and shown or not; and all over.
+    std::function<void(uint32_t later)> photo;
+    std::function<bool()> photo_ready;
+    std::function<bool(gfx::Presenter& presenter, const PhotoSight& sight, bool shown)> photo_draw;
+    std::function<void()> photo_over;
+    // How films and pictures are kept (Settings::Pictures); the last seconds into a file (false: there are none); one
+    // recorded into a file, until it is given none; each picture shown, and that none was for a while.
+    std::function<void(const platform::Settings::Pictures&)> pictures;
+    std::function<bool(const std::filesystem::path& file)> film_save;
+    std::function<void(const std::filesystem::path& file)> film_record;
+    std::function<bool()> film_records;
+    std::function<void(gfx::Presenter& presenter)> shown;
+    std::function<void()> stood_still;
+    // Something great was done just now, in the game's words; empty: nothing. And what is kept of the career under way.
+    std::function<std::string()> moment;
+    std::function<const Career*()> career;
     // PNG files in the textures' place, and the textures drawn saved; and the folder read again.
     std::function<void(bool use, bool save)> textures;
     std::function<void()> reload_textures;
@@ -216,6 +236,7 @@ inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, 
     if (hooks.fine_colours) hooks.fine_colours(s.fine_colours);
     if (hooks.films) hooks.films(s.films);
     if (hooks.scene) hooks.scene(s.fsr3);
+    if (hooks.pictures) hooks.pictures(s.pictures);
     if (hooks.play) hooks.play(s.play);
     // (As it is installed: the only one it has, else English.)
     if (hooks.access) hooks.access(s.access, s.language ? s.language - 1 : hooks.languages.size() == 1 && hooks.languages[0] ? hooks.languages[0] - 1 : 0);

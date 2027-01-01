@@ -16,7 +16,8 @@ void play_note(const char* text) {
 std::string* Menu::play_key(int capture) {
     return capture == kHurryCapture ? &s_.play.hurry_key : capture == kPauseCapture ? &s_.play.pause_key : capture == kTradeCapture ? &s_.play.trade_key
            : capture == kLouderCapture ? &s_.louder_key : capture == kQuieterCapture ? &s_.quieter_key : capture == kAgainCapture ? &s_.access.again_key
-           : capture == kWhereCapture ? &s_.access.where_key : capture == kFindCapture ? &s_.access.find_key : nullptr;
+           : capture == kWhereCapture ? &s_.access.where_key : capture == kFindCapture ? &s_.access.find_key
+           : capture == kPhotoCapture ? &s_.pictures.photo_key : capture == kFilmCapture ? &s_.pictures.film_key : capture == kRecordCapture ? &s_.pictures.record_key : nullptr;
 }
 
 void Menu::play_key_row(const char* label, int capture) {
