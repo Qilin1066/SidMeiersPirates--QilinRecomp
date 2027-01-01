@@ -1500,7 +1500,8 @@ void VulkanPresenter::record() {
     recording_ = true;
     if (clock_) {
         vkCmdResetQueryPool(cmd_, clock_, slot_ * 2, 2);
-        vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, clock_, slot_ * 2);
+        // (At a stage that waits for the screen's image, see submit: that wait is no work.)
+        vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, clock_, slot_ * 2);
     }
 }
 

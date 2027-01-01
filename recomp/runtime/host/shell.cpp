@@ -87,7 +87,7 @@ struct Shell {
     float seen_refresh = 0;
     bool saving = false;
     ui::CardEase ease;
-    double card_ms = 0;  // the graphics card's work as of the last picture
+    double card_ms = 0, showing_ms = 0;  // the graphics card's work as of the last picture; of it in showing them
     win::Size desktop{1920, 1080};
     bool by_controller = false, tapped = false;  // what the player last used, and whether the picture was just touched
     uint64_t name_done = 0;                      // until when the name just ended keeps its keyboard away
@@ -181,6 +181,7 @@ void apply_settings() {
 // A picture was shown `ms` after the last: whether the card can keep up with what it is asked.
 void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     const double card = frame.card_ms + p.card_ms(), spent = card - std::exchange(g->card_ms, card);
+    const double showing = p.card_ms() - std::exchange(g->showing_ms, p.card_ms());
     if (g->options.hidden || spent < 0) return;
     using Rate = platform::Settings::FrameRate;
     const platform::Settings& s = g->settings;
@@ -189,13 +190,20 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     asked.target = s.frame_rate == Rate::Display ? refresh : s.frame_rate == Rate::Limit ? double(s.frame_rate_limit)
                    : s.frame_rate == Rate::Unlimited ? 0.0 : 60.0;
     if (s.vsync) asked.target = std::min(asked.target, refresh);
+    asked.wish = asked.target;
     if (g->saving || (g->ease.sixty() && s.frame_rate == Rate::Display)) asked.target = std::min(asked.target, 60.0);
     asked.rate = s.frame_rate == Rate::Display && !g->saving;
     asked.size = !s.resolution;
     asked.lines = p.resolution_scale_y();
-    if (!g->ease.picture(ms, spent, asked)) return;
-    log_out("qilin_run: the graphics card is too slow for the picture: %s from now on\n",
-            g->ease.less() ? "a lower render resolution" : "60 pictures a second");
+    const bool was_sixty = g->ease.sixty();
+    if (!g->ease.picture(ms, spent, asked, showing)) return;
+    const auto& second = g->ease.judged();
+    const double pictures = std::max<double>(second.pictures, 1);
+    log_out("qilin_run: the graphics card %s (%.0f of %.0f pictures a second, %.2f ms of its work for each, %.2f of it in showing them)\n",
+            was_sixty && !g->ease.sixty() ? "has room again: the screen's whole rate from now on"
+            : g->ease.less()              ? "is too slow for the picture: a lower render resolution from now on"
+                                          : "is too slow for the picture: 60 pictures a second from now on",
+            pictures * 1000 / std::max(second.ms, 1.0), asked.target, second.card_ms / pictures, second.showing_ms / pictures);
     apply_settings();
 }
 

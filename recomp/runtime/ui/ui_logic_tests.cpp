@@ -291,6 +291,14 @@ void card_easing() {
     CHECK(run(e, 30, 25, 5, display) == 0);    // the processor's doing
     CHECK(run(e, 30, 25, 24.5, chosen) == 0);  // the player's
     CHECK(run(e, 30, 800, 790, display) == 0);
+    // Lowered, and the card has room: the whole rate again, later each time; not while the work wouldn't fit it.
+    const CardEase::Asked eased{.target = 60, .wish = 144, .rate = true, .lines = 1}, whole{.target = 144, .wish = 144, .rate = true, .lines = 1};
+    CHECK(run(e, 8, 10, 9.5, whole) == 1 && e.sixty());
+    CHECK(run(e, 60, 16.6, 5, eased) == 0 && e.sixty());
+    CHECK(run(e, 18, 16.6, 0.5, eased) == 1 && !e.sixty());
+    CHECK(run(e, 9, 10, 9.5, whole) == 1 && e.sixty());
+    CHECK(run(e, 50, 16.6, 0.5, eased) == 0 && e.sixty());
+    CHECK(run(e, 20, 16.6, 0.5, eased) == 1 && !e.sixty());
 }
 
 // The controls on the screen: all of them inside the safe area and none over
