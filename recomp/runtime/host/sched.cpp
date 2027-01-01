@@ -129,6 +129,7 @@ struct Object {
     bool abandoned = false;  // a mutex whose owner ended
     int32_t state = 0;       // above 0: signalled. A mutex: 1 free, else 1 less each time its owner took it
     int32_t maximum = 0;     // a semaphore's
+    uint32_t awaited = 0;    // how many threads' waits name it (Thread::objects)
     Thread* owner = nullptr;
     Thread* thread = nullptr;  // a thread object's (kept for ever: numbers and pointers stay good)
 };
@@ -419,7 +420,7 @@ std::optional<Clock::time_point> end_of(uint32_t ms) {
     return clock::now() + std::chrono::milliseconds(ms);
 }
 void clear_objects(Thread* me) {
-    for (size_t k = 0; k < me->object_count; ++k) me->objects[k].reset();
+    for (size_t k = 0; k < me->object_count; ++k) --me->objects[k]->awaited, me->objects[k].reset();
     me->object_count = 0;
 }
 // The calling thread's queued APCs, run in order on its own registers, then
@@ -785,14 +786,19 @@ bool pulse_event(uint32_t handle) {
     o->state = 0;
     return true;
 }
+// (The game takes one and lets it go again for each few bytes it reads of its
+// archives: a third of a loading picture's reads were spent here.)
 bool release_mutex(uint32_t handle) {
     const std::lock_guard lk(s().mu);
-    const ObjectRef o = object_of(handle, Kind::Mutex);
-    if (!o || !t_self || o->owner != t_self) return false;
-    if (++o->state > 0) {
-        o->owner = nullptr;
-        std::erase(t_self->owned_mutexes, o);
-        signalled_changed();
+    const auto it = s().handles.find(handle);
+    if (it == s().handles.end() || it->second->kind != Kind::Mutex || !t_self || it->second->owner != t_self) return false;
+    Object& o = *it->second;
+    if (++o.state > 0) {
+        o.owner = nullptr;
+        auto& owned = t_self->owned_mutexes;
+        if (!owned.empty() && owned.back() == it->second) owned.pop_back();
+        else std::erase(owned, it->second);
+        if (o.awaited) signalled_changed();
     }
     return true;
 }
@@ -824,6 +830,7 @@ uint32_t wait(rt::Context& c, std::span<const uint32_t> handles, bool all, uint3
                 clear_objects(me);
                 return kWaitFailed;
             }
+            ++o->awaited;
             me->objects[me->object_count++] = std::move(o);
         }
         me->wait_all = all && handles.size() > 1;
