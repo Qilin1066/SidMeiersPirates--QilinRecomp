@@ -56,20 +56,19 @@ else()
     # under its own name, which volk's pointers share. So volk is compiled as
     # C++ with its pointers in namespace volk (VOLK_NAMESPACE, which the
     # vendored volk predates: the release Toy Commander's iOS kit uses is
-    # fetched, with the Vulkan headers of the same release), and given
-    # MoltenVK's vkGetInstanceProcAddr (platform/window.cpp).
+    # fetched), and given MoltenVK's vkGetInstanceProcAddr
+    # (platform/window.cpp). The Vulkan headers are the vendored ones, of the
+    # version the game's renderer is built with (pirates_vulkan_headers): the
+    # two meet in gfx/d3d9_device.cpp.
     include(FetchContent)
     include(${PIRATES_ROOT}/cmake/fetch_file.cmake)
     qilin_declare_archive(qilin_ios_volk https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
         1547d8d74395d4048fb3f4a6313da56db626e89b55db238d0d7e8944c8a645f3
         DOWNLOAD_EXTRACT_TIMESTAMP ON SOURCE_SUBDIR no-cmake)
-    qilin_declare_archive(qilin_ios_vulkan_headers https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
-        4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e
-        DOWNLOAD_EXTRACT_TIMESTAMP ON SOURCE_SUBDIR no-cmake)
-    FetchContent_MakeAvailable(qilin_ios_volk qilin_ios_vulkan_headers)
+    FetchContent_MakeAvailable(qilin_ios_volk)
     add_library(qilin_volk STATIC ${qilin_ios_volk_SOURCE_DIR}/volk.c)
     set_source_files_properties(${qilin_ios_volk_SOURCE_DIR}/volk.c PROPERTIES LANGUAGE CXX)
-    target_include_directories(qilin_volk PUBLIC ${qilin_ios_volk_SOURCE_DIR} ${qilin_ios_vulkan_headers_SOURCE_DIR}/include)
+    target_include_directories(qilin_volk PUBLIC ${qilin_ios_volk_SOURCE_DIR} ${PIRATES_ROOT}/third_party/vulkan-headers/include)
     target_compile_definitions(qilin_volk PUBLIC VOLK_NAMESPACE VK_NO_PROTOTYPES)
 endif()
 target_link_libraries(qilin_volk PUBLIC ${CMAKE_DL_LIBS})

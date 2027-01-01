@@ -276,7 +276,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", type=Path)
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="pirates-manifest-") as folder:
+    # Not in %TEMP%: MSBuild doesn't keep track of files there (MSB8029), and a build with nothing to do builds again.
+    outside = os.environ.get("RUNNER_TEMP") or options.tool.resolve().parent
+    with tempfile.TemporaryDirectory(prefix="pirates-manifest-", dir=outside) as folder:
         verify(options.tool.resolve(), Path(folder))
     print("PASS: JSON/TOML manifests, replacements, byte patches, jump overrides, and selective rebuilds")
 

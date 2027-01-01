@@ -48,6 +48,15 @@ if(PIRATES_COMPATIBILITY_LAUNCHER)
     return()
 endif()
 
+# iPadOS and iOS: the runtime only (the iOS kit), for a device or the Simulator. QILIN_IOS is defined for every compile:
+# the platform layer's iOS side (platform/ios.cpp), the game from the app's Documents (host/ios_main.cpp).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(QILIN_IOS ON)
+    add_compile_definitions(QILIN_IOS=1)
+else()
+    set(QILIN_IOS OFF)
+endif()
+
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

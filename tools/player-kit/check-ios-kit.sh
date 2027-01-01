@@ -169,8 +169,8 @@ PY
     fi
     xcrun simctl spawn "$udid" log show --last 5m --style compact --predicate "process == \"$EXE\"" 2>/dev/null | tail -60 || true
 fi
-grep -q '^QILIN_IOS_SELFTEST: no game data: No game data here yet' "$scratch/run.txt" || fail "the self test didn't reach the no-game-data message"
-grep -q '^QILIN_IOS_SELFTEST: guest RAM: ' "$scratch/run.txt" || fail "the self test didn't map guest RAM (its three views)"
+grep -q '^QILIN_IOS_SELFTEST: no game: The game.s files aren.t here yet' "$scratch/run.txt" || fail "the self test didn't reach the no-game-data message"
+grep -q '^QILIN_IOS_SELFTEST: guest memory: 4 GB reserved' "$scratch/run.txt" || fail "the self test didn't map the guest's memory"
 grep -q '^QILIN_IOS_SELFTEST: drawing with ' "$scratch/run.txt" || fail "the self test didn't make a Vulkan device (MoltenVK)"
 grep -q '^QILIN_IOS_SELFTEST: passed' "$scratch/run.txt" || fail "the self test didn't finish"
 echo "check-ios-kit: $kit and $sim are good; the Simulator ran the self test"
