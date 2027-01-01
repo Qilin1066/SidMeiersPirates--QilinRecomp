@@ -39,8 +39,8 @@
 #include "platform/mods.hpp"
 #include "platform/settings.hpp"
 #include "questions.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include "sched.hpp"
-#include "questions.hpp"
 #include "shell.hpp"
 #include "short_memory.hpp"
 #include "start_began.hpp"
@@ -563,6 +563,7 @@ int main(int argc, char** argv) try {
         o.game = last.c_str();
     }
     if (o.virtual_time || o.virtual_rate) host::clock::use_virtual(uint32_t(o.virtual_rate));
+    host::raise_through_desktop();  // (Linux: few players have the right to it themselves)
     host::sched::run_above_background();
     host::keep_timer_resolution();
     return start(o);

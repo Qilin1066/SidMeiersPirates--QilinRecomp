@@ -16,6 +16,8 @@ public:
     void configure(const std::filesystem::path& folder, bool use, bool save);
     void reload() { packs_.reload(); }
     bool in_use() const { return packs_.active(); }  // the renderer asks for them
+    // The system is short of memory: the pictures the card has already needn't be in it too.
+    void spare_memory() { packs_.low_memory(); }
     // Once a frame.
     void update(pirates::d3d9::PictureRenderer& renderer);
 

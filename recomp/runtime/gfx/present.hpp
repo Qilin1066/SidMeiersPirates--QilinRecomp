@@ -257,6 +257,8 @@ public:
     // The window's image format now (a VkFormat; 0 before the first): it can
     // change with the screen. Any thread; exact inside set_overlay's callback.
     virtual uint32_t window_format() const = 0;
+    // Inside set_overlay's callback: the quarters the picture is turned by there, and what is drawn over it has to be.
+    virtual int window_turns() const { return 0; }
     // Called with the command buffer (a VkCommandBuffer) inside the pass that
     // draws the frame into the window, after the frame; empty for none.
     virtual void set_overlay(std::function<void(void* command_buffer)> draw) = 0;
@@ -273,7 +275,8 @@ public:
     // without one: SMAA and FSR 1, the scaling, the CRT look, the colours and
     // the gamma ramp, with the bars around it. `with_overlay`: what
     // set_overlay draws over it too (laid out for the window's size).
-    virtual Image read_presented(uint32_t width, uint32_t height, bool with_overlay = false) = 0;
+    // `turns`: as a phone's screen is given it, turned clockwise by so many quarters (turned.hpp).
+    virtual Image read_presented(uint32_t width, uint32_t height, bool with_overlay = false, int turns = 0) = 0;
     // The display's gamma ramp (D3D's SetGammaRamp): red, green and blue
     // tables every frame shown goes through on its way to the window.
     virtual void set_gamma_ramp(const uint8_t ramp[3][256]) = 0;

@@ -269,6 +269,7 @@ int main() {
                         .battle_level = 0, .duel_level = 1, .land_level = 2, .sneak_level = 3, .dance_level = 4,
                         .films = Settings::Play::Films::None, .autosave_ports = true, .autosave_minutes = 15, .autosave_quit = true, .status = true, .warn_food = 3, .tell_food = true, .warn_mood = true,
                         .message_time = 200, .sea_life = true, .dance_steps = true, .dance_words = true, .dance_early = true, .duel_hints = true,
+                        .battle_mine = true, .battle_foe = true, .battle_odds = true, .battle_away = true, .fire_waits = true, .chase_speed = 250, .land_units = true, .land_target = true, .enemy_turn_speed = 250, .ask_withdraw = true, .sneak_line = true, .tell_ship = true, .wait_start = true, .rumble_cues = true, .dance_count = true,
                         .quick_scenes = true, .ask_load = true, .calm_questions = true, .large_text = true, .keep_career = true, .slow_near_course = true, .warn_damage = true, .warn_hands = true, .warn_undivided = 12, .tell_people = true,
                         .trade_hint = true, .trade_key = "Tab", .know_all = true};
             std::vector<std::string> said;
@@ -333,14 +334,14 @@ int main() {
         namespace fs = std::filesystem;
         const fs::path base = fs::temp_directory_path() / ("qilin-pirates-settings-sets-" + std::to_string(std::random_device{}()));
         Settings s = default_settings();
-        s.overlay_corner = Settings::Corner::BottomRight, s.overlay_short = s.menu_contrast = s.spare_battery = s.rest_away = s.hold_pointer = true, s.read_aloud = Settings::ReadAloud::Always;
+        s.overlay_corner = Settings::Corner::BottomRight, s.overlay_short = s.menu_contrast = s.spare_battery = s.rest_away = s.hold_pointer = true, s.battery_way = Settings::BatteryWay::Thirty, s.clock = Settings::Clock::BottomLeft, s.read_aloud = Settings::ReadAloud::Always;
         s.pointer_size = 3, s.screenshot_button = "paddle2", s.sound_device = "Television", s.graphics_card = "Old card", s.fullscreen = true;
         CHECK(!kept_set(base, 1, s) && keep_set(base, 1, s) && !kept_set(base, 2, s));
         Settings now = default_settings();
         now.sound_device = "Headset", now.menu_language = 2;
         const auto back = kept_set(base, 1, now);
         CHECK(back && back->sound_device == "Headset" && back->graphics_card.empty() && back->menu_language == 2 && back->fullscreen == now.fullscreen);
-        now.overlay_corner = s.overlay_corner, now.overlay_short = now.menu_contrast = now.spare_battery = now.rest_away = now.hold_pointer = true, now.read_aloud = Settings::ReadAloud::Always;
+        now.overlay_corner = s.overlay_corner, now.overlay_short = now.menu_contrast = now.spare_battery = now.rest_away = now.hold_pointer = true, now.battery_way = Settings::BatteryWay::Thirty, now.clock = Settings::Clock::BottomLeft, now.read_aloud = Settings::ReadAloud::Always;
         now.pointer_size = 3, now.screenshot_button = "paddle2";
         CHECK(back && settings_text(*back) == settings_text(now));
         default_all(now);

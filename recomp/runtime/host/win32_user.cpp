@@ -208,6 +208,7 @@ uint32_t send(rt::Context& c, uint32_t window, uint32_t message, uint32_t wparam
 }
 uint32_t pair(int32_t low, int32_t high) { return uint32_t(low & 0xFFFF) | uint32_t(high) << 16; }
 bool (*g_letter_hook)(uint32_t) = nullptr;
+bool (*g_key_hook)(uint32_t, bool) = nullptr;
 bool wanted_letter(uint32_t letter) { return !g_letter_hook || g_letter_hook(letter); }
 void post(uint32_t window, uint32_t message, uint32_t wparam, uint32_t lparam) {
     Message m{window, message, wparam, lparam, tick_count(), g_mouse_x, g_mouse_y};
@@ -280,6 +281,7 @@ void take_event(rt::Context& c, const HostEvent& e) {
         uint32_t lparam =
             1 | (scan & 0xFF) << 16 | (e.extended ? 1u << 24 : 0) | (alt ? 1u << 29 : 0) | (was ? 1u << 30 : 0);
         if (!e.down) lparam |= 1u << 31;
+        if (e.down && !system && g_key_hook && !g_key_hook(key, (g_now[kShift] & 0x80) != 0)) return;
         post(window, e.down ? (system ? kSysKeyDown : kKeyDown) : (system ? kSysKeyUp : kKeyUp), key, lparam);
         if (e.down && e.x && !system && g_hooks.sends_text)
             if (const uint32_t typed = typed_by(key, g_now); typed >= 32 && typed != 127 && wanted_letter(typed)) post(window, kChar, typed, lparam);
@@ -432,6 +434,12 @@ struct {
     std::chrono::steady_clock::time_point asked{};
     PointerOver over;
 } g_play;
+
+// What the port itself has the motors do.
+struct {
+    uint16_t heavy = 0, light = 0;
+    std::chrono::steady_clock::time_point until{};
+} g_shake;
 
 int16_t helm_as_stick(float helm) {
     if (helm == 0) return 0;
@@ -1068,13 +1076,19 @@ void post_close() { add_event({HostEvent::close, 0, 0, false, false, 0, 0}); }
 platform::Scene scene() { return g_play.scene; }
 void set_calm_questions(bool on) { g_calm_questions = on; }
 void set_letter_hook(bool (*hook)(uint32_t)) { g_letter_hook = hook; }
+void set_key_hook(bool (*hook)(uint32_t, bool)) { g_key_hook = hook; }
+void press_again(uint32_t key) {
+    if (g_main) post(g_main, kKeyDown, key, 1 | (scan_of(key) & 0xFF) << 16);
+}
 bool on_map() { return g_play.map; }
 PointerOver pointer_over() { return g_play.over; }
 void steer(float helm) { g_play.helm = helm; }
+void shake(uint16_t heavy, uint16_t light, uint32_t ms) { g_shake = {heavy, light, std::chrono::steady_clock::now() + std::chrono::milliseconds(ms)}; }
 std::pair<uint16_t, uint16_t> motors() {
     // (A game that stands still, as in a film, would leave them running.)
     if (std::chrono::steady_clock::now() - g_play.looked > std::chrono::milliseconds(500)) return {};
-    return {g_play.left, g_play.right};
+    const bool shakes = std::chrono::steady_clock::now() < g_shake.until;
+    return {std::max(g_play.left, shakes ? g_shake.heavy : uint16_t(0)), std::max(g_play.right, shakes ? g_shake.light : uint16_t(0))};
 }
 
 std::optional<TypingField> typing_field() {

@@ -31,6 +31,7 @@
 #include "host.hpp"
 #include "kept_report.hpp"
 #include "short_memory.hpp"
+#include "spare_memory.hpp"
 #include "trouble.hpp"
 
 #if defined(_WIN32)
@@ -465,6 +466,16 @@ void free_guest_pages(uint32_t at, uint32_t size, bool keep) {
             set_states(first, n, kNone);
         }
     });
+}
+
+size_t let_kept_pages_go() {
+    if (!g_base || !g_kept_bytes) return 0;
+    const size_t page = host_page();
+    runs(0, size_t(k4G / page), [](size_t k) { return state_of(k) == kKept; }, [&](size_t first, size_t n) {
+        host_free(g_base + first * page, n * page);
+        set_states(first, n, kNone);
+    });
+    return std::exchange(g_kept_bytes, 0);
 }
 
 namespace {

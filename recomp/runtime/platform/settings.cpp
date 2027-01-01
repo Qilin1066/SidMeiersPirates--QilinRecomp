@@ -231,6 +231,8 @@ constexpr std::string_view kEnlargedFilms[] = {"original", "finer", "cleaner"};
 constexpr std::string_view kTextureEnlargings[] = {"off", "flat", "all"};
 // touch_controls' values, in Settings::Touch's order.
 constexpr std::string_view kCorners[] = {"top_left", "top_right", "bottom_left", "bottom_right"};  // overlay_corner's
+constexpr std::string_view kClocks[] = {"off", "top_left", "top_right", "bottom_left", "bottom_right"};  // clock's
+constexpr std::string_view kBatteryWays[] = {"60", "lower", "30"};  // battery_way's
 constexpr std::string_view kTouch[] = {"auto", "always", "off"};
 // name_keyboard's, in Settings::NameKeyboard's order.
 constexpr std::string_view kKeyHelps[] = {"off", "start", "always"}, kGyros[] = {"off", "screens", "always"};
@@ -382,9 +384,11 @@ void default_display(Settings& s) {
     s.performance_overlay = d.performance_overlay;
     s.overlay_corner = d.overlay_corner;
     s.overlay_short = d.overlay_short;
+    s.clock = d.clock;
     s.menu_contrast = d.menu_contrast;
     s.read_aloud = d.read_aloud;
     s.spare_battery = d.spare_battery;
+    s.battery_way = d.battery_way;
     s.rest_away = d.rest_away;
     s.screenshot_button = d.screenshot_button;
     s.graphics_card = d.graphics_card;
@@ -615,8 +619,14 @@ std::string settings_text(const Settings& s) {
          "# frames a second alone.\n"
          "overlay_corner = " << kCorners[size_t(s.overlay_corner)] << "\n"
          "overlay_short = " << on(s.overlay_short) << "\n"
-         "# A computer on its battery, on: 60 pictures a second at most.\n"
+         "# The time and the battery's charge in a corner: off, top_left, top_right,\n"
+         "# bottom_left or bottom_right.\n"
+         "clock = " << kClocks[size_t(s.clock)] << "\n"
+         "# A computer or phone on its battery, on: it is spared as battery_way says.\n"
          "spare_battery = " << on(s.spare_battery) << "\n"
+         "# How, then and while the system saves it: 60 (pictures a second at most),\n"
+         "# lower (and a lower render resolution) or 30 (that, and 30 at most).\n"
+         "battery_way = " << kBatteryWays[size_t(s.battery_way)] << "\n"
          "# on: 30 pictures a second at most while another window has the focus.\n"
          "rest_away = " << on(s.rest_away) << "\n"
          "# A controller's button for a screenshot, by the names mute_button has; empty: none.\n"
@@ -894,6 +904,31 @@ std::string settings_text(const Settings& s) {
          "dance_early = " << on(play.dance_early) << "\n"
          "# Duels: what answers the opponent's move, in large letters.\n"
          "duel_hints = " << on(play.duel_hints) << "\n"
+         "# A battle at sea: my guns and the wind, the enemy's ship, the two crews, and how near the battle is to its end.\n"
+         "battle_guns_line = " << on(play.battle_mine) << "\n"
+         "battle_enemy_line = " << on(play.battle_foe) << "\n"
+         "battle_boarding_line = " << on(play.battle_odds) << "\n"
+         "battle_away_line = " << on(play.battle_away) << "\n"
+         "# A broadside ordered too early is fired once the guns are loaded.\n"
+         "fire_waits = " << on(play.fire_waits) << "\n"
+         "# With no ship in reach of a gun, in percent of the battle's speed: 100 to 400.\n"
+         "chase_speed = " << play.chase_speed << "\n"
+         "# A battle on land: my companies, whom the chosen one aims at, and the speed of the enemy's turn (100 to 400).\n"
+         "land_units = " << on(play.land_units) << "\n"
+         "land_target = " << on(play.land_target) << "\n"
+         "enemy_turn_speed = " << play.enemy_turn_speed << "\n"
+         "# The key that gives a battle on land up has to be pressed twice.\n"
+         "ask_withdraw = " << on(play.ask_withdraw) << "\n"
+         "# A town at night: who has noticed me, and the nearest guard.\n"
+         "sneaking_line = " << on(play.sneak_line) << "\n"
+         "# At sea: the ship I could attack, and whether her nation is a friend.\n"
+         "tell_ship = " << on(play.tell_ship) << "\n"
+         "# Battles, duels and towns at night begin once a key is pressed.\n"
+         "wait_start = " << on(play.wait_start) << "\n"
+         "# The controller tells of loaded guns, a guard that looks and a blow that comes.\n"
+         "rumble_cues = " << on(play.rumble_cues) << "\n"
+         "# How many steps of a dance were right.\n"
+         "dance_count = " << on(play.dance_count) << "\n"
          "# The views before and after duels and dances pass in a moment.\n"
          "quick_scenes = " << on(play.quick_scenes) << "\n"
          "# At sea, Shift+L and Shift+A load a save only when pressed twice.\n"
@@ -1075,6 +1110,18 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 if (ok) s.read_aloud = lv == "always" ? Settings::ReadAloud::Always : lv == "never" ? Settings::ReadAloud::Never : Settings::ReadAloud::WithReader;
             }
             else if (key == "spare_battery") ok = flag(&s.spare_battery);
+            else if (key == "clock") {
+                const auto at = std::ranges::find(kClocks, std::string_view(lv));
+                ok = at != std::end(kClocks);
+                if (ok) s.clock = Settings::Clock(at - std::begin(kClocks));
+                expect = "off, top_left, top_right, bottom_left or bottom_right";
+            }
+            else if (key == "battery_way") {
+                const auto at = std::ranges::find(kBatteryWays, std::string_view(lv));
+                ok = at != std::end(kBatteryWays);
+                if (ok) s.battery_way = Settings::BatteryWay(at - std::begin(kBatteryWays));
+                expect = "60, lower or 30";
+            }
             else if (key == "rest_away") ok = flag(&s.rest_away);
             else if (key == "screenshot_button") s.screenshot_button = lv;
             else if (key == "graphics_card") {
@@ -1324,6 +1371,21 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "dance_words") ok = flag(&play.dance_words);
             else if (key == "dance_early") ok = flag(&play.dance_early);
             else if (key == "duel_hints") ok = flag(&play.duel_hints);
+            else if (key == "battle_guns_line") ok = flag(&play.battle_mine);
+            else if (key == "battle_enemy_line") ok = flag(&play.battle_foe);
+            else if (key == "battle_boarding_line") ok = flag(&play.battle_odds);
+            else if (key == "battle_away_line") ok = flag(&play.battle_away);
+            else if (key == "fire_waits") ok = flag(&play.fire_waits);
+            else if (key == "chase_speed") ok = number(100, 400, &play.chase_speed);
+            else if (key == "land_units") ok = flag(&play.land_units);
+            else if (key == "land_target") ok = flag(&play.land_target);
+            else if (key == "enemy_turn_speed") ok = number(100, 400, &play.enemy_turn_speed);
+            else if (key == "ask_withdraw") ok = flag(&play.ask_withdraw);
+            else if (key == "sneaking_line") ok = flag(&play.sneak_line);
+            else if (key == "tell_ship") ok = flag(&play.tell_ship);
+            else if (key == "wait_start") ok = flag(&play.wait_start);
+            else if (key == "rumble_cues") ok = flag(&play.rumble_cues);
+            else if (key == "dance_count") ok = flag(&play.dance_count);
             else if (key == "quick_scenes") ok = flag(&play.quick_scenes);
             else if (key == "ask_load") ok = flag(&play.ask_load);
             else if (key == "calm_questions") ok = flag(&play.calm_questions);

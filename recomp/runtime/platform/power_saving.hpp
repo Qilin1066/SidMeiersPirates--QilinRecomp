@@ -1,16 +1,27 @@
-// Whether a phone or tablet should be spared: the player asked it to save its battery (the system's battery saver, the
-// iPad's low power mode, or Android's battery mode for this game, GameActivity.java's savesPower), or it is too hot to go
-// on as it is, and the system slows it down. False elsewhere. On the thread SDL's events are read on; every few seconds is
-// enough.
+// Whether the computer, phone or tablet should be spared: the player asked it to save its battery (the system's battery
+// saver, a Mac's or iPad's low power mode, or Android's battery mode for this game, GameActivity.java's savesPower), or it
+// is too hot to go on as it is, and the system slows it down (phones, tablets and Macs: the others don't say). On the
+// thread SDL's events are read on; every few seconds is enough.
 #pragma once
 
 #if defined(__ANDROID__)
 #include <SDL3/SDL_system.h>
 #include <android/thermal.h>
 #include <jni.h>
-#elif defined(QILIN_IOS)
+#elif defined(__APPLE__)
 #include <objc/message.h>
 #include <objc/runtime.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cstdio>
+#include <cstring>
 #endif
 
 namespace qilin::platform {
@@ -27,12 +38,23 @@ inline bool saves_power() {
     env->DeleteLocalRef(type);
     env->DeleteLocalRef(activity);
     return saves;
-#elif defined(QILIN_IOS)
+#elif defined(__APPLE__)
     const auto type = objc_getClass("NSProcessInfo");
     const id info = type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("processInfo")) : id{};
-    return info && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("isLowPowerModeEnabled"));
+    const SEL saver = sel_registerName("isLowPowerModeEnabled");  // (macOS 12 and later)
+    return info && class_respondsToSelector(object_getClass(info), saver) && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(info, saver);
+#elif defined(_WIN32)
+    SYSTEM_POWER_STATUS power{};
+    return GetSystemPowerStatus(&power) && power.SystemStatusFlag == 1;  // (Windows' battery saver)
 #else
-    return false;
+    // Linux: the desktop's power mode, as the firmware has it. (Only where it is one for the battery: a quiet one is the
+    // player's wish for less noise, and some computers know no other.)
+    char mode[32] = "";
+    if (std::FILE* const f = std::fopen("/sys/firmware/acpi/platform_profile", "rb")) {
+        if (!std::fgets(mode, sizeof mode, f)) mode[0] = 0;
+        std::fclose(f);
+    }
+    return std::strncmp(mode, "low-power", 9) == 0;
 #endif
 }
 
@@ -41,8 +63,12 @@ inline int thermal_status() {
 #if defined(__ANDROID__)
     static AThermalManager* const manager = AThermal_acquireManager();  // (for as long as the program runs)
     const int status = manager ? static_cast<int>(AThermal_getCurrentThermalStatus(manager)) : 0;
-    return status > 0 ? status : 0;
-#elif defined(QILIN_IOS)
+    // Ten seconds ahead, 1 being severe: by the time the system says that, it has slowed the processor down. (Not every
+    // phone has a forecast: not a number there.)
+    const float ahead = manager ? AThermal_getThermalHeadroom(manager, 10) : 0.0f;
+    const int coming = ahead >= 1.0f ? 3 : ahead >= 0.9f ? 2 : 0;
+    return status > coming ? status : coming;
+#elif defined(__APPLE__)
     // NSProcessInfo's thermalState: 0 nominal, 1 fair, 2 serious, 3 critical.
     const auto type = objc_getClass("NSProcessInfo");
     const id info = type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("processInfo")) : id{};

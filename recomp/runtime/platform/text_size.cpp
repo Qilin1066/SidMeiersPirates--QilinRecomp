@@ -14,6 +14,8 @@
 #elif defined(QILIN_IOS)
 #include <objc/message.h>
 #include <objc/runtime.h>
+#elif !defined(__ANDROID__) && !defined(__APPLE__)
+#include <cstdio>
 #endif
 
 namespace qilin::platform {
@@ -44,8 +46,23 @@ float ask() {
     for (int k = 0; k < 7; ++k)
         if (size == kNames[k]) return large ? kLarger[k] : kUsual[k];
     return 1.0f;
-#else
+#elif defined(__APPLE__)
     return 1.0f;
+#else
+    // Linux: GNOME's and its relatives' own setting (Accessibility, Large Text, or the Tweaks' factor), which SDL's scale
+    // of the screen hasn't in it. (KDE's text size is its screen scale.)
+    const char* const desktop = std::getenv("XDG_CURRENT_DESKTOP");
+    const std::string_view name = desktop ? desktop : "";
+    const char* asks = nullptr;
+    if (name.contains("Cinnamon")) asks = "gsettings get org.cinnamon.desktop.interface text-scaling-factor 2>/dev/null";
+    else if (name.contains("GNOME") || name.contains("Unity") || name.contains("Budgie")) asks = "gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null";
+    std::FILE* const answer = asks ? popen(asks, "r") : nullptr;
+    if (!answer) return 1.0f;
+    char text[64] = "";
+    const bool said = std::fgets(text, sizeof text, answer) != nullptr;
+    pclose(answer);
+    const float factor = said ? std::strtof(text, nullptr) : 0.0f;
+    return factor > 0 ? std::clamp(factor, 0.85f, 2.25f) : 1.0f;
 #endif
 }
 

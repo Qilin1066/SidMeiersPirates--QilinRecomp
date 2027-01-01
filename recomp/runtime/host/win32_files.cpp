@@ -44,6 +44,7 @@
 #include "platform/saves.hpp"
 #include "sched.hpp"
 #include "short_memory.hpp"
+#include "spare_memory.hpp"
 #include "strf.hpp"
 #include "threads.hpp"
 #include "winhost.hpp"
@@ -716,6 +717,7 @@ ReadAhead& small_files() {
     static auto& ahead = *new ReadAhead(size_t(most_kept()));  // (never ended: the process doesn't wait for it)
     return ahead;
 }
+bool g_small_files_begun = false;
 // How many bytes are read, no more than `most`.
 uint64_t read_folder(const fs::path& folder, uint64_t most = kMostAhead) {
     static auto& seen = *new std::set<fs::path>;
@@ -728,6 +730,7 @@ uint64_t read_folder(const fs::path& folder, uint64_t most = kMostAhead) {
         bytes += e.size;
         files.push_back(e.path);
     }
+    g_small_files_begun = true;
     small_files().post(std::move(files));
     return bytes;
 }
@@ -1509,3 +1512,7 @@ void register_files() {
 }
 
 }  // namespace qilin::host::win
+
+void qilin::host::let_small_files_go() {
+    if (win::g_small_files_begun) win::small_files().let_go();
+}

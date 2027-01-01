@@ -1,11 +1,14 @@
 package io.github.qilin1066.pirates;
 
 import android.app.GameManager;
+import android.app.GameState;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.Process;
@@ -36,9 +39,9 @@ import org.libsdl.app.TouchPad;
 public final class GameActivity extends SDLActivity {
     static final String TOUCH = "touch";  // LauncherActivity's choice: TouchControls.AUTOMATIC...
     // What the game says and is told, by phone.hpp's numbers (tools/tests/android_check.py compares them).
-    private static final int MENU = 0x8001, PICTURE_RATE = 0x8002, ARRANGE = 0x8003, STARTED = 0x8004, TYPING = 0x8005, WORDS = 0x8006;
-    private static final int PAUSE = 0, CALL = 1, HEADPHONES = 2, SURFACE = 5;
-    private static final int KEYBOARD_UP = 6, KEYBOARD_AWAY = 7, NO_KEYBOARD = 8;
+    private static final int MENU = 0x8001, PICTURE_RATE = 0x8002, ARRANGE = 0x8003, STARTED = 0x8004, TYPING = 0x8005, WORDS = 0x8006, FADES = 0x8007;
+    private static final int PAUSE = 0, CALL = 1, HEADPHONES = 2, LEAVING = 3, SURFACE = 5;
+    private static final int KEYBOARD_UP = 6, KEYBOARD_AWAY = 7, NO_KEYBOARD = 8, WIRELESS = 9, WIRED = 10;
     private static final int NAME_KEYBOARD = 1;  // TYPING's: the system's keyboard; 0 no name, 2 the game's own
 
     private TouchControls touch;
@@ -72,6 +75,27 @@ public final class GameActivity extends SDLActivity {
     private final AudioManager.OnModeChangedListener calls = mode -> {
         if (audioMode == AudioManager.MODE_NORMAL && mode != AudioManager.MODE_NORMAL) nativeTell(CALL);
         audioMode = mode;
+    };
+
+    // Android gives a game that says it is loading the processor's whole speed: the start is mostly the processor's work.
+    private void loading(boolean on) {
+        GameManager games = getSystemService(GameManager.class);
+        if (games != null) games.setGameState(new GameState(on, GameState.MODE_NONE));
+    }
+
+    // Bluetooth plays the sound a fifth of a second late: the game's films wait for it.
+    private final AudioDeviceCallback outputs = new AudioDeviceCallback() {
+        private void look() {
+            boolean wireless = false;
+            for (AudioDeviceInfo device : getSystemService(AudioManager.class).getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int type = device.getType();
+                wireless |= type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_BLE_SPEAKER || type == AudioDeviceInfo.TYPE_HEARING_AID;
+            }
+            nativeTell(wireless ? WIRELESS : WIRED);
+        }
+        @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) { look(); }
+        @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) { look(); }
     };
 
     // What the game says (its start, errors, a crash) goes to standard output and error, which
@@ -138,6 +162,7 @@ public final class GameActivity extends SDLActivity {
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });
+        loading(true);
         gallery = Gallery.watch(this);
         listening = true;
         try {
@@ -149,6 +174,7 @@ public final class GameActivity extends SDLActivity {
         AudioManager audio = getSystemService(AudioManager.class);
         audioMode = audio.getMode();
         audio.addOnModeChangedListener(getMainExecutor(), calls);
+        audio.registerAudioDeviceCallback(outputs, null);  // (called at once with those that are there)
     }
 
     private static RelativeLayout.LayoutParams whole() {
@@ -185,7 +211,11 @@ public final class GameActivity extends SDLActivity {
         case WORDS:
             if (touch != null) touch.setWords(nativeWords());
             return true;
+        case FADES:
+            if (touch != null) touch.setFades(value != 0);
+            return true;
         case STARTED:
+            loading(false);
             if (starting != null) mLayout.removeView(starting);
             starting = null;
             return true;
@@ -290,10 +320,22 @@ public final class GameActivity extends SDLActivity {
         super.finish();
     }
 
+    // To another app, or the recent ones: the game runs on until onStop, and has the time to save.
+    @Override protected void onPause() {
+        if (touch != null && !isFinishing()) nativeTell(LEAVING);
+        super.onPause();
+    }
+
     // Not on in another app's place: the game stands still by now.
     @Override protected void onStop() {
         if (editor != null) editor.keep();
+        if (touch != null) touch.setAway(true);
         super.onStop();
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        if (touch != null) touch.setAway(false);
     }
 
     @Override protected void onDestroy() {
@@ -302,6 +344,7 @@ public final class GameActivity extends SDLActivity {
         if (listening) {
             unregisterReceiver(unplugged);
             getSystemService(AudioManager.class).removeOnModeChangedListener(calls);
+            getSystemService(AudioManager.class).unregisterAudioDeviceCallback(outputs);
         }
         // SDL gives the game a second to end, and then its process is ended below: a save or the settings still being
         // written were cut off.

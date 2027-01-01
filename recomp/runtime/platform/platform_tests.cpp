@@ -48,6 +48,8 @@
 #include "speech.hpp"
 #include "text_table.hpp"
 #include "wheel.hpp"
+#include "battery_watch.hpp"
+#include "cooling.hpp"
 #include "window_place.hpp"
 #include "path.hpp"
 #include "settings.hpp"
@@ -1070,6 +1072,20 @@ int main() {
         CHECK(S::saving_rate(R::Original, 0) == R::Original && S::saving_rate(R::Display, 0) == R::Sixty && S::saving_rate(R::Unlimited, 0) == R::Sixty);
         CHECK(S::picture_rate(R::Sixty, 0, false) == 60 && S::picture_rate(R::Display, 0, true) == 0 && S::picture_rate(R::Original, 0, true) == 120);
         CHECK(S::saving_rate(R::Limit, 40) == R::Limit && S::saving_rate(R::Limit, 90) == R::Sixty && S::picture_rate(R::Limit, 90, false) == 90);
+    }
+    // A hot phone is spared step by step, each only if the last didn't help, and no longer once it has cooled down.
+    {
+        Cooling c;
+        CHECK(c.step(0, false, false) == 0 && c.step(1000, true, false) == 1 && c.step(6000, true, false) == 1);
+        CHECK(c.step(46'000, true, false) == 2 && c.step(60'000, true, false) == 2 && c.step(91'000, true, false) == 3 && c.step(500'000, true, false) == 3);
+        CHECK(c.step(501'000, false, false) == 0 && c.step(502'000, true, true) == 3);
+    }
+    // Each word of a battery running out once, and again after it was charged.
+    {
+        using W = BatteryWatch::Word;
+        BatteryWatch b;
+        CHECK(b.look(true, 40) == W::None && b.look(true, -1) == W::None && b.look(true, 15) == W::Low && b.look(true, 14) == W::None);
+        CHECK(b.look(true, 5) == W::Last && b.look(true, 4) == W::None && b.look(false, 4) == W::None && b.look(true, 5) == W::Last);
     }
     // The player's mods (mods.hpp): where their files go, who wins, and a start after one that stopped.
     {

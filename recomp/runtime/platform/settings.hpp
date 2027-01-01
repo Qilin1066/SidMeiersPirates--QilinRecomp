@@ -130,11 +130,16 @@ struct Settings {
     // Which corner of the picture it is in, and whether it is the frames a second alone.
     enum class Corner : uint8_t { TopLeft, TopRight, BottomLeft, BottomRight } overlay_corner = Corner::TopLeft;
     bool overlay_short = false;
+    // The time, and the charge of a computer or phone that has a battery: full screen hides the system's own.
+    enum class Clock : uint8_t { Off, TopLeft, TopRight, BottomLeft, BottomRight } clock = Clock::Off;
     bool menu_contrast = false;        // the settings menu, the notices and the counter in black, white and yellow, with nothing showing through
     // The settings menu read aloud as its options are gone to (speech.hpp).
     enum class ReadAloud : uint8_t { WithReader, Always, Never } read_aloud = ReadAloud::WithReader;
     uint32_t pointer_size = 1;         // the game's pointer, this many times as large as the picture has it, 1-4
-    bool spare_battery = false;        // 60 pictures a second at most while the computer runs on its battery
+    bool spare_battery = false;        // what battery_way has, whenever the computer or phone runs on its battery
+    // What is spared then, and while the system saves the battery (power_saving.hpp): pictures above 60 a second; a render
+    // resolution one lower as well, where that is automatic; those above 30 too.
+    enum class BatteryWay : uint8_t { Sixty, Lower, Thirty } battery_way = BatteryWay::Sixty;
     bool rest_away = false;            // and 30 while another window has the focus
     uint32_t menu_size = 100;          // the settings menu's text and all, 75-200 percent (as far as the window has room)
     uint32_t menu_language = 0;        // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
@@ -284,6 +289,21 @@ struct Settings {
         bool dance_words = false;       // this step and the next in large letters
         bool dance_early = false;       // a step pressed before its beat counts
         bool duel_hints = false;        // what answers the opponent's move, in large letters
+        bool battle_mine = false;       // in a battle at sea: the captain's own guns, whether they bear, and the wind
+        bool battle_foe = false;        // what the enemy means to do, her guns and her damage
+        bool battle_odds = false;       // how the two crews would stand if one ship boarded the other
+        bool battle_away = false;       // how near the battle is to ending in the dusk
+        bool fire_waits = false;        // a broadside ordered while the guns are loaded is fired once they are
+        uint32_t chase_speed = 100;     // with no ship in reach of a gun, in percent of the battle's speed; to 400
+        bool land_units = false;        // in a battle on land: the captain's companies, a line each
+        bool land_target = false;       // and whom the chosen one would fire at
+        uint32_t enemy_turn_speed = 100;  // the enemy's turn there, in percent of the battle's speed; to 400
+        bool ask_withdraw = false;      // the key that gives such a battle up has to be pressed twice
+        bool sneak_line = false;        // in a town at night: who has noticed the captain, and the nearest guard
+        bool tell_ship = false;         // at sea: the ship that could be attacked, and whether her nation is a friend
+        bool wait_start = false;        // battles, duels and towns at night begin with a key pressed
+        bool rumble_cues = false;       // the controller tells of loaded guns, a guard that looks and a blow that comes
+        bool dance_count = false;       // how many steps of a dance were right
         bool quick_scenes = false;      // the views before and after duels and dances pass in a moment
         bool ask_load = false;          // the keys that load a save at sea have to be pressed twice
         bool calm_questions = false;    // a question that comes up in play takes no answer in its first half second

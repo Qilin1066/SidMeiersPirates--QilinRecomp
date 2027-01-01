@@ -20,6 +20,8 @@ std::string g_hint;
 bool g_passing = false;
 bool g_signs_hidden = false;  // the dance's flag taken away, to be given back
 bool g_sea_life = false;
+bool g_on_first = false, g_asked_for = false, g_was_right = false;  // of the dance's step under way
+uint32_t g_steps = 0, g_right = 0;
 
 // What the dance moves on by a fixed amount with every picture, made to go by the time since the last: as at the sixty a
 // second the game was made for.
@@ -64,10 +66,16 @@ void dance(rt::Context& c, const Play& play) {
     // A key pressed before its beat is still there as the beat begins, and only counted if pressed after.
     if (play.dance_early && first_beat && pressed && pressed == wanted) st32(c, at::kDanceRight, 1);
     g_hint.clear();
+    // (A step is made on the first beat; whether it was right the game looks up, and forgets, as the second begins.)
+    if (first_beat) g_asked_for = wanted != 0, g_was_right |= ld32(c, at::kDanceRight) != 0;
+    else if (g_on_first && g_asked_for) ++g_steps, g_right += g_was_right ? 1 : 0;
+    if (!first_beat) g_was_right = false;
+    g_on_first = first_beat;
+    if (play.dance_count && g_steps) g_hint = "Steps right: " + std::to_string(g_right) + " of " + std::to_string(g_steps);
     if (!play.dance_words) return;
     const uint32_t row = ld32(c, c.esp + at::kDanceRow), column = ld32(c, c.esp + at::kDanceColumn);
     const uint32_t next = row < 64 && column < 8 ? ld8(c, at::kDanceTable + row * 8 + column) : 0;
-    g_hint = dance_words(first_beat ? wanted : 0, next);
+    if (const std::string words = dance_words(first_beat ? wanted : 0, next); !words.empty()) g_hint = words + (g_hint.empty() ? "" : "\n") + g_hint;
 }
 
 void duel(rt::Context& c, const Play& play) {
@@ -90,6 +98,7 @@ void sea(rt::Context& c, const Play& play) {
 void left(rt::Context& c) {
     g_hint.clear();
     g_dancing = false;
+    g_on_first = g_asked_for = g_was_right = false, g_steps = g_right = 0;
     if (std::exchange(g_signs_hidden, false)) st32(c, at::kSeenFlags, ld32(c, at::kSeenFlags) | at::kHasDanced);
 }
 

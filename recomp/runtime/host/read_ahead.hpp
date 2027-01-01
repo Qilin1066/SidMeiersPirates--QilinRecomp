@@ -72,6 +72,11 @@ public:
         it->second.asked = ++asked_;
         return it->second.bytes;
     }
+    // What is kept goes; files asked for from now on are read, and kept, again. (Who has one of them still has it.)
+    void let_go() {
+        const std::lock_guard hold(mutex_);
+        kept_.clear(), kept_bytes_ = 0;
+    }
     size_t files_read() {
         const std::lock_guard hold(mutex_);
         return read_;

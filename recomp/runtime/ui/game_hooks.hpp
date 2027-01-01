@@ -48,6 +48,8 @@ struct GameHooks {
     // Pictures a second, the game's own speed unchanged: 0 as the game paces itself, below 0 as many as can be.
     std::function<void(float rate)> frame_rate;
     std::string computer;  // "Windows 11, <processor>, 16 threads, 32768 MB of memory", for a report
+    bool eased_processor = false;                 // and the rate for a slow processor (processor_ease.hpp)
+    bool spared_size = false;                     // the resolution lowered for the battery or the heat
     bool eased_rate = false, eased_size = false;  // lowered for a slow graphics card (card_ease.hpp): the menu says so
     // The samplers' anisotropy, 1 (the game's own) to 16.
     std::function<void(uint32_t most)> anisotropy;
@@ -69,6 +71,8 @@ struct GameHooks {
     // PNG files in the textures' place, and the textures drawn saved; and the folder read again.
     std::function<void(bool use, bool save)> textures;
     std::function<void()> reload_textures;
+    // The system is short of memory: what the textures only keep for later goes.
+    std::function<void()> spare_memory;
     // F9: the next frames captured for a report.
     std::function<void()> capture;
     // The languages this copy of the game has (1 + their place in platform::kMenuLanguages). Two or more, and the menu

@@ -7,6 +7,7 @@
 #include "d3d9_state.hpp"
 #include "log.hpp"
 #include "platform/mods.hpp"
+#include "short_memory.hpp"
 #include "texture_decode.hpp"
 
 namespace qilin::host {
@@ -41,6 +42,8 @@ std::shared_ptr<d3d9::Image> upload(d3d9::Renderer& renderer, const PackImage& p
 void GameTextures::configure(const std::filesystem::path& folder, bool use, bool save) {
     const auto textures = folder / "textures";
     packs_.also_from(platform::mods::texture_roots());
+    // (A phone with 4 GB has little over one for a game: a pack's pictures took a quarter of it.)
+    if (const uint64_t memory = computer_memory()) packs_.keep_at_most(size_t(std::min<uint64_t>(memory / 32, 256 << 20)));
     packs_.configure(use ? textures / "load" : std::filesystem::path(), save ? textures / "dump" : std::filesystem::path());
 }
 

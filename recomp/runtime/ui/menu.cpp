@@ -42,6 +42,7 @@
 #include "refused_text.hpp"
 #include "screenshot_name.hpp"
 #include "text_size.hpp"
+#include "turned_draw.hpp"
 #include "window.hpp"
 #include "log.hpp"
 
@@ -943,7 +944,7 @@ void Menu::tick() {
     // the race went on while they were at another window, or with a flat
     // battery (the game never sees controller 1 go: the keyboard is there).
     const bool there = input_ && input_->has_controller(input_->in_hand());
-    const bool went = std::exchange(pad_there_, there) && !there, left = std::exchange(away_seen_, away_) != away_ && away_;
+    const bool went = std::exchange(pad_there_, there) && !there, left = !pause_held_ && std::exchange(away_seen_, away_) != away_ && away_;
     // (Not for a controller that went while the player had the one on the screen.)
     const bool on_screen = touch_last_ && touch_.show() == platform::TouchControls::Show::All;
     const bool pad_gone = went && !on_screen;
@@ -979,16 +980,17 @@ void Menu::tick() {
         if (notices_.front().left <= gone) notices_.erase(notices_.begin());
         else notices_.front().left -= gone;
     }
-    const std::string what_to_press = !open_ && hooks_.hint ? hooks_.hint() : std::string();
+    wait_for_start();
+    const std::string what_to_press = !open_ && hooks_.hint ? as_pressed(hooks_.hint()) : std::string();
     const std::string status = !what_to_press.empty() ? what_to_press : !open_ && hooks_.status ? hooks_.status() : std::string();
     const std::string trade = !open_ && hooks_.trade_hint ? hooks_.trade_hint() : std::string();
     const bool hint = !open_ && ((now < hint_until_ && !name_keys) || !notices_.empty());  // (it lay over its keys)
     const bool counter = !open_ && s_.performance_overlay;
     if (name_keys) place_name_keys();
     else if (name_finger_ || name_mouse_) name_finger_ = 0, name_mouse_ = false, name_keys_.up();
-    const bool pointer = !open_ && pointer_.pixels;
+    const bool pointer = !open_ && pointer_.pixels, clock = !open_ && s_.clock != platform::Settings::Clock::Off;
     const std::string help = open_ || paused_ || typing_ ? std::string() : help_text();
-    if (!open_ && !hint && !counter && !touch && !name_keys && !pointer && status.empty() && help.empty() && trade.empty()) {
+    if (!open_ && !hint && !counter && !touch && !name_keys && !pointer && status.empty() && help.empty() && trade.empty() && !clock) {
         if (drawing_) renderer_.set_overlay({}), drawing_ = false;
         return;
     }
@@ -996,7 +998,7 @@ void Menu::tick() {
     // is drawn again, without a new frame of ImGui's.
     TouchPicture picture;
     touch_faint_ = s_.touch_idle_fades && !open_ && touch_.untouched(now);
-    if (touch && !open_ && !hint && !counter && !name_keys && !pointer && status.empty() && help.empty() && trade.empty())
+    if (touch && !open_ && !hint && !counter && !name_keys && !pointer && status.empty() && help.empty() && trade.empty() && !clock)
         picture = {touch_.layout(), touch_.show(), touch_.left(), touch_.right(), touch_.pressed(), touch_faint_ ? s_.touch_opacity / 3 : s_.touch_opacity, touch_.pad()};
     if (drawing_ && !textures_waiting_ && picture.show != platform::TouchControls::Show::None && picture == touch_drawn_) return;
     touch_drawn_ = picture;
@@ -1046,7 +1048,13 @@ void Menu::tick() {
     if (name_keys) draw_name_keys(ImGui::GetBackgroundDrawList());
     if (pointer) draw_pointer(ImGui::GetForegroundDrawList());
     if (counter) draw_frame_times();
-    if (!status.empty()) draw_status("##status", status, 0, !what_to_press.empty());
+    if (!status.empty()) {
+        // (A battle has its own signs along the top: there at the left, and at sea below the ship's name.)
+        const platform::Scene scene = game_ ? game_->scene() : platform::Scene::Any;
+        const bool at_sea = scene == platform::Scene::Battle, beside = what_to_press.empty() && (at_sea || scene == platform::Scene::Land);
+        draw_status("##status", status, beside && at_sea ? 0.45f : 0, !what_to_press.empty(), beside ? 0.0f : 0.5f);
+    }
+    if (clock) draw_clock();
     if (!trade.empty()) draw_status("##trade", trade, 1);
     if (!help.empty() && !hint) draw_help(help);
     if (hint || paused_) draw_hint();
@@ -1059,6 +1067,7 @@ void Menu::tick() {
     // waiting; then the next frame waits for this one's present first.
     struct Snapshot {
         ImDrawData data;
+        int turns = 0;  // as it is now (turned_draw.hpp)
         ~Snapshot() {
             for (ImDrawList* l : data.CmdLists) IM_DELETE(l);
         }
@@ -1085,6 +1094,7 @@ void Menu::tick() {
                 pipeline.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_format;
                 ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
             }
+            if (const int turns = renderer.window_turns(); turns != snap->turns) turn_draw(snap->data, turns - snap->turns), snap->turns = turns;
             ImGui_ImplVulkan_RenderDrawData(&snap->data, static_cast<VkCommandBuffer>(cmd));
         });
     }
@@ -1527,7 +1537,8 @@ void Menu::aspect_combo() {
     }
     resets(&platform::Settings::resolution);
     waited(bool(hooks_.resolution));
-    if (hooks_.eased_size) dim("(lower than the window's: the graphics card is too slow for it; choose one yourself to keep it)");
+    if (hooks_.spared_size) dim("(lower than the window's for now: the battery is spared, or this device has to cool down)");
+    else if (hooks_.eased_size) dim("(lower than the window's: the graphics card is too slow for it; choose one yourself to keep it)");
     // (Auto names the size in use itself.)
     if (const gfx::Renderer::Refusals refused = renderer_.refusals(); s_.resolution && refused.scale_x) {
         uint32_t sx = 1, sy = 1;
@@ -1688,9 +1699,12 @@ void Menu::display_page() {
         if (list("Frame rate", &rate, kRates, 6)) s_.frame_rate = platform::Settings::FrameRate(rate), changed();
         resets(&platform::Settings::frame_rate);
         waited(bool(hooks_.frame_rate));
-        if (window_.saves_power()) dim("(60 at most while this device saves its battery)");
+        const bool spared = s_.spare_battery && window_.on_battery(), thirty = s_.battery_way == platform::Settings::BatteryWay::Thirty;
+        if (window_.cooling() == platform::Cooling::kMost) dim("(30 at most until this device has cooled down)");
+        else if (window_.saves_power()) dim(thirty ? "(30 at most while this device saves its battery)" : "(60 at most while this device saves its battery)");
+        else if (spared) dim(thirty ? "(30 at most while the computer runs on its battery)" : "(60 at most while the computer runs on its battery)");
         else if (window_.hot()) dim("(60 at most until this device has cooled down)");
-        else if (s_.spare_battery && window_.on_battery()) dim("(60 at most while the computer runs on its battery)");
+        else if (hooks_.eased_processor) dim("(60 at most: the processor is too slow for more; choose another to keep it)");
         else if (hooks_.eased_rate) dim("(60 at most: the graphics card is too slow for more; choose another to keep it)");
         if (hooks_.frame_rate && s_.frame_rate == platform::Settings::FrameRate::Limit) {
             int limit = int(s_.frame_rate_limit);
@@ -1706,13 +1720,17 @@ void Menu::display_page() {
             if (ImGui::Checkbox("Full screen at a multiple of 60 Hz", &s_.match_refresh)) changed();
             resets(&platform::Settings::match_refresh);
         }
-        if (window_.has_battery() || s_.spare_battery) {
-            if (ImGui::Checkbox("60 pictures a second at most on the battery", &s_.spare_battery)) changed();
-            resets(&platform::Settings::spare_battery);
-        }
         if (ImGui::Checkbox("30 pictures a second while another window is in front", &s_.rest_away)) changed();
         resets(&platform::Settings::rest_away);
 #endif
+        if (window_.has_battery() || s_.spare_battery) {
+            if (ImGui::Checkbox("Spare the battery whenever it isn't charging", &s_.spare_battery)) changed();
+            resets(&platform::Settings::spare_battery);
+            static const char* const kWays[] = {"60 pictures a second at most", "60, and a lower render resolution", "30, and a lower render resolution"};
+            int way = int(s_.battery_way);
+            if (list("To spare it", &way, kWays, 3)) s_.battery_way = platform::Settings::BatteryWay(way), changed();
+            resets(&platform::Settings::battery_way);
+        }
     }
     if (ImGui::Checkbox("Low latency (at most one frame waiting)", &s_.low_latency)) changed();
     resets(&platform::Settings::low_latency);
@@ -2159,7 +2177,11 @@ void Menu::finger_rows(bool begin) const {
 
 void Menu::touch_settings() {
     using Touch = platform::Settings::Touch;
-    if (kAppsControls) return touch_more();
+    if (kAppsControls) {
+        if (ImGui::Checkbox("Fainter while nobody touches them", &s_.touch_idle_fades)) changed();
+        resets(&platform::Settings::touch_idle_fades);
+        return touch_more();
+    }
     static const char* const kShow[] = {"On phones and tablets, when touched", "Always", "Off"};
     int show = int(s_.touch);
     if (list("Controls on the screen", &show, kShow, 3)) s_.touch = Touch(show), changed();

@@ -44,6 +44,12 @@ void Menu::speed_slider(const char* label, uint32_t* percent) {
     *percent = uint32_t((value + 2) / 5 * 5), changed();
 }
 
+void Menu::more_slider(const char* label, uint32_t* percent) {
+    int value = int(*percent);
+    if (!ImGui::SliderInt(label, &value, 100, int(platform::Settings::Play::kFastest), "%d%%", ImGuiSliderFlags_AlwaysClamp)) return;
+    *percent = uint32_t((value + 2) / 5 * 5), changed();
+}
+
 void Menu::level_list(const char* label, int32_t* level) {
     static const char* const kLevels[] = {"As the career", "Apprentice", "Journeyman", "Adventurer", "Rogue", "Swashbuckler"};
     int value = *level + 1;
@@ -57,7 +63,9 @@ void Menu::play_page() {
     speed_slider("Sailing", &play.sail_speed);
     speed_slider("Battles at sea", &play.battle_speed);
     speed_slider("Duels", &play.duel_speed);
+    more_slider("Chases out of every gun's reach", &play.chase_speed);
     speed_slider("Battles on land", &play.land_speed);
+    more_slider("The enemy's turn on land", &play.enemy_turn_speed);
     speed_slider("Sneaking", &play.sneak_speed);
     if (ImGui::Checkbox("Sail no faster than 100% while a ship is near", &play.slow_near_ships)) changed();
     if (ImGui::Checkbox("And near the port of my course", &play.slow_near_course)) changed();
@@ -78,12 +86,28 @@ void Menu::play_page() {
     level_list("Dances##level", &play.dance_level);
     play_note("For that part alone; the career keeps its own difficulty and its share of the plunder. As an Apprentice the dance shows its steps.");
 
+    ImGui::SeparatorText("Battles at sea");
+    if (ImGui::Checkbox("Show my guns, whether they bear, and the wind", &play.battle_mine)) changed();
+    if (ImGui::Checkbox("Show what the enemy is about, her guns and her damage", &play.battle_foe)) changed();
+    if (ImGui::Checkbox("Show how the crews compare", &play.battle_odds)) changed();
+    if (ImGui::Checkbox("Show how near the battle is to ending in the dusk", &play.battle_away)) changed();
+    if (ImGui::Checkbox("Fire as soon as the guns are loaded, if ordered too early", &play.fire_waits)) changed();
+
+    ImGui::SeparatorText("Battles on land and sneaking");
+    if (ImGui::Checkbox("List my companies: men, spirit, range and moves", &play.land_units)) changed();
+    if (ImGui::Checkbox("Show whom the chosen company aims at", &play.land_target)) changed();
+    if (ImGui::Checkbox("Shift+Page Down withdraws only when pressed twice", &play.ask_withdraw)) changed();
+    if (ImGui::Checkbox("Sneaking: show the alarm and the nearest guard", &play.sneak_line)) changed();
+
     ImGui::SeparatorText("Duels and dances");
     if (ImGui::Checkbox("Duels: what answers the opponent's move, in large letters", &play.duel_hints)) changed();
     if (ImGui::Checkbox("Dances show their steps at any difficulty", &play.dance_steps)) changed();
     if (ImGui::Checkbox("Dances: this step and the next in large letters", &play.dance_words)) changed();
     play_note("With the key of the number pad for each. The next step is there before the lady shows it.");
     if (ImGui::Checkbox("A dance step pressed too early counts", &play.dance_early)) changed();
+    if (ImGui::Checkbox("Dances: count the steps that were right", &play.dance_count)) changed();
+    if (ImGui::Checkbox("Battles, duels and sneaking begin when I press something", &play.wait_start)) changed();
+    if (ImGui::Checkbox("The controller shakes for loaded guns, guards and blows", &play.rumble_cues)) changed();
     if (ImGui::Checkbox("The views before and after duels and dances pass in a moment", &play.quick_scenes)) changed();
 
     ImGui::SeparatorText("Autosave");
@@ -99,6 +123,7 @@ void Menu::play_page() {
 
     ImGui::SeparatorText("At sea");
     if (ImGui::Checkbox("Show the crew's mood, their gold and how well the wind is used", &play.status)) changed();
+    if (ImGui::Checkbox("Show the ship I could attack, and if her nation is a friend", &play.tell_ship)) changed();
     static const char* const kFood[] = {"Off", "2 months", "3 months", "4 months", "6 months"};
     static constexpr uint32_t kMonthsLeft[] = {0, 2, 3, 4, 6};
     int food = 0;
@@ -241,6 +266,52 @@ bool Menu::pause_pressed(const SDL_Event& e) {
     return true;
 }
 
+// A battle, a duel or a town at night that begins: it stands still until something is pressed, where the player wants that.
+void Menu::wait_for_start() {
+    using platform::Scene;
+    const Scene scene = game_ ? game_->scene() : Scene::Any;
+    const uint64_t now = SDL_GetTicks();
+    // (A question comes up in the middle of one: that isn't left until something else is played, or for a minute.)
+    if (scene == Scene::Any || scene == Scene::Screens) return;
+    const bool fights = scene == Scene::Battle || scene == Scene::Duel || scene == Scene::Land || scene == Scene::Sneaking;
+    const bool begins = fights && (start_scene_ != scene || (!open_ && now - start_seen_ > 60'000));
+    start_scene_ = scene, start_seen_ = now;
+    if (!begins || !s_.play.wait_start || open_ || typing_ || !ok_) return;
+    toggle();
+    paused_ = true;
+}
+
+// What a dance or a duel wants pressed, by what the player has it on: the key they gave it, or the button of the controller
+// they play with. The text has the number pad's keys.
+std::string Menu::as_pressed(const std::string& hint) const {
+    if (!game_) return hint;
+    const platform::Scene scene = game_->scene();
+    std::string all;
+    for (size_t from = 0; from <= hint.size();) {
+        const size_t end = std::min(hint.find('\n', from), hint.size());
+        std::string line = hint.substr(from, end - from);
+        from = end + 1;
+        const size_t digit = line.find(": ") + 2;
+        if (digit >= 2 && digit < line.size() && line[digit] >= '1' && line[digit] <= '8' && (digit + 1 == line.size() || line.compare(digit + 1, 2, " (") == 0)) {
+            const int usual = SDL_SCANCODE_KP_1 + (line[digit] - '1');
+            for (const platform::SceneAction& action : platform::kSceneActions) {
+                if (action.scene != scene || action.presses[0] != usual) continue;
+                std::string name;
+                if (controller_plays_) {
+                    for (uint32_t c = 0; c < platform::kControlCount && name.empty(); ++c)
+                        if (s_.pad[c] != platform::kControlCount && game_->presses_for(platform::Control(c), action)) name = pad_label(s_.pad[c]);
+                } else if (const auto own = s_.own_keys.find(action.name); own != s_.own_keys.end() && !own->second.empty()) {
+                    name = key_label(own->second.front());
+                }
+                if (!name.empty()) line.replace(digit, 1, name);
+                break;
+            }
+        }
+        all += (all.empty() ? "" : "\n") + line;
+    }
+    return all;
+}
+
 // The player's key for all of a good, at the merchant's; anywhere else the game has it.
 bool Menu::trade_pressed(const SDL_Event& e) {
     const std::string& key = s_.play.trade_key;
@@ -249,9 +320,9 @@ bool Menu::trade_pressed(const SDL_Event& e) {
 }
 
 // A few lines in the middle where the game has nothing of its own: at sea at the top, at the merchant's at the foot.
-void Menu::draw_status(const char* name, const std::string& text, float height, bool large) {
+void Menu::draw_status(const char* name, const std::string& text, float height, bool large, float across) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + 8 + height * (vp->WorkSize.y - 16)), ImGuiCond_Always, ImVec2(0.5f, height));
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 8 + across * (vp->WorkSize.x - 16), vp->WorkPos.y + 8 + height * (vp->WorkSize.y - 16)), ImGuiCond_Always, ImVec2(across, height));
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::Begin(name, nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |

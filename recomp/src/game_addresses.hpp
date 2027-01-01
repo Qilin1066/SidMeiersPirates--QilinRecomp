@@ -213,6 +213,25 @@ inline constexpr uint32_t kSpecialists = 0x869B34, kCooper = 4, kQuartermaster =
 // wind: 16 bytes for each of nine (0x477450).
 inline constexpr uint32_t kWind = 0x7253BC, kShipKind = 0x8142F8, kHeading = 0x81430C, kWindTable = 0x724238;
 inline constexpr uint32_t kNearestShip = 0x8B9988, kNearestDistance = 0x8B9984;
+// The ships at sea, the captain's first (kShipKind): so many, each of so many bytes.
+inline constexpr uint32_t kFleetMost = 256, kFleetShipSize = 0x45C;
+// A battle at sea (0x47A040): its ships, four places for each side; what is where in one. Reload and the steps since the last
+// shot count steps of 31 ms; damage is in percent.
+inline constexpr uint32_t kBattleShips = 0x8BC468, kBattleShipSize = 0x4A8;
+inline constexpr uint32_t kBattleX = 4, kBattleY = 8, kShipHeading = 0xC, kShipSpeed = 0x10, kShipGuns = 0x18, kShipCrew = 0x1C, kShipWorth = 0x20, kShipHull = 0x28,
+                          kShipSails = 0x2C, kShipReload = 0x3C, kShipShot = 0x48, kShipNation = 0x60, kShipFlags = 0x64, kShipExtras = 0x68;
+// How far each shot carries, in hundreds of thousands (round, grape, chain, and the same with longer guns); who turns to
+// what, by whose ship is the better; the wind there; the steps since a shot; the sun's hour.
+inline constexpr uint32_t kShotReach = 0x7257D4, kEnemyMeans = 0x725839 - 13, kBattleWind = 0x725800, kBattleQuiet = 0x8B99A8, kHour = 0x7253B8;
+inline constexpr uint32_t kPlayMode = 0x8CA92C;
+// A battle on land (0x438E30): two sides of 16 companies; whose turn it is, the company chosen, and how it ends (0: not yet).
+// Who can be fired at, and which of them is picked. How many men stand for one in the picture.
+inline constexpr uint32_t kCompanies = 0x86E9E8, kCompanySize = 0x14C, kCompanyMen = 2, kCompanyLost = 4, kCompanyMoves = 0x1C, kCompanyFlags = 0x20;
+inline constexpr uint32_t kCompanyScale = 0x86C36C, kCompanyKinds = 0x725418;
+inline constexpr uint32_t kLandSide = 0x8CA960, kLandChosen = 0x8CA95C, kLandBalance = 0x8CA974;
+inline constexpr uint32_t kLandPicked = 0x86C588, kLandTargets = 0x86C58C, kLandTargetList = 0x86C590;
+// A town at night (0x489E70): the alarm, caught above 1000; its people, the captain first, and what is where in one.
+inline constexpr uint32_t kAlarm = 0x8C06CC, kPeople = 0x8C23C0, kPersonSize = 0x44, kPersonHeading = 0x1C, kPersonSees = 0x24, kPersonFlags = 0x2C;
 // At sea these letters read a save at once, without asking, and what was played since is gone: the one of the quick save
 // (Shift+S), and the one the game writes as it enters a port. (With Caps Lock on, the second is the key that attacks.)
 inline constexpr uint32_t kLoadsQuick = 'L', kLoadsArrival = 'A';

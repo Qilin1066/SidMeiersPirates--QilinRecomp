@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "game_input.hpp"
+#include "scene_actions.hpp"
 #include "settings.hpp"
 
 using namespace qilin::platform;
@@ -273,6 +274,17 @@ int main() {
         g.update(s, 0.016f);
         CHECK(g.helm() == -1.0f);
         // On land a corner is one key, and a held one comes again.
+        // What a duel's and a dance's hints name: every move there has a button.
+        for (const SceneAction& action : kSceneActions) {
+            if (action.scene != Scene::Duel && action.scene != Scene::Dance) continue;
+            g.set_scene(action.scene);
+            const auto with = [&](Control c) { return g.presses_for(c, action); };
+            uint32_t buttons = 0;
+            for (uint32_t c = 0; c < kControlCount; ++c) buttons += with(Control(c)) ? 1 : 0;
+            CHECK(buttons > 0 || std::string_view(action.label) == "Pause");
+            if (std::string_view(action.name) == "duel_duck") CHECK(with(kCtlDown) && !with(kCtlUp));
+            if (std::string_view(action.name) == "duel_parry") CHECK(with(kCtlA));
+        }
         g.set_scene(Scene::Land);
         s.thumbs[0] = 24000, s.thumbs[1] = 24000;
         for (int k = 0; k < 60; ++k) g.update(s, 0.016f);

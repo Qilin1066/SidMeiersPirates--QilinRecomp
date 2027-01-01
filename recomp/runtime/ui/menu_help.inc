@@ -20,6 +20,8 @@ constexpr Help kHelp[] = {
     {"Colour blindness aid", "Shifts the colours that are hard to tell apart towards ones you can see."},
     {"Vsync (off: the lowest latency, may tear)", "Each picture waits for the screen to be ready. Leave it on unless buttons feel late."},
     {"Frame rate", "How many pictures a second are drawn. The game's own speed stays the same; more makes its movement smoother."},
+    {"Spare the battery whenever it isn't charging", "The option below is then in use as soon as the charger is out. Without this it is only in use while the system itself saves the battery."},
+    {"To spare it", "Fewer pictures, and smaller ones, make the battery last longer and keep a phone or a laptop cooler."},
     {"Full screen at a multiple of 60 Hz", "Changes the screen's rate in full screen so that every picture stays equally long. Without it, movement can stutter on a 144 Hz screen, say."},
     {"Low latency (at most one frame waiting)", "Buttons act sooner. Switch it off if the picture stutters on a slow graphics card."},
     {"Frame times (F3)", "A small counter: how many pictures a second there are, and how long the slowest take."},
@@ -35,6 +37,9 @@ constexpr Help kHelp[] = {
     {"Reload", "Reads the folder textures/load again: a picture you have just changed shows at once."},
     {"Copy details for a report", "Copies your system, the version and the settings that differ from the defaults, to paste where you report a fault. Nothing is sent."},
     {"Back up the saves now", "Writes all saves into one dated .zip in save-backups. The game does this by itself at its start, when something changed."},
+    {"Chases out of every gun's reach", "While no ship is within cannon shot, a battle at sea goes this much faster than it would, and back to its own speed in time to fight."},
+    {"Show how near the battle is to ending in the dusk", "The ships lose each other when they are too far apart. That distance shrinks the longer nobody fires, and at night."},
+    {"Shift+Page Down withdraws only when pressed twice", "The game has this key and tells nobody: on land it gives the battle up at once. Backward right with Shift held does the same."},
 };
 }  // namespace
 

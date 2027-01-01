@@ -28,6 +28,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     static final int AUTOMATIC = 0, ALWAYS = 1, NEVER = 2;
 
     private static final int TOUCH_DEVICE = 0x514C;  // to SDL (TouchPad's number): Android counts its devices from 1
+    private static final float FLOATS_FROM = 0.35f;  // of the height: a floating stick comes to a thumb from there down
     private static final int STICK = 0, TRIGGER = 1, BUTTON = 2, CROSS = 3, MENU = 4, HIDE = 5;
 
     private static final class Control {
@@ -75,6 +76,13 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     private boolean menuOpen;  // the settings menu, worked by touch: nothing in its way
     private boolean typing;    // a name: touches are the keyboard's, or ask for it again
     private boolean arranging; // TouchEditor is over them
+    private boolean away;      // another app is in front: nothing is said to a game that stands still
+    private boolean fades, faint;  // the settings menu's wish; and that nobody has touched them for a while
+    private static final int FAINT_AFTER = 3000;  // ms, as the runtime's own (touch_controls.hpp)
+    private final Runnable untouched = () -> {
+        faint = true;
+        invalidate();
+    };
     private Runnable editorChanged;  // TouchEditor's: another control chosen, or a drag begun or ended
     private View panel;        // TouchEditor's, under them
     private int chosen = -1;
@@ -119,8 +127,27 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
         return control;
     }
 
+    void setAway(boolean gone) {
+        away = gone;
+        update();
+    }
+
+    void setFades(boolean on) {
+        fades = on;
+        touched();
+    }
+
+    // As clear as they are set, and fainter again once nobody has touched them for a while.
+    private void touched() {
+        removeCallbacks(untouched);
+        if (faint) invalidate();
+        faint = false;
+        if (fades && pad != null) postDelayed(untouched, FAINT_AFTER);
+    }
+
     void close() {
         removeCallbacks(atRest);
+        removeCallbacks(untouched);
         if (inputs != null) inputs.unregisterInputDeviceListener(this);
     }
 
@@ -164,9 +191,12 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
         if (!shown) releaseAll();
         if (on) pad.connect();
         setVisibility(shown ? VISIBLE : GONE);
-        if (on && !resting) {
+        if (on && !away && !resting) {
             resting = true;
             postDelayed(atRest, 200);
+        } else if (away && resting) {
+            resting = false;
+            removeCallbacks(atRest);
         }
     }
 
@@ -207,13 +237,27 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             control.y = control.homeY = places[control.spot][1];
             control.radius = places[control.spot][2];
         }
-        // A thumb on a stick at the screen's side isn't the system's Back swipe.
-        List<Rect> sticks = new ArrayList<>();
-        for (Control control : controls)
-            if (control.kind == STICK)
-                sticks.add(new Rect((int) (control.x - control.radius * 1.5f), (int) (control.y - control.radius),
-                    (int) (control.x + control.radius * 1.5f), (int) (control.y + control.radius)));
-        setSystemGestureExclusionRects(sticks);
+        // A thumb at the screen's side isn't the system's Back swipe: on a stick, the cross or a button there, and
+        // anywhere a stick comes to it.
+        List<Rect> played = new ArrayList<>();
+        int side = Math.round(48 * getResources().getDisplayMetrics().density);
+        boolean left = false, right = false;
+        for (Control control : controls) {
+            if (!there(control)) continue;
+            float reach = control.radius * (control.kind == STICK ? 1.5f : 1.2f);
+            boolean atSide = control.x - reach < side || control.x + reach > width - side;
+            if (control.kind != STICK && !atSide) continue;
+            if (control.kind == STICK && pad != null && layout.floating) {
+                if (control.homeX < width / 2f) left = true;
+                else right = true;
+                continue;
+            }
+            played.add(new Rect((int) (control.x - reach), (int) (control.y - control.radius),
+                (int) (control.x + reach), (int) (control.y + control.radius)));
+        }
+        if (left) played.add(new Rect(0, (int) (height * FLOATS_FROM), side, height));
+        if (right) played.add(new Rect(width - side, (int) (height * FLOATS_FROM), width, height));
+        setSystemGestureExclusionRects(played);
         invalidate();
     }
 
@@ -230,7 +274,8 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
 
     // `alpha` as at the usual opacity of 50 percent.
     private int shade(int colour, int alpha) {
-        return colour & 0xFFFFFF | Math.min(255, alpha * layout.opacity / 50) << 24;
+        int shown = Math.min(255, alpha * layout.opacity / 50);
+        return colour & 0xFFFFFF | (faint ? shown / 3 : shown) << 24;
     }
 
     private boolean there(Control control) {
@@ -271,7 +316,9 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
                 if (wide > r * 1.6f) text.setTextSize(r * r * 1.6f / wide);
                 canvas.drawText(control.label, control.x, control.y - (text.ascent() + text.descent()) / 2, text);
                 if (pad != null && !control.word.isEmpty()) {
-                    text.setTextSize(11 * getResources().getDisplayMetrics().density);
+                    // (As large as the phone's own texts are set to be, as far as there is room for it.)
+                    float density = getResources().getDisplayMetrics().density, scale = getResources().getConfiguration().fontScale;
+                    text.setTextSize(11 * density * Math.max(1, Math.min(1.5f, scale)));
                     text.setColor(shade(0xFFFFFF, 0xC0));
                     text.setShadowLayer(4, 0, 0, Color.BLACK);
                     canvas.drawText(control.word, control.x, control.y + r, text);
@@ -301,7 +348,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             best.x = x;
             best.y = y;
         }
-        if (best != null || pad == null || !layout.floating || y < getHeight() * 0.35f) return best;
+        if (best != null || pad == null || !layout.floating || y < getHeight() * FLOATS_FROM) return best;
         for (Control control : controls) {  // the stick on this side of the screen comes to the thumb
             if (control.kind != STICK || !there(control) || control.pointer >= 0 || control.homeX < getWidth() / 2f != x < getWidth() / 2f) continue;
             control.x = x;
@@ -315,6 +362,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (pad == null) return arrange(event);
         int action = event.getActionMasked(), index = event.getActionIndex(), finger = event.getPointerId(index);
+        touched();
         switch (action) {
         case MotionEvent.ACTION_DOWN:
             releaseAll();
@@ -334,12 +382,19 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             if (pressed.pointer >= 0) move(pressed, event.getX(index), event.getY(index));
             break;
         case MotionEvent.ACTION_MOVE:
+            boolean drawn = false;
             for (Control control : controls) {
                 int at = control.pointer < 0 ? -1 : event.findPointerIndex(control.pointer);
-                if (at >= 0) move(control, event.getX(at), event.getY(at));
+                if (at < 0) continue;
+                float dx = control.dx, dy = control.dy;
+                move(control, event.getX(at), event.getY(at));
+                drawn |= dx != control.dx || dy != control.dy;
             }
             for (int at = 0; at < event.getPointerCount(); ++at) beside.move(event.getPointerId(at), event.getX(at), event.getY(at));
-            break;
+            // (A finger resting on a button, or steering the camera beside them, says so 120 times a second: the whole
+            // screen was put together anew for it each time.)
+            if (drawn) invalidate();
+            return true;
         case MotionEvent.ACTION_POINTER_UP:
         case MotionEvent.ACTION_UP:
             for (Control control : controls) {
@@ -367,6 +422,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             if (control.kind == HIDE) hidden = !hidden;
             else pad.back();
             releaseAll();
+            if (control.kind == HIDE) place();  // (the sides are the system's while they are hidden)
         }
     }
 

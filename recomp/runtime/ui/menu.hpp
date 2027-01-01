@@ -129,6 +129,9 @@ public:
     void name_typed(bool typed, float foot);
     // Opens the menu for the phone's sake (a call, the headphones unplugged), if the player has it pause by itself.
     void pause_for_phone();
+    // The pause for another app in front waits (true): the game saves first, which it can't under the menu.
+    void hold_pause(bool on) { pause_held_ = on; }
+    void reopen() { if (ok_ && !open_) toggle(); }
     // The game's pointer, drawn here while a controller moves it: the system's stands where the mouse left it, and a phone
     // or a television has none. Pixels across, four bytes each; its point at x, y of the window, `size` units a pixel.
     struct Pointer {
@@ -188,13 +191,16 @@ private:
     std::string* play_key(int capture);
     void play_key_row(const char* label, int capture);
     void speed_slider(const char* label, uint32_t* percent);
+    void more_slider(const char* label, uint32_t* percent);  // never slower
     void level_list(const char* label, int32_t* level);
     void play_page();
     void journal_page();
     void keep_notes();
     bool pause_pressed(const SDL_Event& e);
+    void wait_for_start();
+    std::string as_pressed(const std::string& hint) const;
     bool trade_pressed(const SDL_Event& e);
-    void draw_status(const char* name, const std::string& text, float height, bool large = false);  // height: 0 at the top, 1 at the foot
+    void draw_status(const char* name, const std::string& text, float height, bool large = false, float across = 0.5f);  // height: 0 at the top, 1 at the foot
     void reminders();
     void read_notes(const std::string& file, std::vector<char>& into) const;
     static constexpr int kPages = 8, kModsPage = 6, kSearchPage = 7;
@@ -265,6 +271,8 @@ private:
     static std::string book_text(const CaptainsBook& book);
     int book_part_ = 0, ports_of_ = 0;
     int32_t chosen_port_ = -1;
+    platform::Scene start_scene_ = platform::Scene::Any;  // the last that was played
+    uint64_t start_seen_ = 0;
     bool paused_ = false;  // the menu is open in place of a pause, and isn't shown
     // A controller as the controls page shows it: its sticks (x, y positive up, left then right), its triggers from 0 to 1.
     struct PadView {
@@ -285,6 +293,7 @@ private:
     bool arrange(const SDL_Event& e);  // the controls on the screen being moved: an event of it
     void draw_arranging();
     void touch_more();
+    void draw_clock();
     platform::TouchLayout touch_layout_now(bool moved) const;
     bool arranging_ = false;        // ... over the game, in place of the menu
     int arranged_ = -1;             // the part held (platform::TouchPart), or -1
@@ -441,6 +450,7 @@ private:
     // changed or a list or popup up, so B and the shoulder buttons are its.
     bool nav_busy_ = false;
     int select_page_ = -1, page_ = 0;  // the page to turn to, and the one shown
+    bool pause_held_ = false;  // (hold_pause)
     bool away_ = false, away_seen_ = false;  // the window without the focus, by its events and as tick last saw it
     bool pad_there_ = false;                 // the controller in the hand is connected, as tick last saw it
     bool screenshot_wanted_ = false;  // F12, or the display page's button

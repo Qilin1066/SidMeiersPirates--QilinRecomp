@@ -83,6 +83,8 @@ inline constexpr SceneAction kSceneActions[] = {
     {Scene::Land, "land_target", "Next target", {SDL_SCANCODE_TAB}, {"Tab"}},
     {Scene::Land, "land_unit", "Next unit", {SDL_SCANCODE_N}, {"N"}},
     {Scene::Land, "land_rest", "Rest", {SDL_SCANCODE_SPACE}, {"Space"}},
+    {Scene::Land, "land_show", "Show the company", {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_KP_5}, {"Shift+Keypad 5"}},
+    {Scene::Land, "land_withdraw", "Withdraw", {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_KP_3}, {"Shift+PageDown"}},
     {Scene::Land, "land_view", "View", {SDL_SCANCODE_V}, {"V"}},
     {Scene::Land, "land_pause", "Pause", {SDL_SCANCODE_P}, {"P"}},
 

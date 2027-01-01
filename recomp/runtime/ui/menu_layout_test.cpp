@@ -57,7 +57,7 @@ public:
     void set_overlay(std::function<void(void*)>) override {}
     void finish() override {}
     gfx::Image read_frame(bool) override { return {}; }
-    gfx::Image read_presented(uint32_t, uint32_t, bool) override { return {}; }
+    gfx::Image read_presented(uint32_t, uint32_t, bool, int) override { return {}; }
     void set_gamma_ramp(const uint8_t[3][256]) override {}
     void pipelines_made(uint32_t) override {}
     uint32_t validation_errors() const override { return 0; }
@@ -295,7 +295,7 @@ struct MenuLayoutTest {
         settings.look = platform::Settings::Look::Crt, settings.hud_placement = platform::Settings::HudPlacement::Custom;
         settings.frame_rate = platform::Settings::FrameRate::Limit, settings.resolution = 4;
         settings.graphics_card = "AMD Radeon RX 7900 XT";
-        settings.performance_overlay = settings.spare_battery = settings.rest_away = true;
+        settings.clock = platform::Settings::Clock::TopLeft, settings.performance_overlay = settings.spare_battery = settings.rest_away = true;
         settings.screenshot_button = settings.mute_button = "misc1";
         renderer.all_refused = true;
         page("Display, all chosen and refused", {});
@@ -354,6 +354,28 @@ struct MenuLayoutTest {
         page("Quit?", press("Quit the game"));
         asked("quit");
         ::ImGui::DestroyContext();
+    }
+
+    // What is drawn over the picture turns with it, its clip rectangles too.
+    void turning() {
+        const auto expect = [&](bool ok) { if (!ok) std::printf("FAIL what is drawn over a turned picture\n"), ++failures; };
+        ImDrawData data;
+        ImDrawList list(nullptr);
+        ImDrawVert v{};
+        v.pos = ImVec2(10, 20);
+        list.VtxBuffer.push_back(v);
+        ImDrawCmd c;
+        c.ClipRect = ImVec4(5, 10, 50, 40);
+        list.CmdBuffer.push_back(c);
+        data.CmdLists.push_back(&list);
+        data.DisplaySize = ImVec2(300, 100), data.FramebufferScale = ImVec2(1, 1);
+        qilin::ui::turn_draw(data, 1);
+        const ImVec4 clip = list.CmdBuffer.back().ClipRect;
+        expect(list.VtxBuffer[0].pos.x == 80 && list.VtxBuffer[0].pos.y == 10 && data.DisplaySize.x == 100 && data.DisplaySize.y == 300);
+        expect(clip.x == 60 && clip.y == 5 && clip.z == 90 && clip.w == 50);
+        qilin::ui::turn_draw(data, -1);
+        expect(list.VtxBuffer[0].pos.x == 10 && list.VtxBuffer[0].pos.y == 20 && list.CmdBuffer.back().ClipRect.z == 50 && data.DisplaySize.x == 300);
+        data.CmdLists.clear();
     }
 
     // The menu, just opened, and its question answer the first press of a key or of a controller's button, the question
@@ -498,6 +520,7 @@ int main() {
     qilin::ui::MenuLayoutTest test;
     for (const Screen& screen : kScreens)
         for (unsigned language = 1; language <= qilin::text::kLanguages.size(); ++language) test.run(screen, language);
+    test.turning();
     test.first_press();
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;

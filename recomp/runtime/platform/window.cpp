@@ -739,21 +739,17 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         }
     }
     tell_left();
-#if defined(__ANDROID__) || defined(QILIN_IOS)
-    static uint64_t next_look = 0;
-    if (const uint64_t now = SDL_GetTicks(); now >= next_look) {
-        next_look = now + 5000;
-        if (const bool was = hot_, hot = hot_after(was, thermal_status()); hot != was) hot_ = hot;
-        saves_power_ = platform::saves_power();
-    }
-#else
     if (const uint64_t now = SDL_GetTicks(); now >= next_battery_) {
         next_battery_ = now + 5000;
-        const SDL_PowerState power = SDL_GetPowerInfo(nullptr, nullptr);
+        const int heat = thermal_status();
+        hot_ = hot_after(hot_, heat), cooling_steps_ = cooling_.step(now, hot_, heat >= 4);
+        saves_power_ = !hidden_ && platform::saves_power();
+        int percent = -1;
+        const SDL_PowerState power = SDL_GetPowerInfo(nullptr, &percent);
+        battery_percent_ = percent;
         on_battery_ = power == SDL_POWERSTATE_ON_BATTERY;
         has_battery_ = power == SDL_POWERSTATE_ON_BATTERY || power == SDL_POWERSTATE_CHARGING || power == SDL_POWERSTATE_CHARGED;
     }
-#endif
     // (SDL hides it only over this window.)
     // Kept while a button is held, and while another window has the focus.
     bool wanted = cursor_wanted_ || SDL_GetMouseState(nullptr, nullptr) != 0;

@@ -36,6 +36,14 @@ Apart apart(const gfx::Image& a, const gfx::Image& b) {
     return d;
 }
 
+gfx::Image clockwise(const gfx::Image& from) {
+    gfx::Image to{from.height, from.width, std::vector<uint8_t>(from.rgba.size())};
+    for (uint32_t y = 0; y < from.height; ++y)
+        for (uint32_t x = 0; x < from.width; ++x)
+            std::copy_n(&from.rgba[(size_t(y) * from.width + x) * 4], 4, &to.rgba[(size_t(x) * to.width + (from.height - 1 - y)) * 4]);
+    return to;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -136,6 +144,27 @@ int main(int argc, char** argv) {
     managed.saturation = 0;
     p.set_picture(managed);
     check(apart(shown("managed_grey", kW, kH), bw).most <= 1, "its greys stay as they are");
+
+    // Turned for a phone's screen (turned.hpp), and turned back here: the same picture, in every look, bars and all.
+    for (const auto& [name, change] : std::initializer_list<std::pair<const char*, void (*)(gfx::Picture&)>>{
+             {"plain", [](gfx::Picture&) {}}, {"smooth", [](gfx::Picture& q) { q.smooth = true; }}, {"fsr1", [](gfx::Picture& q) { q.fsr = true; }},
+             {"crt", [](gfx::Picture& q) { q.look = gfx::Picture::Look::Crt, q.scanlines = 0.5f, q.mask = 0; }}}) {
+        gfx::Picture q = plain;
+        change(q);
+        p.set_picture(q);
+        for (const uint32_t wide_as : {1000u, 420u}) {
+            const gfx::Image upright = p.read_presented(wide_as, 540);
+            for (int turns = 1; turns < 4; ++turns) {
+                gfx::Image im = p.read_presented(wide_as, 540, false, turns);
+                check(im.width == (turns & 1 ? 540 : wide_as) && im.height == (turns & 1 ? wide_as : 540), "a turned picture's size");
+                for (int k = turns; k < 4; ++k) im = clockwise(im);
+                const Apart d = apart(im, upright);
+                if (d.most > 2) qilin::log_error("%s, %u wide, turned by %d: %d apart, %.3f on average\n", name, wide_as, turns * 90, d.most, d.mean);
+                check(d.most <= 2, "a turned picture is the same");
+            }
+        }
+    }
+    p.set_picture(plain);
 
     option("crt", [](gfx::Picture& q) { q.look = gfx::Picture::Look::Crt; });
 

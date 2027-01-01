@@ -77,6 +77,9 @@ std::optional<TypingField> typing_field();
 platform::Scene scene();
 // Asked as the player types a letter; false: the game doesn't hear of it. Main thread.
 void set_letter_hook(bool (*hook)(uint32_t letter));
+// The same for a key that goes down, by Windows' number for it; and one the game is to hear of after all.
+void set_key_hook(bool (*hook)(uint32_t key, bool shift));
+void press_again(uint32_t key);
 // A question that comes up in play takes no key or click in its first half second.
 void set_calm_questions(bool on);
 bool on_map();  // the map looked for a key last
@@ -91,6 +94,7 @@ void steer(float helm);
 // The speeds the game wants a controller's two motors to turn at, 0 to 65535: the left (slow, heavy) and the right.
 // It sets them in its ship battles, for its own broadsides and for what hits its ship.
 std::pair<uint16_t, uint16_t> motors();
+void shake(uint16_t heavy, uint16_t light, uint32_t ms);  // as much as that at least, for so long
 
 // A joystick for joyGetPosEx: positions 0 to 65535, the hat in hundredths of a degree or -1.
 struct JoystickState {

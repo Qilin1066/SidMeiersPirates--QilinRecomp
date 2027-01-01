@@ -14,6 +14,7 @@
 #include "auto_choice.hpp"
 #include "card_ease.hpp"
 #include "early_wait.hpp"
+#include "processor_ease.hpp"
 #include "frame_times.hpp"
 #include "held_back.hpp"
 #include "menu_layout.hpp"
@@ -314,6 +315,22 @@ void card_easing() {
     CHECK(f.sixty() && f.less() == 1 && run(f, 600, 16.6, 1, lower) == 0);
     f.spare(false);
     CHECK(f.sixty() && f.less() == 0);
+}
+
+// A processor too slow for more than sixty pictures a second is asked for sixty, and for all again once it has the time.
+void processor_easing() {
+    qilin::ui::ProcessorEase e;
+    const auto run = [&](int seconds, uint32_t pictures, double cpu, double target, double wish) {
+        int steps = 0;
+        for (int k = 0; k < seconds; ++k) steps += e.second(pictures, 1000, cpu, target, wish);
+        return steps;
+    };
+    CHECK(run(60, 45, 990, 60, 60) == 0);    // (nothing above sixty to spare)
+    CHECK(run(60, 80, 500, 120, 120) == 0);  // late, but not for the processor
+    CHECK(run(4, 80, 990, 120, 120) == 0 && run(1, 80, 990, 120, 120) == 1 && e.sixty());
+    CHECK(run(100, 60, 800, 60, 120) == 0);
+    CHECK(run(29, 60, 300, 60, 120) == 0 && run(1, 60, 300, 60, 120) == 1 && !e.sixty());
+    CHECK(run(8, 80, 990, 120, 120) == 1 && run(60, 60, 300, 60, 120) == 0 && e.sixty());  // the next time it takes longer
 }
 
 // The wait for the screen comes first only where the game's turn and the card's work surely fit one refresh.
@@ -802,6 +819,7 @@ int main() {
     touch_moved_parts();
     what_holds_back();
     card_easing();
+    processor_easing();
     settings_found();
     waiting_early();
     touch_fingers();

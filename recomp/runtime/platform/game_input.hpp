@@ -37,6 +37,8 @@ union SDL_Event;
 
 namespace qilin::platform {
 
+struct SceneAction;
+
 // What a control presses: a key by SDL's scancode, or one of these.
 enum Press : uint16_t {
     kPressNone = 0,
@@ -127,6 +129,7 @@ public:
     // What a control does in that scene, in a word or two of English (of the menu's phrases); nullptr where there is
     // nothing to say, or the player has given it something else to press.
     const char* does(Scene scene, Control control) const;
+    bool presses_for(Control control, const SceneAction& action) const;  // it presses one of that action's keys, in the scene now played
     const char* second(Control control) const;  // the same for a button pressed while Back is held, at sea
     // The helm, -1 (hard to port) to 1, in halves as the game takes it: at sea and in a battle a stick pushed half way
     // turns the ship gently, which no key can. Its own steering by keys is left out then.

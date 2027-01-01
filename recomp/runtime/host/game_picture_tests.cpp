@@ -13,6 +13,7 @@
 
 #include "aspect.hpp"
 #include "d3d9_picture_renderer.hpp"
+#include "fight_rules.hpp"
 #include "film_bars.hpp"
 #include "d3d9_program_keys.hpp"
 #include "game_addresses.hpp"
@@ -321,6 +322,29 @@ void spelling(rt::Context& c) {
     using namespace scenes;
     CHECK(dance_words(1, 6) == "Now: 4 (left)\nNext: 2 (back)" && dance_words(0, 2) == "Next: 6 (right)" && dance_words(0, 255).empty());
     CHECK(duel_words(1, 0) == "Duck: 2" && duel_words(9, 5) == "Thrust: 4" && duel_words(1, 8).empty() && duel_words(3, 0).empty() && duel_words(0xFFFFFFFF, 0).empty());
+}
+
+// Battles and towns at night: what the help there reckons.
+void fights() {
+    using namespace fight;
+    constexpr int32_t kDegree = 0xB60B60;
+    CHECK(distance(300, -400) == 550 && distance(-2000000000, 2000000000) > 0 && degrees(90 * kDegree) >= 89);
+    CHECK(turn_to_bear(90 * kDegree, 5 * kDegree) == 0 && turn_to_bear(-87 * kDegree, 5 * kDegree) == 0);
+    // (Ahead to the right: to the left with the helm, and she comes abeam.)
+    CHECK(turn_to_bear(30 * kDegree, 5 * kDegree) < -55 && turn_to_bear(-30 * kDegree, 5 * kDegree) > 55);
+    CHECK(turn_to_bear(150 * kDegree, 5 * kDegree) > 55 && turn_to_bear(-150 * kDegree, 5 * kDegree) < -55 && turn_to_bear(INT32_MIN, 0) < 0);
+    CHECK(way_out(0, 0, 1200) == 0 && way_out(500000, 0, 1200) == 50 && way_out(500000, 2500, 1200) == 100 && way_out(1, 5000, 0) == 100);
+    std::array<int8_t, 27> table{3, 0, 0, 1, 0, 0, 1, 0, 0, 2, 0, 0, 1, 0, 0, 1, 1, 0, 2, 0, 0, 1, 1, 0, 1, 1, 1};
+    const Side equal{.crew = 50, .worth = 2, .guns = 10, .speed = 5, .nation = 1};
+    const auto other = [&](auto change) { Side s = equal; change(s); return s; };
+    const auto is = [&](const Side& hers) { return means(hers, equal, table, 200000, 600000, false); };
+    CHECK(is(equal) == Means::Fight && is(other([](Side& s) { s.crew = 0; })) == Means::Strike && is(other([](Side& s) { s.sails = 100; })) == Means::Strike);
+    CHECK(is(other([](Side& s) { s.crew = 20, s.guns = 4, s.speed = 6; })) == Means::Flee && is(other([](Side& s) { s.crew = 300; })) == Means::Board);
+    CHECK(is(other([](Side& s) { s.crew = 20, s.guns = 4, s.speed = 4; })) == Means::Fight && is(other([](Side& s) { s.guns = 0, s.crew = 60; })) != Means::Strike);
+    CHECK(std::string_view(whither(0)) == "ahead" && std::string_view(whither(-10 * kDegree)) == "ahead" && std::string_view(whither(90 * kDegree)) == "to the right" &&
+          std::string_view(whither(-135 * kDegree)) == "behind to the left" && std::string_view(whither(INT32_MIN)) == "behind");
+    CHECK(std::string_view(spirit(-3)) == "steady" && std::string_view(spirit(25)) == "angry" && std::string_view(spirit(120)) == "routed" && std::string_view(company(-1)) == "Company" &&
+          std::string_view(company(9)) == "Officers");
 }
 
 void journal() {
@@ -811,6 +835,7 @@ void packs() {
 int main() {
     packs();
     levels();
+    fights();
     journal();
     layout();
     shapes();

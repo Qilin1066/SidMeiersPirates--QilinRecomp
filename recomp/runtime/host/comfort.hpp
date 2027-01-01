@@ -24,6 +24,7 @@ void saving(rt::Context& c);      // and begins to write a save
 void text(rt::Context& c);        // and to draw a text (game::at::kText)
 void said(rt::Context& c);        // and to break the lines of what somebody says (game::at::kShowText)
 bool letter(uint32_t typed);      // the player types a letter; false: the game isn't told
+bool key(uint32_t pressed, bool shift);  // the player presses a key (Windows' number for it); false: the game isn't told
 bool sleeping(rt::Context& c);    // it is about to sleep; true: it needn't
 bool steps_crowd(float rate);     // the game's steps come faster than `rate` pictures a second
 

@@ -148,6 +148,7 @@ void GamePicture::connect(ui::GameHooks& hooks) {
         if (renderer_) enlarge_films();
     };
     hooks.textures = [this](bool use, bool save) { between_.wait(), textures_.configure(folder_, use, save); };
+    hooks.spare_memory = [this] { between_.wait(), textures_.spare_memory(); };
     hooks.reload_textures = [this] { between_.wait(), textures_.reload(); };
 }
 

@@ -201,6 +201,11 @@ const char* GameInput::does(Scene scene, Control control) const {
     return at == std::end(kWords) ? nullptr : at->word;
 }
 
+bool GameInput::presses_for(Control control, const SceneAction& action) const {
+    const auto& presses = presses_of(control);
+    return std::ranges::any_of(action.usual, [&](const char* usual) { return usual && std::ranges::find(presses, press_named(usual)) != presses.end(); });
+}
+
 const char* GameInput::second(Control control) const {
     const auto* const at = std::ranges::find(kSecond, control, &Second::control);
     return ways_.back_layer && follows_ && at != std::end(kSecond) ? at->label : nullptr;

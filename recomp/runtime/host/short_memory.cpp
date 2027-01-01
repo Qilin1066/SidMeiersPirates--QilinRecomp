@@ -1,4 +1,5 @@
 #include "short_memory.hpp"
+#include "spare_memory.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -15,6 +16,11 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__ANDROID__) || defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #endif
 
 namespace qilin::host {
@@ -82,6 +88,18 @@ bool take_short() {
         }
     }
     return g_short.load(std::memory_order_relaxed) && g_short.exchange(false);
+}
+
+void trim_heap() {
+#if defined(_WIN32)
+    HeapCompact(GetProcessHeap(), 0);
+#elif defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__ANDROID__)
+    mallopt(M_PURGE, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 uint64_t computer_memory() {

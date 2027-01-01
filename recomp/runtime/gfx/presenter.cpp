@@ -52,6 +52,7 @@
 #include "save_moment.hpp"
 #include "show_watch.hpp"
 #include "stop_notice.hpp"
+#include "turned.hpp"
 #include "volk.h"
 #include "log.hpp"
 #include <vulkan/vulkan_beta.h>  // VkPhysicalDevicePortabilitySubsetFeaturesKHR (MoltenVK)
@@ -468,9 +469,10 @@ public:
         return true;
     }
     uint32_t window_format() const { return window_format_; }
+    int window_turns() const { return overlay_turns_; }
     void set_overlay(std::function<void(void*)> draw) { overlay_ = std::move(draw); }
     Image read_frame(bool as_rendered) { return frame_ready() ? read(frame_, as_rendered) : Image{}; }
-    Image read_presented(uint32_t width, uint32_t height, bool with_overlay);
+    Image read_presented(uint32_t width, uint32_t height, bool with_overlay, int turns);
     void set_gamma_ramp(const uint8_t ramp[3][256]);
     void pipelines_made(uint32_t count) {
         if (count) unsaved_pipelines_ += count, last_pipeline_ = std::chrono::steady_clock::now();
@@ -505,6 +507,7 @@ private:
     Picture picture_;
     uint32_t max_anisotropy_ = 1;
     std::function<void(void*)> overlay_;
+    int overlay_turns_ = 0;  // while it is called
     std::atomic<uint32_t> window_format_{0};  // swap_format_, for other threads
 
     bool create_instance(std::string* error);
@@ -666,7 +669,9 @@ private:
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swap_format_ = VK_FORMAT_UNDEFINED;
-    VkExtent2D swap_extent_{};
+    VkExtent2D swap_extent_{};           // as the picture is seen; its images are turned by
+    int swap_turns_ = 0;                 // so many quarters (turned.hpp)
+    bool turns_refused_ = false;
     // The window's size in pixels the swapchain was made for: what each frame
     // compares with. The surface may give an extent of its own (a window
     // past maxImageExtent, a compositor's clamp, points against pixels on a
@@ -838,9 +843,9 @@ private:
     // picture says) into `view` at (dx, dy, dw × dh), black around it, the
     // menu over it; the image from nothing to `final_layout`.
     void record_present(Target& frame, VkImage image, VkImageView view, VkFormat format, VkExtent2D extent, int32_t dx, int32_t dy, uint64_t dw,
-                        uint64_t dh, VkImageLayout final_layout, bool with_overlay);
+                        uint64_t dh, VkImageLayout final_layout, bool with_overlay, int turns = 0);
     void drop_early_image();
-    VkPipeline present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x = 1, uint32_t taps_y = 1);
+    VkPipeline present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x = 1, uint32_t taps_y = 1, bool sideways = false);
     VkBuffer staging_buffer(const void* data, VkDeviceSize bytes);
 };
 
@@ -2263,8 +2268,18 @@ bool VulkanPresenter::make_swapchain(uint32_t width, uint32_t height) {
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                                                                                            : caps.currentTransform;
-    extent = unturned_extent(extent, width, height, info.preTransform, caps.currentTransform, caps.maxImageExtent);
-    info.imageExtent = extent;
+    int turns = 0;
+#if defined(__ANDROID__)
+    // Held on its side a phone's screen wants the picture turned. By the last pass here it costs nothing (turned.hpp).
+    if (const int wanted = quarter_turns(caps.currentTransform); wanted > 0 && present_pass_ && !turns_refused_) {
+        const VkExtent2D upright = unturned_extent(extent, width, height, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, caps.currentTransform, caps.maxImageExtent);
+        const VkExtent2D images = turned_extent(upright, wanted);
+        if (images.width <= caps.maxImageExtent.width && images.height <= caps.maxImageExtent.height)
+            turns = wanted, info.preTransform = caps.currentTransform, extent = upright;
+    }
+#endif
+    if (!turns) extent = unturned_extent(extent, width, height, info.preTransform, caps.currentTransform, caps.maxImageExtent);
+    info.imageExtent = turned_extent(extent, turns);
     // (Such a surface answers every present as suboptimal, which is what is
     // wanted here: no swapchain is made again for it.)
     if (info.preTransform != caps.currentTransform) suboptimal_remakes_ = 3;
@@ -2291,6 +2306,7 @@ bool VulkanPresenter::make_swapchain(uint32_t width, uint32_t height) {
         if (no_memory(created)) {
             for (Target& t : fsr_images_) destroy_target(t), t = {};
         }
+        if (turns && !no_memory(created)) turns_refused_ = true;  // (the next try is as it always was)
         if (swapchain_refused_.failed(std::chrono::steady_clock::now()) > std::chrono::seconds(10)) fatal("vkCreateSwapchainKHR", created);
         for (VkImageView v : swap_views_) vkDestroyImageView(device_, v, nullptr);
         swap_views_.clear();
@@ -2307,12 +2323,13 @@ bool VulkanPresenter::make_swapchain(uint32_t width, uint32_t height) {
         check(created, "vkCreateSwapchainKHR");
     }
     swapchain_refused_.worked();
-    if (swapchain_ && extent.width == swap_extent_.width && extent.height == swap_extent_.height)
+    if (swapchain_ && extent.width == swap_extent_.width && extent.height == swap_extent_.height && turns == swap_turns_)
         if (const std::string again = show_watch_.made_again(std::chrono::steady_clock::now(), swap_why_); !again.empty())
             qilin::log_error("qilin: window: %s\n", again.c_str());
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = made;
     swap_extent_ = extent;
+    if (std::exchange(swap_turns_, turns) != turns) qilin::log_out("qilin: the picture is turned for the screen here, by %d degrees\n", turns * 90);
     swap_asked_ = {width, height};
     swap_stale_ = false;
 
@@ -2613,10 +2630,12 @@ std::array<float, 9> colour_rows(const Picture& p) {
 // rounds as its table did.
 // managed: then for the screen's own red, green and blue, by the light of each (rows after the colour matrix's). Greys
 // stay as they are.
+// sideways: the picture lies on its side in the window's images (turned.hpp): along its rows is down there.
 // levels: the window's for a channel, where the frame has more: what lies between two is rounded up in as many of the
 // pixels as it is nearer to the upper one, which ones by a sequence that spreads them evenly. 0: the nearer.
 std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines, bool smooth, bool crt, uint32_t taps_x = 1,
-                                 uint32_t taps_y = 1, bool coloured = false, bool ramped = true, bool managed = false, uint32_t levels = 0) {
+                                 uint32_t taps_y = 1, bool coloured = false, bool ramped = true, bool managed = false, uint32_t levels = 0,
+                                 bool sideways = false) {
     namespace op = spv::op;
     namespace glsl = spv::glsl;
     spv::Builder b{spv::Stage::Fragment};
@@ -2625,6 +2644,7 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
     std::vector<spv::Id> io{in};
     const spv::Id uv = b.load(v4, in);
     const spv::Id frame = b.load(s2, b.sampler(s2, 0, 0)), ramp = ramped ? b.load(s2, b.sampler(s2, 0, 1)) : 0;
+    const uint16_t along_x = sideways ? op::DPdy : op::DPdx, along_y = sideways ? op::DPdx : op::DPdy;
     auto axis = [&](uint32_t k, float size, uint16_t deriv) {
         const spv::Id texel = b.op(op::FMul, f, {b.extract(f, uv, k), b.c_float(size)});
         // Window pixels per texel along this axis, at least 1.
@@ -2642,7 +2662,7 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
     spv::Id c = 0;
     if (taps_x * taps_y <= 1) {
         const spv::Id at = smooth ? b.shuffle(v2, uv, uv, {0, 1})
-                                  : b.op(op::CompositeConstruct, v2, {axis(0, float(width), op::DPdx), axis(1, float(height), op::DPdy)});
+                                  : b.op(op::CompositeConstruct, v2, {axis(0, float(width), along_x), axis(1, float(height), along_y)});
         c = b.op(op::ImageSampleImplicitLod, v4, {frame, at});
     } else {
         // Along each axis, the places: evenly over the window pixel where
@@ -2659,7 +2679,7 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
                 out.push_back(b.op(op::FAdd, f, {middle, b.op(op::FMul, f, {across, b.c_float((float(i) + 0.5f) / float(taps) - 0.5f)})}));
             return out;
         };
-        const std::vector<spv::Id> xs = places(0, taps_x, float(width), op::DPdx), ys = places(1, taps_y, float(height), op::DPdy);
+        const std::vector<spv::Id> xs = places(0, taps_x, float(width), along_x), ys = places(1, taps_y, float(height), along_y);
         for (const spv::Id y : ys)
             for (const spv::Id x : xs) {
                 const spv::Id one = b.op(op::ImageSampleImplicitLod, v4, {frame, b.op(op::CompositeConstruct, v2, {x, y})});
@@ -2682,7 +2702,7 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
         const spv::Id d2 = b.op(op::FMul, f, {b.c_float(4), b.op(op::FMul, f, {line, line})});
         const spv::Id scan = b.op(op::FSub, f, {b.c_float(1), b.op(op::FMul, f, {scanlines, d2})});
         const spv::Id coord = b.load(v4, frag_coord);
-        const spv::Id column = b.op(op::FSub, f, {b.extract(f, coord, 0), b.c_float(0.5f)});
+        const spv::Id column = b.op(op::FSub, f, {b.extract(f, coord, sideways ? 1 : 0), b.c_float(0.5f)});
         const spv::Id third = b.op(op::FMul, f, {column, b.c_float(1.0f / 3.0f)});
         const spv::Id phase = b.op(op::FMul, f, {b.ext(glsl::Fract, f, {third}), b.c_float(3)});  // 0, 1, 2
         auto stripe = [&](float k) {  // 1 on its own column, 1 − mask on the others
@@ -2782,18 +2802,19 @@ bool VulkanPresenter::make_ramp(const uint8_t ramp[3][256]) {
     return true;
 }
 
-VkPipeline VulkanPresenter::present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x, uint32_t taps_y) {
+VkPipeline VulkanPresenter::present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x, uint32_t taps_y, bool sideways) {
     // (The size itself, not the scale: a game's new mode at the same scale
     // left sharp scaling snapping to the old mode's texels.)
     // (And only where the shader looks at it: smooth and plain, one will do for every size.)
     const bool sized = !smooth, lined = crt, coloured = recoloured();
+    sideways &= !smooth || crt || taps_x * taps_y > 1;  // (the others don't look)
     const uint32_t levels = !picture_.fine_colours ? 0 : ten_bits(format) ? 1023 : red_byte(format) >= 0 && !encodes_srgb(format) ? 255 : 0;
     PresentPipeline wanted;
     wanted.format = format;
     if (sized) wanted.size[0] = config_.width * config_.scale_x, wanted.size[1] = config_.height * config_.scale_y;
     if (lined) wanted.size[2] = config_.height;
     wanted.variant = uint32_t(smooth) | uint32_t(crt) << 1 | taps_x << 2 | taps_y << 5 | uint32_t(ramped_) << 8 | uint32_t(coloured) << 9 |
-                     uint32_t(managed()) << 10 | levels << 11;
+                     uint32_t(managed()) << 10 | levels << 11 | uint32_t(sideways) << 21;
     for (auto it = present_pipelines_.begin(); it != present_pipelines_.end(); ++it)
         if (it->format == wanted.format && std::ranges::equal(it->size, wanted.size) && it->variant == wanted.variant) {
             std::rotate(present_pipelines_.begin(), it, it + 1);
@@ -2824,7 +2845,7 @@ VkPipeline VulkanPresenter::present_pipeline(VkFormat format, bool smooth, bool 
     // The fragment shader samples the frame at its size, and is made for the settings.
     VkShaderModule fragment = VK_NULL_HANDLE;
     {
-        const std::vector<uint32_t> fs = present_fs(wanted.size[0], wanted.size[1], wanted.size[2], smooth, crt, taps_x, taps_y, coloured, ramped_, managed(), levels);
+        const std::vector<uint32_t> fs = present_fs(wanted.size[0], wanted.size[1], wanted.size[2], smooth, crt, taps_x, taps_y, coloured, ramped_, managed(), levels, sideways);
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = fs.size() * 4;
         mi.pCode = fs.data();
@@ -2895,13 +2916,13 @@ VkPipeline VulkanPresenter::present_pipeline(VkFormat format, bool smooth, bool 
 // The frame into the window's image `index` at (dx, dy, dw × dh), black
 // around it, through the gamma ramp (the identity until the title sets one).
 void VulkanPresenter::present_through_pass(Target& frame, uint32_t index, int32_t dx, int32_t dy, uint64_t dw, uint64_t dh) {
-    record_present(frame, swap_images_[index], swap_views_[index], swap_format_, swap_extent_, dx, dy, dw, dh, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, true);
+    record_present(frame, swap_images_[index], swap_views_[index], swap_format_, swap_extent_, dx, dy, dw, dh, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, true, swap_turns_);
     submit(present_wait_, rendered_[index]);
     queue_present(index);
 }
 
 void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView view, VkFormat format, VkExtent2D extent, int32_t dx, int32_t dy,
-                                    uint64_t dw, uint64_t dh, VkImageLayout final_layout, bool with_overlay) {
+                                    uint64_t dw, uint64_t dh, VkImageLayout final_layout, bool with_overlay, int turns) {
     if (!gamma_set_) {
         uint8_t identity[3][256];
         for (int k = 0; k < 3; ++k)
@@ -2926,10 +2947,11 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     };
     // Shown as large as it is, a window pixel is one texel: no place between two to work out.
     const bool exact = !crt && (fsr || (dw == frame.width && dh == frame.height));
-    const VkPipeline pl = present_pipeline(format, smooth || exact, crt, taps(frame.width, dw), taps(frame.height, dh));
+    const VkPipeline pl = present_pipeline(format, smooth || exact, crt, taps(frame.width, dw), taps(frame.height, dh), (turns & 1) != 0);
     // The vertices first: a full ring submits, which must come before the window's image is touched.
     const float sl = std::clamp(picture_.scanlines, 0.0f, 1.0f), mk = std::clamp(picture_.mask, 0.0f, 1.0f), on = crt ? 1.0f : 0.0f;
-    const float tri[24] = {-1, -1, 0, 0, 0, on, sl, mk, 3, -1, 2, 0, 0, on, sl, mk, -1, 3, 0, 2, 0, on, sl, mk};
+    const Place a = upright_place({0, 0}, turns), b = upright_place({2, 0}, turns), c = upright_place({0, 2}, turns);
+    const float tri[24] = {-1, -1, a.x, a.y, 0, on, sl, mk, 3, -1, b.x, b.y, 0, on, sl, mk, -1, 3, c.x, c.y, 0, on, sl, mk};
     const VkDeviceSize at = ring_alloc(sizeof tri, 16, tri);
     float rows[24] = {};  // (std140: a vec4 each)
     if (recoloured()) {
@@ -2996,7 +3018,9 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color.clearValue.color = VkClearColorValue{};
     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    info.renderArea = {{0, 0}, extent};
+    const VkExtent2D turned = turned_extent(extent, turns);
+    const VkRect2D scissor = turned_rect({{dx, dy}, {uint32_t(dw), uint32_t(dh)}}, extent, turns);
+    info.renderArea = {{0, 0}, turned};
     info.layerCount = 1;
     info.colorAttachmentCount = 1;
     info.pColorAttachments = &color;
@@ -3004,16 +3028,16 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout_, 0, 1, &set, 0, nullptr);
     vkCmdBindVertexBuffers(cmd_, 0, 1, &ring_, &at);
-    const VkViewport viewport{float(dx), float(dy), float(dw), float(dh), 0, 1};
+    const VkViewport viewport{float(scissor.offset.x), float(scissor.offset.y), float(scissor.extent.width), float(scissor.extent.height), 0, 1};
     vkCmdSetViewport(cmd_, 0, 1, &viewport);
-    const VkRect2D scissor{{dx, dy}, {uint32_t(dw), uint32_t(dh)}};
     vkCmdSetScissor(cmd_, 0, 1, &scissor);
     vkCmdDraw(cmd_, 3, 1, 0, 0);
     if (overlay_ && with_overlay) {  // the menu over it, on the whole window
-        const VkViewport whole{0, 0, float(extent.width), float(extent.height), 0, 1};
+        const VkViewport whole{0, 0, float(turned.width), float(turned.height), 0, 1};
         vkCmdSetViewport(cmd_, 0, 1, &whole);
-        const VkRect2D all{{0, 0}, extent};
+        const VkRect2D all{{0, 0}, turned};
         vkCmdSetScissor(cmd_, 0, 1, &all);
+        overlay_turns_ = turns;
         overlay_(cmd_);
     }
     vkCmdEndRendering(cmd_);
@@ -3032,18 +3056,19 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
 // The front buffer as the present pass shows it in a window of width ×
 // height, without one: an image of the window's format (B8G8R8A8 with no
 // window yet) drawn as present_through_pass draws, read back.
-Image VulkanPresenter::read_presented(uint32_t width, uint32_t height, bool with_overlay) {
+Image VulkanPresenter::read_presented(uint32_t width, uint32_t height, bool with_overlay, int turns) {
     if (width == 0 || height == 0 || !frame_ready() || width > std::min(16384u, max_image_2d_) || height > std::min(16384u, max_image_2d_)) return {};
     // (A window format that isn't 4 bytes a pixel, 10-bit or half floats, is
     // drawn as B8G8R8A8 here: read() copies 4 bytes a pixel.)
     const VkFormat format = red_byte(swap_format_) >= 0 || ten_bits(swap_format_) ? swap_format_ : VK_FORMAT_B8G8R8A8_UNORM;
-    Target t = create_image(format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, width, height, true);
+    Target t = create_image(format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, turns & 1 ? height : width,
+                            turns & 1 ? width : height, true);
     if (!t.image) return {};  // no memory for a screenshot: the caller says it couldn't be taken
     int32_t dx = 0, dy = 0;
     uint64_t dw = 0, dh = 0;
     fit(width, height, &dx, &dy, &dw, &dh);
     record_present(frame_, t.image, t.view, format, {width, height}, dx, dy, dw, dh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   with_overlay && format == swap_format_);  // (its pipelines are made for the window's format)
+                   with_overlay && format == swap_format_, turns);  // (its pipelines are made for the window's format)
     t.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     Image im = read(t, true);  // (waits for the GPU)
     vkDestroyImageView(device_, t.view, nullptr);
@@ -3903,6 +3928,7 @@ public:
     uint32_t max_anisotropy() const override { return max_anisotropy_; }
     bool overlay(Overlay& out) const override { return !lost_ && p_->overlay(out); }
     uint32_t window_format() const override { return lost_ ? 0 : p_->window_format(); }
+    int window_turns() const override { return lost_ ? 0 : p_->window_turns(); }
     void set_overlay(std::function<void(void*)> draw) override { on([&](VulkanPresenter& p) { p.set_overlay(std::move(draw)); }); }
     void finish() override { on([](VulkanPresenter& p) { p.finish(); }); }
     Image read_frame(bool as_rendered) override {
@@ -3910,9 +3936,9 @@ public:
         on([&](VulkanPresenter& p) { im = p.read_frame(as_rendered); });
         return im;
     }
-    Image read_presented(uint32_t width, uint32_t height, bool with_overlay) override {
+    Image read_presented(uint32_t width, uint32_t height, bool with_overlay, int turns) override {
         Image im;
-        on([&](VulkanPresenter& p) { im = p.read_presented(width, height, with_overlay); });
+        on([&](VulkanPresenter& p) { im = p.read_presented(width, height, with_overlay, turns); });
         return im;
     }
     void set_gamma_ramp(const uint8_t ramp[3][256]) override {

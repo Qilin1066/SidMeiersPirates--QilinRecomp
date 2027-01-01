@@ -30,6 +30,7 @@
 #include "miles_mixer.hpp"
 #include "path.hpp"
 #include "platform/audio_out.hpp"
+#include "platform/battery_watch.hpp"
 #include "platform/game_input.hpp"
 #include "platform/input.hpp"
 #include "platform/file_store.hpp"
@@ -40,7 +41,10 @@
 #include "platform/window.hpp"
 #include "questions.hpp"
 #include "sched.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include "scripted_player.hpp"
+#include "short_memory.hpp"
+#include "spare_memory.hpp"
 #include "start_up.hpp"
 #include "strf.hpp"
 #include "text_field.hpp"
@@ -48,6 +52,7 @@
 #include "ui/card_ease.hpp"
 #include "ui/early_wait.hpp"
 #include "ui/menu.hpp"
+#include "ui/processor_ease.hpp"
 #include "win32_window.hpp"
 #include "winhost.hpp"
 
@@ -99,11 +104,20 @@ struct Shell {
     uint32_t seen_w = 0, seen_h = 0;  // the window as the settings were last applied to it
     Box seen_safe{0, 0, 1, 1};        // and what of it nothing covers
     float seen_refresh = 0;
-    bool saving = false, resting = false;  // on the battery, too hot; behind another window (Settings::rest_away)
+    // What the battery or the heat spares: the most pictures a second, 0 any; a render resolution so many lower.
+    struct Spared {
+        uint32_t most = 0, less = 0;
+        bool operator==(const Spared&) const = default;
+    } spared_now;
+    bool resting = false;                  // behind another window (Settings::rest_away)
+    ui::ProcessorEase processor;
+    Steady::time_point leave_by{};         // the app is left: until when the save before that is waited for
+    bool menu_after = false;               // and the menu, shut for it, opens again
     double target = 0;                     // the pictures a second asked for, as ease_card last saw it
     ui::CardEase ease;
     ui::EarlyWait early;
     Load load, load_now;
+    uint32_t loads = 0, loads_judged = 0;  // how many seconds there were; as ease_processor last looked
     double load_cpu = 0;  // the thread's time as of load_now's beginning
     ui::AutoChoice choice;
     platform::Settings before_choice;
@@ -126,6 +140,24 @@ struct Shell {
 Shell* g = nullptr;
 // Whether the window's events are a player's: not for a hidden one, but where the script stands for the player whole.
 bool has_player() { return g->window && (!g->options.hidden || g->options.unseen); }
+
+// What is only kept for later is given back to the system (spare_memory.hpp).
+void let_memory_go() {
+    let_small_files_go();
+    if (g->hooks.spare_memory) g->hooks.spare_memory();
+    const size_t pages = let_kept_pages_go();
+    trim_heap();
+    log_out("qilin_run: memory kept for later is given back (%zu MB of the game's pages; %llu MB stay in use)\n", pages >> 20,
+            static_cast<unsigned long long>(process_memory() >> 20));
+}
+// The system said that memory runs short, or refused some.
+void look_at_memory() {
+    static Steady::time_point last{};
+    const bool short_of_it = take_short(), told = g->window && g->window->take_low_memory();
+    if ((!short_of_it && !told) || (last != Steady::time_point{} && Steady::now() - last < 10s)) return;
+    last = Steady::now();
+    let_memory_go();
+}
 
 // The game's clock, its sound and the motors standing still while this lives: under the menu, a message, in the
 // background. One in another changes nothing.
@@ -177,9 +209,10 @@ void sound_settings(const platform::Settings& s) {
 void follow_rate([[maybe_unused]] bool away = false) {
 #if defined(__ANDROID__)
     const platform::Settings& s = g->settings;
-    const auto asked = g->hooks.eased_rate ? platform::Settings::FrameRate::Sixty : s.frame_rate;
-    const auto rate = g->saving ? platform::Settings::saving_rate(asked, s.frame_rate_limit) : asked;
-    platform::ask_picture_rate(away ? 0 : platform::Settings::picture_rate(rate, s.frame_rate_limit, g->presenter && g->presenter->picture().fsr3_fg));
+    const auto asked = g->hooks.eased_rate || g->hooks.eased_processor ? platform::Settings::FrameRate::Sixty : s.frame_rate;
+    const auto rate = g->spared_now.most ? platform::Settings::saving_rate(asked, s.frame_rate_limit) : asked;
+    const bool generated = g->presenter && g->presenter->picture().fsr3_fg, thirty = g->spared_now.most == 30;
+    platform::ask_picture_rate(away ? 0 : platform::Settings::picture_rate(thirty ? platform::Settings::FrameRate::Limit : rate, thirty ? 30 : s.frame_rate_limit, generated));
 #endif
 }
 
@@ -216,6 +249,11 @@ void apply_settings() {
     g->input.set_stick_sensitivity(s.stick_sensitivity);
     sound_settings(s);
     platform::AudioOut::set_cushion(s.sound_latency);
+#if defined(__ANDROID__)
+    // (The controls on the screen are the app's own.)
+    static int fades = -1;
+    if (const int now = s.touch_idle_fades; now != fades && platform::phone::say(platform::phone::Say::Fades, now)) fades = now;
+#endif
     if (g->options.sound) {
         static std::string device = s.sound_device;
         if (std::exchange(device, s.sound_device) != s.sound_device) win::change_sound_device(s.sound_device.c_str());
@@ -237,16 +275,19 @@ void apply_settings() {
     const uint32_t lines = shown.height ? shown.height : g->seen_h;
     // What a slow card is spared, of what the player left to the computer.
     platform::Settings eased = s;
-    g->hooks.eased_rate = g->ease.sixty() && !g->saving &&
-                          (s.frame_rate == platform::Settings::FrameRate::Display || s.frame_rate == platform::Settings::FrameRate::Under);
+    const bool displays = s.frame_rate == platform::Settings::FrameRate::Display || s.frame_rate == platform::Settings::FrameRate::Under;
+    g->hooks.eased_rate = g->ease.sixty() && !g->spared_now.most && displays;
+    g->hooks.eased_processor = g->processor.sixty() && !g->spared_now.most && displays;
+    const uint32_t less = std::max(g->ease.less(), g->spared_now.less);
     g->hooks.eased_size = g->ease.less() && !s.resolution;
-    if (g->hooks.eased_rate) eased.frame_rate = platform::Settings::FrameRate::Sixty;
-    if (g->resting && (s.frame_rate != platform::Settings::FrameRate::Limit || s.frame_rate_limit > 30))
+    g->hooks.spared_size = g->spared_now.less > g->ease.less() && !s.resolution;
+    if (g->hooks.eased_rate || g->hooks.eased_processor) eased.frame_rate = platform::Settings::FrameRate::Sixty;
+    if ((g->resting || g->spared_now.most == 30) && (s.frame_rate != platform::Settings::FrameRate::Limit || s.frame_rate_limit > 30))
         eased.frame_rate = platform::Settings::FrameRate::Limit, eased.frame_rate_limit = 30;
-    if (g->hooks.eased_size) {
+    if (g->hooks.eased_size || g->hooks.spared_size) {
         uint32_t x = 1, y = 1;
         platform::resolution_scale(s, 4.0f / 3.0f, lines, &x, &y, g->hooks.height);
-        eased.resolution = y > g->ease.less() ? y - g->ease.less() : 1;
+        eased.resolution = y > less ? y - less : 1;
     }
     if (g->hooks.hud_clear) {
         // A phone's camera or its rounded corners, where the picture reaches there.
@@ -257,7 +298,7 @@ void apply_settings() {
                            part((1 - safe.right) * w - (w - x - float(shown.width)), shown.width),
                            part((1 - safe.bottom) * h - (h - y - float(shown.height)), shown.height));
     }
-    ui::apply_settings(eased, g->hooks, *g->presenter, shape, lines, g->seen_refresh, g->saving);
+    ui::apply_settings(eased, g->hooks, *g->presenter, shape, lines, g->seen_refresh, g->spared_now.most != 0);
     follow_rate();
 }
 
@@ -270,6 +311,7 @@ void count_load(double ms, double card_ms) {
     const double cpu = thread_cpu_ms();
     now.cpu_ms = cpu - std::exchange(g->load_cpu, cpu);
     g->load = std::exchange(now, {});
+    ++g->loads;
 }
 
 // What holds the pictures back, and what a player could do about it or still ask for.
@@ -281,7 +323,7 @@ void load_lines(std::vector<std::string>& lines) {
                                   : strf("busy: the game's processor core %.0f%%", std::min(core, 1.0) * 100));
     const bool late = g->target > 0 && s.pictures * 1000.0 < 0.9 * g->target * s.ms;
     const auto& set = g->settings;
-    if (g->hooks.eased_size || g->resting || g->saving) return;  // (said already)
+    if (g->hooks.eased_size || g->resting || g->spared_now.most) return;  // (said already)
     if (late && card > 0.85) lines.push_back("The graphics card is the limit: a lower render resolution helps");
     else if (late && core > 0.85) lines.push_back("The processor is the limit: close other programs, or ask for fewer frames");
     else if (late && card < 0.6 && core < 0.6) lines.push_back("Neither is the limit: the display, vsync or another program holds the frames back");
@@ -321,6 +363,18 @@ void look_for_settings(double ms, double card_ms) {
     apply_settings();
 }
 
+// Whether the processor can keep up, by the last second's pictures. True: something was changed.
+bool ease_processor(double target, double wish) {
+    if (std::exchange(g->loads_judged, g->loads) == g->loads) return false;
+    const Load& s = g->load;
+    if (!g->processor.second(s.pictures, s.ms, s.cpu_ms, target, wish)) return false;
+    log_out("qilin_run: the processor %s (%.0f of %.0f pictures a second, %.1f ms of its work for each)\n",
+            g->processor.sixty() ? "is too slow for the pictures: 60 a second from now on" : "has room again: the screen's whole rate from now on",
+            s.pictures * 1000 / s.ms, target, s.cpu_ms / s.pictures);
+    apply_settings();
+    return true;
+}
+
 // A picture was shown `ms` after the last: whether the card can keep up with what it is asked.
 void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     const double card = frame.card_ms + p.card_ms(), spent = card - std::exchange(g->card_ms, card);
@@ -335,11 +389,14 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
                    : s.frame_rate == Rate::Limit ? double(s.frame_rate_limit) : s.frame_rate == Rate::Unlimited ? 0.0 : 60.0;
     if (s.vsync) asked.target = std::min(asked.target, refresh);
     asked.wish = asked.target;
-    if (g->saving || (g->ease.sixty() && displays)) asked.target = std::min(asked.target, 60.0);
+    if (g->spared_now.most || ((g->ease.sixty() || g->processor.sixty()) && displays))
+        asked.target = std::min(asked.target, double(g->spared_now.most ? g->spared_now.most : 60));
     g->target = asked.target;
+    if (!clock::is_virtual() && ms < 500) report_game_work(int64_t(1e9 / (asked.target > 0 ? asked.target : refresh)));
     if (g->choice.running()) return look_for_settings(ms, std::max(spent, 0.0));
     if (g->options.hidden || spent < 0 || g->resting) return;
-    asked.rate = displays && !g->saving;
+    if (displays && !g->spared_now.most && ease_processor(asked.target, asked.wish)) return;
+    asked.rate = displays && !g->spared_now.most;
     asked.size = !s.resolution;
     asked.lines = p.resolution_scale_y();
     const bool was_sixty = g->ease.sixty();
@@ -356,17 +413,34 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     apply_settings();
 }
 
+// What the battery and the heat spare now (Settings::battery_way, platform/cooling.hpp).
+Shell::Spared spared_by_now() {
+    Shell::Spared s;
+    if (g->window->saves_power() || (g->settings.spare_battery && g->window->on_battery())) {
+        using Way = platform::Settings::BatteryWay;
+        s.most = g->settings.battery_way == Way::Thirty ? 30 : 60, s.less = g->settings.battery_way == Way::Sixty ? 0 : 1;
+    }
+    if (const int cooling = g->window->cooling()) {
+        s.most = cooling == platform::Cooling::kMost ? 30 : s.most ? s.most : 60;
+        if (cooling > 1) s.less = 1;
+    }
+    return s;
+}
+
 // The window's size, its screen or the battery changed: what follows them is set again.
 void follow_window() {
     if (!g->window || !g->presenter) return;
     uint32_t w = 0, h = 0;
     g->window->pixel_size(&w, &h);
-    const bool saving = g->window->saves_power() || g->window->hot() || (g->settings.spare_battery && g->window->on_battery());
+    const Shell::Spared spared = spared_by_now();
     const bool resting = g->settings.rest_away && !g->focused && has_player();
-    if (w == g->seen_w && h == g->seen_h && saving == g->saving && resting == g->resting && g->window->refresh_rate() == g->seen_refresh &&
+    if (w == g->seen_w && h == g->seen_h && spared == g->spared_now && resting == g->resting && g->window->refresh_rate() == g->seen_refresh &&
         safe_area(*g->window) == g->seen_safe) return;
-    if (g->saving && !saving) g->ease.restart();  // (cooled down, or charged: it may manage again)
-    g->saving = saving, g->resting = resting;
+    if (g->spared_now.most && !spared.most) g->ease.restart(), g->processor.restart();  // (cooled down, or charged: it may manage again)
+    g->spared_now = spared, g->resting = resting;
+    // (A pause's last two thousandths of a second are spent looking at the clock, to end it in time: an eighth of a
+    // processor core's work at 60 pictures a second, which a battery has to pay for.)
+    sched::spare_processor(spared.most || g->window->on_battery());
     apply_settings();
 }
 
@@ -684,6 +758,8 @@ void run_script() {
             case ScriptAct::Kind::close: win::post_close(); break;
             case ScriptAct::Kind::say:
                 log_out("script: %s\n", act.name.c_str());
+                // (What stands over the picture, which the pictures written leave out.)
+                if (act.name == "status") log_out("%s\n%s\n", g->hooks.hint ? g->hooks.hint().c_str() : "", g->hooks.status ? g->hooks.status().c_str() : "");
                 win::mixer::note("say " + act.name);
                 break;
             case ScriptAct::Kind::poke:
@@ -833,9 +909,30 @@ bool types_by_controller(const platform::GameEvent& e) {
     return e.down && key >= 0x20 && !(key >= 0x21 && key <= 0x2F) && !(key >= 0x70 && key <= 0x87);
 }
 
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+// The player goes to another app, where the system may end this one without a word: what was sailed since the last save
+// isn't lost. The game goes on for the moment that takes; it can't save under the menu, which waits, or opens again.
+void leave() {
+    if (!g->hooks.save_now || !g->hooks.unsaved || g->hooks.unsaved() < 60 || g->quitting || !g->hooks.save_now()) return;
+    g->leave_by = Steady::now() + 700ms;
+    if (g->menu && g->menu->open()) g->menu->close_and_save(), g->menu_after = true;
+}
+// Whether that is still to come.
+bool leaving() {
+    if (g->leave_by == Steady::time_point{}) return false;
+    const bool waits = g->hooks.saves_soon() && Steady::now() < g->leave_by;
+    if (!waits) g->leave_by = {};
+    if (g->menu) g->menu->hold_pause(waits);
+    if (!waits && std::exchange(g->menu_after, false) && g->menu) g->menu->reopen();
+    return waits;
+}
+#endif
+
 void hear_phone() {
 #if defined(__ANDROID__) || defined(QILIN_IOS)
     using platform::phone::Told;
+    if (platform::phone::take(Told::Leaving)) leave();
+    if (leaving()) return;
     const bool pause = platform::phone::take(Told::Pause), call = platform::phone::take(Told::Call),
                headphones = platform::phone::take(Told::Headphones);
     if (g->menu && (pause || call || headphones)) g->menu->pause_for_phone();
@@ -846,12 +943,16 @@ void hear_phone() {
 // iPadOS allows no GPU work in the background. The system's word comes while this thread looks at the window's events, so
 // the drawing is finished there and then, before the system's call returns (Window::set_park_pause).
 void park_drawing() {
+    g->leave_by = {};  // (no time is left for it)
     if (g->presenter) g->presenter->park(true);
     g->window->set_parked(true);
 }
 // The game stands still from the home screen's coming to its going: drawn on until its next picture, it was ended.
 void wait_in_background() {
-    if (!g->window->in_background()) return;
+    static bool was = false;
+    if (!std::exchange(was, g->window->in_background()) && was) leave();
+    if (!was || leaving()) return;
+    let_memory_go();
     const Pause pause;
     park_drawing();
     if (g->menu) g->menu->keep();
@@ -944,6 +1045,7 @@ void pump() {
         follow_cursor();
     }
     look_at_quit();
+    look_at_memory();
     g->pumping = false;
 }
 
@@ -1049,6 +1151,7 @@ void app_away(bool away) {
     static std::unique_ptr<Pause> pause;
     if (away && g->menu) g->menu->keep();
     if (away && !pause) pause = std::make_unique<Pause>();
+    if (away) let_memory_go();
     if (!away) pause.reset();
     if (g->presenter) follow_rate(away);
 }
@@ -1274,18 +1377,34 @@ void show_picture(gfx::Presenter& p, const gfx::Frame& frame) {
             strf("the game draws %ux%u, vsync %s", frame.width, frame.height, g->settings.vsync ? "on" : "off")};
         // What was lowered and why, and what a player could do about a rate that is missed.
         if (g->resting) lines.push_back("30 at most: another window is in front");
-        else if (g->saving) lines.push_back(g->window->hot() ? "60 at most: the device is too hot" : "60 at most: the battery is spared");
+        else if (const uint32_t most = g->spared_now.most)
+            lines.push_back(g->window->cooling() ? most == 30 ? "30 at most: the device is too hot" : "60 at most: the device is too hot"
+                            : most == 30 ? "30 at most: the battery is spared" : "60 at most: the battery is spared");
+        else if (g->hooks.eased_processor) lines.push_back("60 at most: the processor is too slow for more");
         else if (g->hooks.eased_rate) lines.push_back("60 at most: the graphics card is too slow for more");
-        if (g->hooks.eased_size) lines.push_back("a lower resolution: the graphics card is too slow for the window's");
+        if (g->hooks.spared_size) lines.push_back("a lower resolution: the battery is spared, or the device too hot");
+        else if (g->hooks.eased_size) lines.push_back("a lower resolution: the graphics card is too slow for the window's");
         load_lines(lines);
         g->menu->frame_shown(std::chrono::duration<double, std::milli>(now - g->last_shown).count(), std::move(lines));
     }
     g->last_shown = now;
 }
 
+// The battery runs out: the player is told (a phone does that itself), and at the last what was sailed is saved.
+void watch_battery() {
+    static platform::BatteryWatch watch;
+    using Word = platform::BatteryWatch::Word;
+    const int percent = g->window->battery_percent();
+    const Word word = watch.look(g->window->on_battery(), percent);
+    if (word == Word::None) return;
+    if (!kHandheld && g->menu) g->menu->banner("The battery is low: " + std::to_string(percent) + "%.", "power");
+    if (word == Word::Last && g->hooks.save_now && g->hooks.unsaved && g->hooks.unsaved() >= 60) g->hooks.save_now();
+}
+
 // What the window and the menu need before a frame, and after it.
 void before_frame(gfx::Presenter& p) {
     follow_window();
+    if (has_player()) watch_battery();
     for (std::string& note : platform::saves::take_notes())
         if (g->menu) g->menu->banner(std::move(note));
     if (g->menu && g->menu->let_go_of() && g->menu->take_up()) {
@@ -1304,7 +1423,7 @@ void after_frame(gfx::Presenter& p) {
     if (!g->menu) {
         auto menu = std::make_unique<ui::Menu>(
             *g->window, p, g->settings, g->options.data, [](const platform::Settings&) {
-                g->ease.restart();  // (the player's choice is tried as it is)
+                g->ease.restart(), g->processor.restart();  // (the player's choice is tried as it is)
                 apply_settings();
             }, g->hooks,
             &g->input, &g->game, std::string(game::kTitle));

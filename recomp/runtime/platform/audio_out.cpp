@@ -15,7 +15,15 @@
 #include <utility>
 #include <vector>
 
+#if defined(QILIN_IOS)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#elif defined(__APPLE__)
+#include <CoreAudio/CoreAudio.h>
+#endif
 #if defined(__ANDROID__)
+#include "phone.hpp"
+
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -52,6 +60,44 @@ bool still_connected(SDL_AudioDeviceID id) {
     const bool found = std::find(ids, ids + count, id) != ids + count;
     SDL_free(ids);
     return found;
+}
+
+// How long the device itself takes, in ms, once it has the sound: some by wire, 150 to 250 by Bluetooth, which films played
+// that much ahead of. macOS and iPadOS know it; Android says what kind it is, and a usual one is taken. 0: not known.
+uint32_t ask_device() {
+#if defined(__ANDROID__)
+    return phone::wireless_sound() ? 180 : 0;
+#elif defined(QILIN_IOS)
+    const auto type = objc_getClass("AVAudioSession");
+    const id session = type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("sharedInstance")) : id{};
+    const double seconds = session ? reinterpret_cast<double (*)(id, SEL)>(objc_msgSend)(session, sel_registerName("outputLatency")) : 0;
+    return seconds > 0 && seconds < 1 ? uint32_t(seconds * 1000) : 0;
+#elif defined(__APPLE__)
+    const auto ask = [](AudioObjectID of, AudioObjectPropertySelector what, AudioObjectPropertyScope scope, auto& value) {
+        const AudioObjectPropertyAddress at{what, scope, 0};  // (0: the main element, whose name has changed)
+        UInt32 size = sizeof value;
+        return AudioObjectGetPropertyData(of, &at, 0, nullptr, &size, &value) == 0;
+    };
+    AudioObjectID device = 0;
+    UInt32 latency = 0, offset = 0;
+    Float64 rate = 0;
+    if (!ask(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, device) || !device ||
+        !ask(device, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, rate) || rate < 8000)
+        return 0;
+    (void)ask(device, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, latency);
+    (void)ask(device, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, offset);
+    return uint32_t(std::min((Float64(latency) + Float64(offset)) * 1000 / rate, 1000.0));
+#else
+    return 0;
+#endif
+}
+// (Asked once a second: it is asked for with each of a film's pictures, between two blocks of the mixer's.)
+uint32_t device_takes() {
+    static std::atomic<uint64_t> asked{0};
+    static std::atomic<uint32_t> kept{0};
+    const uint64_t now = SDL_GetTicks() + 1000;
+    if (const uint64_t last = asked.load(); !last || now - last >= 1000) asked = now, kept = ask_device();
+    return kept;
 }
 }  // namespace
 
@@ -410,7 +456,7 @@ uint32_t AudioOut::heard_after() const {
     const int queued = queued_frames();
     if (queued < 0 || !rate_) return 0;
     const PlayingDevice::Format dev = card_.get();
-    return uint32_t(uint64_t(queued) * 1000 / rate_ + (dev.known() ? uint64_t(dev.frames) * 1000 / uint64_t(dev.rate) : 0));
+    return uint32_t(uint64_t(queued) * 1000 / rate_ + (dev.known() ? uint64_t(dev.frames) * 1000 / uint64_t(dev.rate) : 0)) + device_takes();
 }
 
 void AudioOut::prepare_catch_up(uint64_t frames) {

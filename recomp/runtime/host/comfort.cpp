@@ -14,6 +14,7 @@
 #include "../ui/menu_text.hpp"
 #include "captains_book.hpp"
 #include "comfort_rules.hpp"
+#include "fight_help.hpp"
 #include "game_addresses.hpp"
 #include "journal.hpp"
 #include "log.hpp"
@@ -37,6 +38,7 @@ constexpr int kFirstSlot = 13, kSlots = 3;
 
 Play g_play;
 bool g_hurried = false;
+const uint8_t* g_memory = nullptr;  // the game's, once it shows pictures
 std::filesystem::path g_folder;
 
 Part g_part = Part::None;
@@ -52,6 +54,8 @@ bool g_left_port = false;
 bool g_at_sea = false, g_away = false;  // g_away: another page was up since the last step
 std::optional<std::string> g_arrival;  // the time of the save the game makes as it enters a port
 std::string g_status;
+std::string g_fight;  // the same in a battle or a town at night
+bool g_chasing = false, g_enemys_turn = false;
 std::optional<Career> g_career;  // as of the last step at sea
 bool g_ship_near = false, g_course_near = false;
 Journal g_journal;
@@ -137,7 +141,10 @@ uint32_t percent_of(Part part) {
                                                   : 100;
     // (A dance goes by its music, which has one speed, and nobody is in a hurry in a duel.)
     const bool hurries = part != Part::Dance && part != Part::Duel;
-    return g_hurried && hurries ? std::max(own, 100 * kHurry) : own;
+    // (The enemy's turn on land, and a chase out of every gun's reach.)
+    const uint32_t more = part == Part::Battle && g_chasing ? g_play.chase_speed : part == Part::Land && g_enemys_turn ? g_play.enemy_turn_speed : 100;
+    const uint32_t goes = more == 100 ? own : std::min(own * more / 100, 400u);
+    return g_hurried && hurries ? std::max(goes, 100 * kHurry) : goes;
 }
 
 void set_percent(uint32_t percent) {
@@ -384,6 +391,8 @@ void at_sea(rt::Context& c) {
         g_status += "\nSpeed in this wind: " + std::to_string(wind_used(table, ld32(c, at::kHeading) - ld32(c, at::kWind))) + "% of her best";
         g_status += "\nMonths since the plunder was divided: " + std::to_string(now.undivided);
     }
+    if (g_play.tell_ship)
+        if (const std::string ship = fight::ship_near(c); !ship.empty()) g_status += (g_status.empty() ? "" : "\n") + ship;
     if (!course_now.empty()) g_status += (g_status.empty() ? "" : "\n") + course_now;
     // (Minutes of the player's, however fast the game goes.)
     if (ms - passed < 1000) g_sea_ms += (ms - passed) * 100 / g_percent;
@@ -487,7 +496,12 @@ void time_asked(rt::Context& c) {
     enter(c, part);
     if (first && part == Part::Sailing) scenes::sea(c, g_play), at_sea(c);
     if (first && part == Part::Dance) scenes::dance(c, g_play);
-    if (first && part == Part::Duel) scenes::duel(c, g_play);
+    if (first && part == Part::Duel) scenes::duel(c, g_play), fight::duel(c, g_play);
+    if (first) {
+        g_chasing = part == Part::Battle && g_play.chase_speed != 100 && fight::chasing(c);
+        g_enemys_turn = part == Part::Land && g_play.enemy_turn_speed != 100 && fight::enemys_turn(c);
+        g_fight = part == Part::Battle ? fight::at_sea(c, g_play) : part == Part::Land ? fight::on_land(c, g_play) : part == Part::Sneaking ? fight::in_town(c, g_play) : std::string();
+    }
     set_percent(percent_of(part));
 }
 
@@ -499,11 +513,14 @@ void saving(rt::Context& c) {
 }
 
 void picture(rt::Context& c) {
+    g_memory = c.mem;
     const bool passing = scenes::passing();  // (a view that led to this step is over)
     if (std::exchange(g_asked, false)) return;
     // No step since the last picture: another page is up, or the part is over.
     put_level_back(c);
     scenes::left(c);
+    fight::left();
+    g_fight.clear(), g_chasing = g_enemys_turn = false;
     g_part = Part::None;
     g_at_sea = false, g_away = true;
     if (!ld8(c, at::kNoMainMenu)) g_unsaved_ms = 0, g_career.reset(), shaders_off(c);  // (left, which the game asked about)
@@ -539,6 +556,10 @@ bool letter(uint32_t typed) {
     return false;
 }
 
+bool key(uint32_t pressed, bool shift) {
+    const fight::Where where = g_part == Part::Battle ? fight::Where::Sea : g_part == Part::Land ? fight::Where::Land : fight::Where::Else;
+    return !g_memory || where == fight::Where::Else || fight::key(g_memory, g_play, where, pressed, shift);
+}
 bool sleeping(rt::Context& c) { return scenes::slept(c, g_play); }
 // (Not for a few in a hundred: 30 pictures a second hold its 30.3 steps back by less than anyone sees.)
 bool steps_crowd(float rate) { return 1000.0f / float(step_ms(at::kStepWaits[0].step)) > rate * 1.1f; }
@@ -595,7 +616,7 @@ std::string trade_hint() { return g_merchant && g_play.trade_hint ? g_trade : st
 // (Done as the page is next shown: between two of the game's own looks at its numbers.)
 bool trade_all() { return g_merchant && (g_trade_asked = true); }
 
-std::string status() { return g_at_sea ? g_status : std::string(); }
+std::string status() { return g_at_sea && g_fight.empty() ? g_status : g_fight; }
 std::vector<std::string> crew() {
     if (!g_career || g_career->crew <= 0) return {};
     const Career& s = *g_career;

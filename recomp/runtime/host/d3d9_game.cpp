@@ -725,6 +725,7 @@ void register_d3d9() {
     set_time_hook(step_asked);
     set_save_hook(comfort::saving);
     set_letter_hook(comfort::letter);
+    set_key_hook(comfort::key);
     game_picture().set_kept(while_drawing);
 }
 

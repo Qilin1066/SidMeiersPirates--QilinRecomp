@@ -25,6 +25,8 @@ To be 0.1.0, the first version of the recompiled game.
 - Keys of your own for every action in each part of the game, mouse buttons and wheel included, with word of a key used twice, and ready sets for W A S D or one hand. The game's letters work on Russian and Greek keyboards and with Caps Lock on.
 - Steering with the mouse or a finger held, by tilting, or by one press to turn and one to stop; a pointer moved by turning the controller; keys for paddles; the scene's keys shown over the picture.
 - Full screen and back at any time, screenshots, frame times, a night mode, and a pause when you leave the window.
+- Kind to batteries and hot phones: fewer pictures or a lower resolution while the system saves power, whenever it isn't charging if you wish, and step by step as a phone heats up. The time and the battery's charge in a corner, if you choose.
+- A voyage is saved as you leave the app on a phone, and as a battery runs out.
 - Saves, settings and the game's registry are kept in a folder of their own; the folder the game is installed in is only read. Saves are backed up by themselves, and the original game's saves can be copied in, from a Wine, Proton or CrossOver prefix too.
 - The saves with names and notes of your own, sorted, filtered, copied, taken away and put back; and each says which mods it was made with.
 - Every option of the settings menu found by its words (Ctrl+F), explained where its name doesn't say enough, and read aloud for a screen reader's user on Windows.

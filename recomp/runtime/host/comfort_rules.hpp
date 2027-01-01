@@ -60,6 +60,16 @@ constexpr int32_t wind_used(const Table& table, uint32_t angle) {
     return std::clamp(sails(table, angle) * 100 / best, 0, 100);
 }
 
+// How far to turn for nine tenths of her best, in degrees: the shorter way, to the right above 0; 0: she makes them already.
+template <class Table>
+constexpr int32_t turn_for_speed(const Table& table, uint32_t angle) {
+    for (uint32_t k = 0; k <= 64; ++k) {
+        if (wind_used(table, angle + (k << 25)) >= 90) return int32_t(k * 360 / 128);
+        if (wind_used(table, angle - (k << 25)) >= 90) return -int32_t(k * 360 / 128);
+    }
+    return 0;
+}
+
 constexpr std::array<std::string_view, 12> kMonths = {"January ", "February ", "March ", "April ", "May ", "June ",
                                                       "July ", "August ", "September ", "October ", "November ", "December "};
 inline std::string date(const Career& s) {

@@ -4235,8 +4235,18 @@ VulkanRendererDevice create_vulkan_renderer_device(const vk::raii::PhysicalDevic
     features.features.samplerAnisotropy = core.samplerAnisotropy;
     // QILIN_NO_BC=1: as on a device without them.
     const char* const no_blocks = std::getenv("QILIN_NO_BC");
-    features.features.textureCompressionBC =
-        no_blocks && std::string_view(no_blocks) == "1" ? VK_FALSE : core.textureCompressionBC;
+    const bool blocks = !no_blocks || std::string_view(no_blocks) != "1";
+    features.features.textureCompressionBC = blocks ? core.textureCompressionBC : VK_FALSE;
+    // The feature stands for all of BC1 to BC7. A card that has only the three this game uses (the Raspberry Pi's) says so
+    // format by format, and had its textures decoded, four to eight times as large.
+    const bool first_three = blocks && std::ranges::all_of(
+        std::array{vk::Format::eBc1RgbaUnormBlock, vk::Format::eBc1RgbaSrgbBlock, vk::Format::eBc2UnormBlock,
+                   vk::Format::eBc2SrgbBlock, vk::Format::eBc3UnormBlock, vk::Format::eBc3SrgbBlock},
+        [&](vk::Format format) {
+            constexpr auto needed = Feature::eSampledImage | Feature::eSampledImageFilterLinear |
+                                    Feature::eTransferSrc | Feature::eTransferDst;
+            return (physical.getFormatProperties(format).optimalTilingFeatures & needed) == needed;
+        });
     features.features.shaderClipDistance = core.shaderClipDistance;
     features.features.shaderStorageImageReadWithoutFormat = additions.storage_read_without_format;
     features.features.shaderStorageImageWriteWithoutFormat = additions.storage_write_without_format;
@@ -4250,7 +4260,7 @@ VulkanRendererDevice create_vulkan_renderer_device(const vk::raii::PhysicalDevic
         .clip_distances = core.shaderClipDistance == VK_TRUE,
         .mirror_once = newer.samplerMirrorClampToEdge == VK_TRUE,
         .precise_occlusion = core.occlusionQueryPrecise == VK_TRUE,
-        .block_textures = features.features.textureCompressionBC == VK_TRUE,
+        .block_textures = features.features.textureCompressionBC == VK_TRUE || first_three,
     };
 
     // QILIN_PLAIN_VULKAN=1: as on a device with none of the following.

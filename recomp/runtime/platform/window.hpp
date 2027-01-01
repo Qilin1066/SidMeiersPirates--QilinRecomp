@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "cooling.hpp"
 #include "cursor_timer.hpp"
 #include "window_place.hpp"
 
@@ -58,14 +59,16 @@ public:
     void pretend_refresh(float rate) { pretended_refresh_ = rate; }
     // The game and its sound wait (its menu is open): the screen may go off (screen_rest.hpp). Any thread.
     void set_waiting(bool waiting) { waiting_ = waiting; }
-    // The phone or tablet saves its battery (power_saving.hpp; looked at every five seconds). Any thread.
+    // The system saves the battery (power_saving.hpp; looked at every five seconds). Any thread.
     bool saves_power() const { return saves_power_; }
-    // The computer runs on its battery (looked at as often; a phone always does, which is saves_power's). Any thread.
+    // The computer or the phone runs on its battery (looked at as often). Any thread.
     bool on_battery() const { return on_battery_; }
     bool has_battery() const { return has_battery_; }
+    int battery_percent() const { return battery_percent_; }  // -1: none, or not known
     void hide();  // the end: gone from the screen at once, while saving goes on. The window's thread.
     // It is too hot to go on as it is (looked at as often). Any thread.
     bool hot() const { return hot_; }
+    int cooling() const { return cooling_steps_; }  // and what is to be spared for that: Cooling's steps
     // The shape (width / height) of the desktop on the display the window is
     // on, or of the main display before there's a window; 0 if unknown.
     float screen_aspect() const;
@@ -201,6 +204,8 @@ private:
     bool place_kept_ = false;
     void note_place();
     std::atomic<bool> waiting_{false}, saves_power_{false}, hot_{false};
+    std::atomic<int> cooling_steps_{0}, battery_percent_{-1};
+    Cooling cooling_;
     std::atomic<bool> fullscreen_{false};
     std::atomic<FullscreenChange> fullscreen_requested_{FullscreenChange::None};
     std::atomic<FullscreenChange> fullscreen_accepted_{FullscreenChange::None};

@@ -133,7 +133,38 @@ void Menu::open_folder(const std::filesystem::path& folder) {
 }
 
 // ------------------------------------------------------------- the frame times
+std::string clock_text(int hour, int minute, bool half_days, int percent) {
+    char text[32];
+    const int shown = half_days ? (hour + 11) % 12 + 1 : hour;
+    if (half_days) std::snprintf(text, sizeof text, "%d:%02d %cM", shown, minute, hour < 12 ? 'A' : 'P');
+    else std::snprintf(text, sizeof text, "%d:%02d", shown, minute);
+    return percent < 0 ? std::string(text) : std::string(text) + "  " + std::to_string(percent) + "%";
+}
+// (Beside the frame times, where both are to be in one corner.)
+void Menu::draw_clock() {
+    SDL_Time now = 0;
+    SDL_DateTime local{};
+    SDL_TimeFormat format = SDL_TIME_FORMAT_24HR;
+    if (!SDL_GetCurrentTime(&now) || !SDL_TimeToDateTime(now, &local, true)) return;
+    (void)SDL_GetDateTimeLocalePreferences(nullptr, &format);
+    const int corner = int(s_.clock) - 1;
+    const bool both = s_.performance_overlay && int(s_.overlay_corner) == corner;
+    const bool right = ((corner & 1) != 0) != both, foot = corner > 1;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(right ? vp->WorkPos.x + vp->WorkSize.x - 8 : vp->WorkPos.x + 8, foot ? vp->WorkPos.y + vp->WorkSize.y - 8 : vp->WorkPos.y + 8),
+                            ImGuiCond_Always, ImVec2(right ? 1.0f : 0.0f, foot ? 1.0f : 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.35f);
+    ImGui::Begin("##clock", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(clock_text(local.hour, local.minute, format == SDL_TIME_FORMAT_12HR, window_.has_battery() ? window_.battery_percent() : -1).c_str());
+    ImGui::End();
+}
 void Menu::overlay_options() {
+    static const char* const kPlaces[] = {"Off", "Top left", "Top right", "Bottom left", "Bottom right"};
+    int place = int(s_.clock);
+    if (list("The time and the battery", &place, kPlaces, 5)) s_.clock = platform::Settings::Clock(place), changed();
+    resets(&platform::Settings::clock);
     if (!s_.performance_overlay) return;
     static const char* const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
     int corner = int(s_.overlay_corner);
