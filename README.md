@@ -99,7 +99,7 @@ Saves and settings are kept apart from the game and from the download, and an up
 | The game | seen in pictures, started from a script: the films and the main menu, sailing, the map, a town's pages, the governor's house, the tavern, the battles at sea and on land, the duel, the dance and sneaking into a town ([`docs/graphics.md`](docs/graphics.md)) |
 | Not seen yet | a whole career played by hand; the films' own subtitles |
 | Windows x64 download | tried from the zip on Windows 11, with the launcher's command line: it takes the game's folder, builds the game and runs it to the main menu. Not tried: the launcher's window, and other PCs |
-| Linux, Raspberry Pi, macOS, iPad, Android downloads | the same source and packaging as the sister projects'; not yet tried with this game |
+| Linux, Raspberry Pi, macOS, iPad, Android downloads | the same source and packaging as the sister projects'. GitHub's machines build the Linux, macOS and iPad ones on every push and check, without the game, that their programs start and that a small program builds with them; Android's code is compiled there. The game itself hasn't been played on any of them |
 
 What the runtime doesn't provide stops the game with a message that names it, in the log as well (`work/run.log` and `work/run-errors.log` in the download). Please send both with a report.
 
