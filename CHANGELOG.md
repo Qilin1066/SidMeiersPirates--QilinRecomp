@@ -10,7 +10,7 @@ To be 0.1.0, the first version of the recompiled game.
 - Downloads for Windows, Linux (x86-64, and ARM64 for the Raspberry Pi), macOS and Android, and for the iPad and iPhone from the Mac. Each has a launcher that asks for your game's folder, builds the game once, and starts it. They bring or fetch the compiler they need.
 - Vulkan 1.3 graphics, and the game's own films, sound and music.
 - A settings menu in the game (F1, or Back and Start on a controller), in five languages.
-- Wide and ultrawide pictures that show more at the sides, with the HUD at the edges, in the middle or stretched.
+- Pictures of any shape from an upright phone's to three screens in a row, which show more at the sides or above and below, with the HUD at the edges, in the middle or stretched, and as large as you like. Beside pages and films it is black, or the page itself, blurred.
 - Higher resolutions, anisotropic filtering, SMAA, AMD FSR 1, and FSR 3 with frame generation.
 - Frame rates above the original's: in the parts of the game that go by steps, pictures are drawn between them, and the game's speed stays as it was.
 - A Play page in the settings menu, all of it off until you choose: speeds and a difficulty for each part of the game, autosaves, a pause key, no films, and word of your food and crew. A Journal page keeps the messages at sea and your own notes.

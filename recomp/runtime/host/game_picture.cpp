@@ -9,6 +9,7 @@
 
 #include "d3d9_one_thread.hpp"
 #include "d3d9_state.hpp"
+#include "film_bars.hpp"
 #include "game_addresses.hpp"
 #include "host.hpp"
 #include "log.hpp"
@@ -61,13 +62,15 @@ bool shown_once(const d3d9::DrawCall& call) {
 bool spans(float from, float to) { return from <= 0.004f && to >= 0.996f; }
 bool covers(const Box& b) { return spans(b.left, b.right) && spans(b.top, b.bottom); }
 
-// A picture the world's camera sees, as wide as the original's view and no wider: a town's, behind its page. `box` is
+// A picture the world's camera sees, as large as the original's view and no larger: a town's, behind its page. `box` is
 // in the widened picture.
 bool painted(const std::optional<Box>& box) {
-    if (!box || box->top > 0.004f || box->bottom < 0.996f) return false;
-    const float widen = game_view().widen(), side = 0.5f * (widen - 1);
-    const float left = (box->left - 0.5f) * widen + 0.5f, right = (box->right - 0.5f) * widen + 0.5f;
-    return left <= 0.004f && right >= 0.996f && left > -0.9f * side && right < 1 + 0.9f * side;
+    if (!box) return false;
+    const auto fits = [](float from, float to, float more) {
+        const float side = 0.5f * (more - 1), first = (from - 0.5f) * more + 0.5f, last = (to - 0.5f) * more + 0.5f;
+        return spans(first, last) && (more <= 1 || (first > -0.9f * side && last < 1 + 0.9f * side));
+    };
+    return fits(box->left, box->right, game_view().across()) && fits(box->top, box->bottom, game_view().along());
 }
 
 // The engine's object a draw is for: among the arguments of its functions that led to Direct3D.
@@ -104,6 +107,13 @@ void GamePicture::connect(ui::GameHooks& hooks) {
         game_view().set_hud(hud == Hud::Edges ? Side::Edges : hud == Hud::Middle ? Side::Middle : Side::Stretched);
     };
     hooks.hud_placement = [](bool custom, uint32_t x, uint32_t y) { game_view().set_insets(custom, float(x) / 100, float(y) / 100); };
+    hooks.beside_pages = [this](platform::Settings::BesidePages beside) {
+        between_.wait();
+        blurred_sides_ = beside == platform::Settings::BesidePages::Blurred;
+    };
+    hooks.open_view = [](uint32_t percent) { game_view().set_open_view(float(percent) / 100); };
+    hooks.hud_size = [](uint32_t percent) { game_view().set_hud_size(float(percent) / 100); };
+    hooks.hud_clear = [](float left, float top, float right, float bottom) { game_view().set_clear({left, top, right, bottom}); };
     // (The shell waits for a frame's time; here it is what the game's clock counts.)
     hooks.frame_rate = [this, wait = std::move(hooks.frame_rate)](float rate) {
         game_view().set_even_clock(rate != 0);
@@ -140,6 +150,12 @@ d3d9::Renderer& GamePicture::start(gfx::D3D9Device& device, gfx::Presenter& pres
     if (width_) renderer_->set_picture(width_, height_);
     renderer_->set_anisotropy(anisotropy_);
     renderer_->set_copies([] { return game_view().copying(); });
+    // (The game stretches a film over its picture without a draw.)
+    renderer_->set_films([](const d3d9::Image& film) {
+        if (game_view().widen() == 1) return d3d9::PictureView{};
+        const auto view = game_view().layout().place(Box{0, 0, 1, 1}, barred(film) ? Piece::BarredFilm : Piece::Film);
+        return view ? view_of(*view) : d3d9::PictureView{};
+    });
     textures_.update(*renderer_);
     levels_.update(*renderer_);
     refused_x_ = refused_y_ = 0;
@@ -236,16 +252,16 @@ std::optional<Box> GamePicture::bounds(const d3d9::DrawCall& call, const d3d9::D
 
 Piece GamePicture::piece(const d3d9::DrawCall& call, const std::optional<Box>& box) const {
     if (!box) return Piece::Part;
-    bool film = false, colour = true, scene = false;
+    bool film = false, bars = false, colour = true, scene = false;
     const uint32_t sampled = call.pixel_program ? call.pixel_program->sampler_mask : 0;
     for (uint32_t k = 0; k < d3d9::pixel_samplers; ++k) {
         if (!(sampled >> k & 1) || !call.textures[k]) continue;
         const auto& d = call.textures[k]->description();
-        film |= d3d9::PictureRenderer::writes(call.textures[k]) > kFilmWrites;
+        if (d3d9::PictureRenderer::writes(call.textures[k]) > kFilmWrites) film = true, bars = barred(call, *call.textures[k]);
         scene |= d.render_target;
         colour &= d.width <= kPlain && d.height <= kPlain;
     }
-    if (film && box->width() >= 0.5f) return Piece::Film;
+    if (film && box->width() >= 0.5f) return bars ? Piece::BarredFilm : Piece::Film;
     // (A black bar over a scene, too, goes from side to side.)
     const bool across = box->left <= 0.004f && box->right >= 0.996f;
     return (across && colour) || (covers(*box) && scene) ? Piece::Cover : Piece::Part;
@@ -283,9 +299,12 @@ void GamePicture::blacken_copy() {
     const auto sides = std::exchange(copy_sides_, {});
     if (!copy.image || !sides) return;
     const auto& size = copy.image->description();
-    const auto at = [&](float x) { return int32_t(std::lround(x * float(size.width))); };
-    const std::array rects{d3d9::Rect{0, 0, at(sides->x), int32_t(size.height)},
-                           d3d9::Rect{at(sides->x + sides->width), 0, int32_t(size.width), int32_t(size.height)}};
+    const auto at = [](float part, uint32_t whole) { return int32_t(std::lround(part * float(whole))); };
+    const int32_t w = int32_t(size.width), h = int32_t(size.height);
+    const bool tall = sides->height < 1;
+    const std::array rects{tall ? d3d9::Rect{0, 0, w, at(sides->y, size.height)} : d3d9::Rect{0, 0, at(sides->x, size.width), h},
+                           tall ? d3d9::Rect{0, at(sides->y + sides->height, size.height), w, h}
+                                : d3d9::Rect{at(sides->x + sides->width, size.width), 0, w, h}};
     d3d9::Targets targets;
     targets.color[0] = copy;
     (void)between_.clear(targets, rects, kClearTarget, 0xFF000000u, 1, 0);
@@ -311,7 +330,7 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
     const bool scene = kind == DrawingCamera::Kind::Scene;
     if (picture && !kept && watches_scene()) more.kind = kind, scene_draw(more, call, scene_motion::clip_matrix(facts.view, facts.projection));
     if (scene) game.layout().world();
-    if (picture && scene && game.widen() > 1 && call.vertex_count <= kPainted && call.textures[0] && painted(bounds(call, facts, width_, height_))) game.layout().painted();
+    if (picture && scene && game.widen() != 1 && call.vertex_count <= kPainted && call.textures[0] && painted(bounds(call, facts, width_, height_))) game.layout().painted();
     d3d9::DrawPlan plan;
     plan.refine = scene;
     plan.exact = facts.pretransformed;
@@ -329,6 +348,7 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
         plan.spills = moved;
         // (What is as wide as the plane or wider has nothing there to show.)
         if (box && moved && (box->left < 0 || box->right > 1) && box->width() < 0.9f) plan.slide = 0.5f - 0.5f * (box->left + box->right);
+        if (box && game.widen() < 1 && moved && (box->top < 0 || box->bottom > 1) && box->height() < 0.9f) plan.drop = 0.5f - 0.5f * (box->top + box->bottom);
         if (box) plan.fills_x = spans(box->left, box->right), plan.fills_y = spans(box->top, box->bottom);
         plan.edged = (plan.fills_x || plan.fills_y) && shown_once(call);
         const auto& v = call.viewport;
@@ -336,7 +356,7 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
     }
     if (copy) {
         copy_ = call.targets.color[0];
-        copy_sides_ = game.layout().sides() ? std::optional(game.layout().film()) : std::nullopt;
+        copy_sides_ = game.layout().sides() ? std::optional(game.layout().kept()) : std::nullopt;
     }
     if (hide_2d_ && picture && !scene && scene_seen_) plan.skip = true;
     if (!kept) return renderer_->plan(plan);
@@ -430,7 +450,7 @@ gfx::Frame GamePicture::finish(const d3d9::ImageView& color, const std::shared_p
 gfx::Frame GamePicture::hand_over(const d3d9::ImageView& color, const std::shared_ptr<d3d9::Image>& depth, bool beside) {
     // Also a scene drawn as large as ever: the presenter begins with FSR 3 in the frame after one it was told of.
     if (scene_open_ || (watches_scene() && scene_draws_ && !scene_over_)) end_scene();
-    if (sides_) renderer_->black_sides(color.image, *sides_);
+    if (sides_) renderer_->black_sides(color.image, *sides_, blurred_sides_);
     if (!beside) rescale();
     const auto behind = d3d9::PictureRenderer::inner(depth);
     // (The depth is FSR 3's alone: without it, it need never leave a tiled card.)
@@ -445,7 +465,7 @@ gfx::Frame GamePicture::hand_over(const d3d9::ImageView& color, const std::share
 
 gfx::Frame GamePicture::finish(const d3d9::FinishedFrame& frame) {
     sides_.reset();
-    if (game_view().layout().sides()) sides_ = view_of(game_view().layout().film());
+    if (game_view().layout().sides()) sides_ = view_of(game_view().layout().kept());
     return finish(frame.color, frame.depth);
 }
 
@@ -459,7 +479,7 @@ bool GamePicture::end_step(const d3d9::FinishedFrame& frame) {
     if (!between_.end_step()) return false;
     step_color_ = frame.color, step_depth_ = frame.depth;
     sides_.reset();
-    if (game_view().layout().sides()) sides_ = view_of(game_view().layout().film());
+    if (game_view().layout().sides()) sides_ = view_of(game_view().layout().kept());
     next_layout();
     return true;
 }
@@ -512,6 +532,7 @@ void GamePicture::next_layout() {
     scene_seen_ = false;
     GameView& game = game_view();
     game.layout().next_frame();
+    game.layout().set_fine(renderer_->scale_x() * renderer_->scale_y() > 1);
     between_.set_part_view(view_of(game.layout().middle()));
     textures_.update(*renderer_);
     levels_.update(*renderer_);

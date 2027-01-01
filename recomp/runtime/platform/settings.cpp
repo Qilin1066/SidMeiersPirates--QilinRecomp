@@ -271,9 +271,9 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
     if (colon == std::string::npos || !read_uint(trim(v.substr(0, colon)), 1, 10000, &a) ||
         !read_uint(trim(v.substr(colon + 1)), 1, 10000, &b))
         return false;
-    // 4:3 to 4:1, as the file's comment says: a narrower or wider shape was
-    // read without a word, then drawn at 4:3 or 4:1 while the menu showed it.
-    if (uint64_t(a) * 3 < uint64_t(b) * 4 || uint64_t(a) > uint64_t(b) * 4) return false;
+    // As the file's comment says: a narrower or wider shape was read without a
+    // word, then drawn as another while the menu showed it.
+    if (const float shape = float(a) / float(b); shape < kNarrowestAspect || shape > kWidestAspect) return false;
     return *w = a, *h = b, true;
 }
 
@@ -380,9 +380,12 @@ void default_display(Settings& s) {
     s.aspect_h = d.aspect_h;
     s.resolution = d.resolution;
     s.hud = d.hud;
+    s.beside_pages = d.beside_pages;
+    s.open_view = d.open_view;
     s.hud_placement = d.hud_placement;
     s.hud_inset_x = d.hud_inset_x;
     s.hud_inset_y = d.hud_inset_y;
+    s.hud_size = d.hud_size;
 }
 
 void default_game(Settings& s) {
@@ -614,9 +617,10 @@ std::string settings_text(const Settings& s) {
          "# is saved there, so named, to textures/dump, once.\n"
          "texture_packs = " << on(s.texture_packs) << "\n"
          "dump_textures = " << on(s.dump_textures) << "\n"
-         "# The picture's shape, width:height: auto (the screen's own), 4:3 (the\n"
-         "# original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 4:3 to 4:1.\n"
-         "# Wider than 4:3, the game's cameras see more at the sides.\n"
+         "# The picture's shape, width:height: auto (the screen's own, or the window's),\n"
+         "# 4:3 (the original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 2:5 to\n"
+         "# 6:1. Wider than 4:3, the game's cameras see more at the sides; narrower, more\n"
+         "# above and below.\n"
          "aspect = ";
     if (s.aspect_w && s.aspect_h) o << s.aspect_w << ":" << s.aspect_h;
     else o << "auto";
@@ -631,12 +635,21 @@ std::string settings_text(const Settings& s) {
          "# the screen's edge it's nearest), middle (the 4:3 area, as on a 4:3 TV), or\n"
          "# stretched (as the game draws it).\n"
          "hud = " << (s.hud == Settings::Hud::Middle ? "middle" : s.hud == Settings::Hud::Stretched ? "stretched" : "edges") << "\n"
+         "# How much is seen at once while sailing and in battles at sea and on land:\n"
+         "# 100-150 percent of what the game shows.\n"
+         "open_view = " << s.open_view << "\n"
+         "# Beside the pages and films that keep their own shape: black, or blurred (the\n"
+         "# page itself, blurred and darker).\n"
+         "beside_pages = " << (s.beside_pages == Settings::BesidePages::Blurred ? "blurred" : "black") << "\n"
          "# The HUD's corners: original (where the game puts them) or custom (moved,\n"
          "# their size kept, to the insets below: 0-25 percent of the picture from\n"
          "# its edges, 0 against them).\n"
          "hud_placement = " << (s.hud_placement == Settings::HudPlacement::Custom ? "custom" : "original") << "\n"
          "hud_inset_x = " << s.hud_inset_x << "\n"
-         "hud_inset_y = " << s.hud_inset_y << "\n";
+         "hud_inset_y = " << s.hud_inset_y << "\n"
+         "# How large the HUD's parts at the sides and in the corners are: 50-150 percent\n"
+         "# of the game's own size.\n"
+         "hud_size = " << s.hud_size << "\n";
     o << "# The graphics card that draws, by its name as the settings menu lists it; empty:\n"
          "# the best one. From the next start.\n"
          "graphics_card = " << write_string(s.graphics_card) << "\n";
@@ -954,7 +967,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "texture_packs") ok = flag(&s.texture_packs);
             else if (key == "dump_textures") ok = flag(&s.dump_textures);
             else if (key == "aspect") {
-                expect = "auto or width:height from 4:3 to 4:1";
+                expect = "auto or width:height from 2:5 to 6:1";
                 ok = read_aspect(lv, &s.aspect_w, &s.aspect_h);
             }
             else if (key == "hud") {
@@ -963,6 +976,11 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else if (lv == "middle") s.hud = Settings::Hud::Middle;
                 else if (lv == "stretched") s.hud = Settings::Hud::Stretched;
                 else ok = false;
+            } else if (key == "beside_pages") {
+                expect = "black or blurred";
+                if (lv == "black") s.beside_pages = Settings::BesidePages::Black;
+                else if (lv == "blurred") s.beside_pages = Settings::BesidePages::Blurred;
+                else ok = false;
             } else if (key == "hud_placement") {
                 expect = "original or custom";
                 if (lv == "original") s.hud_placement = Settings::HudPlacement::Original;
@@ -970,6 +988,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else ok = false;
             } else if (key == "hud_inset_x") ok = number(0, 25, &s.hud_inset_x);
             else if (key == "hud_inset_y") ok = number(0, 25, &s.hud_inset_y);
+            else if (key == "open_view") ok = number(100, 150, &s.open_view);
+            else if (key == "hud_size") ok = number(50, 150, &s.hud_size);
             else if (key == "resolution") {
                 ok = lv == "auto" ? (s.resolution = 0, true) : number(1, 4, &s.resolution);
                 expect = "auto or 1-4";

@@ -37,18 +37,26 @@ The game goes on drawing a 4:3 picture of its own size, and the presenter shows 
 
 `host/aspect.cpp` widens the frustum when one of the last five functions above reads it, and puts it back when the function returns. Nothing else in the game knows: a mode that copies, compares or animates its camera finds what it put there. Widened are cameras of the picture's own shape: one that draws into a texture (a portrait, a shadow) isn't, but for the water's mirror image, which lies over the picture, and for the game's second drawing of its whole picture at a cut from one view to another (`0x4AB800`, 1024x1024, faded out over the new view) and for a glow (`0x4955D0`). In those the 2D goes where it does in the picture, and black stays beside a page (`GamePicture::before_draw`); the first is made at the render resolution.
 
+A picture narrower than 4:3 (5:4, an upright phone) sees as much more above and below instead, and its HUD goes to the top and the bottom. Shapes from 2:5 to 6:1 are filled; Auto is the window's own shape.
+
+`open_view` ("View at sea and in battles") makes the same frustums up to half as large again, both ways, while sailing and in battles at sea and on land (`GameView::open_scene`, told by the loops' own question for the time). A battle on land scrolls where the pointer is at the picture's own rim, not anywhere beside the plane.
+
 The 2D's cameras aren't widened. Each 2D draw gets its place by its viewport (`host/hud_layout.hpp`), so nothing is stretched, and the plane's sides are no longer a border. A place in the picture that the game asks for (`0x535B40`) is given to it in its plane's units, so what it writes beside troops or a town's way out is seen there, also past the plane's sides (`kWorldTexts`); the names of towns out of sight, which it puts at its picture's rim towards them, go to the wider picture's (`kRimText`). What the game keeps parked beside its plane isn't drawn. (A card cuts off whatever lies outside its viewport, which is the plane: a piece that reaches past it is drawn within and its viewport moved as far, `DrawPlan::slide`.)
 
-A page or a backdrop that covers the plane, as one piece or many, has black beside it, whatever the world behind it shows there: the rooms people are met in are such a backdrop behind a few things of the world, and a town is a painting that the world's own camera sees, 2% larger than its view. A plain colour from one side of the plane to the other (a fade, a film's black bars) goes from side to side of the picture. A film, or anything else drawn from a texture written over and over, keeps its shape also with "Stretched".
+A page or a backdrop that covers the plane, as one piece or many, has black beside it, whatever the world behind it shows there: the rooms people are met in are such a backdrop behind a few things of the world, and a town is a painting that the world's own camera sees, 2% larger than its view. A plain colour from one side of the plane to the other (a fade, a film's black bars) goes from side to side of the picture. A film, or anything else drawn from a texture written over and over, keeps its shape also with "Stretched". The game stretches its films over the picture without a draw (`StretchRect` at `0x4ABFDE`); `PictureRenderer::set_films` gives those copies their place. They have black bars of 40 of their 480 lines: where there is room beside a film these are cut off and the film is shown up to 1.2 times larger, unless something else is drawn on it (`host/film_bars.hpp`).
+
+`beside_pages = blurred` shows the page itself there, blurred and half as bright (`gfx/d3d9/blurred_sides.hpp`): copies through four small images.
 
 ### The HUD
 
 * **Edges**: pieces that touch form a group, by where the last frame's were. A group in the outer third goes to the picture's side with the margin it had. A panel in a corner is a group of its own with what lies on it, also where a piece from the middle reaches it. What lies on a page that covers the plane stays on it, as does all of a 2D without the world behind it, and a text that stands at a place of the world stays there. The world's first picture after a page has its HUD at the sides at once.
 * **Middle**: the plane stays in the middle.
 * **Stretched**: the plane is as wide as the picture, but for a room's backdrop or a town's painting and what is on it: the things of the world in front have to fit it, and the places to click are its.
-* **Insets**: the piece nearest to each corner goes to the distance asked for, and the rest of that corner's pieces with it.
+* **Insets**: the piece nearest to each corner goes to the distance asked for, and the rest of that corner's pieces with it; what stands by itself at the middle of a side goes to that distance too.
+* **Size**: 50-150% for what stands at a side or in a corner, which keeps to it.
+* On a phone nothing of it is under the camera or in the rounded corners (`SDL_GetWindowSafeArea`), unless it has insets of its own.
 
-The mouse goes the other way: a message's place in the picture becomes the place of the plane that is seen there, through the group under it. A place past the plane's sides is beside everything for the game's own windows; for the world it is what is seen there. A controller's pointer, which the game moves itself, stays within the plane.
+The mouse goes the other way: a message's place in the picture becomes the place of the plane that is seen there, through the group under it. A place past the plane's sides is beside everything for the game's own windows; for the world it is what is seen there. A controller's or finger's pointer is moved by the port and reaches all of the picture.
 
 ### The render resolution
 

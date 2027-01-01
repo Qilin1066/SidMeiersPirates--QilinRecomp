@@ -1,6 +1,7 @@
 #pragma once
 
 #include "d3d9_one_thread.hpp"
+#include "blurred_sides.hpp"
 #include "d3d9_renderer.hpp"
 
 #include <functional>
@@ -27,6 +28,7 @@ struct DrawPlan {
     bool spills{};   // Drawn past the sides of a viewport that is the whole picture, as far as the picture goes.
     float slide{};   // For what lies past the sides of a whole viewport, where a card cuts everything off: how far to the
                      // right, in viewports, it is drawn within, by a viewport that stands as much further left.
+    float drop{};    // The same for what lies above or below: how far down.
     bool refine{};   // A surface of the scene: more anisotropy may be used.
     bool fills_x{};  // It reaches from side to side of a viewport that is the whole picture: its border is to look as at
     bool fills_y{};  // the guest's own size, without a line of what lies beside it in its texture. And from top to bottom.
@@ -100,6 +102,9 @@ public:
     void set_textures(std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> change);
     // Whether the guest is about to draw its whole picture a second time: a target made then is scaled as the picture is.
     void set_copies(std::function<bool()> of_copy) { of_copy_ = std::move(of_copy); }
+    // Where a film goes that the guest copies over its whole picture: asked for each of its pictures. What of it lies past
+    // the picture isn't shown.
+    void set_films(std::function<PictureView(const Image&)> place) { film_ = std::move(place); }
     // For the next draw, which takes it with it.
     void plan(const DrawPlan& plan) noexcept {
         const one_thread::Use use("plan");
@@ -113,10 +118,13 @@ public:
 
     // Whether the draw goes to the guest's picture, and not to a texture.
     [[nodiscard]] bool draws_picture(const DrawCall& call) const noexcept;
-    // What is beside `view` in the picture, black.
-    void black_sides(const std::shared_ptr<Image>& picture, const PictureView& view);
+    // What is beside `view` in the picture, or above and below it, black; or what is in it, blurred.
+    void black_sides(const std::shared_ptr<Image>& picture, const PictureView& view, bool blurred = false);
     // How often the guest wrote the image's first level: a film's grows with each frame.
     [[nodiscard]] static std::uint32_t writes(const std::shared_ptr<Image>& image) noexcept;
+    // Whether the rows from one part of its height to another, 0 to 1, were black when it was last written. Known of an
+    // image that is written over and over.
+    [[nodiscard]] static bool dark(const Image& image, float from, float to) noexcept;
     // The renderer's own image, for finish_vulkan_frame.
     [[nodiscard]] static std::shared_ptr<Image> inner(const std::shared_ptr<Image>& image) noexcept;
     [[nodiscard]] static ImageView inner(const ImageView& view) noexcept { return {inner(view.image), view.level, view.face}; }
@@ -151,8 +159,9 @@ public:
     }
 
 private:
-    // The draw's place in clip space moved to the right by `viewports`. False: its program has no such constant.
-    [[nodiscard]] bool slide(float viewports);
+    // The draw's place in clip space moved to the right and down by so many viewports. False: its program has no such
+    // constant.
+    [[nodiscard]] bool slide(float right, float down);
     class Wrapped;
     struct Box;
 
@@ -184,10 +193,12 @@ private:
     float detail_{};
     std::vector<std::weak_ptr<Wrapped>> scaled_;
     std::function<bool()> of_copy_;
+    std::function<PictureView(const Image&)> film_;
     DrawCall call_; // The last draw as it was passed on: shared pointers are only counted when they change.
     std::uint32_t held_{}; // Its textures that are set, a bit each.
     std::vector<std::byte> scratch_;
     std::vector<Rect> rects_;
+    BlurredSides blurred_;
     std::vector<std::byte> slid_; // slide()'s constants.
 };
 

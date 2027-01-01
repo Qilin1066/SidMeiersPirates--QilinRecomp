@@ -3,7 +3,8 @@
 //
 // The game goes on drawing a 4:3 picture of its own size, which is shown
 // wider: so its cameras see as much more at the sides as the picture is wider
-// (Hor+), while nothing of the game's own data says so. Each camera's frustum
+// (Hor+), or above and below where it is narrower (Vert+), while nothing of
+// the game's own data says so. Each camera's frustum
 // is widened around the few functions that read it, and put back after. The
 // 2D is laid out as ever, and drawn narrower (hud_layout.hpp); the pointer
 // and what the game asks about places between its world and its 2D go through
@@ -12,6 +13,7 @@
 // Everything here runs on the thread that draws.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
@@ -38,9 +40,20 @@ public:
     void set_shape(float aspect);  // width over height; 4:3: as the game has it
     void set_hud(HudOptions::Side side);
     void set_insets(bool custom, float x, float y);
+    void set_hud_size(float size);
+    void set_clear(const Box& sides);  // what of the picture has to stay free of the HUD
     void set_even_clock(bool even) { even_clock_ = even; }
 
     float widen() const { return widen_; }
+    // How much more the cameras see across and along: one of them is 1.
+    float across() const { return std::max(widen_, 1.0f); }
+    float along() const { return 1 / std::min(widen_, 1.0f); }
+    // The loop of a battle on land asked for the time: the pointer at the picture's rim moves its view.
+    void land_battle() { scrolls_ = 2; }
+    // Sailing, or a battle at sea or on land, did: the cameras may see `more` of it, 1 as the game has it.
+    void open_scene() { opens_ = 2; }
+    void set_open_view(float more) { open_view_ = more; }
+    float view() const { return view_; }
     HudLayout& layout() { return layout_; }
     const DrawingCamera& camera() const { return camera_; }
     // The game draws its whole picture into a texture that is laid over the picture: it has to look the same.
@@ -57,7 +70,7 @@ private:
     // Words of the game's put back when the function returns.
     struct Kept {
         uint32_t function = 0, address = 0;
-        std::array<uint32_t, 2> words{};
+        std::array<uint32_t, 4> words{};
         uint32_t count = 0;
     };
     void keep(rt::Context& c, uint32_t function, uint32_t address, uint32_t count);
@@ -80,11 +93,16 @@ private:
     std::array<Kept, 16> kept_{};
     size_t kept_count_ = 0;
     uint32_t place_x_ = 0, place_y_ = 0;  // where kPlaceOf puts what it finds; 0: as the game has it
+    float more_x_ = 0, more_y_ = 0;       // what its last place had beyond whole units of the 2D
+    int scrolls_ = 0;       // a battle on land is fought (frames)
+    int opens_ = 0;         // such a scene is played (frames)
+    float open_view_ = 1, view_ = 1;  // what is asked for there, and what is in force
     int mirrors_ = 0;       // inside kReflection
     int copies_ = 0;        // inside kDissolve or kGlow
     bool moved_ = false;    // this message's place was changed: the game's copies are set to the exact one
     bool pointer_ = false;  // and it moves the pointer
     int32_t plane_x_ = 0, plane_y_ = 0;
+    int rim_x_ = 0, rim_y_ = 0;  // ... and it is at the picture's own rim
     uint32_t shift_x_ = 0, shift_y_ = 0;  // how far the last one was moved, for the wheel
     uint32_t clicks_x_ = 0, clicks_y_ = 0;
     bool stale_ = false;    // the cameras' planes are of another shape

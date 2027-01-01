@@ -34,6 +34,14 @@ struct GameHooks {
     std::function<void(platform::Settings::Hud)> hud;
     // The HUD's corners moved: inset_x and inset_y percent of the picture from its edges; not custom: where the game puts them.
     std::function<void(bool custom, uint32_t inset_x, uint32_t inset_y)> hud_placement;
+    // How much of the world the cameras see while sailing and in battles at sea and on land, in percent of the game's own.
+    std::function<void(uint32_t percent)> open_view;
+    // What is beside a page or a film that doesn't fill the picture.
+    std::function<void(platform::Settings::BesidePages)> beside_pages;
+    // How large the HUD's parts at the sides and corners are, in percent of the game's own size.
+    std::function<void(uint32_t percent)> hud_size;
+    // How much of the picture at each side is under a phone's camera or its rounded corners, fractions of it.
+    std::function<void(float left, float top, float right, float bottom)> hud_clear;
     // Pictures a second, the game's own speed unchanged: 0 as the game paces itself, below 0 as many as can be.
     std::function<void(float rate)> frame_rate;
     std::string computer;  // "Windows 11, <processor>, 16 threads, 32768 MB of memory", for a report
@@ -96,7 +104,7 @@ inline gfx::Picture picture_of(const platform::Settings& s, const GameHooks& hoo
     p.sepia = float(s.sepia) / 100.0f;
     p.sharpening = float(s.sharpening) / 100.0f;
     const float own = float(std::max(hooks.width, 1u)) / float(std::max(hooks.height, 1u));
-    p.aspect = hooks.aspect ? std::clamp(platform::aspect_ratio(s, screen_aspect > 0 ? screen_aspect : own), 4.0f / 3.0f, 4.0f) : own;
+    p.aspect = hooks.aspect ? std::clamp(platform::aspect_ratio(s, screen_aspect > 0 ? screen_aspect : own), platform::kNarrowestAspect, platform::kWidestAspect) : own;
     return p;
 }
 
@@ -114,6 +122,9 @@ inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, 
     }
     if (hooks.hud) hooks.hud(s.hud);
     if (hooks.hud_placement) hooks.hud_placement(s.hud_placement == platform::Settings::HudPlacement::Custom, s.hud_inset_x, s.hud_inset_y);
+    if (hooks.open_view) hooks.open_view(s.open_view);
+    if (hooks.beside_pages) hooks.beside_pages(s.beside_pages);
+    if (hooks.hud_size) hooks.hud_size(s.hud_size);
     if (hooks.frame_rate) {
         using Rate = platform::Settings::FrameRate;
         const Rate rate = saving ? platform::Settings::saving_rate(s.frame_rate, s.frame_rate_limit) : s.frame_rate;

@@ -148,7 +148,8 @@ struct Settings {
     bool texture_packs = true;
     bool dump_textures = false;
     // The picture's shape, width:height: 4:3 the original, wider ones show more
-    // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape.
+    // at the sides, narrower ones above and below (kNarrowestAspect to
+    // kWidestAspect); 0:0 is "auto", the shape of the screen or the window.
     uint32_t aspect_w = 0, aspect_h = 0;
     // The render resolution, in multiples of the game's own lines (1-4; its
     // width follows the picture's shape); 0 is "auto", the window's size.
@@ -156,10 +157,15 @@ struct Settings {
     // The HUD where the picture is wider than 4:3 (the game stretches it with
     // its frame): at the screen's edges, in the middle 4:3, or stretched.
     enum class Hud : uint8_t { Edges, Middle, Stretched } hud = Hud::Edges;
+    // How much the cameras see while sailing and in battles at sea and on land, in percent of the game's own, 100-150.
+    uint32_t open_view = 100;
+    // Beside the pages and films that keep their own shape: black, or the page itself, blurred and darker.
+    enum class BesidePages : uint8_t { Black, Blurred } beside_pages = BesidePages::Black;
     // The HUD's corners: where the game puts them, or moved (without changing
     // their size) to the insets below from the screen's edges (0: against them).
     enum class HudPlacement : uint8_t { Original, Custom } hud_placement = HudPlacement::Original;
     uint32_t hud_inset_x = 0, hud_inset_y = 0;  // percentages of the framebuffer, 0-25
+    uint32_t hud_size = 100;  // percent of the game's own, 50-150: what stands at the sides and in the corners
     // [controls]
     bool rumble = true;
     uint32_t rumble_strength = 100;    // the motors at this percentage of what the game asks for, 0-100
@@ -266,6 +272,8 @@ inline float fsr3_ratio(Settings::Fsr3 f) {
 }
 // The shape asked for: width over height, or `screen` (the screen's own) for auto.
 float aspect_ratio(const Settings& s, float screen);
+// From a phone held upright to three wide screens side by side.
+inline constexpr float kNarrowestAspect = 0.4f, kWidestAspect = 6.0f;
 // The render resolution's scale across and down, for a picture `aspect` wide
 // shown `shown_lines` high (auto rounds to the nearest whole multiple of the game's own `lines`).
 void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uint32_t* x, uint32_t* y, uint32_t lines = 480);

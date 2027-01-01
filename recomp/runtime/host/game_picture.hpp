@@ -106,6 +106,7 @@ private:
     pirates::d3d9::ImageView step_color_;
     std::shared_ptr<pirates::d3d9::Image> step_depth_;
     std::optional<pirates::d3d9::PictureView> sides_;  // black beside that
+    bool blurred_sides_ = false;                       // ... or the page itself, blurred
     // The texture the game drew its picture into again, and where black goes beside what it shows.
     pirates::d3d9::ImageView copy_;
     std::optional<View> copy_sides_;

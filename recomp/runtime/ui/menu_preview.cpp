@@ -181,6 +181,9 @@ int main(int argc, char** argv) {
         hooks.aspect = [](float) {};
         hooks.resolution = [](uint32_t, uint32_t) {};
         hooks.hud = [](platform::Settings::Hud) {};
+        hooks.beside_pages = [](platform::Settings::BesidePages) {};
+        hooks.open_view = [](uint32_t) {};
+        hooks.hud_size = [](uint32_t) {};
         hooks.hud_placement = [](bool, uint32_t, uint32_t) {};
         hooks.frame_rate = [](float) {};
         hooks.anisotropy = [](uint32_t) {};

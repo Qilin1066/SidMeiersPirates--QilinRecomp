@@ -20,6 +20,7 @@
 #include "data_folder.hpp"
 #include "game_events.hpp"
 #include "host.hpp"
+#include "hud_layout.hpp"
 #include "input_script.hpp"
 #include "kept_report.hpp"
 #include "log.hpp"
@@ -87,6 +88,7 @@ struct Shell {
     clock::Clock::time_point next_frame{};
     float rate = 0;                   // frame_rate's: 0 the game's own, below 0 unlimited
     uint32_t seen_w = 0, seen_h = 0;  // the window as the settings were last applied to it
+    Box seen_safe{0, 0, 1, 1};        // and what of it nothing covers
     float seen_refresh = 0;
     bool saving = false, resting = false;  // on the battery, too hot; behind another window (Settings::rest_away)
     double target = 0;                     // the pictures a second asked for, as ease_card last saw it
@@ -153,6 +155,16 @@ void follow_rate([[maybe_unused]] bool away = false) {
 #endif
 }
 
+// What of the window no camera, rounded corner or strip for gestures covers, fractions of it.
+Box safe_area(const platform::Window& window) {
+    SDL_Rect safe{};
+    int w = 0, h = 0;
+    if (!SDL_GetWindowSize(window.sdl(), &w, &h) || w <= 0 || h <= 0 || !SDL_GetWindowSafeArea(window.sdl(), &safe) || safe.w <= 0 || safe.h <= 0)
+        return {0, 0, 1, 1};
+    const auto part = [](int at, int of) { return float(at) / float(of); };
+    return {part(safe.x, w), part(safe.y, h), part(safe.x + safe.w, w), part(safe.y + safe.h, h)};
+}
+
 void apply_settings() {
     const platform::Settings& s = g->settings;
     g->game.set_keys(s.keys);
@@ -182,6 +194,9 @@ void apply_settings() {
     g->window->request_even_refresh(s.even_refresh());
     g->window->pixel_size(&g->seen_w, &g->seen_h);
     g->seen_refresh = g->window->refresh_rate();
+    // (In full screen the screen's own; a window of another shape is filled as well.)
+    const float shape = g->seen_w && g->seen_h ? float(g->seen_w) / float(g->seen_h) : g->window->screen_aspect();
+    g->presenter->set_picture(ui::picture_of(s, g->hooks, shape));  // (how large it is shown follows its shape)
     const auto shown = g->presenter->shown(g->seen_w, g->seen_h);
     const uint32_t lines = shown.height ? shown.height : g->seen_h;
     // What a slow card is spared, of what the player left to the computer.
@@ -196,7 +211,16 @@ void apply_settings() {
         platform::resolution_scale(s, 4.0f / 3.0f, lines, &x, &y, g->hooks.height);
         eased.resolution = y > g->ease.less() ? y - g->ease.less() : 1;
     }
-    ui::apply_settings(eased, g->hooks, *g->presenter, g->window->screen_aspect(), lines, g->seen_refresh, g->saving);
+    if (g->hooks.hud_clear) {
+        // A phone's camera or its rounded corners, where the picture reaches there.
+        const auto& safe = g->seen_safe = safe_area(*g->window);
+        const auto part = [](float covered, uint32_t of) { return of ? std::max(covered, 0.0f) / float(of) : 0.0f; };
+        const float w = float(g->seen_w), h = float(g->seen_h), x = float(shown.x), y = float(shown.y);
+        g->hooks.hud_clear(part(safe.left * w - x, shown.width), part(safe.top * h - y, shown.height),
+                           part((1 - safe.right) * w - (w - x - float(shown.width)), shown.width),
+                           part((1 - safe.bottom) * h - (h - y - float(shown.height)), shown.height));
+    }
+    ui::apply_settings(eased, g->hooks, *g->presenter, shape, lines, g->seen_refresh, g->saving);
     follow_rate();
 }
 
@@ -240,7 +264,8 @@ void follow_window() {
     g->window->pixel_size(&w, &h);
     const bool saving = g->window->saves_power() || g->window->hot() || (g->settings.spare_battery && g->window->on_battery());
     const bool resting = g->settings.rest_away && !g->focused && has_player();
-    if (w == g->seen_w && h == g->seen_h && saving == g->saving && resting == g->resting && g->window->refresh_rate() == g->seen_refresh) return;
+    if (w == g->seen_w && h == g->seen_h && saving == g->saving && resting == g->resting && g->window->refresh_rate() == g->seen_refresh &&
+        safe_area(*g->window) == g->seen_safe) return;
     if (g->saving && !saving) g->ease.restart();  // (cooled down, or charged: it may manage again)
     g->saving = saving, g->resting = resting;
     apply_settings();

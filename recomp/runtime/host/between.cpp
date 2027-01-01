@@ -32,8 +32,9 @@ constexpr double kPlaceRounding = 1e-6;     // of how far away the places are
 constexpr float kFarJump = 0.25f;           // of the way to the camera
 constexpr float kPlaneJump = 40;            // of the 2D's units
 constexpr float kTextureStep = 0.25f;       // further a texture's place doesn't go in a step: it has wrapped
-constexpr uint32_t kFloat2 = 1, kFloat3 = 2, kFloat4 = 3;  // D3DDECLTYPE
-constexpr uint8_t kPosition = 0, kNormal = 3, kTexcoord = 7, kTexcoords = 8;  // attribute_location
+constexpr float kLabelStep = 0.004f;        // of the picture: what stands between two of the game's own units goes on by less
+constexpr uint32_t kFloat2 = 1, kFloat3 = 2, kFloat4 = 3, kColour = 4;  // D3DDECLTYPE
+constexpr uint8_t kPosition = 0, kNormal = 3, kColours = 5, kTexcoord = 7, kTexcoords = 8;  // attribute_location
 
 float float_at(const std::byte* at) {
     float v;
@@ -83,6 +84,20 @@ void mix_texture_matrix(std::byte* out, const std::byte* old, const std::byte* n
         const float a = float_at(old + k), b = float_at(now + k);
         const float turns = std::abs(b - a) > 0.5f ? std::round(b - a) : 0.0f;
         put_float(out + k, mixed(a + turns, b, at));
+    }
+}
+
+// Where a piece of the 2D goes, on its way from one place between the game's units to the next. Any further is a jump, to
+// another side of the picture.
+d3d9::PictureView between(const d3d9::PictureView& a, const d3d9::PictureView& b, float at) {
+    if (a.width != b.width || a.height != b.height || std::abs(a.x - b.x) > kLabelStep || std::abs(a.y - b.y) > kLabelStep) return b;
+    return {mixed(a.x, b.x, at), mixed(a.y, b.y, at), b.width, b.height};
+}
+// A D3DCOLOR's four parts.
+void mix_colour(std::byte* out, const std::byte* old, const std::byte* now, float at) {
+    for (size_t k = 0; k < 4; ++k) {
+        const float a = float(std::to_integer<uint32_t>(old[k])), b = float(std::to_integer<uint32_t>(now[k]));
+        out[k] = std::byte(uint8_t(std::clamp(mixed(a, b, at) + 0.5f, 0.0f, 255.0f)));
     }
 }
 
@@ -732,6 +747,16 @@ void Between::mix_vertices(const Op& op, const Op& old, float at) {
             put_float(mixed_.data() + byte, mixed(float_at(was.bytes.data() + byte), float_at(stream.bytes.data() + byte), at));
         }
     };
+    const auto colours = [&](size_t first, size_t count) {
+        for (const auto& e : op.call.elements) {
+            if (e.stream != place->stream || e.type != kColour || e.location < kColours || e.location >= kTexcoord) continue;
+            if (!holds(op.call, e, vertices, 4) || !holds(old.call, e, vertices, 4)) continue;
+            for (size_t k = first; k < first + count; ++k) {
+                const size_t byte = k * stream.stride + e.offset;
+                mix_colour(mixed_.data() + byte, was.bytes.data() + byte, stream.bytes.data() + byte, at);
+            }
+        }
+    };
     if (op.vertices == Vertices::Quads) {
         const auto middle = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
             return std::array<float, 3>{(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2};
@@ -742,6 +767,7 @@ void Between::mix_vertices(const Op& op, const Op& old, float at) {
             const float size = distance(b0, b2), before = distance(a0, a2);
             // Another particle has this one's place now: too far away, or of another size.
             if (!(distance(middle(a0, a2), middle(b0, b2)) <= 2 * size) || before < 0.5f * size || before > 2 * size) continue;
+            colours(quad, 4);
             // Each corner goes round the middle: a quad that turns doesn't shrink on the way.
             const auto m0 = middle(a0, a2), m1 = middle(b0, b2);
             for (size_t k = 0; k < 4; ++k) {
@@ -763,6 +789,7 @@ void Between::mix_vertices(const Op& op, const Op& old, float at) {
         }
         return;
     }
+    colours(0, vertices);
     for (const auto& e : op.call.elements) {
         if (e.stream != place->stream) continue;
         const bool texture = e.location >= kTexcoord && e.location < kTexcoord + kTexcoords && e.type == kFloat2;
@@ -811,7 +838,10 @@ uint32_t Between::run(Step& step, float at, bool textures_only) {
             static constexpr Mat kNone{};
             before_(op.facts, op.call, camera ? clip_at(*camera, op.camera, at) : kNone);
         }
-        inner_->plan(op.facts.plan);
+        auto plan = op.facts.plan;
+        if (!whole && op.facts.kind == Kind::Plane && op.partner >= 0 && op.mix != Mix::Alone)
+            plan.view = between(old.ops[size_t(op.partner)].facts.plan.view, plan.view, at);
+        inner_->plan(plan);
         // (Its own again whatever happens: a draw may throw, and the next picture starts from these.)
         struct Kept {
             d3d9::DrawCall& call;

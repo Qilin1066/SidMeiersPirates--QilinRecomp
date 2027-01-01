@@ -13,6 +13,7 @@
 
 #include "aspect.hpp"
 #include "d3d9_picture_renderer.hpp"
+#include "film_bars.hpp"
 #include "d3d9_program_keys.hpp"
 #include "game_addresses.hpp"
 #include "game_repairs.hpp"
@@ -212,6 +213,59 @@ void layout() {
     }
 }
 
+// Upright pictures, names between whole units, the HUD's size, what a phone covers, and films without their bars.
+void shapes() {
+    const Box top{0.02f, 0.03f, 0.2f, 0.1f}, bottom{0.8f, 0.9f, 0.98f, 0.97f}, side{0.9f, 0.45f, 0.98f, 0.55f}, centre{0.4f, 0.45f, 0.6f, 0.55f};
+    HudLayout l;
+    HudOptions o;
+    const auto settle = [&] {
+        l.set(o);
+        for (int k = 0; k < 2; ++k) {
+            l.next_frame(), l.world();
+            for (const Box& b : {top, bottom, side, centre}) (void)l.place(b, Piece::Part);
+        }
+        l.next_frame(), l.world();
+    };
+    o.widen = 0.5f;
+    settle();
+    View v = *l.place(top, Piece::Part);
+    CHECK(near(v.width, 1) && near(v.height, 0.5f) && near(v.x, 0) && near(v.y, 0));
+    CHECK(near(l.place(bottom, Piece::Part)->y, 0.5f) && near(l.place(centre, Piece::Part)->y, 0.25f));
+    CHECK(near(l.to_plane(0.5f, 0.5f).second, 0.5f) && near(l.to_plane(0.1f, 0.03f).second, 0.06f));
+    CHECK(!l.place(Box{0.4f, 1.02f, 0.5f, 1.1f}, Piece::Part));
+    // A name over troops, part of a unit further than the game put it: only where the picture has pixels there.
+    o.widen = 1.5f;
+    settle();
+    for (const bool fine : {false, true}) {
+        l.set_fine(fine);
+        l.label(0.5f, 0.3f, HudLayout::Anchor::Middle, 0.001f, 0.001f);
+        v = *l.place(Box{0.45f, 0.29f, 0.55f, 0.32f}, Piece::Part);
+        CHECK((v.y > 0) == fine && (v.x > 0.5f - 0.5f / 1.5f) == fine);
+        l.next_frame(), l.world();
+    }
+    // Smaller, each part towards its corner; what stands in the middle keeps its size.
+    o.size = 0.5f;
+    settle();
+    v = *l.place(bottom, Piece::Part);
+    CHECK(near(v.height, 0.5f) && near(v.y + v.height, 1) && near(v.x + v.width, 1));
+    CHECK(near(l.place(centre, Piece::Part)->height, 1));
+    o = {.widen = 1.5f, .clear = {0.1f, 0, 0.1f, 0}};
+    settle();
+    CHECK(near(l.place(top, Piece::Part)->x + top.left / 1.5f, 0.1f) && near(l.place(centre, Piece::Part)->x, 0.5f - 0.5f / 1.5f));
+    CHECK(near(l.place(side, Piece::Part)->x + side.right / 1.5f, 0.9f));
+    // A film fills more of a wide picture without its bars, until something else is drawn on it.
+    const Box all{0, 0, 1, 1};
+    l.next_frame();
+    v = *l.place(all, Piece::BarredFilm);
+    CHECK(near(v.width, 1.2f / 1.5f) && near(v.height, 1.2f) && l.kept() == v);
+    CHECK(near(l.place(all, Piece::Film)->height, 1));
+    l.next_frame();
+    (void)l.place(all, Piece::BarredFilm);
+    (void)l.place(centre, Piece::Part);
+    l.next_frame();
+    CHECK(near(l.place(all, Piece::BarredFilm)->height, 1));
+}
+
 float ldf(const rt::Context& c, uint32_t a) { return std::bit_cast<float>(ld32(c, a)); }
 void stf(rt::Context& c, uint32_t a, float v) { st32(c, a, std::bit_cast<uint32_t>(v)); }
 void frustum(rt::Context& c, uint32_t a, float right, float top) {
@@ -373,6 +427,20 @@ void cameras() {
     set_camera(lens);
     CHECK(ldf(c, lens + 4) == 0.8f && g.widen() == 1);
     g.after(c, at::kSetCamera);
+    // More of the sea: both ways, the 2D as it is, and over two frames after the last of its steps.
+    st32(c, target + at::kTargetWidth, 800);
+    g.set_open_view(1.25f);
+    g.open_scene(), g.after(c, at::kClock);
+    set_camera(lens);
+    CHECK(near(ldf(c, lens + 4), 1) && near(ldf(c, lens + 8), 0.75f));
+    g.after(c, at::kSetCamera);
+    CHECK(ldf(c, lens + 4) == 0.8f);
+    set_camera(plane + at::kCameraFrustum);
+    CHECK(ldf(c, plane + at::kCameraFrustum + 4) == 0.5f);
+    g.after(c, at::kSetCamera);
+    g.after(c, at::kClock), g.after(c, at::kClock);
+    CHECK(g.view() == 1);
+    g.set_open_view(1);
     repairs(c);
 }
 
@@ -522,6 +590,19 @@ void renderer() {
     const auto other = r.create_image({.width = 256, .height = 256, .format = 22, .render_target = true});
     CHECK(inner.made.width == 512 && inner.made.height == 768 && other->description().width == 256);  // (as fine as the picture)
     CHECK(r.copy_image({color}, whole, {other}, {0, 0, 256, 256}, d3d9::CopyFilter::linear) == 0 && inner.copied[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.copied[1] == d3d9::Rect{0, 0, 512, 768});
+    // A film copied over the whole picture, at its own shape and its bars cut off; any other copy as it is.
+    const auto film = r.create_image({.width = 640, .height = 480, .format = 22});
+    std::vector<std::byte> lines(640 * 480 * 4, std::byte{200});
+    std::fill_n(lines.begin(), 640 * 40 * 4, std::byte{});
+    std::fill_n(lines.end() - 640 * 40 * 4, 640 * 40 * 4, std::byte{});
+    for (int k = 0; k < 2; ++k) CHECK(r.write_image({film}, {.width = 640, .height = 480}, lines, 2560, 2560 * 480) == 0);
+    CHECK(barred(*film) && d3d9::PictureRenderer::dark(*film, 0, 0.08f) && !d3d9::PictureRenderer::dark(*film, 0, 0.1f));
+    r.set_films([](const d3d9::Image&) { return d3d9::PictureView{0.25f, -0.1f, 0.5f, 1.2f}; });
+    const d3d9::Rect all{0, 0, 640, 480};
+    CHECK(r.copy_image({film}, all, {color}, whole, d3d9::CopyFilter::linear) == 0);
+    CHECK(inner.copied[0] == d3d9::Rect{0, 40, 640, 440} && inner.copied[1] == d3d9::Rect{400, 0, 1200, 1800});
+    CHECK(r.copy_image({film}, all, {color}, {0, 0, 400, 300}, d3d9::CopyFilter::linear) == 0 && inner.copied[1] == d3d9::Rect{0, 0, 800, 900});
+    r.set_films(nullptr);
     // The picture drawn a second time into a texture, its 2D where it is in the picture: a small one, and one
     // made for that; both are scaled as the picture is and stay out of FSR 3's scene.
     d3d9::DrawCall again = c;
@@ -641,6 +722,7 @@ int main() {
     packs();
     levels();
     layout();
+    shapes();
     motion();
     pixels();
     renderer();

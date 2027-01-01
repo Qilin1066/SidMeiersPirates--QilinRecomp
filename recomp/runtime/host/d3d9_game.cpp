@@ -171,6 +171,7 @@ struct Game {
     uint32_t drawn_live = 0;         // steps to leave alone, after one that couldn't be kept
     clock::Clock::time_point waited{}, step_began{};  // when that wait was over last; the same of the step before
     clock::Clock::time_point asked{};                // when it last began
+    uint32_t step = 31;              // how long the steps of the loop that waited are, in ms
     double cost = 1;                 // of a picture, in ms
     double showing = 0.3;            // of it what stays this thread's where the picture is drawn beside it
     bool drawing = false;            // one is being drawn so, or waits to be shown
@@ -244,13 +245,13 @@ void dump(Game& g) {
 }
 
 // ---- Pictures between two steps
-// Four of the game's loops wait until a step's time is over, 2 ms at a time. The pictures between are made in that
+// Some of the game's loops wait until a step's time is over, 2 ms at a time or asking for the time alone. The pictures between are made in that
 // wait, by the same thread, which has nothing else to do; those the game has no time for are drawn beside it while it
 // goes on. The game's own clock and its step stay as they are: where there is no second thread for it, a picture that
 // would take longer than is left of the step is put off until the game's next frame is there.
-bool wants_between() {
+bool wants_between(const Game& g) {
     const float rate = game_picture().rate();
-    return rate != 0 && (rate < 0 || rate > 1000.0f / float(game::at::kStepWaits[0].step) + 1) && g_options.present_between;
+    return rate != 0 && (rate < 0 || rate > 1000.0f / float(g.step) + 1) && g_options.present_between;
 }
 
 // (Soon taken for more, slowly for less.)
@@ -312,7 +313,7 @@ void begin_beside(Game& g, clock::Clock::time_point now) {
 
 // Whether the step that begins needs its time for itself. A game's thread with time to spare draws the picture at once:
 // beside it, a picture is shown when the game comes round to it. (Virtual time has no later.)
-bool step_is_long(const Game& g) { return clock::is_virtual() || g.work + g.cost > double(comfort::step_ms(game::at::kStepWaits[0].step)) / 4; }
+bool step_is_long(const Game& g) { return clock::is_virtual() || g.work + g.cost > double(comfort::step_ms(g.step)) / 4; }
 
 // A picture due while the game draws its next step, if the step has the time.
 void while_drawing() {
@@ -329,7 +330,7 @@ void while_drawing() {
         const double spent = ms_between(g->waited, now);
         const double left = std::max(g->work - (spent - g->pictures_ms), 0.0);
         const double until = beside ? std::max(left, g->cost) + g->showing : left + g->cost;
-        if (spent + until > double(comfort::step_ms(game::at::kStepWaits[0].step)) - 2) return;
+        if (spent + until > double(comfort::step_ms(g->step)) - 2) return;
     }
     if (!beside) return show_between(*g, g->between.at(g->between.moment(now)));
     begin_beside(*g, now);
@@ -340,39 +341,20 @@ const game::at::StepWait* step_wait(const rt::Context& c, uint32_t game::at::Ste
     const auto* const site = std::ranges::find(game::at::kStepWaits, ld32(c, c.esp), place);
     return site == std::ranges::end(game::at::kStepWaits) ? nullptr : site;
 }
-
-// Each of those loops asks for the time, also where the step has taken all of it and there is nothing to wait for.
-void step_asked(rt::Context& c) {
-    comfort::time_asked(c);
-    if (!step_wait(c, &game::at::StepWait::asked)) return;
-    Game& g = *g_game;
-    const auto now = clock::now();
-    g.stepped = true;
-    if (!std::exchange(g.began, true)) {
-        g.step_began = g.waited;
-        const double length = ms_between(std::exchange(g.asked, now), now);
-        if (g_options.times && length < 500) g.times.lengths.push_back(float(length));  // (longer: another scene between)
-        g.work += (std::clamp(ms_between(g.step_began, now) - g.pictures_ms, 0.0, 40.0) - g.work) / 8;
-    }
-    g.pictures_ms = 0;
-    g.waited = now;
+// The same for a loop that asks for the time over and over, and never sleeps.
+const game::at::StepWait* polled_wait(const rt::Context& c) {
+    if (!g_game || !sched::on_main_thread()) return nullptr;
+    const auto* const site = std::ranges::find(game::at::kPolledWaits, ld32(c, c.esp), &game::at::StepWait::asked);
+    return site == std::ranges::end(game::at::kPolledWaits) ? nullptr : site;
 }
 
-// Also in any other sleep of the game's during such a step: it takes 20 ms in the middle of each while it has something
-// to load (0x4D147F). That one is to last no longer than asked for, so its pictures have to be done by its end.
-bool wait_for_step(rt::Context& c, uint32_t ms) {
-    if (!g_game || !sched::on_main_thread()) return false;
-    const auto* const site = step_wait(c, &game::at::StepWait::slept);
-    if (!game_picture().keeps_steps() || g_game->presenter->lost()) return false;
-    if (!site && (ms < 2 || ms > 1000 || !game_picture().two_steps())) return false;
-    Game& g = *g_game;
+// The pictures due until `end`, made; `over`: when the game's step is.
+void pictures_until(Game& g, clock::Clock::time_point end, clock::Clock::time_point over) {
     using std::chrono::milliseconds;
-    const auto end = clock::now() + milliseconds(ms), over = site ? g.step_began + milliseconds(comfort::step_ms(site->step)) : end;
-    const double pictures_ms = g.pictures_ms;
     // (One begun late in the step may take longer than the step: the game goes on then, and doesn't wait for it.)
     while (g.drawing && !clock::is_virtual() && !game_picture().between_drawn()) {
         const auto now = clock::now();
-        if (now >= end) return true;
+        if (now >= end) return;
         sched::sleep_until(std::min(end, now + milliseconds(1)));
     }
     show_drawn(g);
@@ -391,8 +373,50 @@ bool wait_for_step(rt::Context& c, uint32_t ms) {
         }
         show_between(g, g.between.at(g.between.moment(clock::now())));
     }
-    if (!site) g.pictures_ms = pictures_ms;  // (the sleep takes its time with and without them)
     if (clock::now() < end) sched::sleep_until(end);
+}
+
+// Each of those loops asks for the time, also where the step has taken all of it and there is nothing to wait for.
+void step_asked(rt::Context& c) {
+    comfort::time_asked(c);
+    const auto* const polled = polled_wait(c);
+    const auto* const site = polled ? polled : step_wait(c, &game::at::StepWait::asked);
+    if (!site) return;
+    Game& g = *g_game;
+    const auto now = clock::now();
+    g.stepped = true, g.step = site->step;
+    if (site->asked == game::at::kStepWaits[2].asked) game_view().land_battle();
+    for (const int open : {0, 2, 4})
+        if (site->asked == game::at::kStepWaits[open].asked) game_view().open_scene();
+    const bool first = !std::exchange(g.began, true);
+    if (first) {
+        g.step_began = g.waited;
+        const double length = ms_between(std::exchange(g.asked, now), now);
+        if (g_options.times && length < 500) g.times.lengths.push_back(float(length));  // (longer: another scene between)
+        g.work += (std::clamp(ms_between(g.step_began, now) - g.pictures_ms, 0.0, 40.0) - g.work) / 8;
+    }
+    if (first && polled && game_picture().keeps_steps() && game_picture().two_steps() && !g.presenter->lost()) {
+        // (To the last millisecond, which the game finds by itself: its steps are as long as ever.)
+        const auto over = g.step_began + std::chrono::milliseconds(site->step);
+        if (const auto end = over - std::chrono::milliseconds(1); end > now) pictures_until(g, end, over);
+    }
+    g.pictures_ms = 0;
+    g.waited = clock::now();
+}
+
+// Also in any other sleep of the game's during such a step: it takes 20 ms in the middle of each while it has something
+// to load (0x4D147F). That one is to last no longer than asked for, so its pictures have to be done by its end.
+bool wait_for_step(rt::Context& c, uint32_t ms) {
+    if (!g_game || !sched::on_main_thread()) return false;
+    const auto* const site = step_wait(c, &game::at::StepWait::slept);
+    if (!game_picture().keeps_steps() || g_game->presenter->lost()) return false;
+    if (!site && (ms < 2 || ms > 1000 || !game_picture().two_steps())) return false;
+    Game& g = *g_game;
+    using std::chrono::milliseconds;
+    const auto end = clock::now() + milliseconds(ms), over = site ? g.step_began + milliseconds(comfort::step_ms(site->step)) : end;
+    const double pictures_ms = g.pictures_ms;
+    pictures_until(g, end, over);
+    if (!site) g.pictures_ms = pictures_ms;  // (the sleep takes its time with and without them)
     return true;
 }
 
@@ -409,7 +433,7 @@ bool step_over(Game& g, const d3d9::FinishedFrame& frame) {
     g.between.set_rate(game_picture().rate());
     g.between.step(game_view().clocked(), now);
     // (The loop has ended, or this is its first step: as it is, now.)
-    const bool goes_on = std::exchange(g.stepped, false) && wants_between();
+    const bool goes_on = std::exchange(g.stepped, false) && wants_between(g);
     bool beside = false;
     g.began = false;
     if (!goes_on || !game_picture().two_steps()) show_between(g, 1);
@@ -478,7 +502,7 @@ bool show(Game& g, const d3d9::FinishedFrame& frame) {
     dump(g);
     if (g.drawn_live) --g.drawn_live;
     g.began = false;
-    if (std::exchange(g.stepped, false) && wants_between() && !g.drawn_live) {
+    if (std::exchange(g.stepped, false) && wants_between(g) && !g.drawn_live) {
         g.pictures_ms = 0;
         game_picture().keep_steps(true);
     }

@@ -70,7 +70,7 @@ With Shift, F1, F3, F9, F11 and F12 reach the game (Shift+F11 is its Quest Log).
 
 All in the F1 menu, in English, German, French, Spanish or Italian, and kept in `pirates.ini`. Everything is at the original's values until you change it, and **Compare with the original picture** shows the difference.
 
-- **Display:** full screen or a window; 4:3, 16:10, 16:9, 21:9, 32:9 or the window's own shape, with the cameras seeing more at the sides; where the HUD goes on a wide picture; the resolution the game is drawn at; anisotropic filtering; SMAA, AMD FSR 1 and FSR 3 with frame generation; scanlines; vsync, low latency and the frame rate; texture packs.
+- **Display:** full screen or a window; any shape from an upright phone's to three screens in a row, with the cameras seeing more at the sides or above and below; where the HUD goes and how large it is; a wider view at sea and in battles; the resolution the game is drawn at; anisotropic filtering; SMAA, AMD FSR 1 and FSR 3 with frame generation; scanlines; vsync, low latency and the frame rate; texture packs.
 - **Controls:** other keys for each control, rumble, dead zone, sensitivity and pointer speed, the controls on a touch screen.
 - **Game:** the volume and balance, mono, a night mode, muting and pausing by itself.
 

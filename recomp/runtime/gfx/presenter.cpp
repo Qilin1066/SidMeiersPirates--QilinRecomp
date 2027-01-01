@@ -2329,7 +2329,7 @@ void VulkanPresenter::fit(uint64_t sw, uint64_t sh, int32_t* dx, int32_t* dy, ui
     // 1.778: a line was missing on every 16:9 screen, a blended row at the
     // bottom, and 2560x1440's 1439 left room for only twice the 480 lines.)
     const uint64_t fh = config_.height;
-    const double aspect = double(std::clamp(picture_.aspect, 0.5f, 4.0f));
+    const double aspect = double(std::clamp(picture_.aspect, 0.4f, 6.0f));
     uint64_t w = sw, h = sh;
     if (picture_.scaling != Picture::Scaling::Stretch) {
         const uint64_t whole = std::max<uint64_t>(1, uint64_t(std::llround(double(sh) * aspect)));

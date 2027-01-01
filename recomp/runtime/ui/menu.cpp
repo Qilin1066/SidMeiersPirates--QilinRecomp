@@ -1388,8 +1388,8 @@ void Menu::aspect_combo() {
         const char* name;
     };
     static const Shape kShapes[] = {
-        {0, 0, "Auto (the screen's shape)"}, {4, 3, "4:3 (the original)"}, {16, 10, "16:10"},
-        {16, 9, "16:9"}, {64, 27, "21:9 ultrawide"}, {32, 9, "32:9 super ultrawide"},
+        {0, 0, "Auto (the screen's shape)"}, {4, 3, "4:3 (the original)"}, {5, 4, "5:4"}, {3, 2, "3:2"}, {16, 10, "16:10"},
+        {16, 9, "16:9"}, {64, 27, "21:9 ultrawide"}, {32, 9, "32:9 super ultrawide"}, {48, 9, "48:9"},
     };
     std::string current = std::to_string(s_.aspect_w) + ":" + std::to_string(s_.aspect_h);
     for (const Shape& k : kShapes)
@@ -1425,6 +1425,21 @@ void Menu::aspect_combo() {
         resets(&platform::Settings::hud);
     }
     waited(bool(hooks_.hud));
+    waits(bool(hooks_.open_view));
+    {
+        int view = int(s_.open_view);
+        if (ImGui::SliderInt("View at sea and in battles", &view, 100, 150, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.open_view = uint32_t(view), changed();
+        resets(&platform::Settings::open_view);
+    }
+    waited(bool(hooks_.open_view));
+    waits(bool(hooks_.beside_pages));
+    {
+        static const char* const kBeside[] = {"Black", "The page itself, blurred"};
+        int beside = int(s_.beside_pages);
+        if (list("Beside pages and films", &beside, kBeside, 2)) s_.beside_pages = platform::Settings::BesidePages(beside), changed();
+        resets(&platform::Settings::beside_pages);
+    }
+    waited(bool(hooks_.beside_pages));
     waits(bool(hooks_.resolution));
     if (begin_list("Render resolution", names[std::min<uint32_t>(s_.resolution, 4)].c_str())) {
         for (uint32_t k = 0; k <= 4; ++k)
@@ -1667,7 +1682,11 @@ void Menu::display_page() {
             if (ImGui::SliderInt("Horizontal inset", &x, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_x = uint32_t(x), changed();
             if (ImGui::SliderInt("Vertical inset", &y, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_y = uint32_t(y), changed();
         }
+        int size = int(s_.hud_size);
+        if (ImGui::SliderInt("HUD size", &size, 50, 150, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_size = uint32_t(size), changed();
+        resets(&platform::Settings::hud_size);
         if (ImGui::Button("HUD back to the original")) {
+            s_.hud_size = 100;
             s_.hud_placement = platform::Settings::HudPlacement::Original;
             s_.hud_inset_x = s_.hud_inset_y = 0;
             changed();

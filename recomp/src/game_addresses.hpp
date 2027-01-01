@@ -48,6 +48,7 @@ inline constexpr uint32_t kClickX = 0x86C33C, kClickY = 0x86C340;
 // kUnseenPlace whether a guard could be seen to appear.
 inline constexpr uint32_t kPlaceOf = 0x535B40, kUnseenPlace = 0x48BE7C;
 inline constexpr uint32_t kLayoutToWorld = 0x4AE900;  // (x, y, &x, &y): and the ground under a place in the 2D
+inline constexpr uint32_t kLandPointer = 0x439A56;    // where that returns to for the pointer in a battle on land
 // (text, x, y, size, colour, alignment, -1, 0): a text at a place in the 2D. Where the calls return to that write beside
 // something in the world: the troops of a battle on land, the ways out of a town one sneaks in; and the one (0x428500)
 // that puts a town's name at the picture's rim, towards where it lies.
@@ -121,8 +122,10 @@ inline constexpr StepWait kStepWaits[] = {
     {0x48E5A9, 0x48E5BE, 31},  // a town to walk in, 0x48C160
     {0x47F269, 0x47F295, 31},  // the battle at sea, 0x47A040
 };
-// The dance's loop (0x415860) waits by asking alone, 10 ms: where it goes on after that.
+// The dance's loop (0x415860) waits by asking alone, 10 ms: where it goes on after that. So does what is called for each
+// frame in the tavern and the governor's house (0x4842F0 and 0x484BD0), 30 ms.
 inline constexpr uint32_t kDanceAsked = 0x418629;
+inline constexpr StepWait kPolledWaits[] = {{0x484B48, 0, 30}, {0x485328, 0, 30}, {kDanceAsked, 0, 10}};
 
 // ---- The career
 inline constexpr uint32_t kDifficulty = 0x85A158;  // 0 (Apprentice) to 4 (Swashbuckler)

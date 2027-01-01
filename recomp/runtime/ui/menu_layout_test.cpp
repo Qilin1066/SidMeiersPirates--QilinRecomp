@@ -86,6 +86,9 @@ GameHooks all_hooks() {
     h.aspect = [](float) {};
     h.resolution = [](uint32_t, uint32_t) {};
     h.hud = [](platform::Settings::Hud) {};
+    h.beside_pages = [](platform::Settings::BesidePages) {};
+    h.open_view = [](uint32_t) {};
+    h.hud_size = [](uint32_t) {};
     h.hud_placement = [](bool, uint32_t, uint32_t) {};
     h.frame_rate = [](float) {};
     h.anisotropy = [](uint32_t) {};

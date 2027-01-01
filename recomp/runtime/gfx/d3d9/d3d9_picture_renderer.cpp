@@ -59,6 +59,33 @@ std::array<float, 2> whole_part(float from, float part, float pixels) noexcept {
     return {std::round(from * pixels), std::round((from + part) * pixels)};
 }
 
+// Which rows of what is written are black, or as near to it as a film's packing leaves them.
+void note_dark_rows(std::vector<bool>& dark, const ImageDesc& image, const ImageRegion& region,
+                    std::span<const std::byte> bytes, std::uint32_t row_pitch) {
+    constexpr std::uint32_t x8r8g8b8 = 22;
+    constexpr std::uint32_t a8r8g8b8 = 21;
+    constexpr std::uint32_t r5g6b5 = 23;
+    constexpr int near_black = 24;
+    dark.resize(image.height);
+    const bool wide = image.format == x8r8g8b8 || image.format == a8r8g8b8;
+    const std::size_t pixel = wide ? 4 : 2;
+    for (std::uint32_t y = 0; y < region.height && region.top + y < image.height; ++y) {
+        const auto from = static_cast<std::size_t>(y) * row_pitch;
+        bool black = (wide || image.format == r5g6b5) && from + region.width * pixel <= bytes.size();
+        for (std::size_t x = 0; black && x < region.width; x += 2) {
+            const auto* const at = bytes.data() + from + x * pixel;
+            if (wide) {
+                black = std::to_integer<int>(at[0]) <= near_black && std::to_integer<int>(at[1]) <= near_black &&
+                        std::to_integer<int>(at[2]) <= near_black;
+            } else {
+                const int value = std::to_integer<int>(at[0]) | std::to_integer<int>(at[1]) << 8;
+                black = value >> 11 <= 3 && (value >> 5 & 63) <= 6 && (value & 31) <= 3;
+            }
+        }
+        dark[region.top + y] = black;
+    }
+}
+
 } // namespace
 
 struct PictureRenderer::Box {
@@ -81,6 +108,7 @@ public:
     std::uint64_t levels_epoch{};
     std::uint64_t hash{};
     std::uint32_t writes{};
+    std::vector<bool> dark;         // Its rows, from its second writing on.
     bool scaled{};
     bool own_size{};                // Scaled, and of a size of its own: no picture, but a copy of it.
     std::atomic<bool> sampled{};    // It has been a texture. (Asked beside the thread that draws: host/between.hpp.)
@@ -94,6 +122,15 @@ PictureRenderer::~PictureRenderer() = default;
 
 PictureRenderer::Wrapped& PictureRenderer::wrapped(const std::shared_ptr<Image>& image) noexcept {
     return static_cast<Wrapped&>(*image); // Every image the front end has was made here.
+}
+
+bool PictureRenderer::dark(const Image& image, float from, float to) noexcept {
+    const auto& rows = static_cast<const Wrapped&>(image).dark;
+    const auto size = static_cast<float>(rows.size());
+    const auto first = static_cast<std::size_t>(std::clamp(from, 0.0f, 1.0f) * size);
+    const auto last = static_cast<std::size_t>(std::clamp(to, 0.0f, 1.0f) * size);
+    return first < last && std::all_of(rows.begin() + static_cast<std::ptrdiff_t>(first),
+                                       rows.begin() + static_cast<std::ptrdiff_t>(last), [](bool row) { return row; });
 }
 
 std::shared_ptr<Image> PictureRenderer::inner(const std::shared_ptr<Image>& image) noexcept {
@@ -283,6 +320,9 @@ std::uint32_t PictureRenderer::write_image(const ImageView& destination, const I
         image.change_epoch = 0;
         image.levelled = nullptr;
         image.levels_epoch = 0;
+        if (image.writes > 1) {
+            note_dark_rows(image.dark, description, region, bytes, row_pitch);
+        }
         const auto layout = level_layout(description, 0);
         const auto format = format_info(description.format);
         if (image.writes <= most_writes && layout && format && !region.left && !region.top &&
@@ -321,8 +361,34 @@ std::uint32_t PictureRenderer::copy_image(const ImageView& source, const Rect& s
                                           const ImageView& destination, const Rect& destination_rect,
                                           CopyFilter filter) {
     const one_thread::Use use("PictureRenderer::copy_image");
-    const auto from = scaled_rect(wrapped(source.image), source_rect);
-    const auto to = scaled_rect(wrapped(destination.image), destination_rect);
+    auto from = scaled_rect(wrapped(source.image), source_rect);
+    auto to = scaled_rect(wrapped(destination.image), destination_rect);
+    const auto& film = wrapped(source.image);
+    const Rect whole{0, 0, static_cast<std::int32_t>(width_), static_cast<std::int32_t>(height_)};
+    if (film_ && !film.scaled && !film.description().render_target && is_picture(wrapped(destination.image)) &&
+        destination_rect == whole) {
+        if (const auto view = film_(film); view != PictureView{}) {
+            const auto place = [](float at, float size, std::int32_t& first, std::int32_t& last, std::int32_t& to_first,
+                                  std::int32_t& to_last) {
+                const auto pixels = static_cast<float>(to_last - to_first);
+                const auto texels = static_cast<float>(last - first);
+                const float begin = std::max(at, 0.0f);
+                const float end = std::min(at + size, 1.0f);
+                const auto texel = [&](float part) {
+                    return first + static_cast<std::int32_t>(std::lround((part - at) / size * texels));
+                };
+                const std::array cut{texel(begin), texel(end)};
+                const auto part = whole_part(begin, end - begin, pixels);
+                first = cut[0];
+                last = cut[1];
+                to_last = to_first + static_cast<std::int32_t>(part[1]);
+                to_first += static_cast<std::int32_t>(part[0]);
+            };
+            place(view.x, view.width, from.left, from.right, to.left, to.right);
+            place(view.y, view.height, from.top, from.bottom, to.top, to.bottom);
+            return inner_.copy_image(inner(source), from, inner(destination), to, CopyFilter::linear);
+        }
+    }
     const auto same_size = [](const Rect& a, const Rect& b) {
         return a.right - a.left == b.right - b.left && a.bottom - a.top == b.bottom - b.top;
     };
@@ -402,17 +468,31 @@ std::uint32_t PictureRenderer::clear(const Targets& targets, std::span<const Rec
     return inner_.clear(call_.targets, rects_, flags, argb, z, stencil);
 }
 
-void PictureRenderer::black_sides(const std::shared_ptr<Image>& picture, const PictureView& view) {
+void PictureRenderer::black_sides(const std::shared_ptr<Image>& picture, const PictureView& view,
+                                  bool blurred) {
     const one_thread::Use use("PictureRenderer::black_sides");
     if (!picture || !is_picture(wrapped(picture))) {
         return;
     }
     const auto width = static_cast<std::int32_t>(width_ * scale_x_);
     const auto height = static_cast<std::int32_t>(height_ * scale_y_);
-    const auto part = whole_part(view.x, view.width, static_cast<float>(width));
-    const std::array sides{Rect{0, 0, static_cast<std::int32_t>(part[0]), height},
-                           Rect{static_cast<std::int32_t>(part[1]), 0, width, height}};
+    const bool tall = view.height < 1;
+    const auto part = tall ? whole_part(view.y, view.height, static_cast<float>(height))
+                           : whole_part(view.x, view.width, static_cast<float>(width));
+    const auto from = static_cast<std::int32_t>(part[0]);
+    const auto to = static_cast<std::int32_t>(part[1]);
+    const std::array sides{tall ? Rect{0, 0, width, from} : Rect{0, 0, from, height},
+                           tall ? Rect{0, to, width, height} : Rect{to, 0, width, height}};
     release_call();
+    if (blurred) {
+        const auto& image = wrapped(picture).image;
+        const Rect page{tall ? 0 : from, tall ? from : 0, tall ? width : to, tall ? to : height};
+        if (blurred_.fill(inner_, image, {0, 0, width, height}, page, sides)) {
+            return;
+        }
+    } else {
+        blurred_.release();
+    }
     call_.targets.color[0].image = wrapped(picture).image;
     (void)inner_.clear(call_.targets, sides, clear_target, 0xff000000u, 1.0f, 0);
     release_call();
@@ -464,20 +544,21 @@ void PictureRenderer::refine(SamplerState& sampler, const Image& texture) const 
     }
 }
 
-bool PictureRenderer::slide(float viewports) {
+bool PictureRenderer::slide(float right, float down) {
     if (!call_.vertex_program) {
         return false;
     }
     for (const auto& slot : call_.vertex_program->layout) {
         if (detail::Slot{slot.slot} != detail::Slot::viewport ||
-            slot.offset + sizeof(float) > call_.vertex_constants.size()) {
+            slot.offset + 2 * sizeof(float) > call_.vertex_constants.size()) {
             continue;
         }
         slid_.assign(call_.vertex_constants.begin(), call_.vertex_constants.end());
-        float x{};
-        std::memcpy(&x, slid_.data() + slot.offset, sizeof x);
-        x += 2 * viewports; // (A viewport is 2 wide in clip space.)
-        std::memcpy(slid_.data() + slot.offset, &x, sizeof x);
+        std::array<float, 2> by{};
+        std::memcpy(by.data(), slid_.data() + slot.offset, sizeof by);
+        by[0] += 2 * right; // (A viewport is 2 wide and high in clip space.)
+        by[1] += 2 * down;
+        std::memcpy(slid_.data() + slot.offset, by.data(), sizeof by);
         call_.vertex_constants = slid_;
         return true;
     }
@@ -578,8 +659,9 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
                                         down[0] + (in_scene ? scene_->jitter_y : 0.0f), across[1], down[1]};
             Box clip = box;
             if (full && plan.spills) {
-                if (plan.slide && slide(plan.slide)) {
+                if ((plan.slide || plan.drop) && slide(plan.slide, plan.drop)) {
                     call_.placement->x -= plan.slide * call_.placement->width;
+                    call_.placement->y -= plan.drop * call_.placement->height;
                 }
                 clip = place(target, whole, {});
             }
@@ -588,9 +670,10 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
                 const auto cut = place(target, {static_cast<float>(s.left), static_cast<float>(s.top),
                                                 static_cast<float>(s.right), static_cast<float>(s.bottom)}, plan.view);
                 // A scissor at the picture's side goes on with it.
-                clip = {s.left <= 0 && full ? clip.left : std::max(clip.left, cut.left), std::max(clip.top, cut.top),
+                clip = {s.left <= 0 && full ? clip.left : std::max(clip.left, cut.left),
+                        s.top <= 0 && full ? clip.top : std::max(clip.top, cut.top),
                         s.right >= static_cast<std::int32_t>(width) && full ? clip.right : std::min(clip.right, cut.right),
-                        std::min(clip.bottom, cut.bottom)};
+                        s.bottom >= static_cast<std::int32_t>(height) && full ? clip.bottom : std::min(clip.bottom, cut.bottom)};
             }
             call_.scissor = Rect{static_cast<std::int32_t>(std::lround(clip.left)),
                                  static_cast<std::int32_t>(std::lround(clip.top)),

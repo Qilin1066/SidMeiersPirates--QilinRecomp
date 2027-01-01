@@ -160,7 +160,7 @@ int main() {
         for (const char* section : {"[display]", "[controls]", "[sound]", "[game]"}) CHECK(has(text, section));
         for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =", "scanlines =", "mask =",
                                 "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "dump_textures =", "aspect =", "resolution =", "hud =", "rumble =",
-                                "hud_placement =", "hud_inset_x =", "hud_inset_y =", "volume =", "language =", "pointer_speed =",
+                                "hud_placement =", "hud_inset_x =", "hud_inset_y =", "hud_size =", "open_view =", "beside_pages =", "volume =", "language =", "pointer_speed =",
                                 "graphics_card =", "pause_asleep =", "texture_levels =", "texture_detail =", "texture_enlarging =", "corner_shade =", "glow =",
                                 "warmth =", "sepia =", "sharpening =", "colour_aid_strength =", "screenshot_large =", "screenshot_hud ="})
             CHECK(has(text, key));
@@ -197,6 +197,9 @@ int main() {
         s.hud_placement = Settings::HudPlacement::Custom;
         s.hud_inset_x = 5;
         s.hud_inset_y = 25;
+        s.hud_size = 70;
+        s.open_view = 130;
+        s.beside_pages = Settings::BesidePages::Blurred;
         s.pointer_speed = 250;
         s.rumble = false;
         s.keys[kCtlA] = {"Z", "Return"};
@@ -224,7 +227,7 @@ int main() {
         CHECK(b.corner_shade == 1 && b.glow == 30 && b.warmth == -20 && b.sepia == 15 && b.sharpening == 60 && b.colour_aid_strength == 40);
         CHECK(b.screenshot_large && !b.screenshot_hud);
         CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
-        CHECK(b.hud_placement == Settings::HudPlacement::Custom && b.hud_inset_x == 5 && b.hud_inset_y == 25);
+        CHECK(b.hud_placement == Settings::HudPlacement::Custom && b.hud_inset_x == 5 && b.hud_inset_y == 25 && b.hud_size == 70 && b.open_view == 130 && b.beside_pages == Settings::BesidePages::Blurred);
         CHECK(b.pointer_speed == 250);
         CHECK(!b.rumble && b.keys[kCtlA] == std::vector<std::string>({"Z", "Return"}) && b.keys[kCtlBlack].empty());
         CHECK(b.volume == 5 && b.sound_device == "USB interface" && b.language == 4);
@@ -341,8 +344,8 @@ int main() {
         {
             // Shapes outside 4:3 to 4:1 are named and left at the default.
             std::vector<std::string> aspect_warnings;
-            const Settings narrow = parse_settings("[display]\naspect = 1:1\n", aspect_warnings);
-            const Settings wide = parse_settings("[display]\naspect = 5:1\n", aspect_warnings);
+            const Settings narrow = parse_settings("[display]\naspect = 1:3\n", aspect_warnings);
+            const Settings wide = parse_settings("[display]\naspect = 7:1\n", aspect_warnings);
             CHECK(aspect_warnings.size() == 2 && narrow.aspect_w == default_settings().aspect_w && wide.aspect_h == default_settings().aspect_h);
             const Settings edge = parse_settings("[display]\naspect = 4:1\n", aspect_warnings);
             const Settings original = parse_settings("[display]\naspect = 4:3\n", aspect_warnings);
