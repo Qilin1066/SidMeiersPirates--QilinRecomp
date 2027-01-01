@@ -111,6 +111,9 @@ public:
     // the system's, hides it (it draws its own), or hasn't said (the timer).
     enum class GameCursor : uint8_t { Unsaid, Hidden, Shown };
     void set_game_cursor(GameCursor c) { game_cursor_ = c; }
+    // In full screen, with another screen beside it: the mouse stays on the game's while it is played. (The original had
+    // the screen to itself. Here a click past its edge was another program's, and the game lost the focus.)
+    void keep_pointer(bool on) { keep_pointer_ = on; }
     // F11 (with Shift it is the game's), or Alt with either Enter: the keys that switch full screen.
     static bool fullscreen_keys(const SDL_Event& e);
     ::SDL_Window* sdl() const { return window_; }
@@ -164,6 +167,10 @@ private:
     bool quit_ = false;
     std::atomic<bool> cursor_wanted_{false};
     std::atomic<GameCursor> game_cursor_{GameCursor::Unsaid};
+    std::atomic<bool> keep_pointer_{false};
+    bool pointer_kept_ = false, kept_on_screen_ = false;  // as last looked at, and with another screen there
+    bool grabbed_ = false;                                 // as the window was last told
+    void grab_pointer();
     CursorTimer cursor_;
     bool cursor_shown_ = true;
     bool hidden_ = false;         // made hidden (create's `hidden`): never focused

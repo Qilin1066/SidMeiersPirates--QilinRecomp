@@ -154,6 +154,11 @@ void apply_settings() {
     g->input.set_pad(s.pad);
     g->input.set_rumble(s.rumble);
     g->input.set_rumble_strength(s.rumble_strength);
+    g->input.set_phone_rumble(s.phone_rumble);
+    g->game.set_follows_scene(s.scene_buttons, s.letter_keypad);
+    g->game.set_stick_helm(s.stick_helm);
+    g->game.set_touchpad_clicks(std::ranges::find(s.pad, uint32_t(platform::kExtraTouchpad), [](auto c) { return uint32_t(c); }) == std::end(s.pad));
+    if (g->window) g->window->keep_pointer(s.keep_pointer && has_player());
     g->input.set_stick_deadzone(s.stick_deadzone);
     g->input.set_stick_sensitivity(s.stick_sensitivity);
     sound_settings(s);
@@ -285,11 +290,65 @@ SDL_Cursor* make_cursor(const CursorImage& image, uint32_t scale) {
     return made;
 }
 
+// The pointer as a controller moves it, which the menu draws: the system's is the mouse's. False: it isn't to be drawn.
+bool draw_pointer(const std::shared_ptr<const CursorImage>& image) {
+    if (!g->menu) return false;
+    constexpr float kRests = 5;  // seconds; the game's screens keep theirs, with something to point at
+    const bool there = image && g->game.pointer_by_controller() &&
+                       (g->game.pointer_rested() < kRests || g->game.scene() == platform::Scene::Screens);
+    if (!there) {
+        g->menu->show_pointer({});
+        return false;
+    }
+    static const std::shared_ptr<const CursorImage> plain = [] {  // in a stock pointer's place: an arrow
+        constexpr const char* kRows[] = {"#", "##", "#.#", "#..#", "#...#", "#....#", "#.....#", "#......#", "#.......#", "#........#",
+                                         "#.....#####", "#..#..#", "#.# #..#", "##  #..#", "#    #..#", "     #..#", "      ##"};
+        CursorImage::Frame f;
+        f.width = 11, f.height = uint32_t(std::size(kRows));
+        f.rgba.resize(size_t(f.width) * f.height * 4);
+        for (size_t y = 0; y < std::size(kRows); ++y)
+            for (size_t x = 0; kRows[y][x]; ++x)
+                if (const char c = kRows[y][x]; c != ' ') {
+                    uint8_t* const at = f.rgba.data() + (y * f.width + x) * 4;
+                    at[0] = at[1] = at[2] = c == '#' ? 0 : 255, at[3] = 255;
+                }
+        auto made = std::make_shared<CursorImage>();
+        made->frames.push_back(std::move(f));
+        return made;
+    }();
+    const CursorImage& from = image->frames.empty() ? *plain : *image;
+    size_t which = from.order.empty() ? 0 : from.order[0];
+    if (from.order.size() > 1) {
+        uint32_t whole = 0;
+        const auto ticks = [&](size_t k) { return k < from.ticks.size() ? std::max(from.ticks[k], 1u) : 6u; };
+        for (size_t k = 0; k < from.order.size(); ++k) whole += ticks(k);
+        uint32_t at = uint32_t(SDL_GetTicks() * 60 / 1000 % whole);
+        for (size_t k = 0; k < from.order.size(); at -= ticks(k++))
+            if (at < ticks(k)) {
+                which = from.order[k];
+                break;
+            }
+    }
+    const std::shared_ptr<const CursorImage> owner = image->frames.empty() ? plain : image;
+    const CursorImage::Frame& f = owner->frames[which % owner->frames.size()];
+    const platform::GameInput::Place& place = g->game.place();
+    ui::Menu::Pointer p;
+    p.width = f.width, p.height = f.height;
+    p.pixels = {owner, &f.rgba};
+    p.size = std::max(place.h / std::max(place.game_height, 1.0f), 1.0f) * float(image->frames.empty() ? 1u : std::clamp(g->settings.pointer_size, 1u, 4u));
+    p.x = place.x + g->game.x() * place.w - float(f.hot_x) * p.size;
+    p.y = place.y + g->game.y() * place.h - float(f.hot_y) * p.size;
+    g->menu->show_pointer(std::move(p));
+    return true;
+}
+
 // The game's pointer over its picture, as large there as the game's own would be (whole multiples of it).
 void follow_cursor() {
     if (!has_player() || g->in_menu) return;
     const auto& wanted = g->direct3d_cursor ? g->direct3d_cursor : g->system_cursor;
-    g->window->set_game_cursor(wanted ? platform::Window::GameCursor::Shown : platform::Window::GameCursor::Hidden);
+    // (While a controller plays, the mouse's stands over the picture for nothing.)
+    const bool drawn = draw_pointer(wanted), idle = g->by_controller && g->game.pointer_rested() > 3;
+    g->window->set_game_cursor(wanted && !drawn && !idle ? platform::Window::GameCursor::Shown : platform::Window::GameCursor::Hidden);
     if (!wanted) return;
     int w = 0, h = 0;
     uint32_t scale = 1;
@@ -511,20 +570,21 @@ bool on_event(const SDL_Event& e) {
         sound_settings(g->settings);
     }
     const bool taken = g->menu && g->menu->handle(e);
-    if (!taken) g->game.on_event(e);
+    // (Controllers are heard without the focus.)
+    const bool pads = e.type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && e.type <= SDL_EVENT_GAMEPAD_TOUCHPAD_UP;
+    if (!taken && !(pads && (!g->input.focused() || (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && g->in_menu)))) g->game.on_event(e);
     return taken;
 }
 
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+constexpr bool kHandheld = true;
+#else
+constexpr bool kHandheld = false;
+#endif
 // What the keyboards on the screen go by (text_field.hpp).
 // A phone's on-screen controls are a controller of SDL's as well (TouchPad.java, touch_controls.hpp): who plays with
 // them has fingers on the screen.
-bool real_controller() {
-#if defined(__ANDROID__) || defined(QILIN_IOS)
-    return platform::Input::pads_there() == platform::Input::PadsThere::Real;
-#else
-    return true;
-#endif
-}
+bool real_controller() { return !kHandheld || platform::Input::pads_there() == platform::Input::PadsThere::Real; }
 void who_plays(const platform::PadState& pad, const std::vector<platform::GameEvent>& events) {
     using Kind = platform::GameEvent::Kind;
     for (const platform::GameEvent& e : events) {
@@ -676,11 +736,24 @@ void pump() {
         if (!g->scripted_held.empty()) pad = g->scripted;
         // The port's own keyboard has the controller to itself while it is there.
         const bool keys = has_player() && g->menu && !g->menu->open() && g->menu->name_keys().shown();
+        g->game.set_scene(win::scene());
         g->game.update(keys ? platform::PadState{} : pad, seconds);
+        win::steer(g->game.helm());
+        // (Not on the desk of somebody who plays with the keyboard. In steps: a Bluetooth controller is slow to answer
+        // while it is told of every small change.)
+        const auto [heavy, light] = g->by_controller || !real_controller() ? win::motors() : std::pair<uint16_t, uint16_t>{};
+        const auto step = [](uint16_t speed) { return uint16_t(std::min((uint32_t(speed) + 0xFFF) / 0x1000 * 0x1000, 0xFFFFu)); };
+        // The controller in the hand: they all play as one, and the first may lie on a shelf.
+        for (uint32_t port = 0; port < platform::Input::kPorts; ++port)
+            if (port != g->input.in_hand() && controller_used(g->input.state(port))) g->input.rumble(g->input.in_hand(), 0, 0), g->input.take_in_hand(port);
+        g->input.rumble(g->input.in_hand(), step(heavy), step(light));
         std::vector<platform::GameEvent> events = g->game.take();
         who_plays(pad, events);
         if (has_player() && win::typing_field()) std::erase_if(events, types_by_controller);
-        win::post_game_events(events, g->width, g->height);
+        // (A phone or tablet with a keyboard connected takes no text while none is asked for, as that would bring its own
+        // keyboard up: the game never heard its letter keys.)
+        const bool text = !g->window || SDL_TextInputActive(g->window->sdl());
+        win::post_game_events(events, g->width, g->height, text || !kHandheld);
         if (keys) type_name(pad);
         follow_cursor();
     }
@@ -834,6 +907,7 @@ bool start_shell(const ShellOptions& options, std::string* why) {
     kept_report::fact(kept_report::Fact::Settings, "settings: " + (changed.empty() ? "the defaults" : changed));
     g->hooks.computer = computer_line();
     g->began = clock::now();
+    g->hooks.rumble = true;
     if (!g->hooks.frame_rate) g->hooks.frame_rate = [](float rate) { g->rate = rate, g->next_frame = {}; };
 
     gfx::tell_png_failures([](const std::string& path) {

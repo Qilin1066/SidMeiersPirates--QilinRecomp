@@ -50,7 +50,7 @@ struct GameHooks {
     // The languages this copy of the game has (1 + their place in platform::kMenuLanguages). Two or more, and the menu
     // offers them; the host reads Settings::language at the next start.
     std::vector<uint32_t> languages;
-    // The game drives a controller's motors (the original knows none).
+    // The game drives a controller's motors (in its ship battles: win::motors).
     bool rumble = false;
 };
 

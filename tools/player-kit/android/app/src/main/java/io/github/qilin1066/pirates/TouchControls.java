@@ -35,6 +35,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
         final int kind, code;  // a stick's or trigger's first axis; a button's key
         final String label;
         final int colour;
+        String word = "";      // what it does in the game just now
         float x, y, radius;    // in pixels
         float homeX, homeY;    // where it is while nothing touches it (a floating stick goes to the thumb)
         int pointer = -1;      // the finger on it
@@ -126,6 +127,18 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     void setMenuOpen(boolean open) {
         menuOpen = open;
         update();
+    }
+
+    // What the buttons do in the game just now, a line each (GameActivity.nativeWords): captions on their lower edges.
+    private static final int[] WORDS_OF = {TouchLayout.A, TouchLayout.B, TouchLayout.X, TouchLayout.Y,
+        TouchLayout.WHITE, TouchLayout.BLACK, TouchLayout.BACK, TouchLayout.START};
+
+    void setWords(String lines) {
+        String[] words = lines.split("\n", -1);
+        for (Control control : controls)
+            for (int k = 0; k < WORDS_OF.length; ++k)
+                if (control.spot == WORDS_OF[k]) control.word = k < words.length ? words[k] : "";
+        invalidate();
     }
 
     void setTyping(boolean on) {
@@ -257,6 +270,13 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
                 float wide = text.measureText(control.label);
                 if (wide > r * 1.6f) text.setTextSize(r * r * 1.6f / wide);
                 canvas.drawText(control.label, control.x, control.y - (text.ascent() + text.descent()) / 2, text);
+                if (pad != null && !control.word.isEmpty()) {
+                    text.setTextSize(11 * getResources().getDisplayMetrics().density);
+                    text.setColor(shade(0xFFFFFF, 0xC0));
+                    text.setShadowLayer(4, 0, 0, Color.BLACK);
+                    canvas.drawText(control.word, control.x, control.y + r, text);
+                    text.clearShadowLayer();
+                }
             }
             if (off) canvas.drawLine(control.x - r * 0.7f, control.y + r * 0.7f, control.x + r * 0.7f, control.y - r * 0.7f, line);
             canvas.restore();

@@ -202,6 +202,9 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_qilin1066_pirates_GameActivity_
 extern "C" JNIEXPORT jstring JNICALL Java_io_github_qilin1066_pirates_GameActivity_nativeName(JNIEnv* java, jclass) {
     return java->NewStringUTF(qilin::platform::phone::name().c_str());
 }
+extern "C" JNIEXPORT jstring JNICALL Java_io_github_qilin1066_pirates_GameActivity_nativeWords(JNIEnv* java, jclass) {
+    return java->NewStringUTF(qilin::platform::phone::words().c_str());
+}
 #endif
 
 namespace qilin::gfx {

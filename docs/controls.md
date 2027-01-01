@@ -1,22 +1,38 @@
 # The controls
 
-The original plays with the keyboard and the mouse, and has no controller support. The keyboard and the mouse reach the game unchanged, with the keys of its own `KeyMap.ini`; a copy of that file in the player's `documents/My Games/Pirates` folder is the game's to read, as before. A controller presses those same keys, so it works wherever the keys do and nothing in the game is changed for it. Every control can be given other keys under Controls in the F1 menu (`pirates.ini`, `[keys]`).
+The original plays with the keyboard and the mouse; its controller support was left switched off. The keyboard and the mouse reach the game with the keys of its own `KeyMap.ini`; a copy of that file in the player's `documents/My Games/Pirates` folder is the game's to read, as before. A controller presses those same keys, so it works wherever the keys do. Every control can be given other keys under Controls in the F1 menu (`pirates.ini`, `[keys]`).
 
-| Controller | Presses | Sailing | Ship battle | Sword fight | Dance | Land battle | Sneaking |
-|---|---|---|---|---|---|---|---|
-| Left stick, D-pad | keypad 8, 2, 4, 6 | turn, sails | turn, sails | jump, duck, thrust, taunt | the steps | move | walk |
-| A | keypad 5 and F | attack | fire | parry | | fire | |
-| X | keypad 7 | pause | chain shot | chop | a turn | move diagonally | |
-| Y | keypad 9 | view | view | | a turn | move diagonally | |
-| LB | keypad 1 | status | grape shot | slash | a turn | move diagonally | |
-| RB | keypad 3 | map | round shot | | a turn | move diagonally | |
-| Left stick pressed | left Shift | | | | | | run |
-| Right stick pressed | V | view | | | | view | |
-| Back | Tab | telescope | | | | the next target | |
-| Start | Return | | | | | | |
-| B | Escape | menus: back | | | | | |
-| Right stick | the pointer | | | | | | |
-| RT, LT | left and right mouse button | | | | | | |
+A control left at its default follows the scene: the port sees which keys the game is asking for (`kKeysFor` in `recomp/src/game_addresses.hpp`) and presses the one that fits.
+
+| Controller | Everywhere else | Sailing | Ship battle | Sword fight | Dance | Land battle | Sneaking | Menus, stories |
+|---|---|---|---|---|---|---|---|---|
+| Left stick | keypad 8, 2, 4, 6 | turn, sails | turn, sails | jump, duck, thrust, taunt | the steps | all eight ways | walk | choose; held, it comes again |
+| D-pad | the same | turn, sails | turn, sails | the same | the steps | all eight ways | walk | choose |
+| A | keypad 5 and F | attack | fire | parry | | fire (F) | run (Shift) | Return; a click once the stick has moved the pointer |
+| X | keypad 7 | pause | chain shot | chop | a turn | rest (Space) | | the page before |
+| Y | keypad 9 | view | view | thrust | a turn | view (V) | | the page after |
+| LB | keypad 1 | status | grape shot | slash | a turn | the next unit (N) | | scroll up |
+| RB | keypad 3 | map | round shot | taunt | a turn | the next target (Tab) | | scroll down |
+| Left stick pressed | left Shift | further off | further off | | | | run | |
+| Right stick pressed | V | nearer | nearer | | | view | | |
+| Back | Tab | telescope | | | | the next target | | |
+| Start | Return | pause | pause | pause | pause | pause | pause | Return |
+| B | Escape | | | | | | | back |
+| Right stick | the pointer | | | | | | | |
+| A PlayStation controller's touchpad | the pointer; pressed, the left mouse button | | | | | | | |
+| RT, LT | left and right mouse button | | | | | | | |
+
+**The buttons follow the scene** off (`scene_buttons` in `[controls]`) gives every control its first column everywhere. The Controls page lists what every button does in each part of the game, and the controls drawn on the screen say it on themselves. Two more boxes there swap A with B and X with Y, as their letters are on a Nintendo controller, and the two sticks.
+
+- **The helm** (`stick_helm`, off by default): at sea and in ship battles the left stick pushed a third of the way turns the ship gently, and pushed over turns it hard. It is the original's own controller steering, which the port gives the stick's place.
+- **Rumble**: in ship battles the game itself says how strongly a controller should shake, for its own broadsides and the hits it takes (`win::motors`). It goes to the controller last used, or to a phone's motor.
+- **The pointer**: while a controller moves it the port draws it, in the game's own shape; the mouse's stays where it is, and goes away meanwhile.
+
+Without a number pad, the digits 1 to 9 are its keys in every scene that is played, and so are the letters Q W E, A S D and Z X C (by their place on the keyboard) in a sword fight, a dance and a town to sneak through; S is the way down in the last two. The game uses none of them there. At sea and on land letters stay the game's own. `letter_keypad` turns it off.
+
+In full screen with more than one screen the mouse stays on the game's while it is played, so a click at the edge isn't another program's (`keep_pointer`). The menu and another window let it go.
+
+A touchpad's and a fine wheel's small steps are put together to whole notches: the game goes one step for each message of the wheel.
 
 At sea the game saves with Shift+S (a capital S) and loads that save with Shift+L: its `KeyMap.ini` tells capitals from small letters.
 
@@ -24,7 +40,7 @@ A save that can't be written, on a full disk for one, leaves the one before as i
 
 The number pad works whether Num Lock is on or off. The game turns Num Lock off for itself and reads the pad as arrows; here only its own copy of that state changes, never the player's keyboard.
 
-Why so: the keypad is the game's own pad. Its eight directions are what every scene steers with, so they are the stick and the D-pad; the corners and the centre, which the scenes use for their actions, are the face buttons and shoulders in the same arrangement. The game shows the same pad in the corner of the screen, so its pictures say what each button does. On land F fires and not the keypad's centre, so A presses both; no scene gives them two meanings. The menus are the mouse's: the right stick moves the pointer and RT clicks.
+Why so: the keypad is the game's own pad. Its eight directions are what every scene steers with, and its corners are the face buttons and shoulders wherever the scene gives them an action; where it doesn't, they do what else the scene has keys for. The menus can be played with the D-pad and A, or with the right stick and A.
 
 ## Touching the picture
 
@@ -35,6 +51,7 @@ On a phone, a tablet or a computer's touch screen a finger on the game's picture
 | a short tap | a click |
 | one that rests or is drawn along | the left button held, the pointer with it |
 | two at once | the right button, where the first one is |
+| two drawn apart or together, or both up or down | the wheel: nearer, further, a list's rows |
 
 A touch on one of the controls on the screen is never also a click, and one that lands on the bars beside the picture is nobody's. On iPads and iPhones the controls' two sticks come to the thumb wherever it lands, so while they are there only the tap is the mouse's; RT and LT are its buttons. On Android the rest of the screen is the picture's, also while another finger holds a control or a controller is connected; with the app's floating sticks on, the lower part of it is theirs, but for the tap.
 

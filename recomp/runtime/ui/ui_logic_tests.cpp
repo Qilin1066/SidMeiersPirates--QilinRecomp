@@ -566,6 +566,13 @@ void touch_fingers() {
             t.move(1, 350, 300);
             t.up(1, true, 5150);
             CHECK(t.take_picture(5150) == (Did{{Kind::Right, 300, 300}, {Kind::Up, 500, 300}}));
+            t.down(1, 300, 300, 5500);  // two drawn apart: the wheel, and no button
+            t.down(2, 400, 300, 5520);
+            for (float x = 410; x <= 600; x += 10) t.move(2, x, 300);
+            t.up(2, true, 5800);
+            t.up(1, true, 5820);
+            const Did apart = t.take_picture(5820);
+            CHECK(!apart.empty() && std::ranges::all_of(apart, [](const PictureTouch& p) { return p.kind == Kind::Wheel && p.turn > 0; }));
             t.down(1, 300, 300, 6000);
             t.up(1, false, 6050);  // cancelled: no tap
             CHECK(t.take_picture(6050).empty());

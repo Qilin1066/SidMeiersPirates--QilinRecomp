@@ -108,7 +108,10 @@ int main() {
         turn.type = SDL_EVENT_MOUSE_WHEEL, turn.wheel.y = -2;
         game.on_event(turn);
         const auto w = game.take();
-        CHECK(w.size() == 1 && w[0].kind == Kind::Wheel && w[0].wheel == -2);
+        CHECK(w.size() == 2 && w[0].kind == Kind::Wheel && w[0].wheel == -1 && w[1].wheel == -1);  // (the game takes a step a message)
+        turn.wheel.y = 0.3f;  // a touchpad's parts
+        for (int k = 0; k < 7; ++k) game.on_event(turn);
+        CHECK(game.take().size() == 2);
     }
     {  // Every control as a script pushes it, and as it is read.
         for (uint32_t c = 0; c < kControlCount; ++c) {
@@ -227,6 +230,90 @@ int main() {
     {  // A test run's script.
         CHECK(game.hold("Return", true) && game.held(SDL_SCANCODE_RETURN) && game.hold("Return", false) && !game.hold("Nothing", true));
         CHECK(game.take().size() == 2);
+    }
+    {  // The controls follow the scene, those at their defaults.
+        GameInput g;
+        Settings own = default_settings();
+        own.keys[kCtlY] = {"Keypad 9", "M"};
+        g.set_keys(own.keys);
+        g.set_picture({0, 0, 800, 600, 800, 600});
+        const auto pressed = [&](Scene scene, Control c) {
+            g.set_scene(scene);
+            PadState s;
+            push_control(s, c);
+            for (int k = 0; k < 12; ++k) g.update(s, 0.016f);
+            std::vector<uint16_t> out;
+            for (const GameEvent& e : g.take())
+                if (e.down && !e.repeat && (e.kind == Kind::Key || e.kind == Kind::Button)) out.push_back(e.press);
+            g.update(PadState{}, 0.016f);
+            g.take();
+            return out;
+        };
+        using Keys = std::vector<uint16_t>;
+        CHECK((pressed(Scene::Any, kCtlA) == Keys{SDL_SCANCODE_F, SDL_SCANCODE_KP_5}));
+        CHECK(pressed(Scene::Screens, kCtlA) == Keys{SDL_SCANCODE_RETURN} && pressed(Scene::Land, kCtlA) == Keys{SDL_SCANCODE_F});
+        CHECK(pressed(Scene::Duel, kCtlBlack) == Keys{SDL_SCANCODE_KP_6} && pressed(Scene::Battle, kCtlBlack) == Keys{SDL_SCANCODE_KP_3});
+        CHECK((pressed(Scene::Duel, kCtlY) == Keys{SDL_SCANCODE_M, SDL_SCANCODE_KP_9}));  // (the player's own)
+        CHECK(pressed(Scene::Sailing, kCtlLeftStickLeft) == Keys{SDL_SCANCODE_KP_4});
+        g.set_stick_helm(true);
+        // The helm is no key at sea; the sails are.
+        CHECK(pressed(Scene::Sailing, kCtlLeftStickLeft).empty() && pressed(Scene::Sailing, kCtlLeftStickUp) == Keys{SDL_SCANCODE_KP_8});
+        PadState s;
+        s.thumbs[0] = 16000;
+        g.update(s, 0.016f);
+        CHECK(g.helm() == 0.5f && g.take().empty());
+        s.thumbs[0] = -32000;
+        g.update(s, 0.016f);
+        CHECK(g.helm() == -1.0f);
+        // On land a corner is one key, and a held one comes again.
+        g.set_scene(Scene::Land);
+        s.thumbs[0] = 24000, s.thumbs[1] = 24000;
+        for (int k = 0; k < 60; ++k) g.update(s, 0.016f);
+        const auto way = g.take();
+        CHECK(way.size() >= 2 && std::ranges::all_of(way, [](const GameEvent& e) { return e.press == SDL_SCANCODE_KP_9 && e.down; }) && way.back().repeat);
+        // A button held as the scene changes keeps what it pressed until it is let go.
+        g.update(PadState{}, 0.016f);
+        g.take();
+        PadState a;
+        push_control(a, kCtlA);
+        g.update(a, 0.016f);
+        g.set_scene(Scene::Screens);
+        g.update(a, 0.016f);
+        const auto kept = g.take();
+        CHECK(kept.size() == 1 && kept[0].press == SDL_SCANCODE_F);
+        g.let_go();
+        g.update(PadState{}, 0.016f);
+        g.take();
+        // The pointer moved there, A clicks.
+        PadState look;
+        look.thumbs[2] = 32767;
+        g.update(look, 0.05f);
+        CHECK(g.pointer_by_controller() && pressed(Scene::Screens, kCtlA) == Keys{kPressMouseLeft});
+        // Letters are the number pad in a duel, and letters elsewhere.
+        g.set_scene(Scene::Duel);
+        g.on_event(key(SDL_SCANCODE_Q, true));
+        g.set_scene(Scene::Sailing);
+        g.on_event(key(SDL_SCANCODE_Q, false));
+        g.on_event(key(SDL_SCANCODE_Q, true));
+        g.on_event(key(SDL_SCANCODE_Q, false));
+        const auto l = g.take();
+        CHECK(l.size() == 4 && l[0].press == SDL_SCANCODE_KP_7 && l[1].press == SDL_SCANCODE_KP_7 && !l[1].down && l[2].press == SDL_SCANCODE_Q);
+        g.on_event(key(SDL_SCANCODE_7, true));
+        g.on_event(key(SDL_SCANCODE_7, false));
+        g.set_scene(Scene::Screens);
+        g.on_event(key(SDL_SCANCODE_7, true));
+        g.on_event(key(SDL_SCANCODE_7, false));
+        const auto digits = g.take();
+        CHECK(digits.size() == 4 && digits[0].press == SDL_SCANCODE_KP_7 && digits[2].press == SDL_SCANCODE_7);
+        // A controller's touchpad.
+        SDL_Event pad;
+        std::memset(&pad, 0, sizeof pad);
+        pad.type = SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN, pad.gtouchpad.x = 0.5f, pad.gtouchpad.y = 0.5f;
+        const float before = g.x();
+        g.on_event(pad);
+        pad.type = SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION, pad.gtouchpad.x = 0.4f;
+        g.on_event(pad);
+        CHECK(near(g.x(), before - 0.1f) && g.pointer_by_controller());
     }
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

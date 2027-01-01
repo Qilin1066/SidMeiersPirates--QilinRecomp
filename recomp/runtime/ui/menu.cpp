@@ -887,12 +887,27 @@ void Menu::tick() {
     const uint64_t now = SDL_GetTicks();
     if (capture_ >= 0 && now >= capture_until_) capture_ = -1, note_ = "Nothing was pressed: unchanged.";
     direct_pads();
+#if defined(__ANDROID__)
+    if (game_) {  // the app's own controls on the screen say what they do
+        std::string words;
+        for (const platform::Control c : {platform::kCtlA, platform::kCtlB, platform::kCtlX, platform::kCtlY, platform::kCtlWhite, platform::kCtlBlack,
+                                          platform::kCtlBack, platform::kCtlStart}) {
+            if (const char* const does = game_->does(game_->scene(), c)) words += qilin::text::say(does);
+            words += '\n';
+        }
+        if (words != words_said_) {
+            words_said_ = words;
+            platform::phone::set_words(std::move(words));
+            platform::phone::say(platform::phone::Say::Words);
+        }
+    }
+#endif
     if (input_ && open_) input_->keep_rumbling();  // (the rumble tried on the controls page ends; in play the game's Swap calls it)
     if (std::exchange(screenshot_wanted_, false)) save_screenshot();
     // The game paused by itself, under this menu, as the player has asked:
     // the race went on while they were at another window, or with a flat
     // battery (the game never sees controller 1 go: the keyboard is there).
-    const bool there = input_ && input_->has_controller(0);
+    const bool there = input_ && input_->has_controller(input_->in_hand());
     const bool went = std::exchange(pad_there_, there) && !there, left = std::exchange(away_seen_, away_) != away_ && away_;
     // (Not for a controller that went while the player had the one on the screen.)
     const bool on_screen = touch_last_ && touch_.show() == platform::TouchControls::Show::All;
@@ -929,14 +944,15 @@ void Menu::tick() {
     const bool counter = !open_ && s_.performance_overlay;
     if (name_keys) place_name_keys();
     else if (name_finger_ || name_mouse_) name_finger_ = 0, name_mouse_ = false, name_keys_.up();
-    if (!open_ && !hint && !counter && !touch && !name_keys) {
+    const bool pointer = !open_ && pointer_.pixels;
+    if (!open_ && !hint && !counter && !touch && !name_keys && !pointer) {
         if (drawing_) renderer_.set_overlay({}), drawing_ = false;
         return;
     }
     // The controls alone, and nothing about them changed: what was drawn last
     // is drawn again, without a new frame of ImGui's.
     TouchPicture picture;
-    if (touch && !open_ && !hint && !counter && !name_keys)
+    if (touch && !open_ && !hint && !counter && !name_keys && !pointer)
         picture = {touch_.layout(), touch_.show(), touch_.left(), touch_.right(), touch_.pressed(), s_.touch_opacity, touch_.pad()};
     if (drawing_ && !textures_waiting_ && picture.show != platform::TouchControls::Show::None && picture == touch_drawn_) return;
     touch_drawn_ = picture;
@@ -984,6 +1000,7 @@ void Menu::tick() {
 #endif
     if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == platform::TouchControls::Show::All);
     if (name_keys) draw_name_keys(ImGui::GetBackgroundDrawList());
+    if (pointer) draw_pointer(ImGui::GetForegroundDrawList());
     if (counter) draw_frame_times();
     if (hint) draw_hint();
     else if (open_ && !peek_ && arranging_) draw_arranging();
@@ -1115,6 +1132,28 @@ void Menu::draw_hint() {
     ImGui::End();
 }
 
+// (A few rows of a pointer's pixels at a time, as rectangles: no texture of its own to make and give back.)
+void Menu::draw_pointer(ImDrawList* to) const {
+    const Pointer& p = pointer_;
+    const auto& bytes = *p.pixels;
+    if (bytes.size() < size_t(p.width) * p.height * 4) return;
+    const ImDrawFlags flags = to->Flags;
+    to->Flags &= ~ImDrawFlags_AAFill;
+    const auto pixel = [&](uint32_t x, uint32_t y) {
+        const uint8_t* const at = bytes.data() + (size_t(y) * p.width + x) * 4;
+        return at[3] ? IM_COL32(at[0], at[1], at[2], at[3]) : ImU32(0);
+    };
+    for (uint32_t y = 0; y < p.height; ++y)
+        for (uint32_t x = 0; x < p.width;) {
+            const ImU32 colour = pixel(x, y);
+            uint32_t end = x + 1;
+            while (end < p.width && pixel(end, y) == colour) ++end;
+            if (colour) to->AddRectFilled(ImVec2(p.x + float(x) * p.size, p.y + float(y) * p.size), ImVec2(p.x + float(end) * p.size, p.y + float(y + 1) * p.size), colour);
+            x = end;
+        }
+    to->Flags = flags;
+}
+
 bool Menu::small_button(const char* label) { return finger_menu_ ? ImGui::Button(label) : ImGui::SmallButton(label); }
 
 // White, on a darker edge so they show over a bright picture; what is held is lit.
@@ -1156,13 +1195,19 @@ void Menu::draw_touch(ImDrawList* to, const platform::TouchLayout& l, bool whole
         const char* name;
         ImVec4 colour;  // the Xbox controller's own
         float text;
+        platform::Control control;
     };
     static const Key kKeys[] = {
-        {TouchKey::A, "A", ImVec4(0.35f, 0.85f, 0.35f, 1), 30},       {TouchKey::B, "B", ImVec4(1.0f, 0.38f, 0.33f, 1), 30},
-        {TouchKey::X, "X", ImVec4(0.45f, 0.68f, 1.0f, 1), 28},        {TouchKey::Y, "Y", ImVec4(1.0f, 0.85f, 0.3f, 1), 28},
-        {TouchKey::LeftTrigger, "LT", ImVec4(1, 1, 1, 1), 22},        {TouchKey::RightTrigger, "RT", ImVec4(1, 1, 1, 1), 22},
-        {TouchKey::Back, "BACK", ImVec4(1, 1, 1, 1), 14},             {TouchKey::Start, "START", ImVec4(1, 1, 1, 1), 14},
-        {TouchKey::White, "LB", ImVec4(1, 1, 1, 1), 17},              {TouchKey::Black, "RB", ImVec4(1, 1, 1, 1), 17}};
+        {TouchKey::A, "A", ImVec4(0.35f, 0.85f, 0.35f, 1), 30, platform::kCtlA},
+        {TouchKey::B, "B", ImVec4(1.0f, 0.38f, 0.33f, 1), 30, platform::kCtlB},
+        {TouchKey::X, "X", ImVec4(0.45f, 0.68f, 1.0f, 1), 28, platform::kCtlX},
+        {TouchKey::Y, "Y", ImVec4(1.0f, 0.85f, 0.3f, 1), 28, platform::kCtlY},
+        {TouchKey::LeftTrigger, "LT", ImVec4(1, 1, 1, 1), 22, platform::kCtlLeftTrigger},
+        {TouchKey::RightTrigger, "RT", ImVec4(1, 1, 1, 1), 22, platform::kCtlRightTrigger},
+        {TouchKey::Back, "BACK", ImVec4(1, 1, 1, 1), 14, platform::kCtlBack},
+        {TouchKey::Start, "START", ImVec4(1, 1, 1, 1), 14, platform::kCtlStart},
+        {TouchKey::White, "LB", ImVec4(1, 1, 1, 1), 17, platform::kCtlWhite},
+        {TouchKey::Black, "RB", ImVec4(1, 1, 1, 1), 17, platform::kCtlBlack}};
     for (const Key& k : kKeys) {
         const auto& s = l.at(k.key);
         const bool lit = held(k.key);
@@ -1170,6 +1215,9 @@ void Menu::draw_touch(ImDrawList* to, const platform::TouchLayout& l, bool whole
         ImVec4 text = k.colour;
         text.w = solid;
         label(ImVec2(s.x, s.y), k.name, k.text * u, lit ? ink(1, 1) : ImGui::GetColorU32(text));
+        // (What it does just now, on its lower edge.)
+        if (const char* const does = game_ && !open_ ? game_->does(game_->scene(), k.control) : nullptr)
+            label(ImVec2(s.x, s.y + s.h - 2 * u), qilin::text::say(does).c_str(), 12 * u, ink(1, 1));
     }
     {  // the D-pad: a disc with four arrows
         const auto& s = l.at(TouchKey::Pad);
@@ -1629,6 +1677,25 @@ void Menu::add_press(uint32_t control, const std::string& name) {
     if (std::ranges::none_of(list, [&](const std::string& k) { return platform::press_named(k) == press; })) list.push_back(name);
 }
 
+// What every button does in each part of the game, by the button the player has for it.
+void Menu::scene_buttons_list() {
+    if (!game_ || !ImGui::CollapsingHeader("What the buttons do in each part of the game")) return;
+    using platform::Scene;
+    static constexpr std::pair<Scene, const char*> kScenes[] = {
+        {Scene::Sailing, "Sailing"}, {Scene::Battle, "Ship battle"}, {Scene::Duel, "Sword fight"},
+        {Scene::Land, "Land battle"}, {Scene::Sneaking, "Sneaking"}, {Scene::Screens, "Menus and stories"}};
+    for (const auto& [scene, name] : kScenes) {
+        std::string line;
+        for (uint32_t c = 0; c < platform::kControlCount; ++c)
+            if (const char* const does = game_->does(scene, platform::Control(c)); does && s_.pad[c] != platform::kControlCount)
+                line += (line.empty() ? "" : ",  ") + qilin::text::say(pad_label(s_.pad[c])) + ": " + qilin::text::say(does);
+        ImGui::BulletText("%s", qilin::text::say(name).c_str());
+        ImGui::Indent();
+        ::ImGui::TextWrapped("%s", line.c_str());
+        ImGui::Unindent();
+    }
+}
+
 void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
@@ -1676,6 +1743,25 @@ void Menu::controls_page() {
         s_.pointer_speed = uint32_t(speed), changed();
     resets(&platform::Settings::pointer_speed);
     dim_beside("(how fast a stick moves the mouse's pointer)");
+    // Two buttons or sticks change places: whatever has the one gets the other.
+    const auto swapped = [&](std::initializer_list<std::pair<platform::Control, platform::Control>> pairs, bool change) {
+        bool all = true;
+        for (const auto& [a, b] : pairs) {
+            all &= s_.pad[a] == b && s_.pad[b] == a;
+            if (!change) continue;
+            for (platform::Control& from : s_.pad) from = from == a ? b : from == b ? a : from;
+        }
+        return all;
+    };
+    const auto swap_box = [&](const char* label, std::initializer_list<std::pair<platform::Control, platform::Control>> pairs) {
+        bool on = swapped(pairs, false);
+        if (ImGui::Checkbox(label, &on)) swapped(pairs, true), changed();
+    };
+    swap_box("A and B, X and Y swapped", {{platform::kCtlA, platform::kCtlB}, {platform::kCtlX, platform::kCtlY}});
+    dim_beside("(as the letters are on a Nintendo controller)");
+    swap_box("The sticks swapped", {{platform::kCtlLeftStickUp, platform::kCtlRightStickUp}, {platform::kCtlLeftStickDown, platform::kCtlRightStickDown},
+                                    {platform::kCtlLeftStickLeft, platform::kCtlRightStickLeft}, {platform::kCtlLeftStickRight, platform::kCtlRightStickRight}});
+    dim_beside("(the left one moves the pointer)");
     controller_view();
     ImGui::SeparatorText("Keyboard and mouse");
     ImGui::TextWrapped("The keyboard and the mouse play as in the original game, with the keys of its own KeyMap.ini.");
@@ -1690,10 +1776,27 @@ void Menu::controls_page() {
         dim_beside("(so that it doesn't slip onto a second screen; this menu lets it go)");
     }
 #endif
+    if (ImGui::Checkbox("Letters and digits as the number pad", &s_.letter_keypad)) changed();
+    resets(&platform::Settings::letter_keypad);
+    dim_beside("(Q W E, A S D and Z X C in a sword fight, a dance and a town to sneak through; 1 to 9 at sea and on land too)");
+    if (!touch_device_) {
+        if (ImGui::Checkbox("The mouse stays on the game's screen", &s_.keep_pointer)) changed();
+        resets(&platform::Settings::keep_pointer);
+        dim_beside("(in full screen, with more than one screen)");
+    }
     ImGui::SeparatorText("What a controller presses");
     ImGui::TextWrapped("A controller plays by pressing the game's keys and moving its mouse. Controllers use the Xbox controller's layout. "
                        "Add gives a control one more key or a part of the mouse; choose one to remove it (Delete, Y or a right-click do at once). "
                        "Choose a controller button to change it, then press the new one (or push a stick or trigger); Delete, Y or a right-click set none.");
+    if (ImGui::Checkbox("The buttons follow the scene", &s_.scene_buttons)) changed();
+    resets(&platform::Settings::scene_buttons);
+    dim_beside("(those below left at their defaults: Chop in a sword fight, Rest on land)");
+    if (s_.scene_buttons) {
+        if (ImGui::Checkbox("The left stick is the helm", &s_.stick_helm)) changed();
+        resets(&platform::Settings::stick_helm);
+        dim_beside("(at sea and in ship battles: pushed half way, the ship turns gently)");
+        scene_buttons_list();
+    }
     if (!note_.empty()) warn(note_);
     if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
         ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, ImGui::GetContentRegionAvail().x * 0.25f);

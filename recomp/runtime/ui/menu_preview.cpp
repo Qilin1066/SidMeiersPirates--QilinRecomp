@@ -62,6 +62,8 @@ void apply(gfx::Presenter& r, platform::Input& input, platform::GameInput& game,
     ui::apply_settings(s, hooks, r, window.screen_aspect(), h, window.refresh_rate());
     game.set_keys(s.keys);
     game.set_pointer_speed(s.pointer_speed);
+    game.set_follows_scene(s.scene_buttons, s.letter_keypad);
+    game.set_stick_helm(s.stick_helm);
     input.set_pad(s.pad);
     input.set_rumble(s.rumble);
     input.set_rumble_strength(s.rumble_strength);

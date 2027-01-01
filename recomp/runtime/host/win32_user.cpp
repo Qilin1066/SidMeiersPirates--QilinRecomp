@@ -415,8 +415,54 @@ bool tell_typing(const Message& m) {
     return true;
 }
 
+// What the game is at, by the keys each of its looks is for; and its controller's state, which it reads and sets itself.
+struct {
+    platform::Scene scene = platform::Scene::Any;
+    std::chrono::steady_clock::time_point named{}, looked{};
+    float helm = 0;           // as wanted
+    int16_t across = 0;       // as the game has it
+    uint32_t quiet = 0;       // looks that find no message
+    uint16_t left = 0, right = 0;
+} g_play;
+
+int16_t helm_as_stick(float helm) {
+    if (helm == 0) return 0;
+    const float push = game::at::kPadDeadZone + (1 - game::at::kPadDeadZone) * std::min(std::abs(helm) * 1.2f, 1.0f);  // (clear of the half)
+    return int16_t((helm < 0 ? -1 : 1) * std::lround(push * 32767.0f));
+}
+
+// False: this look is to find nothing. The game answers one thing a look, and a stick that leaves its middle is one: the
+// key that came with it was lost.
+bool note_play(rt::Context& c) {
+    namespace at = game::at;
+    if (ld32(c, c.esp) != at::kInputLooked) return true;
+    const auto now = std::chrono::steady_clock::now();
+    g_play.looked = now;
+    const uint32_t name = ld32(c, c.esp + at::kInputCaller + at::kInputKeys);
+    if (const auto* const keys = std::ranges::find(at::kKeysFor, name, &at::KeysFor::name); keys != std::ranges::end(at::kKeysFor))
+        g_play.scene = platform::Scene(keys->scene), g_play.named = now;
+    else if (now - g_play.named > std::chrono::milliseconds(250))  // (a scene asks for any key too, for a moment)
+        g_play.scene = platform::Scene::Screens;
+    const auto words = [&](uint32_t where, void* to, bool write) {
+        write ? std::memcpy(c.mem + where, to, 2) : std::memcpy(to, c.mem + where, 2);
+    };
+    words(at::kPadMotors, &g_play.left, false), words(at::kPadMotors + 2, &g_play.right, false);
+    if (int16_t across = helm_as_stick(g_play.helm); across != g_play.across && ld32(c, at::kPadThere) != 0) {
+        if (!g_play.across) g_play.quiet = 2;
+        words(at::kPadLeftAcross, &across, true);
+        g_play.across = across;
+    }
+    if (!g_play.quiet) return true;
+    --g_play.quiet;
+    return false;
+}
+
 void peek_message(rt::Context& c) {
     note_typing(c);
+    if (!note_play(c)) {
+        pump(c);
+        return ret(c, 0, 20);
+    }
     const uint32_t out = arg(c, 0);
     const bool remove = (arg(c, 4) & 1) != 0;
     auto m = next_message(c, arg(c, 1), arg(c, 2), arg(c, 3), remove);
@@ -986,6 +1032,14 @@ void post_mouse_button(MouseButton button, bool down) {
 void post_mouse_wheel(int32_t delta) { add_event({HostEvent::wheel, 0, 0, false, false, delta, 0}); }
 void post_active(bool active) { add_event({HostEvent::active, 0, 0, active, false, 0, 0}); }
 void post_close() { add_event({HostEvent::close, 0, 0, false, false, 0, 0}); }
+
+platform::Scene scene() { return g_play.scene; }
+void steer(float helm) { g_play.helm = helm; }
+std::pair<uint16_t, uint16_t> motors() {
+    // (A game that stands still, as in a film, would leave them running.)
+    if (std::chrono::steady_clock::now() - g_play.looked > std::chrono::milliseconds(500)) return {};
+    return {g_play.left, g_play.right};
+}
 
 std::optional<TypingField> typing_field() {
     if (!typing()) return {};

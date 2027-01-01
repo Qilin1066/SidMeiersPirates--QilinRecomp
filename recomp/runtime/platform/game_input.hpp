@@ -9,6 +9,10 @@
 //  - a controller (and the one drawn on the screen) presses keys, mouse
 //    buttons and wheel notches and moves the pointer, as the settings have it
 //    for each of its controls (Settings::keys);
+//  - what a control presses follows the scene the game is in, where the
+//    player has left that control at its default (Scene, set_scene): the
+//    game has other keys in a duel than at sea, and more of them than a
+//    controller has buttons;
 //  - a finger on the picture is the mouse there (PictureTouch).
 //
 // The host takes what happened as a list of events, in order, for the game's
@@ -56,6 +60,10 @@ struct WindowsKey {
 };
 WindowsKey windows_key(uint16_t scancode);
 
+// What the game is at, by the keys it looks for (win::scene says it). Any: not known, every control presses what the
+// settings say; Screens: its menus, maps, windows and stories; then those it is played in.
+enum class Scene : uint8_t { Any, Screens, Sailing, Battle, Land, Sneaking, Duel, Dance, Count };
+
 struct GameEvent {
     enum class Kind : uint8_t {
         Key,      // press: the scancode; down, repeat
@@ -82,8 +90,27 @@ public:
         float game_width = 640, game_height = 480;
     };
     void set_picture(const Place& p) { place_ = p; }
+    const Place& place() const { return place_; }
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);  // what each control presses
     void set_pointer_speed(uint32_t percent) { speed_ = percent; }
+    // Whether the controls left at their defaults follow the scene, and keys stand in for a number pad: the digits
+    // wherever the game is played, and the letters Q W E, A S D and Z X C in a duel, a dance and a town to sneak
+    // through, where it has no use for them.
+    void set_follows_scene(bool controls, bool letters);
+    void set_stick_helm(bool on) { stick_helm_ = on; }  // the left stick is the helm at sea (helm), not two keys
+    // A controller's touchpad pressed is a click (not where the player has made it one of the controls).
+    void set_touchpad_clicks(bool on) { touchpad_clicks_ = on; }
+    void set_scene(Scene s);
+    Scene scene() const { return scene_; }
+    // What a control does in that scene, in a word or two of English (of the menu's phrases); nullptr where there is
+    // nothing to say, or the player has given it something else to press.
+    const char* does(Scene scene, Control control) const;
+    // The helm, -1 (hard to port) to 1, in halves as the game takes it: at sea and in a battle a stick pushed half way
+    // turns the ship gently, which no key can. Its own steering by keys is left out then.
+    float helm() const { return helm_; }
+    // The pointer was last moved by a controller, which moves none on the screen; and when it last moved at all, by update's clock.
+    bool pointer_by_controller() const { return aimed_; }
+    float pointer_rested() const { return pointer_rested_; }
 
     // An event the settings menu didn't take.
     void on_event(const SDL_Event& e);
@@ -107,13 +134,39 @@ public:
     float y() const { return y_; }
 
 private:
-    enum Source : uint8_t { kPlayer, kController, kScript, kFinger, kSources };
+    enum Source : uint8_t { kPlayer, kController, kScript, kFinger, kLetter, kTouchpad, kSources };
     void set(Source source, uint16_t press, bool down);
     void point(float x, float y, float dx, float dy);
     void wheel(float notches);
+    void turn_wheel(float notches);  // ... a touchpad's parts of one put together
+    const std::vector<uint16_t>& presses_of(uint32_t control) const;
+    bool letter(uint16_t press, bool down, bool repeat);  // one that is the number pad's in this scene
+    uint16_t eight_ways(const PadState& pad, float seconds);
+    void hold_helm(const PadState& pad);
+    void come_again(const std::bitset<kPressCount>& wanted, float seconds);
 
     Place place_;
     std::array<std::vector<uint16_t>, kControlCount> presses_;
+    // The same by scene, for the controls at their defaults: empty where the scene has nothing of its own.
+    std::array<std::array<std::vector<uint16_t>, kControlCount>, size_t(Scene::Count)> scene_presses_;
+    std::bitset<kControlCount> usual_;  // the controls that press what they do by default
+    bool usual_helm_ = false, usual_ways_ = false;  // ... the left stick's two sides; the stick and the D-pad whole
+    bool follows_ = true, letters_ = true, stick_helm_ = false;
+    Scene scene_ = Scene::Any;
+    std::array<std::vector<uint16_t>, kControlCount> holding_;  // what each control pushed now presses, as it was when it was pushed
+    float helm_ = 0;
+    bool aimed_ = false;
+    bool touchpad_clicks_ = true;
+    float pad_x_ = 0, pad_y_ = 0;  // where the finger on a controller's touchpad was
+    float pointer_rested_ = 0;
+    // A held arrow in the menus, which comes again as a held key does.
+    float again_wait_ = 0;
+    uint16_t again_ = kPressNone;
+    // On land a push is one of eight ways: the one settled on, and the one that isn't yet.
+    uint16_t way_ = kPressNone, way_next_ = kPressNone;
+    float way_wait_ = 0;
+    std::array<uint16_t, 18> lettered_{};  // the keys of the number pad held by letters and digits, by key (kLetters' order)
+    float wheel_part_ = 0;
     uint32_t speed_ = 100;
     std::array<std::bitset<kPressCount>, kSources> by_;
     std::bitset<kPressCount> down_;

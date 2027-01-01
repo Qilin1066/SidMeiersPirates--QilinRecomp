@@ -332,7 +332,7 @@ def links() -> list:
             ("a native method without its function", java, broken(native, "presenter.cpp", "GameActivity_nativeTell(", "GameActivity_tell(")),
             ("another parameter", broken(java, "GameActivity.java", "native void nativeTell(int what)", "native void nativeTell(long what)"), native),
             ("a method looked up that isn't there", broken(java, "GameActivity.java", "boolean savesPower()", "boolean sparesPower()"), native),
-            ("another number", broken(java, "GameActivity.java", "ARRANGE = 0x8003", "ARRANGE = 0x8006"), native),
+            ("another number", broken(java, "GameActivity.java", "ARRANGE = 0x8003", "ARRANGE = 0x8009"), native),
             ("a message nobody hears", broken(java, "GameActivity.java", "case TYPING:", "case 0:"), native),
             ("a message never said", java, broken(native, "shell.cpp", "ask_picture_rate(", "keep_picture_rate(")),
             ("another name of the controls", java, broken(native, "input.cpp", '"On-screen controls"', '"Controls"'))):

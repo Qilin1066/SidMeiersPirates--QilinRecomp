@@ -22,6 +22,7 @@ enum class Say : uint32_t {
     Arrange = 0x8003,
     Started = 0x8004,    // the first picture is there
     Typing = 0x8005,     // kNoName, kNameKeyboard or kNameOwnKeys
+    Words = 0x8006,      // the buttons do something else now: Java asks for the words (nativeWords)
 };
 inline constexpr int kNoName = 0, kNameKeyboard = 1, kNameOwnKeys = 2;
 inline bool say([[maybe_unused]] Say what, [[maybe_unused]] int value = 0) {
@@ -40,7 +41,7 @@ namespace detail {
 inline std::atomic<uint32_t> told{0};
 inline std::atomic<Keyboard> keyboard{Keyboard::Unknown};
 inline std::mutex name_lock;
-inline std::string name;
+inline std::string name, words;
 }  // namespace detail
 
 inline void tell(Told what) {
@@ -66,6 +67,17 @@ inline void set_name(std::string utf8) {
 inline std::string name() {
     const std::lock_guard lock(detail::name_lock);
     return detail::name;
+}
+
+// What the controls on the screen do just now, for their captions: a line each, empty where there is nothing to say, in
+// the order A, B, X, Y, LB, RB, Back, Start, in UTF-8.
+inline void set_words(std::string utf8) {
+    const std::lock_guard lock(detail::name_lock);
+    detail::words = std::move(utf8);
+}
+inline std::string words() {
+    const std::lock_guard lock(detail::name_lock);
+    return detail::words;
 }
 
 }  // namespace qilin::platform::phone

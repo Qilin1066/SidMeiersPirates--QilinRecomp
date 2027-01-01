@@ -55,10 +55,12 @@ enum PadButton : uint16_t {
 enum PadAnalog : uint8_t { kPadA, kPadB, kPadX, kPadY, kPadBlack, kPadWhite, kPadLeftTrigger, kPadRightTrigger };
 
 // What a finger beside the controls on the screen does to the picture (touch_controls.hpp says it, game_input.hpp makes it
-// the mouse's): a tap clicks, one held or drawn along holds the left button, two at once hold the right one.
+// the mouse's): a tap clicks, one held or drawn along holds the left button, two at once hold the right one, and two
+// drawn apart, together or up and down turn the wheel.
 struct PictureTouch {
-    enum class Kind : uint8_t { Tap, Left, Right, Move, Up } kind = Kind::Tap;
+    enum class Kind : uint8_t { Tap, Left, Right, Move, Up, Wheel } kind = Kind::Tap;
     float x = 0, y = 0;  // in the window's units
+    float turn = 0;      // Wheel: notches, positive away from the player (nearer)
     bool operator==(const PictureTouch&) const = default;
 };
 
@@ -92,6 +94,9 @@ public:
     // events. False when there is none (always, off Windows).
     bool direct_pad(uint32_t port, PadState* out) const;
     bool has_controller(uint32_t port) const;
+    // The port of the controller last used (they all play as one): it gets the rumble, and the game pauses as it goes.
+    uint32_t in_hand() const { return in_hand_; }
+    void take_in_hand(uint32_t port) { in_hand_ = port; }
     uint32_t connected_ports() const;     // bit n: port n has a controller
     // A stable identity until the device leaves the port, or zero when absent.
     uint64_t connection_id(uint32_t port) const;
@@ -166,6 +171,7 @@ private:
     uint32_t rumble_paused_ = 0;  // pause_rumble(true)s not yet undone (the menu, and the app away, can overlap)
     mutable std::array<std::atomic<uint32_t>, kPorts> wait_release_{};  // hold_until_released: the controls not let go since (PadButton's bits, PadAnalog's above them)
     void apply_rumble(uint32_t port, bool again = false);  // the motors to what's asked (now resting or not)
+    uint32_t in_hand_ = 0;
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0, stick_sensitivity_ = 100;
     uint64_t try_until_ = 0;  // try_rumble's end, in SDL's milliseconds (0: none under way)

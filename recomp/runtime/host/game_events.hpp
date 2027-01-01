@@ -11,8 +11,9 @@
 
 namespace qilin::host::win {
 
+// `keyboard_types`: what the player's keys type comes as Text; else it is made here.
 // `width`, `height`: of the game's own picture, as WindowHooks' created and resized last gave it.
-inline void post_game_events(std::span<const platform::GameEvent> events, uint32_t width, uint32_t height) {
+inline void post_game_events(std::span<const platform::GameEvent> events, uint32_t width, uint32_t height, bool keyboard_types = true) {
     using Kind = platform::GameEvent::Kind;
     const auto place = [](float part, uint32_t size) {
         const int32_t at = int32_t(std::floor(part * float(size)));
@@ -21,7 +22,7 @@ inline void post_game_events(std::span<const platform::GameEvent> events, uint32
     for (const platform::GameEvent& e : events) {
         if (e.kind == Kind::Key) {
             const platform::WindowsKey key = platform::windows_key(e.press);
-            if (key.virtual_key) post_key(key.virtual_key, key.scan, key.extended, e.down, !e.keyboard);
+            if (key.virtual_key) post_key(key.virtual_key, key.scan, key.extended, e.down, !e.keyboard || !keyboard_types);
             continue;
         }
         if (e.kind == Kind::Text) {

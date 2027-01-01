@@ -14,7 +14,8 @@ To be 0.1.0, the first version of the recompiled game.
 - Higher resolutions, anisotropic filtering, SMAA, AMD FSR 1, and FSR 3 with frame generation.
 - Frame rates above the original's: in the parts of the game that go by steps, pictures are drawn between them, and the game's speed stays as it was.
 - Texture packs, and the game's textures saved out to make them.
-- Controllers, which the original doesn't support: they press the game's own keys and move the pointer. Every control can be given other keys. Phones and tablets have a controller on the screen, and their own keyboard when the game asks for a name; with a controller, or where there is none, the port draws one.
+- Controllers, which the original doesn't support: they press the game's own keys and move the pointer, and the buttons follow the scene: the zoom at sea, the next unit on land, a thrust in a sword fight. Every control can be given other keys. Phones and tablets have a controller on the screen, and their own keyboard when the game asks for a name; with a controller, or where there is none, the port draws one.
+- A laptop's digits and letters stand in for the number pad, two fingers zoom and scroll, and the controls on the screen say what they do.
 - Full screen and back at any time, screenshots, frame times, a night mode, and a pause when you leave the window.
 - Saves, settings and the game's registry are kept in a folder of their own; the folder the game is installed in is only read. Saves are backed up by themselves, and the original game's saves can be copied in.
 

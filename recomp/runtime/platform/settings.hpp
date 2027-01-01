@@ -163,9 +163,17 @@ struct Settings {
     // What each of the controller's controls presses in the game: SDL's key names ("Keypad 8", "Space"), or the
     // mouse's ("Mouse left", "Wheel up", "Pointer left": game_input.hpp). Two may press the same.
     std::vector<std::string> keys[kControlCount];
+    // A control left at its default presses what the scene has for it (a pause, the zoom, a run: game_input.cpp's
+    // kSceneKeys); off: the keys above and no others.
+    bool scene_buttons = true;
+    bool stick_helm = false;     // the left stick is the helm at sea, in two strengths, as the game's own controller code has it
+    // The digits are the number pad wherever the game is played, and Q W E, A S D and Z X C in a duel, a dance and a
+    // town to sneak through, for a keyboard without one.
+    bool letter_keypad = true;
+    bool keep_pointer = true;    // full screen on one of several screens: the pointer stays on the game's while it is played
     PadMap pad = default_pad_map();                // the controllers' (pad_a = a ... in the file)
     // The game pauses by itself, under the settings menu, when the window
-    // loses the focus or controller 1 is unplugged.
+    // loses the focus or the controller in use goes.
 #if defined(__ANDROID__) || defined(QILIN_IOS)
     bool auto_pause = true;      // the settings menu opens while another app has the focus (split screen, the notifications, a call's screen)
 #else

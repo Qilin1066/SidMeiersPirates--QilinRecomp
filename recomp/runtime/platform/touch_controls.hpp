@@ -183,8 +183,16 @@ public:
             else if (std::fabs(x - cross.x) <= cross.w && std::fabs(y - cross.y) <= cross.h) f.use = Use::Pad;
             else {
                 f.use = (x < layout_.middle) != layout_.left_handed ? Use::Stick : Use::Look;
-                // (One finger a stick: a second on that side is nobody's.)
-                if (std::ranges::any_of(fingers_, [&](const Finger& o) { return o.use == f.use; })) f.use = Use::None;
+                // (One finger a stick. A second that lands with the first, before that moved, makes the two the picture's: the
+                // wheel and the right button. Later it is nobody's.)
+                if (const auto other = std::ranges::find(fingers_, f.use, &Finger::use); other != fingers_.end()) {
+                    if (picture && press_ == Press::None && other->still && now - other->since <= kTapMs) {
+                        other->use = Use::Picture, press_ = Press::Waits;
+                        picture_down(id, x, y, now);
+                        return;
+                    }
+                    f.use = Use::None;
+                }
             }
         }
         fingers_.push_back(f);
@@ -193,6 +201,10 @@ public:
         for (Finger& f : fingers_) {
             if (f.id != id) continue;
             f.x = x, f.y = y;
+            if ((f.use == Use::Picture || f.use == Use::Second) && (press_ == Press::Two || press_ == Press::Turns)) {
+                two_moved();
+                continue;
+            }
             if (f.use == Use::Picture) {
                 if (press_ == Press::Waits && std::hypot(x - f.from_x, y - f.from_y) > 8 * layout_.unit) hold(f);
                 if (press_ == Press::Left || press_ == Press::Right) say(PictureTouch::Kind::Move, x, y);
@@ -211,7 +223,7 @@ public:
     void up(uint64_t id, bool lifted, uint64_t now) {
         for (const Finger& f : fingers_) {
             if (f.id != id) continue;
-            if (f.use == Use::Picture || (f.use == Use::Second && press_ == Press::Right)) picture_up(f, lifted);
+            if (f.use == Use::Picture || (f.use == Use::Second && (press_ == Press::Right || press_ == Press::Two || press_ == Press::Turns))) picture_up(f, lifted);
             if (!lifted) continue;
             if (f.key == TouchKey::Settings && within(f.key, f.x, f.y, 14)) settings_ = true;
             if ((f.use == Use::Look || f.use == Use::Stick) && f.still && now - f.since <= kTapMs && !beside_button(f.x, f.y)) say(PictureTouch::Kind::Tap, f.x, f.y);
@@ -236,6 +248,7 @@ public:
     std::vector<PictureTouch> take_picture(uint64_t now) {
         for (const Finger& f : fingers_)
             if (f.use == Use::Picture && press_ == Press::Waits && now - f.since > kTapMs) hold(f);
+        if (press_ == Press::Two && now - two_since_ > kTapMs) hold_right();
         return std::exchange(picture_, {});
     }
 
@@ -285,7 +298,8 @@ private:
     // Alone: Start, Back, the settings: never slid onto. Picture: the mouse on the picture; Second: the finger beside it.
     enum class Use : uint8_t { None, Stick, Look, Buttons, Pad, Alone, Picture, Second };
     // The Picture finger's: a tap or more isn't known yet; the button it holds; let go by the other of the two.
-    enum class Press : uint8_t { None, Waits, Left, Right, Over };
+    // Two: both are down, and neither a hold nor a turn of the wheel yet. Turns: they turn it.
+    enum class Press : uint8_t { None, Waits, Left, Right, Over, Two, Turns };
     struct Finger {
         uint64_t id;
         Use use;
@@ -296,6 +310,31 @@ private:
     };
 
     void say(PictureTouch::Kind kind, float x, float y) { picture_.push_back({kind, x, y}); }
+    const Finger* using_as(Use use) const {
+        const auto at = std::ranges::find(fingers_, use, &Finger::use);
+        return at == fingers_.end() ? nullptr : &*at;
+    }
+    // Two fingers on the picture: further apart brings it nearer, and up or down together scrolls it.
+    void two_moved() {
+        const Finger* const a = using_as(Use::Picture);
+        const Finger* const b = using_as(Use::Second);
+        if (!a || !b) return;
+        constexpr float kStep = 36, kBegins = 18;  // for a notch, and until it is meant
+        const float apart = std::hypot(a->x - b->x, a->y - b->y), height = (a->y + b->y) / 2;
+        if (press_ == Press::Two) {
+            const float spread = std::abs(apart - apart_), drawn = std::abs(height - height_);
+            if (std::max(spread, drawn) < kBegins * layout_.unit) return;
+            press_ = Press::Turns, pinches_ = spread >= drawn;
+        }
+        const float way = pinches_ ? apart - apart_ : height - height_;
+        const float notches = std::trunc(way / (kStep * layout_.unit));
+        if (notches == 0) return;
+        (pinches_ ? apart_ : height_) += notches * kStep * layout_.unit;
+        picture_.push_back({PictureTouch::Kind::Wheel, (a->x + b->x) / 2, height, notches});
+    }
+    void hold_right() {
+        if (const Finger* const f = using_as(Use::Picture)) press_ = Press::Right, say(PictureTouch::Kind::Right, f->from_x, f->from_y);
+    }
     void hold(const Finger& f) { press_ = Press::Left, say(PictureTouch::Kind::Left, f.from_x, f.from_y); }
     void picture_down(uint64_t id, float x, float y, uint64_t now) {
         const auto first = std::ranges::find(fingers_, Use::Picture, &Finger::use);
@@ -304,7 +343,7 @@ private:
             use = Use::Second;
             if (press_ == Press::Waits) {
                 if (now - first->since > kTapMs) hold(*first);
-                else press_ = Press::Right, say(PictureTouch::Kind::Right, first->x, first->y);
+                else press_ = Press::Two, apart_ = std::hypot(x - first->x, y - first->y), height_ = (y + first->y) / 2, two_since_ = now;
             }
         } else {
             press_ = Press::Waits;
@@ -313,6 +352,7 @@ private:
     }
     void picture_up(const Finger& f, bool lifted) {
         if (press_ == Press::Waits && lifted) say(PictureTouch::Kind::Tap, f.from_x, f.from_y);
+        if (press_ == Press::Two && lifted) hold_right();  // (a short touch of both: the right button's click)
         if (press_ == Press::Left || press_ == Press::Right) say(PictureTouch::Kind::Up, f.x, f.y);
         press_ = f.use == Use::Picture ? Press::None : Press::Over;
     }
@@ -372,6 +412,9 @@ private:
     bool touch_device_ = false, controller_ = false, touched_ = false, settings_ = false;
     uint64_t settings_until_ = 0;
     Press press_ = Press::None;
+    float apart_ = 0, height_ = 0;  // two fingers': how far apart and how high when they began, or at the last notch
+    uint64_t two_since_ = 0;
+    bool pinches_ = false;          // ... and which of the two turns the wheel
     std::vector<PictureTouch> picture_;
 };
 

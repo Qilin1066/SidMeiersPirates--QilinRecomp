@@ -88,6 +88,25 @@ inline constexpr NameField kNameFields[] = {
     {0x47156A, 140, 150, 360, 36},  // a ship's, 0x471120
 };
 
+// The word it is called with names the keys it looks for, and lies this far above the place it returns to. (None, for a
+// message or a story: any key will do.)
+inline constexpr uint32_t kInputKeys = 4;
+struct KeysFor {
+    uint32_t name;
+    uint8_t scene;  // platform::Scene
+};
+inline constexpr KeysFor kKeysFor[] = {
+    {0x6F588C, 1}, {0x6FF55C, 1}, {0x6FED08, 1}, {0x6FED04, 1},  // "Menu", "menu", "Shell", "Map"
+    {0x6FECFC, 2}, {0x6FECE4, 3}, {0x6FECEC, 4}, {0x6FECF4, 5},  // "Sail", "Battle", "Fight", "Sneak"
+    {0x6FBE38, 6}, {0x6FB8A8, 7},                                // "Duel", "Dance"
+};
+
+// ---- A controller, which the game still has all the code for; only its look at the joystick (0x4F0BA0) is switched
+// off in this build. The first one's state, as that look would leave it: whether there is one, the left stick across
+// (16 bits), and the speeds it wants of the two motors (16 bits each; 0x4F0AF0 sets them).
+inline constexpr uint32_t kPadThere = 0x8CA338, kPadLeftAcross = 0x8CA34A, kPadMotors = 0x8CA398;
+inline constexpr float kPadDeadZone = 0.375f;  // of its sticks, the rest stretched over the whole way
+
 // ---- Loops that wait for a step's time: where each goes on after it asked for the time and after its Sleep, and the
 // step in milliseconds
 struct StepWait {

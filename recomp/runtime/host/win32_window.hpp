@@ -10,9 +10,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "guest.hpp"
+#include "platform/game_input.hpp"
 
 namespace qilin::host::win {
 
@@ -68,6 +70,14 @@ struct TypingField {
     uint32_t changes = 0;  // another number: it became another name by itself
 };
 std::optional<TypingField> typing_field();
+
+// What the game is at, by the keys it last looked for (platform::Scene). Main thread.
+platform::Scene scene();
+// The helm, for the game's own steering by a stick: -1 (hard to port) to 1, as its stick would stand. Main thread.
+void steer(float helm);
+// The speeds the game wants a controller's two motors to turn at, 0 to 65535: the left (slow, heavy) and the right.
+// It sets them in its ship battles, for its own broadsides and for what hits its ship.
+std::pair<uint16_t, uint16_t> motors();
 
 // A joystick for joyGetPosEx: positions 0 to 65535, the hat in hundredths of a degree or -1.
 struct JoystickState {

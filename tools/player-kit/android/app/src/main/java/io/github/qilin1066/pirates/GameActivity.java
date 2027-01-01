@@ -36,7 +36,7 @@ import org.libsdl.app.TouchPad;
 public final class GameActivity extends SDLActivity {
     static final String TOUCH = "touch";  // LauncherActivity's choice: TouchControls.AUTOMATIC...
     // What the game says and is told, by phone.hpp's numbers (tools/tests/android_check.py compares them).
-    private static final int MENU = 0x8001, PICTURE_RATE = 0x8002, ARRANGE = 0x8003, STARTED = 0x8004, TYPING = 0x8005;
+    private static final int MENU = 0x8001, PICTURE_RATE = 0x8002, ARRANGE = 0x8003, STARTED = 0x8004, TYPING = 0x8005, WORDS = 0x8006;
     private static final int PAUSE = 0, CALL = 1, HEADPHONES = 2, SURFACE = 5;
     private static final int KEYBOARD_UP = 6, KEYBOARD_AWAY = 7, NO_KEYBOARD = 8;
     private static final int NAME_KEYBOARD = 1;  // TYPING's: the system's keyboard; 0 no name, 2 the game's own
@@ -53,6 +53,7 @@ public final class GameActivity extends SDLActivity {
 
     private static native void nativeTell(int what);
     private static native String nativeName();
+    private static native String nativeWords();
 
     // Asked by the game every few seconds (platform/power_saving.hpp, by name): the phone's battery saver is on, or the
     // player chose Android's battery mode for this game.
@@ -178,6 +179,9 @@ public final class GameActivity extends SDLActivity {
             if (touch != null) touch.setTyping(value != 0);
             if (name != null && value == NAME_KEYBOARD) name.start();
             else if (name != null) name.stop();
+            return true;
+        case WORDS:
+            if (touch != null) touch.setWords(nativeWords());
             return true;
         case STARTED:
             if (starting != null) mLayout.removeView(starting);

@@ -310,6 +310,10 @@ void default_controls(Settings& s) {
     s.pointer_speed = d.pointer_speed;
     s.hold_pointer = d.hold_pointer;
     s.pointer_size = d.pointer_size;
+    s.scene_buttons = d.scene_buttons;
+    s.stick_helm = d.stick_helm;
+    s.letter_keypad = d.letter_keypad;
+    s.keep_pointer = d.keep_pointer;
     s.name_keyboard = d.name_keyboard;
     s.touch = d.touch;
     s.touch_size = d.touch_size;
@@ -598,8 +602,19 @@ std::string settings_text(const Settings& s) {
          "pointer_size = " << s.pointer_size << "\n"
          "# on: the mouse's pointer can't leave the window while the game plays.\n"
          "hold_pointer = " << on(s.hold_pointer) << "\n"
+         "# on: a control of the controller's that is left at its default below presses what\n"
+         "# the scene has for it (the pause, the zoom, the run).\n"
+         "scene_buttons = " << on(s.scene_buttons) << "\n"
+         "# on: at sea and in ship battles the left stick is the helm: pushed half way\n"
+         "# the ship turns gently, as no key turns it\n"
+         "stick_helm = " << on(s.stick_helm) << "\n"
+         "# on: 1 to 9 are the number pad wherever the game is played, and so are Q W E, A S D and\n"
+         "# Z X C in duels, dances and towns to sneak through, for a keyboard without one.\n"
+         "letter_keypad = " << on(s.letter_keypad) << "\n"
+         "# on: in full screen the mouse's pointer stays on the game's screen while it is played.\n"
+         "keep_pointer = " << on(s.keep_pointer) << "\n"
          "# on: the game pauses, with the settings menu up, when another window takes\n"
-         "# the focus or controller 1 is unplugged.\n"
+         "# the focus or the controller in use goes.\n"
          "auto_pause = " << on(s.auto_pause) << "\n"
          "# on: the same once the computer is awake again after it slept.\n"
          "pause_asleep = " << on(s.pause_asleep) << "\n"
@@ -846,6 +861,14 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = number(1, 4, &s.pointer_size);
             } else if (key == "hold_pointer") {
                 ok = flag(&s.hold_pointer);
+            } else if (key == "scene_buttons") {
+                ok = flag(&s.scene_buttons);
+            } else if (key == "stick_helm") {
+                ok = flag(&s.stick_helm);
+            } else if (key == "letter_keypad") {
+                ok = flag(&s.letter_keypad);
+            } else if (key == "keep_pointer") {
+                ok = flag(&s.keep_pointer);
             } else if (key == "auto_pause") {
                 ok = flag(&s.auto_pause);
             } else if (key == "pause_asleep") {

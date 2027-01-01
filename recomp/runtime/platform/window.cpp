@@ -512,8 +512,13 @@ bool Window::move_to_screen(int index) {
 }
 #endif
 void Window::hold_pointer(bool on) {
-    if (hidden_ || held_ == on) return;
     held_ = on;
+    grab_pointer();
+}
+void Window::grab_pointer() {
+    const bool on = held_ || kept_on_screen_;
+    if (hidden_ || grabbed_ == on) return;
+    grabbed_ = on;
     if (!SDL_SetWindowMouseGrab(window_, on)) qilin::log_out("qilin_run: the system doesn't keep the pointer in the window (SDL: %s)\n", SDL_GetError());
 }
 void Window::request_screen(int index) { screen_requested_ = index; }
@@ -694,6 +699,12 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
     // As it did under the open menu, where the game waits (screen_rest.hpp).
     if (const bool sleep = screen_may_rest(waiting_) || minimized(); sleep != SDL_ScreenSaverEnabled()) sleep ? (void)SDL_EnableScreenSaver() : (void)SDL_DisableScreenSaver();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    if (const bool keep = keep_pointer_ && !hidden_ && !cursor_wanted_ && fullscreen() && has_focus(); keep != pointer_kept_) {
+        int screens = 0;
+        SDL_free(SDL_GetDisplays(&screens));
+        pointer_kept_ = keep, kept_on_screen_ = keep && screens > 1;
+        grab_pointer();
+    }
     note_place();
     // A window opened behind another (Windows refuses the focus to a program
     // started while the player types elsewhere, as from the launcher) gets

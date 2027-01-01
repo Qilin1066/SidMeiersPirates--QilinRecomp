@@ -118,6 +118,14 @@ public:
     void name_typed(bool typed, float foot);
     // Opens the menu for the phone's sake (a call, the headphones unplugged), if the player has it pause by itself.
     void pause_for_phone();
+    // The game's pointer, drawn here while a controller moves it: the system's stands where the mouse left it, and a phone
+    // or a television has none. Pixels across, four bytes each; its point at x, y of the window, `size` units a pixel.
+    struct Pointer {
+        uint32_t width = 0, height = 0;
+        std::shared_ptr<const std::vector<uint8_t>> pixels;
+        float x = 0, y = 0, size = 1;
+    };
+    void show_pointer(Pointer p) { pointer_ = std::move(p); }
     // A phone or tablet: the controls on the screen come up as it is touched (or the preview's --phone).
     void phone();
 
@@ -145,6 +153,7 @@ private:
     void draw_hint();
     void draw_frame_times();
     void controls_page();
+    void scene_buttons_list();
     void add_press(uint32_t control, const std::string& name);
     void touch_settings();
     // name_keys.inc:
@@ -266,6 +275,11 @@ private:
         uint16_t pad = 0;
         bool operator==(const TouchPicture&) const = default;
     };
+    Pointer pointer_;
+#if defined(__ANDROID__)
+    std::string words_said_;  // the captions the app's controls have
+#endif
+    void draw_pointer(ImDrawList* to) const;
     platform::TouchControls touch_;
     ImFont* touch_font_ = nullptr;  // one that is sharp at any size (ImGui's own is made of pixels in a small window)
     TouchPicture touch_drawn_;
@@ -317,7 +331,7 @@ private:
     bool nav_busy_ = false;
     int select_page_ = -1, page_ = 0;  // the page to turn to, and the one shown
     bool away_ = false, away_seen_ = false;  // the window without the focus, by its events and as tick last saw it
-    bool pad_there_ = false;                 // controller 1 is connected, as tick last saw it
+    bool pad_there_ = false;                 // the controller in the hand is connected, as tick last saw it
     bool screenshot_wanted_ = false;  // F12, or the display page's button
     std::string last_screenshot_;     // its file's name
     std::string screenshot_note_;     // what became of it, for the page
