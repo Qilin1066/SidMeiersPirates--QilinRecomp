@@ -385,6 +385,52 @@ void test_threads() {
     CHECK(slept >= 25 && slept < 300);
 }
 
+// A call as the game's own code makes it at one place, with the address behind it on the stack.
+uint32_t call_from(rt::Context& c, uint32_t behind, const char* name, std::initializer_list<uint32_t> args) {
+    const uint32_t esp = c.esp;
+    c.esp -= uint32_t(4 * args.size());
+    for (uint32_t at = c.esp; const uint32_t a : args) st32(c, at, a), at += 4;
+    c.esp -= 4;
+    st32(c, c.esp, behind);
+    rt::call_unlifted(c, import_address("kernel32.dll", name));
+    CHECK(c.esp == esp);
+    return c.eax;
+}
+// The threads that load a map nap between rounds (here as long as it takes): who waits for one ends its nap.
+uint32_t g_nap_from = 0, g_naps = 0;
+void napping_thread(rt::Context& c) {
+    const uint32_t never = call_guest(c, import_address("kernel32.dll", "CreateEventA"), {0, 1, 0, 0});
+    for (int i = 0; i < 3; ++i) {
+        CHECK(call_from(c, g_nap_from, "WaitForSingleObject", {never, 20000}) == 0x102);
+        st32(c, g_naps, ld32(c, g_naps) + 1);
+    }
+    ret(c, 0, 4);
+}
+void test_naps() {
+    // (Where the game has its queue: there is no game here.)
+    CHECK(vm().reserve(0x8E0000, 0x10000, 4, false) && vm().commit(0x8E0000, 0x10000, 4));
+    g_naps = room(4);
+    const uint32_t id = room(4), entry = native_callback("napping thread", napping_thread);
+    const auto end_naps = [&](uint32_t nap, uint32_t wait, uint32_t ms) {
+        g_nap_from = nap;
+        st32(g_c, g_naps, 0);
+        const uint32_t before = k32("GetTickCount", {}), thread = k32("CreateThread", {0, 0, entry, 0, 0, id});
+        while (ld32(g_c, g_naps) < 3 && k32("GetTickCount", {}) - before < 10000) call_from(g_c, wait, "Sleep", {ms});
+        CHECK(ld32(g_c, g_naps) == 3 && k32("WaitForSingleObject", {thread, 1000}) == 0);
+        k32("CloseHandle", {thread});
+    };
+    end_naps(0x516DCE, 0x4E76A6, 10);
+    end_naps(0x517CD2, 0x4E79FB, 1000);
+    end_naps(0x497E19, 0x4A2508, 40);
+    // The queue isn't empty: as long as the game's own sleep, and no longer.
+    st32(g_c, 0x8E8EC4, ld32(g_c, 0x8E8EC8) + 1);
+    const uint32_t before = k32("GetTickCount", {});
+    call_from(g_c, 0x4A2508, "Sleep", {40});
+    const uint32_t slept = k32("GetTickCount", {}) - before;
+    CHECK(slept >= 25 && slept < 300);
+    st32(g_c, 0x8E8EC4, ld32(g_c, 0x8E8EC8));
+}
+
 // A window procedure that writes down what it is told.
 std::vector<uint32_t> g_messages;
 void window_procedure(rt::Context& c) {
@@ -1284,7 +1330,9 @@ void test_mapped_files() {
 }
 
 int main(int argc, char** argv) {
-    clock::use_virtual();  // the same run every time, however busy the computer is
+    // The same run every time, however busy the computer is; but the naps are ended in real time only.
+    const bool naps = argc == 2 && std::string_view(argv[1]) == "--naps";
+    if (!naps) clock::use_virtual();
     std::string error;
     g_c.mem = map_guest_ram(&error);
     g_c.mem_size = uint64_t(1) << 32;
@@ -1324,6 +1372,8 @@ int main(int argc, char** argv) {
         CaseApi api{f};
         cases::run(api);
         std::fclose(f);
+    } else if (naps) {
+        test_naps();
     } else {
         test_pages();
         test_mapped_files();
@@ -1349,8 +1399,8 @@ int main(int argc, char** argv) {
         test_mp3();
         test_recording();
         test_player_settings();
-        std::printf("%d checks, %d failed\n", g_checked, g_failed);
     }
+    if (argc < 3) std::printf("%d checks, %d failed\n", g_checked, g_failed);
     win::finish();
     std::error_code ec;
     std::filesystem::remove_all(g_folder, ec);

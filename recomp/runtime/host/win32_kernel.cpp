@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -184,8 +185,31 @@ void release_semaphore(rt::Context& c) {
     if (arg(c, 2)) st32(c, arg(c, 2), uint32_t(before));
     ret(c, 1, 12);
 }
+// The threads that load a map look for work, then nap: 100 ms and 30 ms. What is asked of one just after was left lying
+// that long, with the game standing still for it. Whoever waits for one wakes it instead (load_wait); to the thread its
+// nap is over, as by the clock. Virtual time keeps the game's own.
+struct Nap {
+    uint32_t woken = 0;  // an event, made by the first nap: pulsed, so that it ends the naps of now and no later one
+    uint32_t wait(rt::Context& c, uint32_t h, uint32_t ms) {
+        if (!woken) woken = sched::create_event(true, false);
+        const std::array<uint32_t, 2> either{h, woken};
+        const uint32_t result = sched::wait(c, either, false, ms);
+        if (result == sched::kWaitFailed) set_last_error(c, kErrorInvalidHandle);
+        return result == 1 ? sched::kWaitTimeout : result;
+    }
+    void end() const {
+        if (woken) sched::pulse_event(woken);
+    }
+};
+Nap g_land_nap, g_queue_nap;
+Nap* nap_of(uint32_t from) {
+    if (clock::is_virtual()) return nullptr;
+    if (from == game::at::kQueueNap) return &g_queue_nap;
+    return from == game::at::kLandNaps[0] || from == game::at::kLandNaps[1] ? &g_land_nap : nullptr;
+}
 void wait_for_single_object(rt::Context& c) {
-    const uint32_t h = arg(c, 0);
+    const uint32_t h = arg(c, 0), from = ld32(c, c.esp);
+    if (Nap* const nap = nap_of(from)) return ret(c, nap->wait(c, h, arg(c, 1)), 8);
     const uint32_t result = sched::wait(c, {&h, 1}, false, arg(c, 1));
     if (result == sched::kWaitFailed) set_last_error(c, kErrorInvalidHandle);
     ret(c, result, 8);
@@ -199,20 +223,37 @@ void wait_for_multiple_objects(rt::Context& c) {
     if (result == sched::kWaitFailed) set_last_error(c, kErrorInvalidHandle);
     ret(c, result, 16);
 }
-// A new map's land comes from threads of the game's own, in some hundredths of a second now. The game asks for it up to
+// A new map's land comes from a thread of the game's own, in some hundredths of a second now. The game asks for it up to
 // 30 times with a second's sleep after each (counted in esi), and so stood still for one to two seconds at every change
-// to or from the sea. Asked 100 times a second instead, as the game does elsewhere (0x4E7510), with every hundredth
-// counted, it goes on as soon as the land is there and gives up as late as before. Virtual time keeps the game's own.
+// to or from the sea; for each further piece it sleeps 10 ms. Each time round such a loop it takes what is done, so it
+// goes round once a millisecond instead and goes on as soon as all is there. Of the loop with an end every thousandth
+// time is counted: it gives up as late as before. Virtual time keeps the game's own.
 bool land_wait(rt::Context& c) {
+    const uint32_t from = ld32(c, c.esp);
+    const bool first = from == game::at::kLandWait && arg(c, 0) == 1000;
+    if (!first && std::ranges::find(game::at::kPieceWaits, from) == std::end(game::at::kPieceWaits)) return false;
+    g_land_nap.end();
+    sched::sleep(c, 1);
     static uint32_t asked = 0;
-    if (arg(c, 0) != 1000 || ld32(c, c.esp) != game::at::kLandWait || clock::is_virtual()) return false;
-    sched::sleep(c, 10);
-    if (++asked % 100) --c.esi;
+    if (first && ++asked % 1000) --c.esi;
     return true;
 }
+// The same for the queue: on as soon as it is empty, and never later than the game's own sleep.
+bool queue_wait(rt::Context& c) {
+    const uint32_t ms = arg(c, 0);
+    const auto waiting = [&c] { return ld32(c, game::at::kQueueIn) != ld32(c, game::at::kQueueOut); };
+    if (ms != 40 && (ms != 1 || !waiting())) return false;
+    const auto end = clock::now() + std::chrono::milliseconds(ms);
+    do {
+        g_queue_nap.end();
+        sched::sleep(c, 1);
+    } while (waiting() && clock::now() < end);
+    return true;
+}
+bool load_wait(rt::Context& c) { return !clock::is_virtual() && (land_wait(c) || queue_wait(c)); }
 bool (*g_sleep_hook)(rt::Context&, uint32_t) = nullptr;
 void sleep(rt::Context& c) {
-    if (!land_wait(c) && (!g_sleep_hook || !g_sleep_hook(c, arg(c, 0)))) sched::sleep(c, arg(c, 0));
+    if (!load_wait(c) && (!g_sleep_hook || !g_sleep_hook(c, arg(c, 0)))) sched::sleep(c, arg(c, 0));
     ret(c, 0, 4);
 }
 void sleep_ex(rt::Context& c) { ret(c, sched::sleep(c, arg(c, 0), arg(c, 1) != 0), 8); }

@@ -56,6 +56,7 @@ target_link_libraries(qilin_windows PUBLIC qilin_host PRIVATE qilin_warnings)
 add_executable(winhost_tests ${qilin_host_dir}/winhost_tests.cpp recomp/runtime/dispatch.cpp)
 target_link_libraries(winhost_tests PRIVATE qilin_windows qilin_warnings)
 add_test(NAME winhost_tests COMMAND winhost_tests)
+add_test(NAME winhost_naps_test COMMAND winhost_tests --naps)
 
 # ---- Tests (no game files needed) ----
 add_executable(qilin_tests recomp/tests/tests.cpp)

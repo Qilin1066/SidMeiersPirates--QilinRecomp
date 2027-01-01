@@ -40,6 +40,16 @@ inline constexpr uint32_t kLayoutToWorld = 0x4AE900;  // (x, y, &x, &y): and the
 
 // ---- Its clock
 inline constexpr uint32_t kLandWait = 0x4E79FB;  // behind the Sleep of a loop that waits for a map's land (0x4E7950)
+// Behind the other Sleeps of loops that wait for the thread that makes the land: 10 ms each for a piece of it
+// (0x4E7510 and, twice, 0x4E7060).
+inline constexpr uint32_t kPieceWaits[] = {0x4E76A6, 0x4E72A2, 0x4E7428};
+// The queue of up to 100 things to do for a second thread (0x497D30): where the next goes and where it takes from. All
+// 26 places that sleep 40 ms, and no other, wait for it: 24 until it is empty, two (0x4A4C0E, 0x4A8901) for it to get
+// on after many were put in. Some sleep 1 ms for it.
+inline constexpr uint32_t kQueueIn = 0x8E8EC4, kQueueOut = 0x8E8EC8;
+// Behind the naps of the thread that makes the land (100 ms after a round in 0x516C70, 30 ms between two pieces in
+// 0x517B80) and of the queue's (30 ms after a round).
+inline constexpr uint32_t kLandNaps[] = {0x516DCE, 0x517CD2}, kQueueNap = 0x497E19;
 inline constexpr uint32_t kClock = 0x4AAFD0;      // a frame's time taken
 inline constexpr uint32_t kFrameSeconds = 0x8C8498, kFrameMilliseconds = 0x8C8490;  // a double; the same in whole ms
 

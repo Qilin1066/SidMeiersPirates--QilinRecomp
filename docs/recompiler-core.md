@@ -189,5 +189,10 @@ the transcendentals and others); a trial it can't be put right for is a *quirk* 
 - A scene that loads waits for its files. `host/read_ahead.hpp` reads a folder's small files as soon as the game opens
   the first of them, and the last 32 files closed stay open (`host/win32_files.cpp`). Pipelines of earlier runs are made
   on up to four threads at the start; a vertex stream's stride isn't part of one.
+- The threads of the game's own that load a map nap 30 to 100 ms between rounds, and the game waits for them in sleeps of
+  10 and 40 ms: a third to half of a scene's change. `host/win32_kernel.cpp` (`land_wait`, `queue_wait`) ends the nap of
+  the one waited for and looks each millisecond. Only in real time: `--virtual-time` keeps the game's own sleeps, so
+  look for waits like these without it. The 1.4 s before the sea are the game's (`0x42C4E0` shows a picture that long,
+  or until a key).
 - Most of a frame is waiting: every mode limits itself (`timing.md`). `kBusyFunctions` (`game.hpp`) lists the functions
   that run in most frames; they are written first, so that they lie together in the program.

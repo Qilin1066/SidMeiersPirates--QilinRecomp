@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #if !defined(_WIN32)
@@ -177,7 +178,7 @@ struct State {
     std::vector<Thread*> waiting;
     Clock::time_point quantum_end;
     uint32_t next_id = 1, next_handle = 0x10000;
-    std::map<uint32_t, ObjectRef> handles;
+    std::unordered_map<uint32_t, ObjectRef> handles;
     std::map<std::string, std::weak_ptr<Object>> names;
     std::thread::id main_host;
     bool started = false;
@@ -374,8 +375,10 @@ void end_wait(Thread* t, uint32_t result) {
     t->result = result;
 }
 // Something was signalled: waits it satisfies end, in the order they began.
-// A suspended waiter takes nothing; it looks again when it goes on.
+// A suspended waiter takes nothing; it looks again when it goes on. (Most often nobody waits: the game's archives are
+// read some bytes at a time with a mutex around each, and the clock has nothing new to look at then.)
 void signalled_changed() {
+    bool any = false;
     for (bool again = true; again;) {
         again = false;
         for (Thread* t : s().waiting) {
@@ -384,12 +387,12 @@ void signalled_changed() {
                 end_wait(t, *r);
                 boost(t);
                 make_ready(t);
-                again = true;
+                any = again = true;
                 break;
             }
         }
     }
-    wake_clock();
+    if (any) wake_clock();
 }
 
 // The calling guest thread waits for what its objects and key say.
@@ -809,6 +812,11 @@ uint32_t wait(rt::Context& c, std::span<const uint32_t> handles, bool all, uint3
     uint32_t r = 0;
     {
         Lock lk(s().mu);
+        if (handles.size() == 1 && handles[0] != kCurrentThread) {  // most often it is free: nothing to wait for
+            const auto it = s().handles.find(handles[0]);
+            if (it == s().handles.end()) return kWaitFailed;
+            if (signalled(*it->second, me)) return acquire(it->second, me);
+        }
         clear_objects(me);
         for (const uint32_t h : handles) {
             ObjectRef o = object_of(h);
