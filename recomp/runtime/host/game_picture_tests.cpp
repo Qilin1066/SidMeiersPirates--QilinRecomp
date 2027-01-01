@@ -30,10 +30,19 @@ void updated(rt::Context& c) {  // the game's function: what a hook sees of it
     c.ret_to = ld32(c, c.esp), c.esp += 4;
     game_view().after(c, at::kCameraUpdate);
 }
-const gen::Entry kUpdate{at::kCameraUpdate, updated};
+// The planes that decide what is drawn: as wide as what shows it, or things at the sides come and go.
+float g_planes = 0;
+void planes(rt::Context& c) {
+    const uint32_t frustum = ld32(c, c.esp + 4);
+    game_view().before(c, at::kCameraPlanes);
+    if (frustum == c.ecx + at::kCameraFrustum) g_planes = std::max(g_planes, std::bit_cast<float>(ld32(c, frustum + 4)));
+    c.ret_to = ld32(c, c.esp), c.esp += 8;
+    game_view().after(c, at::kCameraPlanes);
+}
+const gen::Entry kUpdate{at::kCameraUpdate, updated}, kPlanes{at::kCameraPlanes, planes};
 }  // namespace
 namespace qilin::gen {
-const Entry* lookup(uint32_t address) { return address == kUpdate.addr ? &kUpdate : nullptr; }
+const Entry* lookup(uint32_t address) { return address == kUpdate.addr ? &kUpdate : address == kPlanes.addr ? &kPlanes : nullptr; }
 }  // namespace qilin::gen
 
 namespace {
@@ -208,11 +217,27 @@ void cameras() {
     g.before(c, at::kReflection);
     set_camera(lens);
     CHECK(near(ldf(c, lens + 4), 1.2f));
-    g.after(c, at::kSetCamera), g.after(c, at::kReflection);
+    g.after(c, at::kSetCamera);
+    // The sky's blue it leaves behind a room is the scene's own colour again.
+    st32(c, at::kRenderer, renderer), st32(c, renderer + at::kRendererBackground, 0xFF5EA4E2);
+    stf(c, at::kBackground, 0), stf(c, at::kBackground + 4, 0.5f), stf(c, at::kBackground + 8, 1);
+    g.after(c, at::kReflection);
+    CHECK(ld32(c, renderer + at::kRendererBackground) == 0xFF007FFF);
+    // ... and a second drawing of the picture, for a cut from one view to another: as wide as the picture.
+    for (const uint32_t function : {at::kDissolve, at::kGlow}) {
+        CHECK(!g.copying());
+        g.before(c, function);
+        set_camera(lens);
+        CHECK(g.copying() && g.camera().kind == DrawingCamera::Kind::Scene && near(ldf(c, lens + 4), 1.2f));
+        g.after(c, at::kSetCamera), g.after(c, function);
+    }
+    set_camera(lens);
+    CHECK(!g.copying() && g.camera().kind == DrawingCamera::Kind::Other && ldf(c, lens + 4) == 0.8f);
+    g.after(c, at::kSetCamera);
     // A new shape: the cameras' planes are made anew with the next frame's clock.
     c.ecx = 7;
     g.after(c, at::kClock);
-    CHECK(g_updates == 2 && c.ecx == 7 && ldf(c, camera + at::kCameraFrustum + 4) == 0.8f);
+    CHECK(g_updates == 2 && near(g_planes, 1.2f) && c.ecx == 7 && ldf(c, camera + at::kCameraFrustum + 4) == 0.8f);
 
     // The pointer, in the middle and past the plane's side, and a click.
     const auto message = [&](uint32_t what, uint32_t x, uint32_t y, bool click) {

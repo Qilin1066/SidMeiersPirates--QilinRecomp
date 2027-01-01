@@ -95,7 +95,7 @@ void GameView::set_camera(rt::Context& c) {
     camera_.fov_y = 2 * std::atan(std::max(0.5f * (f[2] - f[3]), 1e-4f));
     camera_.near_plane = f[4], camera_.far_plane = f[5];
     if (plane_frustum(f, parallel)) camera_.kind = DrawingCamera::Kind::Plane;
-    else if ((picture || mirrors_) && picture_frustum(f, parallel)) camera_.kind = DrawingCamera::Kind::Scene;
+    else if ((picture || mirrors_ || copies_) && picture_frustum(f, parallel)) camera_.kind = DrawingCamera::Kind::Scene;
     else camera_.kind = DrawingCamera::Kind::Other;
     if (widen_ != 1 && camera_.kind == DrawingCamera::Kind::Scene) widen_frustum(c, at::kSetCamera, frustum);
 }
@@ -144,7 +144,10 @@ void GameView::refresh_cameras(rt::Context& c) {
     const uint32_t eax = c.eax, ecx = c.ecx, edx = c.edx, to = c.ret_to;
     const uint32_t interface = ld32(c, at::kInterface);
     for (const uint32_t camera : {ld32(c, at::kMainCamera), ld32(c, at::kPlaneCamera), interface ? ld32(c, interface) : 0u})
-        if (camera) call_guest_this(c, at::kCameraUpdate, camera, {});
+        if (camera) {
+            call_guest_this(c, at::kCameraPlanes, camera, {camera + at::kCameraFrustum});
+            call_guest_this(c, at::kCameraUpdate, camera, {});
+        }
     c.eax = eax, c.ecx = ecx, c.edx = edx, c.ret_to = to;
 }
 
@@ -163,20 +166,33 @@ void GameView::clock(rt::Context& c) {
     if (stale_) refresh_cameras(c);
 }
 
+// A wider picture sees past the end of a room's walls, as the ballroom's: there it is as black as the scene asked for.
+void GameView::restore_background(rt::Context& c) {
+    const uint32_t renderer = ld32(c, at::kRenderer);
+    if (!renderer) return;
+    uint32_t colour = 0xFF;
+    for (uint32_t k = 0; k < 3; ++k) colour = colour << 8 | uint32_t(std::clamp(ldf(c, at::kBackground + 4 * k), 0.0f, 1.0f) * 255);
+    st32(c, renderer + at::kRendererBackground, colour);
+}
+
 void GameView::before(rt::Context& c, uint32_t function) {
     switch (function) {
     case at::kSetCamera: set_camera(c); return;
     case at::kReflection: ++mirrors_; return;
+    case at::kDissolve:
+    case at::kGlow: ++copies_; return;
     case at::kWindowInput: input(c); return;
+    case at::kCameraPlanes:
     case at::kCameraUpdate:
     case at::kCameraRay:
     case at::kCameraProjection: {
         if (widen_ == 1) return;
-        const uint32_t frustum = (function == at::kCameraProjection ? arg(c, 0) : c.ecx) + at::kCameraFrustum;
+        const uint32_t frustum = function == at::kCameraPlanes ? arg(c, 0)
+                                 : (function == at::kCameraProjection ? arg(c, 0) : c.ecx) + at::kCameraFrustum;
         const auto f = frustum_at(c, frustum);
         const bool parallel = parallel_at(c, frustum);
         // (The 2D's planes too: what the game puts at a place of the world past the plane's sides is there to be seen.)
-        if (picture_frustum(f, parallel) || (function == at::kCameraUpdate && plane_frustum(f, parallel) && !options_.stretched()))
+        if (picture_frustum(f, parallel) || ((function == at::kCameraUpdate || function == at::kCameraPlanes) && plane_frustum(f, parallel) && !options_.stretched()))
             widen_frustum(c, function, frustum);
         return;
     }
@@ -193,7 +209,12 @@ void GameView::before(rt::Context& c, uint32_t function) {
 
 void GameView::after(rt::Context& c, uint32_t function) {
     switch (function) {
-    case at::kReflection: --mirrors_; return;
+    case at::kReflection:
+        --mirrors_;
+        if (widen_ > 1) restore_background(c);
+        return;
+    case at::kDissolve:
+    case at::kGlow: --copies_; return;
     case at::kWindowInput: input_done(c); return;
     case at::kClock: clock(c); return;
     case at::kWorldToLayout: {

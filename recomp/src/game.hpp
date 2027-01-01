@@ -66,10 +66,10 @@ inline ModuleFacts executable_facts() {
     m.conventions.stack_glue = {0x5F0C04, 0x5F0C3F, 0x6B921C};
     // What the runtime does around the game's own code: wider cameras, the pointer on a wider picture, its clock
     // (host/aspect.cpp, which gets each by rt::before_entry and rt::after_return).
-    m.conventions.before_entry = {at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
-                                  at::kWindowInput, at::kLayoutToWorld};
-    m.conventions.after_return = {at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
-                                  at::kWindowInput, at::kLayoutToWorld, at::kWorldToLayout, at::kClock};
+    m.conventions.before_entry = {at::kCameraPlanes, at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
+                                  at::kDissolve, at::kGlow, at::kWindowInput, at::kLayoutToWorld};
+    m.conventions.after_return = {at::kCameraPlanes, at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
+                                  at::kDissolve, at::kGlow, at::kWindowInput, at::kLayoutToWorld, at::kWorldToLayout, at::kClock};
     // Direct3DX picks its maths by the processor (0x653CD7 asks cpuid,
     // 0x653DBD fills the table), and rt::cpuid names a Pentium III: SSE, no
     // SSE2 and no 3DNow!.

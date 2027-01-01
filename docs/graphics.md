@@ -11,7 +11,8 @@ Addresses are those of the GOG program at its own base (`recomp/src/game_address
 | Function | What it does with the frustum |
 | --- | --- |
 | `0x4FF510` | makes one from a diagonal field of view and a shape |
-| `0x5366D0` | the planes that decide what is drawn, and the matrix from the world to the picture |
+| `0x5373F0` | the planes that decide what is drawn |
+| `0x5366D0` | the matrix from the world to the picture |
 | `0x536EC0` | the ray under a pixel |
 | `0x4FF9A0` | a Direct3DX projection, for what is laid over the picture: the water's mirror image |
 | `0x5C6C70` | Direct3D's view, projection and viewport, before anything is drawn with the camera |
@@ -34,7 +35,7 @@ With each option at its default, every draw, clear and copy reaches the renderer
 
 The game goes on drawing a 4:3 picture of its own size, and the presenter shows that picture wider. So its cameras have to see more at the sides, and its 2D has to be drawn narrower.
 
-`host/aspect.cpp` widens the frustum when one of the four functions above reads it, and puts it back when the function returns. Nothing else in the game knows: a mode that copies, compares or animates its camera finds what it put there. Widened are cameras of the picture's own shape: one that draws into a texture (a portrait, a shadow) isn't, but for the water's mirror image, which lies over the picture.
+`host/aspect.cpp` widens the frustum when one of the last five functions above reads it, and puts it back when the function returns. Nothing else in the game knows: a mode that copies, compares or animates its camera finds what it put there. Widened are cameras of the picture's own shape: one that draws into a texture (a portrait, a shadow) isn't, but for the water's mirror image, which lies over the picture, and for the game's second drawing of its whole picture at a cut from one view to another (`0x4AB800`, 1024x1024, faded out over the new view) and for a glow (`0x4955D0`). In those the 2D goes where it does in the picture, and black stays beside a page (`GamePicture::before_draw`).
 
 The 2D's cameras aren't widened. Each 2D draw gets its place by its viewport (`host/hud_layout.hpp`), so nothing is stretched, and the plane's sides are no longer a border: the names of ships and towns are put, and seen, where the ship or town is, also past the plane's sides. What the game keeps parked beside its plane isn't drawn.
 

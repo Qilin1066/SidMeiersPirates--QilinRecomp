@@ -301,11 +301,15 @@ std::uint32_t PictureRenderer::copy_image(const ImageView& source, const Rect& s
 // Where a part of the target goes, in the real image's pixels.
 PictureRenderer::Box PictureRenderer::place(const Wrapped& target, const Box& game,
                                             const PictureView& view) const noexcept {
-    const auto width = static_cast<float>(width_);
-    const auto height = static_cast<float>(height_);
+    auto width = static_cast<float>(width_);
+    auto height = static_cast<float>(height_);
     auto x = static_cast<float>(scale_x_);
     auto y = static_cast<float>(scale_y_);
-    if (scene_ && is_picture(target)) {
+    if (!target.scaled) { // A texture of its own size that the whole picture is drawn into.
+        width = static_cast<float>(target.description().width);
+        height = static_cast<float>(target.description().height);
+        x = y = 1;
+    } else if (scene_ && is_picture(target)) {
         x = static_cast<float>(scene_->width) / width;
         y = static_cast<float>(scene_->height) / height;
     }
@@ -451,9 +455,11 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
         }
     }
     const auto& first = call.targets.color[0].image ? call.targets.color[0].image : call.targets.depth.image;
-    if (first && wrapped(first).scaled) {
+    if (first && (wrapped(first).scaled || plan.view != PictureView{})) {
         const auto& target = wrapped(first);
         const bool in_scene = scene_ && is_picture(target);
+        const auto width = target.scaled ? width_ : target.description().width;
+        const auto height = target.scaled ? height_ : target.description().height;
         if (scale_x_ != 1 || scale_y_ != 1 || in_scene || plan.view != PictureView{}) {
             const auto& v = call.viewport;
             const Box whole{static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.x + v.width),
@@ -462,7 +468,7 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
             call_.placement = Placement{box.left + (in_scene ? scene_->jitter_x : 0.0f),
                                         box.top + (in_scene ? scene_->jitter_y : 0.0f), box.right - box.left,
                                         box.bottom - box.top};
-            const bool full = !v.x && !v.y && v.width >= width_ && v.height >= height_;
+            const bool full = !v.x && !v.y && v.width >= width && v.height >= height;
             Box clip = box;
             if (full && plan.spills) {
                 clip = place(target, whole, {});
@@ -473,7 +479,7 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
                                                 static_cast<float>(s.right), static_cast<float>(s.bottom)}, plan.view);
                 // A scissor at the picture's side goes on with it.
                 clip = {s.left <= 0 && full ? clip.left : std::max(clip.left, cut.left), std::max(clip.top, cut.top),
-                        s.right >= static_cast<std::int32_t>(width_) && full ? clip.right : std::min(clip.right, cut.right),
+                        s.right >= static_cast<std::int32_t>(width) && full ? clip.right : std::min(clip.right, cut.right),
                         std::min(clip.bottom, cut.bottom)};
             }
             call_.scissor = Rect{static_cast<std::int32_t>(std::lround(clip.left)),

@@ -43,6 +43,8 @@ public:
     float widen() const { return widen_; }
     HudLayout& layout() { return layout_; }
     const DrawingCamera& camera() const { return camera_; }
+    // The game draws its whole picture into a texture that is laid over the picture: it has to look the same.
+    bool copying() const { return copies_ > 0; }
     // When the game last took a frame's time.
     clock::Clock::time_point clocked() const { return clocked_; }
 
@@ -65,6 +67,7 @@ private:
     void input(rt::Context& c);
     void input_done(rt::Context& c);
     void clock(rt::Context& c);
+    void restore_background(rt::Context& c);
     void refresh_cameras(rt::Context& c);
 
     float widen_ = 1;
@@ -74,6 +77,7 @@ private:
     std::array<Kept, 16> kept_{};
     size_t kept_count_ = 0;
     int mirrors_ = 0;       // inside kReflection
+    int copies_ = 0;        // inside kDissolve or kGlow
     bool moved_ = false;    // this message's place was changed: the game's copies are set to the exact one
     bool pointer_ = false;  // and it moves the pointer
     int32_t plane_x_ = 0, plane_y_ = 0;

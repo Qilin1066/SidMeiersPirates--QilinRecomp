@@ -19,7 +19,9 @@ inline constexpr uint32_t kMainCamera = 0x8E9FD8, kPlaneCamera = 0x8E9FE0;  // w
 inline constexpr uint32_t kInterface = 0x8CAC40;                            // at the windows, whose camera comes first
 inline constexpr uint32_t kCameraFrustum = 0x128;
 inline constexpr uint32_t kFrustumParallel = 0x18;
-// (camera in ecx): a camera's planes and the matrix from the world to its picture, from its frustum
+// (camera in ecx; its frustum): the planes that decide what is drawn
+inline constexpr uint32_t kCameraPlanes = 0x5373F0;
+// (camera in ecx): the matrix from the world to its picture, from its frustum
 inline constexpr uint32_t kCameraUpdate = 0x5366D0;
 // (camera in ecx; x, y in pixels): the ray a place in the picture stands for
 inline constexpr uint32_t kCameraRay = 0x536EC0;
@@ -27,8 +29,14 @@ inline constexpr uint32_t kCameraRay = 0x536EC0;
 inline constexpr uint32_t kCameraProjection = 0x4FF9A0;
 // (renderer in ecx; position, direction, up, right, frustum, port): Direct3D's view, projection and viewport
 inline constexpr uint32_t kSetCamera = 0x5C6C70;
-// (its camera and texture): what the water mirrors, drawn into a texture that is laid over the picture
+// (its camera and texture): what the water or a floor mirrors, drawn into a texture that is laid over the picture
 inline constexpr uint32_t kReflection = 0x4D4FE0;
+// What is behind everything: the colour a scene asks for, three floats, and the renderer's own (D3DCOLOR), which
+// kReflection leaves at a sky's blue.
+inline constexpr uint32_t kBackground = 0x8CADE0, kRendererBackground = 0x288;
+// Two that have the whole picture drawn a second time (0x4D1240), into a texture that is then laid over the picture:
+// at a cut from one view to another, to fade from the old one, and for a glow.
+inline constexpr uint32_t kDissolve = 0x4AB800, kGlow = 0x4955D0;
 
 // ---- The pointer and the 2D layout
 // (message in eax, wParam in edi; lParam): the mouse and the keys

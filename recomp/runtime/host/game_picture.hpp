@@ -77,7 +77,9 @@ public:
     const ObjectMotion::Counts& motion_counts() const { return motion_.counts(); }
 
 private:
-    std::optional<Box> bounds(const pirates::d3d9::DrawCall& call, const pirates::d3d9::DrawFacts& facts) const;
+    // (Of a picture of that size: the game's own, or a texture it draws its picture into again.)
+    std::optional<Box> bounds(const pirates::d3d9::DrawCall& call, const pirates::d3d9::DrawFacts& facts, uint32_t width, uint32_t height) const;
+    void blacken_copy();
     Piece piece(const pirates::d3d9::DrawCall& call, const std::optional<Box>& box) const;
     // What FSR 3 has to be told as the picture is drawn.
     void scene_draw(const Between::Facts& facts, const pirates::d3d9::DrawCall& call, const scene_motion::Mat& clip);
@@ -99,6 +101,9 @@ private:
     pirates::d3d9::ImageView step_color_;
     std::shared_ptr<pirates::d3d9::Image> step_depth_;
     std::optional<pirates::d3d9::PictureView> sides_;  // black beside that
+    // The texture the game drew its picture into again, and where black goes beside what it shows.
+    pirates::d3d9::ImageView copy_;
+    std::optional<View> copy_sides_;
     gfx::Frame beside_;  // the picture start_between began
     std::optional<clock::Clock::time_point> beside_time_;  // when it did, while it is drawn
     float rate_ = 0;

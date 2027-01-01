@@ -24,7 +24,7 @@ constexpr uint32_t kMostVertices = 6000;         // past that a draw is no part 
 constexpr uint32_t kPainted = 64;                // nor a painted backdrop past that
 constexpr uint32_t kFilmWrites = 8;              // a texture written so often is a film's
 constexpr uint32_t kPlain = 8;                   // a texture this small is a colour
-constexpr uint32_t kClearDepth = 2;              // D3DCLEAR_ZBUFFER
+constexpr uint32_t kClearTarget = 1, kClearDepth = 2;  // D3DCLEAR_TARGET and _ZBUFFER
 constexpr uint32_t kLargest = 16384;             // an image's side
 
 float float_at(std::span<const std::byte> bytes, size_t at) {
@@ -124,6 +124,7 @@ void GamePicture::stop() {
     motion_.clear();
     between_.stop();
     step_color_ = {}, step_depth_.reset(), sides_.reset();
+    copy_ = {}, copy_sides_.reset();
     renderer_.reset();
     scene_open_ = scene_over_ = scene_expected_ = false;
     scene_draws_ = 0, scene_cameras_.clear();
@@ -139,14 +140,15 @@ void GamePicture::picture_size(uint32_t width, uint32_t height) {
     motion_.clear();
     between_.keep(false);
     step_color_ = {}, step_depth_.reset(), sides_.reset();
+    copy_ = {}, copy_sides_.reset();
     renderer_->release_call();
     renderer_->set_picture(width, height);
     if (hooks_) hooks_->width = width, hooks_->height = height;
 }
 
 // The part of the game's plane a draw covers, from its vertices; its viewport for a camera of another shape.
-std::optional<Box> GamePicture::bounds(const d3d9::DrawCall& call, const d3d9::DrawFacts& facts) const {
-    const float w = float(width_), h = float(height_);
+std::optional<Box> GamePicture::bounds(const d3d9::DrawCall& call, const d3d9::DrawFacts& facts, uint32_t width, uint32_t height) const {
+    const float w = float(width), h = float(height);
     const auto& v = call.viewport;
     const Box port{float(v.x) / w, float(v.y) / h, float(v.x + v.width) / w, float(v.y + v.height) / h};
     const bool whole = covers(port);
@@ -235,10 +237,26 @@ void GamePicture::before_clear(const d3d9::Targets& targets, std::span<const d3d
     if (whole) end_scene();
 }
 
+// What a copy of the picture shows beside a page is black, as in the picture.
+void GamePicture::blacken_copy() {
+    const d3d9::ImageView copy = std::exchange(copy_, {});
+    const auto sides = std::exchange(copy_sides_, {});
+    if (!copy.image || !sides) return;
+    const auto& size = copy.image->description();
+    const auto at = [&](float x) { return int32_t(std::lround(x * float(size.width))); };
+    const std::array rects{d3d9::Rect{0, 0, at(sides->x), int32_t(size.height)},
+                           d3d9::Rect{at(sides->x + sides->width), 0, int32_t(size.width), int32_t(size.height)}};
+    d3d9::Targets targets;
+    targets.color[0] = copy;
+    (void)between_.clear(targets, rects, kClearTarget, 0xFF000000u, 1, 0);
+}
+
 void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts& facts) {
-    const bool kept = between_.keeping(), picture = renderer_->draws_picture(call);
-    if (!picture && !kept) return;
     GameView& game = game_view();
+    const bool kept = between_.keeping(), picture = renderer_->draws_picture(call);
+    const bool copy = !picture && game.copying() && call.targets.color[0].image;
+    if (copy_.image && (!copy || copy_.image != call.targets.color[0].image)) blacken_copy();
+    if (!picture && !copy && !kept) return;
     const auto kind = facts.pretransformed ? DrawingCamera::Kind::Other : game.camera().kind;
     Between::Facts& more = between_.next();
     if (kept || (fsr3_ && kind == DrawingCamera::Kind::Scene)) {
@@ -247,22 +265,27 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
         more.pretransformed = facts.pretransformed, more.vertex_shader = facts.vertex_shader;
         more.object = drawn_object(&more.particles);
     }
-    if (!picture) return;
+    if (!picture && !copy) return;
     const bool scene = kind == DrawingCamera::Kind::Scene;
-    if (!kept && fsr3_) more.kind = kind, scene_draw(more, call, scene_motion::clip_matrix(facts.view, facts.projection));
-    if (scene && game.widen() > 1) game.layout().over_page();
-    if (scene && game.widen() > 1 && call.vertex_count <= kPainted && call.textures[0] && painted(bounds(call, facts))) game.layout().painted();
+    if (picture && !kept && fsr3_) more.kind = kind, scene_draw(more, call, scene_motion::clip_matrix(facts.view, facts.projection));
+    if (picture && scene && game.widen() > 1) game.layout().over_page();
+    if (picture && scene && game.widen() > 1 && call.vertex_count <= kPainted && call.textures[0] && painted(bounds(call, facts, width_, height_))) game.layout().painted();
     d3d9::DrawPlan plan;
     plan.refine = scene;
     const HudOptions& hud = game.layout().options();
     if (!scene && (game.widen() != 1 || !hud.plain())) {
-        const auto box = bounds(call, facts);
+        const auto& drawn = picture ? d3d9::ImageDesc{.width = width_, .height = height_} : call.targets.color[0].image->description();
+        const auto box = bounds(call, facts, drawn.width, drawn.height);
         const auto view = game.layout().place(box, piece(call, box));
         plan.skip = !view;
         if (view) plan.view = view_of(*view);
         plan.spills = true;
         const auto& v = call.viewport;
-        if (view && (v.width < width_ || v.height < height_)) between_.set_part_view(plan.view);
+        if (view && picture && (v.width < width_ || v.height < height_)) between_.set_part_view(plan.view);
+    }
+    if (copy) {
+        copy_ = call.targets.color[0];
+        copy_sides_ = game.layout().sides() ? std::optional(game.layout().film()) : std::nullopt;
     }
     if (!kept) return renderer_->plan(plan);
     more.plan = plan;
