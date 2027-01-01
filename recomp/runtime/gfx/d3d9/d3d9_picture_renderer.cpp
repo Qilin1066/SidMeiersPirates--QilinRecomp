@@ -72,6 +72,7 @@ public:
     std::uint64_t hash{};
     std::uint32_t writes{};
     bool scaled{};
+    bool own_size{};                // Scaled, and of a size of its own: no picture, but a copy of it.
     std::atomic<bool> sampled{};    // It has been a texture. (Asked beside the thread that draws: host/between.hpp.)
 
 private:
@@ -173,12 +174,19 @@ bool PictureRenderer::supports_image(const ImageDesc& description) const { retur
 
 std::shared_ptr<Image> PictureRenderer::create_image(const ImageDesc& description) {
     const one_thread::Use use("PictureRenderer::create_image");
-    const bool scaled = of_picture(description);
+    const bool own_size = !of_picture(description) && of_copy_ && description.kind == ImageKind::flat &&
+                          description.render_target && description.levels == 1 && of_copy_();
+    bool scaled = own_size || of_picture(description);
     auto real = make(description, scaled, scale_x_, scale_y_);
+    if (!real && own_size) { // (Too large for the card: as the guest asked.)
+        scaled = false;
+        real = make(description, false, 1, 1);
+    }
     if (!real) {
         return nullptr;
     }
     auto image = std::make_shared<Wrapped>(description, std::move(real), scaled);
+    image->own_size = own_size && scaled;
     if (scaled) {
         std::erase_if(scaled_, [](const auto& other) { return other.expired(); });
         scaled_.push_back(image);
@@ -187,7 +195,8 @@ std::shared_ptr<Image> PictureRenderer::create_image(const ImageDesc& descriptio
 }
 
 bool PictureRenderer::is_picture(const Wrapped& image) const noexcept {
-    return image.scaled && !image.sampled.load(std::memory_order_relaxed) && !image.description().depth_stencil;
+    return image.scaled && !image.own_size && !image.sampled.load(std::memory_order_relaxed) &&
+           !image.description().depth_stencil;
 }
 
 bool PictureRenderer::draws_picture(const DrawCall& call) const noexcept {
@@ -202,7 +211,7 @@ Rect PictureRenderer::scaled_rect(const Wrapped& image, const Rect& rect) const 
     }
     auto x = static_cast<float>(scale_x_);
     auto y = static_cast<float>(scale_y_);
-    if (scene_ && !image.sampled.load(std::memory_order_relaxed)) { // So far only that corner of the picture is drawn.
+    if (scene_ && !image.own_size && !image.sampled.load(std::memory_order_relaxed)) { // So far only that corner of the picture is drawn.
         x = static_cast<float>(scene_->width) / static_cast<float>(width_);
         y = static_cast<float>(scene_->height) / static_cast<float>(height_);
     }
@@ -305,10 +314,12 @@ PictureRenderer::Box PictureRenderer::place(const Wrapped& target, const Box& ga
     auto height = static_cast<float>(height_);
     auto x = static_cast<float>(scale_x_);
     auto y = static_cast<float>(scale_y_);
-    if (!target.scaled) { // A texture of its own size that the whole picture is drawn into.
+    if (!target.scaled || target.own_size) { // A texture that the whole picture is drawn into.
         width = static_cast<float>(target.description().width);
         height = static_cast<float>(target.description().height);
-        x = y = 1;
+        if (!target.scaled) {
+            x = y = 1;
+        }
     } else if (scene_ && is_picture(target)) {
         x = static_cast<float>(scene_->width) / width;
         y = static_cast<float>(scene_->height) / height;
@@ -343,10 +354,12 @@ std::uint32_t PictureRenderer::clear(const Targets& targets, std::span<const Rec
         return inner_.clear(call_.targets, rects, flags, argb, z, stencil);
     }
     const auto& target = wrapped(first);
+    const auto width = target.own_size ? target.description().width : width_;
+    const auto height = target.own_size ? target.description().height : height_;
     rects_.clear();
     for (const auto& rect : rects) {
-        if (rect.left <= 0 && rect.top <= 0 && rect.right >= static_cast<std::int32_t>(width_) &&
-            rect.bottom >= static_cast<std::int32_t>(height_)) {
+        if (rect.left <= 0 && rect.top <= 0 && rect.right >= static_cast<std::int32_t>(width) &&
+            rect.bottom >= static_cast<std::int32_t>(height)) {
             rects_.push_back({0, 0, static_cast<std::int32_t>(target.description().width * scale_x_),
                               static_cast<std::int32_t>(target.description().height * scale_y_)});
             continue;
@@ -458,8 +471,9 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
     if (first && (wrapped(first).scaled || plan.view != PictureView{})) {
         const auto& target = wrapped(first);
         const bool in_scene = scene_ && is_picture(target);
-        const auto width = target.scaled ? width_ : target.description().width;
-        const auto height = target.scaled ? height_ : target.description().height;
+        const bool picture = target.scaled && !target.own_size;
+        const auto width = picture ? width_ : target.description().width;
+        const auto height = picture ? height_ : target.description().height;
         if (scale_x_ != 1 || scale_y_ != 1 || in_scene || plan.view != PictureView{}) {
             const auto& v = call.viewport;
             const Box whole{static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.x + v.width),

@@ -82,6 +82,8 @@ public:
     void set_tap(SceneTap* tap) noexcept { tap_ = tap; }
     // Asked once for each texture that is drawn with, and again after a new call of this. Null: none is exchanged.
     void set_textures(std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> change);
+    // Whether the guest is about to draw its whole picture a second time: a target made then is scaled as the picture is.
+    void set_copies(std::function<bool()> of_copy) { of_copy_ = std::move(of_copy); }
     // For the next draw, which takes it with it.
     void plan(const DrawPlan& plan) noexcept {
         const one_thread::Use use("plan");
@@ -160,6 +162,7 @@ private:
     std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> change_;
     std::uint64_t change_epoch_{1};
     std::vector<std::weak_ptr<Wrapped>> scaled_;
+    std::function<bool()> of_copy_;
     DrawCall call_; // The last draw as it was passed on: shared pointers are only counted when they change.
     std::uint32_t held_{}; // Its textures that are set, a bit each.
     std::vector<std::byte> scratch_;

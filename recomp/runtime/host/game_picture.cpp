@@ -103,6 +103,7 @@ d3d9::Renderer& GamePicture::start(gfx::D3D9Device& device, gfx::Presenter& pres
     renderer_ = std::make_unique<d3d9::PictureRenderer>(device.renderer());
     if (width_) renderer_->set_picture(width_, height_);
     renderer_->set_anisotropy(anisotropy_);
+    renderer_->set_copies([] { return game_view().copying(); });
     textures_.update(*renderer_);
     refused_x_ = refused_y_ = 0;
     renderer_->set_tap(&motion_);

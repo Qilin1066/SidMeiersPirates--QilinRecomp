@@ -99,6 +99,17 @@ void layout() {
     CHECK(near(l.place(crew, Piece::Part)->x, side));
     l.next_frame();
     frame();
+    // New lines under a text that stands in the middle stay with it in their first frame too, and so with an old one; a
+    // new piece that touches nothing goes to its side.
+    const Box text{0.24f, 0.7f, 0.7f, 0.75f}, line{0.24f, 0.755f, 0.34f, 0.79f}, next{0.24f, 0.795f, 0.3f, 0.83f}, lone{0.24f, 0.3f, 0.34f, 0.35f};
+    for (const Box& b : {text, line, next}) CHECK(near(l.place(b, Piece::Part)->x, side));
+    CHECK(near(l.place(lone, Piece::Part)->x, 0));
+    l.next_frame();
+    for (const Box& b : {text, line}) (void)l.place(b, Piece::Part);
+    l.next_frame();
+    CHECK(near(l.place(next, Piece::Part)->x, side) && near(l.place(lone, Piece::Part)->x, 0));
+    l.next_frame();
+    frame();
     // A page that covers the plane keeps what is on it.
     CHECK(near(l.place(Box{0, 0, 1, 1}, Piece::Part)->x, side) && near(l.place(corner, Piece::Part)->x, side));
     l.next_frame();
@@ -410,6 +421,27 @@ void renderer() {
     const auto other = r.create_image({.width = 256, .height = 256, .format = 22, .render_target = true});
     CHECK(inner.made.width == 256);
     CHECK(r.copy_image({color}, whole, {other}, {0, 0, 256, 256}, d3d9::CopyFilter::linear) == 0 && inner.copied[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.copied[1].right == 256);
+    // The picture drawn a second time into a texture, its 2D where it is in the picture: one of its own size, and one
+    // made for that, which is scaled as the picture is and stays out of FSR 3's scene.
+    d3d9::DrawCall again = c;
+    again.targets = {}, again.viewport = {.width = 256, .height = 256};
+    again.targets.color[0] = {other};
+    CHECK(r.draw(again) == 0 && !inner.last.placement);
+    r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
+    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{64, 0, 128, 256} && inner.last.scissor == d3d9::Rect{0, 0, 256, 256});
+    bool copying = true;
+    r.set_copies([&] { return copying; });
+    const auto second = r.create_image({.width = 1024, .height = 1024, .format = 22, .render_target = true});
+    CHECK(inner.made.width == 2048 && inner.made.height == 3072 && second->description().width == 1024);
+    again.targets.color[0] = {second}, again.viewport = {.width = 1024, .height = 1024};
+    r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
+    CHECK(!r.draws_picture(again) && r.draw(again) == 0 && inner.last.placement == d3d9::Placement{512, 0, 1024, 3072} && inner.last.scissor == d3d9::Rect{0, 0, 2048, 3072});
+    CHECK(r.clear(again.targets, std::array{d3d9::Rect{0, 0, 1024, 1024}, d3d9::Rect{0, 0, 800, 600}}, 1, 0, 1, 0) == 0);
+    CHECK(inner.cleared[0] == d3d9::Rect{0, 0, 2048, 3072} && inner.cleared[1] == d3d9::Rect{0, 0, 1600, 1800});
+    r.set_scene(d3d9::SceneTarget{400, 300, 0.25f, -0.5f, -1});
+    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{0, 0, 2048, 3072});
+    r.set_scene(std::nullopt);
+    copying = false;
     // FSR 3's scene, small, into the corner; then whole again.
     r.set_scene(d3d9::SceneTarget{400, 300, 0.25f, -0.5f, -1});
     r.plan({.refine = true});

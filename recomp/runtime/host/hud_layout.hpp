@@ -10,8 +10,9 @@
 //
 // The groups are of the last frame's pieces: a piece goes with everything it
 // touches, so a panel, its frame and its text move as one; a panel in a corner
-// stays apart from what only reaches it. Nothing here knows
-// the game or Direct3D.
+// stays apart from what only reaches it. A piece the last frame didn't have
+// goes with what it touches of that frame or of this one's other new pieces.
+// Nothing here knows the game or Direct3D.
 #pragma once
 
 #include <algorithm>
@@ -72,6 +73,7 @@ public:
         pages_ = page(), films_ = film_;
         groups_ = options_.plain() || pages_ ? std::vector<Group>{} : grouped(pieces_, labels_);
         place_groups();
+        fresh_.clear();
         pieces_.clear();
         last_labels_.swap(labels_);
         labels_.clear();
@@ -115,7 +117,7 @@ public:
         else if (pieces_.size() < kMost && !options_.plain()) pieces_.push_back(*bounds);
         if (page_ || pages_ || options_.plain()) return plane;
         if (const Group* g = group_of(*bounds)) return moved(*g);
-        return moved(alone(*bounds));
+        return moved(fresh(*bounds));
     }
 
     // The plane is narrower than the picture, as the last frame had it.
@@ -136,7 +138,7 @@ public:
     struct Group {
         Box box;
         float dx = 0, dy = 0;  // of the picture
-        bool stays = false;
+        bool stays = false, panel = false;
     };
     const std::vector<Group>& groups() const { return groups_; }
 
@@ -172,7 +174,7 @@ private:
         std::vector<Group> groups;
         for (const Box& piece : pieces)
             if (corner_panel(piece) && !std::ranges::any_of(groups, [&](const Group& g) { return g.box == piece; }))
-                groups.push_back({piece});
+                groups.push_back({.box = piece, .panel = true});
         const size_t panels = groups.size();
         const auto on_panel = [&](const Box& b) {
             const float x = 0.5f * (b.left + b.right), y = 0.5f * (b.top + b.bottom);
@@ -248,6 +250,22 @@ private:
         shift(g);
         return g;
     }
+    // A piece that wasn't there in the last frame: with what it touches, as it will be in the next.
+    Group fresh(const Box& b) {
+        Group g = alone(b);
+        if (!g.stays && !corner_panel(b)) {
+            const auto with = [&](const Group& other) { return !other.panel && touch(other.box, b); };
+            if (const auto now = std::ranges::find_if(fresh_, with); now != fresh_.end()) {
+                now->box = joined(now->box, b);
+                return *now;
+            }
+            if (const auto last = std::ranges::find_if(groups_, with); last != groups_.end())
+                g.dx = last->dx, g.dy = last->dy, g.stays = last->stays;
+        }
+        g.panel = corner_panel(b);
+        if (fresh_.size() < kMost) fresh_.push_back(g);
+        return g;
+    }
     const Group* group_of(const Box& b) const {
         const float x = 0.5f * (b.left + b.right), y = 0.5f * (b.top + b.bottom);
         for (const Group& g : groups_)
@@ -262,7 +280,7 @@ private:
 
     HudOptions options_;
     std::vector<Box> pieces_;
-    std::vector<Group> groups_;
+    std::vector<Group> groups_, fresh_;  // the last frame's; this one's of pieces that had none
     std::vector<std::pair<float, float>> labels_, last_labels_;
     float corner_[2][2][2] = {};
     std::array<uint32_t, kRows> covered_{};
