@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <filesystem>
+#include <fstream>
 #include <numbers>
 #include <vector>
 
@@ -18,6 +20,8 @@
 #include "hud_layout.hpp"
 #include "scene_motion.hpp"
 #include "texture_decode.hpp"
+#include "texture_levels.hpp"
+#include "texture_packs.hpp"
 
 using namespace qilin;
 using namespace qilin::host;
@@ -516,16 +520,16 @@ void renderer() {
     const d3d9::Rect whole{0, 0, 800, 600}, part{0, 0, 400, 300};
     CHECK(r.clear(c.targets, std::array{whole, part}, 7, 0, 1, 0) == 0 && inner.cleared[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.cleared[1] == d3d9::Rect{0, 0, 800, 900});
     const auto other = r.create_image({.width = 256, .height = 256, .format = 22, .render_target = true});
-    CHECK(inner.made.width == 256);
-    CHECK(r.copy_image({color}, whole, {other}, {0, 0, 256, 256}, d3d9::CopyFilter::linear) == 0 && inner.copied[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.copied[1].right == 256);
-    // The picture drawn a second time into a texture, its 2D where it is in the picture: one of its own size, and one
-    // made for that, which is scaled as the picture is and stays out of FSR 3's scene.
+    CHECK(inner.made.width == 512 && inner.made.height == 768 && other->description().width == 256);  // (as fine as the picture)
+    CHECK(r.copy_image({color}, whole, {other}, {0, 0, 256, 256}, d3d9::CopyFilter::linear) == 0 && inner.copied[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.copied[1] == d3d9::Rect{0, 0, 512, 768});
+    // The picture drawn a second time into a texture, its 2D where it is in the picture: a small one, and one
+    // made for that; both are scaled as the picture is and stay out of FSR 3's scene.
     d3d9::DrawCall again = c;
     again.targets = {}, again.viewport = {.width = 256, .height = 256};
     again.targets.color[0] = {other};
-    CHECK(r.draw(again) == 0 && !inner.last.placement);
+    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{-1, -1.5f, 512, 768});
     r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
-    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{63.75f, -0.5f, 128, 256} && inner.last.scissor == d3d9::Rect{0, 0, 256, 256});
+    CHECK(r.draw(again) == 0 && inner.last.placement == d3d9::Placement{127.5f, -1.5f, 256, 768} && inner.last.scissor == d3d9::Rect{0, 0, 512, 768});
     bool copying = true;
     r.set_copies([&] { return copying; });
     const auto second = r.create_image({.width = 1024, .height = 1024, .format = 22, .render_target = true});
@@ -562,9 +566,80 @@ void renderer() {
     CHECK(r.draw(c) == 0 && inner.last.textures[0] == d3d9::PictureRenderer::inner(texture));
 }
 
+// The sizes made for a texture that has none.
+void levels() {
+    // Red, its left half cut out: the smaller sizes are red, with as much of them cut out, down to one pixel.
+    std::vector<uint32_t> own(32 * 32);
+    for (size_t k = 0; k < own.size(); ++k) own[k] = k % 32 < 16 ? 0x00000000u : 0xFFFF0000u;
+    const auto plain = smaller_levels(21, 32, 32, std::as_bytes(std::span(own)));
+    CHECK(plain && plain->size() == 5 && plain->front().size() == 16 * 16 * 4 && plain->back().size() == 4);
+    if (!plain) return;
+    uint32_t pixel = 0;
+    std::memcpy(&pixel, plain->front().data() + 15 * 4, 4);
+    CHECK(pixel == 0xFFFF0000u);
+    std::memcpy(&pixel, plain->front().data(), 4);
+    CHECK(pixel == 0);
+    // DXT1 blocks of one colour stay that colour; DXT5's alpha as well.
+    std::vector<uint32_t> blocks(8 * 8 * 2);
+    for (size_t k = 0; k < blocks.size(); k += 2) blocks[k] = 0xF800F800u;
+    const auto packed = smaller_levels(dxt('1'), 32, 32, std::as_bytes(std::span(blocks)));
+    CHECK(packed && packed->size() == 5 && packed->front().size() == 4 * 4 * 8);
+    if (packed)
+        for (const auto& level : *packed) CHECK(decode_block(1, level.data())[5] == 0xFF0000FFu);
+    std::vector<uint32_t> soft(8 * 8 * 4);
+    for (size_t k = 0; k < soft.size(); k += 4) soft[k] = 0x00008080u, soft[k + 2] = 0xF800F800u;
+    const auto faded = smaller_levels(dxt('5'), 32, 32, std::as_bytes(std::span(soft)));
+    CHECK(faded && decode_block(5, faded->front().data())[5] == 0x800000FFu);
+    CHECK(!smaller_levels(23, 32, 32, std::as_bytes(std::span(own))));
+}
+
+// A texture pack's files: DDS beside PNG, whatever their sides, with their smaller sizes.
+void packs() {
+    const auto folder = std::filesystem::temp_directory_path() / "qilin_pack_test";
+    std::filesystem::create_directories(folder);
+    const auto write = [&](const char* name, std::array<uint32_t, 8> format, std::vector<uint32_t> data, uint32_t w, uint32_t h) {
+        std::vector<uint32_t> file(32);
+        file[0] = 0x20534444, file[1] = 124, file[3] = h, file[4] = w;
+        std::ranges::copy(format, file.begin() + 19);
+        file.insert(file.end(), data.begin(), data.end());
+        std::ofstream(folder / name, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), std::streamsize(file.size() * 4));
+    };
+    // Red in DXT1, 4 x 4; the blue and red of 32 bits, 3 x 1, in both orders; one cut short.
+    write("8x8_0000000000000001.dds", {32, 4, dxt('1')}, {0xF800F800u, 0}, 4, 4);
+    write("8x8_0000000000000002.dds", {32, 0x41, 0, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000u}, {0xFF0000FFu, 0xFF0000FFu, 0x80FF0000u}, 3, 1);
+    write("8x8_0000000000000003.DDS", {32, 0x41, 0, 32, 0xFF, 0xFF00, 0xFF0000, 0xFF000000u}, {0xFF0000FFu, 0xFF0000FFu, 0x80FF0000u}, 3, 1);
+    write("8x8_0000000000000004.dds", {32, 4, dxt('5')}, {0, 0}, 4, 4);
+    {
+        TexturePacks made;
+        made.configure(folder, {});
+        CHECK(made.update() && made.active());
+        const auto get = [&](uint64_t hash) {
+            const auto name = pack_name(8, 8, hash);
+            (void)made.replacement(name, true);
+            made.wait_idle();
+            (void)made.update();
+            return made.replacement(name, true);
+        };
+        const PackImage* image = get(1);
+        CHECK(image && image->width == 4 && image->levels == 3 && image->pixels.size() == 21 && image->pixels.front() == 0xFF0000FFu && image->pixels.back() == 0xFF0000FFu);
+        image = get(2);
+        CHECK(image && image->width == 3 && image->height == 1 && image->levels == 2 && image->pixels.size() == 4 && image->pixels[0] == 0xFFFF0000u && image->pixels[2] == 0x800000FFu);
+        image = get(3);
+        CHECK(image && image->pixels[0] == 0xFF0000FFu && image->pixels[2] == 0x80FF0000u);
+        CHECK(!get(4));
+    }
+    // What lies unseen under a cut-out doesn't colour its edge.
+    std::vector<uint32_t> edge{0xFF0000FFu, 0x0000FF00u, 0xFF0000FFu, 0x0000FF00u};
+    CHECK(mip_chain(edge, 2, 2, 2) && edge.back() == 0x800000FFu);
+    std::error_code gone;
+    std::filesystem::remove_all(folder, gone);
+}
+
 }  // namespace
 
 int main() {
+    packs();
+    levels();
     layout();
     motion();
     pixels();

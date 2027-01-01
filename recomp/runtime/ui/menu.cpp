@@ -555,6 +555,11 @@ bool Menu::handle(const SDL_Event& e) {
                 hooks_.capture();
                 return true;
             }
+            if (!e.key.repeat && e.key.key == SDLK_F12 && e.key.mod & SDL_KMOD_CTRL && hooks_.hide_2d) {
+                hide_hud(!hud_hidden_);
+                banner(hud_hidden_ ? "The game's own signs are hidden: Ctrl+F12 shows them again." : "The game's own signs are shown again.");
+                return true;
+            }
             if (!e.key.repeat && e.key.key == SDLK_F12) {
                 screenshot_wanted_ = true;
                 return true;
@@ -908,7 +913,8 @@ void Menu::tick() {
     }
 #endif
     if (input_ && open_) input_->keep_rumbling();  // (the rumble tried on the controls page ends; in play the game's Swap calls it)
-    if (std::exchange(screenshot_wanted_, false)) save_screenshot();
+    if (std::exchange(screenshot_wanted_, false)) take_screenshot();
+    if (screenshot_at_ && now >= screenshot_at_) save_screenshot(true);
     // The game paused by itself, under this menu, as the player has asked:
     // the race went on while they were at another window, or with a flat
     // battery (the game never sees controller 1 go: the keyboard is there).
@@ -1051,9 +1057,35 @@ void Menu::tick() {
     if (close_asked_) close_asked_ = false, close();
 }
 
-void Menu::save_screenshot() {
+void Menu::hide_hud(bool hide) {
+    hud_hidden_ = hide;
+    if (hooks_.hide_2d) hooks_.hide_2d(hide);
+}
+
+// One with other settings needs the game to go on for a moment; under the menu it stands still.
+void Menu::take_screenshot() {
+    const bool large = s_.screenshot_large && hooks_.resolution, bare = !s_.screenshot_hud && hooks_.hide_2d;
+    if (open_ || (!large && !bare)) return save_screenshot();
+    if (screenshot_at_) return;
+    if (bare) hooks_.hide_2d(true);
+    if (large) {
+        const gfx::Picture& p = renderer_.picture();
+        platform::Settings four = s_;
+        four.resolution = 4;
+        uint32_t x = 1, y = 1;
+        platform::resolution_scale(four, p.aspect, hooks_.height * 4, &x, &y, hooks_.height);
+        hooks_.resolution(x, y);
+    }
+    screenshot_at_ = SDL_GetTicks() + 250;
+}
+
+void Menu::save_screenshot(bool drawn_for_it) {
     uint32_t width = 0, height = 0;
     window_.pixel_size(&width, &height);
+    if (drawn_for_it && s_.screenshot_large) {
+        const uint32_t lines = hooks_.height * renderer_.resolution_scale_y();
+        if (lines > height) height = lines, width = uint32_t(std::lround(float(lines) * renderer_.picture().aspect));
+    }
     const std::filesystem::path folder = folder_ / "screenshots";
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
@@ -1077,6 +1109,7 @@ void Menu::save_screenshot() {
         screenshot_note_ = "Screenshot: screenshots/" + file + " in the data folder.";
     }
     banner(screenshot_note_, "screenshot");
+    if (std::exchange(screenshot_at_, 0)) hide_hud(hud_hidden_), changed();  // (all as it was)
 }
 
 void Menu::banner(std::string text, std::string_view about) {
@@ -1502,6 +1535,12 @@ void Menu::display_page() {
         seeing_ |= ImGui::IsItemActive();
         resets(&platform::Settings::sharpness);
     }
+    if (!s_.fsr && !fsr3) {
+        int sharp = int(s_.sharpening);
+        if (ImGui::SliderInt("Sharpening", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.sharpening = uint32_t(sharp), changed();
+        resets(&platform::Settings::sharpening);
+        dim_beside("(0: the picture as it's drawn)");
+    }
     int look = int(s_.look);
     any = ImGui::RadioButton("Plain", &look, int(platform::Settings::Look::Plain));
     part();
@@ -1533,7 +1572,14 @@ void Menu::display_page() {
         int aid = int(s_.colour_aid);
         if (list("Colour blindness aid", &aid, kAids, 4)) s_.colour_aid = platform::Settings::ColourAid(uint8_t(aid)), changed();
         resets(&platform::Settings::colour_aid);
-        if (ImGui::Button("Colours as the game's")) s_.brightness = s_.contrast = s_.gamma = s_.saturation = 100, changed();
+        if (s_.colour_aid != platform::Settings::ColourAid::Off) percent("Strength of the aid", &platform::Settings::colour_aid_strength, 0, 100);
+        int warm = s_.warmth;
+        if (ImGui::SliderInt("Warmth", &warm, -100, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.warmth = warm, changed();
+        resets(&platform::Settings::warmth);
+        dim_beside("(below 0 bluer, above it redder)");
+        percent("Brown of an old print", &platform::Settings::sepia, 0, 100);
+        if (ImGui::Button("Colours as the game's"))
+            s_.brightness = s_.contrast = s_.gamma = s_.saturation = 100, s_.warmth = 0, s_.sepia = 0, changed();
         ImGui::TreePop();
     }
     if (ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync)) changed();
@@ -1599,6 +1645,18 @@ void Menu::display_page() {
     if (screenshot_note_.empty()) dim_beside("(the picture without this menu)");
     else dim(screenshot_note_.c_str());
     screenshot_options();
+    if (hooks_.resolution && ImGui::Checkbox("Screenshots at four times the game's size", &s_.screenshot_large)) changed();
+    if (hooks_.resolution) resets(&platform::Settings::screenshot_large);
+    if (hooks_.hide_2d) {
+        bool bare = !s_.screenshot_hud;
+        if (ImGui::Checkbox("Screenshots without the game's own signs", &bare)) s_.screenshot_hud = !bare, changed();
+        resets(&platform::Settings::screenshot_hud);
+#if defined(QILIN_MENU_HANDHELD)
+        dim("(both for a screenshot in play, not one from this menu)");
+#else
+        dim("(both for F12 in play, not a screenshot from this menu)");
+#endif
+    }
 
     ImGui::SeparatorText("HUD");
     waits(bool(hooks_.hud_placement));
@@ -1622,6 +1680,15 @@ void Menu::display_page() {
     }
     waited(bool(hooks_.hud_placement));
 
+    if (hooks_.hide_2d) {
+        bool hide = hud_hidden_;
+#if defined(QILIN_MENU_HANDHELD)
+        if (ImGui::Checkbox("Hide the game's own signs in 3D scenes", &hide)) hide_hud(hide);
+#else
+        if (ImGui::Checkbox("Hide the game's own signs in 3D scenes (Ctrl+F12)", &hide)) hide_hud(hide);
+#endif
+    }
+
     ImGui::SeparatorText("Enhancements");
     const uint32_t most = renderer_.max_anisotropy();
     if (most > 1) {
@@ -1640,6 +1707,29 @@ void Menu::display_page() {
         waited(bool(hooks_.anisotropy));
     } else {
         dim("Anisotropic filtering: this GPU doesn't have it.");
+    }
+    if (hooks_.scene_effects) {
+        static const char* const kShades[] = {"Off (the game's own)", "Light", "Strong"};
+        int shade = int(std::min<uint32_t>(s_.corner_shade, 2));
+        if (list("Soft shade in corners", &shade, kShades, 3)) s_.corner_shade = uint32_t(shade), changed();
+        resets(&platform::Settings::corner_shade);
+        dim_beside("(where things meet and touch the ground)");
+        int glow = int(s_.glow);
+        if (ImGui::SliderInt("Glow of bright things", &glow, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.glow = uint32_t(glow), changed();
+        resets(&platform::Settings::glow);
+    }
+    if (hooks_.texture_filter) {
+        if (ImGui::Checkbox("Less glitter far away", &s_.texture_levels)) changed();
+        resets(&platform::Settings::texture_levels);
+        dim_beside("(smaller sizes made for the textures that have none)");
+        static const char* const kDetails[] = {"Original (the game's own)", "Sharper", "Sharpest"};
+        int detail = int(std::min<uint32_t>(s_.texture_detail, 2));
+        if (list("Textures far away", &detail, kDetails, 3)) s_.texture_detail = uint32_t(detail), changed();
+        resets(&platform::Settings::texture_detail);
+        static const char* const kEnlarged[] = {"Original (the game's own)", "Smoother: letters, pages and the map", "Smoother: everything"};
+        int enlarged = int(s_.texture_enlarging);
+        if (list("Enlarged textures", &enlarged, kEnlarged, 3)) s_.texture_enlarging = platform::Settings::TextureEnlarging(enlarged), changed();
+        resets(&platform::Settings::texture_enlarging);
     }
     waits(bool(hooks_.textures));
     if (ImGui::Checkbox("Texture packs", &s_.texture_packs)) changed();
@@ -1907,6 +1997,7 @@ void Menu::controls_page() {
         "F3: frame times. F12: a screenshot. F11 or Alt+Enter: full screen.");
     dim("With Shift, F1, F3, F9, F11 and F12 are the game's: Shift+F11 is its Quest Log.");
     dim("Ctrl+Page Up and Ctrl+Page Down turn the pages on the keyboard.");
+    if (hooks_.hide_2d) dim("Ctrl+F12: the game's own signs away, and back.");
     if (hooks_.capture) dim("F9: capture frames for a report.");
 #endif
 }

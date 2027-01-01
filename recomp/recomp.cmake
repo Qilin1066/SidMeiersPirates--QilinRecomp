@@ -162,7 +162,7 @@ set_tests_properties(qilin_thread_priority_off_test PROPERTIES ENVIRONMENT "QILI
 add_library(qilin_game_picture STATIC ${qilin_host_dir}/aspect.cpp ${qilin_host_dir}/game_picture.cpp ${qilin_host_dir}/game_textures.cpp ${qilin_host_dir}/between.cpp
     ${qilin_host_dir}/draw_copy.cpp ${qilin_host_dir}/object_motion.cpp
     ${qilin_host_dir}/state_log.cpp
-    ${qilin_host_dir}/texture_packs.cpp ${qilin_host_dir}/png_read.cpp)
+    ${qilin_host_dir}/texture_levels.cpp ${qilin_host_dir}/texture_packs.cpp ${qilin_host_dir}/png_read.cpp)
 target_include_directories(qilin_game_picture PUBLIC recomp/src)
 target_link_libraries(qilin_game_picture PUBLIC qilin_host qilin_gfx qilin_ui qilin_d3d9_device PiratesD3d9State PRIVATE SDL3::SDL3 qilin_warnings)
 add_executable(qilin_game_picture_tests ${qilin_host_dir}/game_picture_tests.cpp recomp/runtime/dispatch.cpp)

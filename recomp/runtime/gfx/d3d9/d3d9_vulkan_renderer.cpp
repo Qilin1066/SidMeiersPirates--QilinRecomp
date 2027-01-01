@@ -1560,15 +1560,7 @@ public:
         if (behind) {
             prepare(*behind);
             settle_depth(*behind, true);
-            const auto features = physical_.getFormatProperties(behind->format.format).optimalTilingFeatures;
-            if (features & Feature::eSampledImage && !behind->transient && !*behind->depth_sampled) {
-                const vk::ImageViewUsageCreateInfo usage{.usage = Usage::eSampled};
-                behind->depth_sampled = device_.createImageView({
-                    .pNext = &usage, .image = *behind->image, .viewType = vk::ImageViewType::e2D,
-                    .format = behind->format.format, .subresourceRange = {Aspect::eDepth, 0, 1, 0, 1},
-                });
-            }
-            result.depth = describe(*behind, *behind->depth_sampled, Layout::eDepthStencilReadOnlyOptimal);
+            result.depth = describe(*behind, depth_view(*behind), Layout::eDepthStencilReadOnlyOptimal);
         }
         for (std::size_t i = 0; i < more.size(); ++i) {
             if (!others[i]) continue;
@@ -2232,6 +2224,19 @@ private:
         end_pass();
         begin_pass(targets);
         end_pass(PassEnd::settled);
+    }
+
+    // The depth of a depth image for a program to read. Null: this card can't, or not yet.
+    [[nodiscard]] vk::ImageView depth_view(ImageResource& image) const {
+        const auto features = physical_.getFormatProperties(image.format.format).optimalTilingFeatures;
+        if (features & Feature::eSampledImage && !image.transient && !*image.depth_sampled) {
+            const vk::ImageViewUsageCreateInfo usage{.usage = Usage::eSampled};
+            image.depth_sampled = device_.createImageView({
+                .pNext = &usage, .image = *image.image, .viewType = vk::ImageViewType::e2D,
+                .format = image.format.format, .subresourceRange = {Aspect::eDepth, 0, 1, 0, 1},
+            });
+        }
+        return *image.depth_sampled;
     }
 
     [[nodiscard]] vk::raii::ImageView create_sampled_view(const ImageResource& image, vk::Format format) const {
@@ -3888,7 +3893,7 @@ void Core::draw(const DrawCall& call) {
         const auto i = static_cast<std::size_t>(std::countr_zero(left));
         const auto kind = call.pixel_program->sampler_kinds[i];
         textures[i] = (call.textures[i] ? resource(call.textures[i]) : black_[static_cast<std::size_t>(kind)]).get();
-        if (textures[i]->format.depth) {
+        if (textures[i]->format.depth && !call.reads_depth) {
             throw Refusal(text("Sampler {} reads {}, which is a depth image", i,
                                       format_name(textures[i]->description.format)));
         }
@@ -3915,6 +3920,19 @@ void Core::draw(const DrawCall& call) {
     for (auto left = mask; left; left &= left - 1) {
         const auto i = static_cast<std::size_t>(std::countr_zero(left));
         prepare(*textures[i]);
+        if (textures[i]->format.depth) {
+            auto& depth = *textures[i];
+            if (targets.uses(&depth)) {
+                throw Refusal("A depth image is read and drawn to at once");
+            }
+            settle_depth(depth);
+            images[i].imageView = depth_view(depth);
+            if (!images[i].imageView) {
+                throw Refusal("The card's programs can't read this depth image");
+            }
+            sample(depth);
+            continue;
+        }
         if (targets.uses(textures[i])) {
             textures[i] = snapshot(*textures[i]).get();
         }

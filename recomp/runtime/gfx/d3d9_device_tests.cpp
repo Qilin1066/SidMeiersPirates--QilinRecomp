@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "d3d9_scene_effects.hpp"
 #include "d3d9_device.hpp"
 #include "legacy_shader.hpp"
 #include "log.hpp"
@@ -141,6 +142,42 @@ int main() {
         p.present(game.finish({d.color}, d.depth));
         im = p.read_frame();
         check(is(im, 10, 10, kRed, 0) && is(im, 400, 100, kGreen, 0), "the next picture, over the last");
+
+        // Soft shade where a floor meets a wall, and nowhere on either away from it.
+        {
+            const float a = 100.0f / 99, b = -a;  // from 1 to 100 away
+            const auto at = [&](float x, float y, float z) { return Vertex{x, y, a * z + b, z, kWhite}; };
+            const auto lay = [&](const std::array<Vertex, 4>& v) {
+                d3d9::DrawCall c;
+                c.targets = d.targets();
+                c.viewport = {.width = kWidth, .height = kHeight};
+                c.output.cull = 1;
+                c.primitive = 5, c.vertex_count = 4;
+                c.elements = kElements;
+                c.streams[0] = {.bytes = std::as_bytes(std::span(v)), .stride = sizeof(Vertex)};
+                c.vertex_program = d.vertex, c.pixel_program = d.pixel;
+                return game.renderer().draw(c) == 0;
+            };
+            check(d.clear(game.renderer(), kBlue) && lay({at(-8, 8, 6), at(8, 8, 6), at(-8, -1, 6), at(8, -1, 6)}) &&
+                      lay({at(-8, -1, 6), at(8, -1, 6), at(-8, -1, 1), at(8, -1, 1)}), "a wall and a floor");
+            const std::array<float, 16> projection{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, a, 1, 0, 0, b, 0};
+            d3d9::CornerShade shade;
+            check(shade.draw(game.renderer(), d.targets(), kWidth, kHeight, projection, 16, 1), "the shade drawn");
+            p.present(game.finish({d.color}, d.depth));
+            im = p.read_frame();
+            const auto level = [&](uint32_t x, uint32_t y) { return int(im.rgba[(size_t(y) * im.width + x) * 4]); };
+            check(level(320, 276) < 235 && level(320, 282) < 215, "dark in the corner");
+            check(level(320, 100) > 250 && level(320, 420) > 250, "light away from it");
+            check(d.quad(game.renderer(), 0.5f, 1, 1, 0.5f, kGreen), "the 2D after it");
+
+            // A glow: light beside what is white, none far from it.
+            d3d9::SceneGlow glow;
+            check(d.clear(game.renderer(), 0xff000000) && d.quad(game.renderer(), -0.5f, 0.5f, 0, -0.5f, kWhite) &&
+                      glow.draw(game.renderer(), {d.color}, kWidth, kHeight, 1), "the glow drawn");
+            p.present(game.finish({d.color}, d.depth));
+            im = p.read_frame();
+            check(level(328, 240) > 20 && level(600, 240) == 0 && level(240, 240) == 255, "bright beside what is bright");
+        }
 
         // FSR 3 between the scene and the HUD: the scene small, made whole into the
         // renderer's own image, a HUD's corner drawn on it after.

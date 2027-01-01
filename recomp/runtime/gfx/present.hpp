@@ -129,6 +129,11 @@ struct Picture {
     // Colours that a kind of colour blindness confuses, moved apart: what of
     // the picture that eye can't see goes into the colours it can.
     enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
+    float colour_aid_strength = 1.0f;  // 0..1
+    float warmth = 0;                  // -1 (bluer) to 1 (redder), as bright as before
+    float sepia = 0;                   // 0..1, towards the brown of an old print
+    // Sharpened at the size it is drawn at, where FSR doesn't: 0 not, above it as `sharpness`.
+    float sharpening = 0;
     bool operator==(const Picture&) const = default;
 };
 

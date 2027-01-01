@@ -69,7 +69,7 @@ d3d9::TextureChange GameTextures::change(d3d9::Renderer& renderer, const d3d9::T
     if (!packs_.has(name)) return {};
     if (const auto at = made_.find(name); at != made_.end())
         if (auto image = at->second.lock()) return {std::move(image), true};
-    const PackImage* const picture = packs_.replacement(name, d.levels > 1);
+    const PackImage* const picture = packs_.replacement(name, true);
     if (!picture) return {nullptr, false};
     auto image = upload(renderer, *picture, !has_alpha(d.format));
     if (!image) log_error("qilin: texture packs: no graphics memory for %s; the game's own texture is drawn\n", name.c_str());

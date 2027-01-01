@@ -54,6 +54,7 @@ struct ShaderLinks {
         std::uint32_t divisor{}; // ps_1_x: one-based component that divides the coordinate, or zero.
     };
     std::array<Sampler, pixel_samplers> samplers{};
+    bool fine{}; // ps_1_x: flat textures by Code::sample_fine.
 };
 
 class ShaderCode {

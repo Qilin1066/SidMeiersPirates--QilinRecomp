@@ -40,6 +40,13 @@ struct GameHooks {
     bool eased_rate = false, eased_size = false;  // lowered for a slow graphics card (card_ease.hpp): the menu says so
     // The samplers' anisotropy, 1 (the game's own) to 16.
     std::function<void(uint32_t most)> anisotropy;
+    // The textures: smaller sizes made where there are none; finer ones far away by that many sizes; and a wider filter
+    // where they are shown larger than they are.
+    std::function<void(bool levels, float finer, platform::Settings::TextureEnlarging)> texture_filter;
+    // Over the 3D scene: soft shade in its corners, and a glow around what is bright. 0 none, about 1.5 the most.
+    std::function<void(float shade, float glow)> scene_effects;
+    // The game's own 2D (the HUD, signs, texts) left out over a 3D scene, until told otherwise.
+    std::function<void(bool)> hide_2d;
     // The 3D scene drawn for FSR 3 (Presenter::scene and end_scene): its size, jitter, depth and the camera's motion.
     std::function<void(platform::Settings::Fsr3)> scene;
     // PNG files in the textures' place, and the textures drawn saved; and the folder read again.
@@ -84,6 +91,10 @@ inline gfx::Picture picture_of(const platform::Settings& s, const GameHooks& hoo
     p.gamma = float(s.gamma) / 100.0f;
     p.saturation = float(s.saturation) / 100.0f;
     p.colour_aid = gfx::Picture::ColourAid(uint8_t(s.colour_aid));
+    p.colour_aid_strength = float(s.colour_aid_strength) / 100.0f;
+    p.warmth = float(s.warmth) / 100.0f;
+    p.sepia = float(s.sepia) / 100.0f;
+    p.sharpening = float(s.sharpening) / 100.0f;
     const float own = float(std::max(hooks.width, 1u)) / float(std::max(hooks.height, 1u));
     p.aspect = hooks.aspect ? std::clamp(platform::aspect_ratio(s, screen_aspect > 0 ? screen_aspect : own), 4.0f / 3.0f, 4.0f) : own;
     return p;
@@ -110,6 +121,8 @@ inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, 
                          : rate == Rate::Display && refresh > 0 ? refresh : -1.0f);
     }
     if (hooks.anisotropy) hooks.anisotropy(std::min(s.anisotropy, presenter.max_anisotropy()));
+    if (hooks.texture_filter) hooks.texture_filter(s.texture_levels, float(s.texture_detail) * 0.5f, s.texture_enlarging);
+    if (hooks.scene_effects) hooks.scene_effects(s.corner_shade == 0 ? 0.0f : s.corner_shade == 1 ? 0.8f : 1.6f, float(s.glow) * 0.015f);
     if (hooks.scene) hooks.scene(s.fsr3);
     if (hooks.play) hooks.play(s.play);
     if (hooks.textures) hooks.textures(s.texture_packs, s.dump_textures);

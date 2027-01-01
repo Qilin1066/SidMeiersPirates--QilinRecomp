@@ -302,6 +302,7 @@ std::uint64_t identity_of(ProgramStage stage, Key key, std::span<const std::uint
 constexpr std::uint64_t motion_mark = 0x6d6f74696f6e0001; // For a vertex program.
 constexpr std::uint64_t cover_mark = 0x6d6f74696f6e0002;  // For a covering pixel program,
 constexpr std::uint64_t solid_mark = 0x6d6f74696f6e0003;  // and another.
+constexpr std::uint64_t fine_mark = 0x66696e6500000001;   // And Program::fine's.
 
 // Makes the motion programs of one program, each once. They keep the bytecode, and not the builder.
 template <typename Key>
@@ -327,6 +328,22 @@ struct MotionPrograms {
         }
         result = std::move(program);
         return *result;
+    }
+
+    // Program::fine. What it has of the program's own beside the code is the same.
+    std::optional<ProgramRef> finer;
+    ProgramRef get_fine(const std::function<ProgramRef(bool)>& motion) {
+        if constexpr (std::is_same_v<Key, PixelKey>) {
+            if (finer) return *finer;
+            auto program = build_fine_pixel_program(key, shader ? std::span<const std::uint32_t>(shader->words) : std::span<const std::uint32_t>{},
+                                                    shader ? &shader->info : nullptr);
+            if (program) program->identity = identity ^ fine_mark, program->motion = motion;
+            finer = std::move(program);
+            return *finer;
+        } else {
+            static_cast<void>(motion);
+            return nullptr;
+        }
     }
 };
 
@@ -410,6 +427,9 @@ public:
                 (entry->second->stage == ProgramStage::vertex) == (mark == motion_mark))
                 return entry->second->motion(mark == cover_mark);
         }
+        if (const auto entry = by_identity_.find(identity ^ fine_mark);
+            entry != by_identity_.end() && entry->second->stage == ProgramStage::pixel)
+            return entry->second->fine();
         return nullptr;
     }
 
@@ -436,6 +456,13 @@ private:
             motion->identity = built.program->identity;
             motion->varyings = built.varyings;
             built.program->motion = [motion](bool covering) { return motion->get(covering); };
+            if constexpr (std::is_same_v<Key, PixelKey>)
+                built.program->fine = [motion] {
+                    return motion->get_fine([of = std::weak_ptr(motion)](bool covering) {
+                        const auto kept = of.lock();
+                        return kept ? kept->get(covering) : nullptr;
+                    });
+                };
             by_identity_.emplace(built.program->identity, built.program);
             return cache.emplace(key, std::move(built)).first->second;
         } catch (const std::logic_error& error) {

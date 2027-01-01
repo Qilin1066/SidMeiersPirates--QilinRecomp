@@ -91,6 +91,9 @@ GameHooks all_hooks() {
     h.anisotropy = [](uint32_t) {};
     h.scene = [](platform::Settings::Fsr3) {};
     h.textures = [](bool, bool) {};
+    h.texture_filter = [](bool, float, platform::Settings::TextureEnlarging) {};
+    h.scene_effects = [](float, float) {};
+    h.hide_2d = [](bool) {};
     h.reload_textures = h.capture = [] {};
     h.languages = {1, 2, 3, 4, 5};
     h.rumble = true;

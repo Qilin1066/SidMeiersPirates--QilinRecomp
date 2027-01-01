@@ -23,6 +23,7 @@
 #include "aspect.hpp"
 #include "between.hpp"
 #include "clock.hpp"
+#include "d3d9_scene_effects.hpp"
 #include "d3d9_device.hpp"
 #include "d3d9_guest.hpp"
 #include "d3d9_picture_renderer.hpp"
@@ -31,6 +32,7 @@
 #include "object_motion.hpp"
 #include "present.hpp"
 #include "scene_motion.hpp"
+#include "texture_levels.hpp"
 
 namespace qilin::host {
 
@@ -89,6 +91,9 @@ private:
     void next_layout();
     void open_scene();
     void end_scene();
+    void add_effects();
+    bool watches_scene() const { return fsr3_ || shade_ > 0 || glow_ > 0; }
+    void keep_depth() { if (device_) device_->sample_depth(watches_scene()); }
     bool scale_settled() const;
     void rescale();
     void set_scale(uint32_t x, uint32_t y) { wanted_x_ = x, wanted_y_ = y; }
@@ -110,6 +115,10 @@ private:
     ui::GameHooks* hooks_ = nullptr;
     std::filesystem::path folder_;
     GameTextures textures_;
+    TextureLevels levels_;
+    platform::Settings::TextureEnlarging enlarging_ = platform::Settings::TextureEnlarging::Off;
+    float finer_ = 0;
+    bool hide_2d_ = false, scene_seen_ = false;  // scene_seen_: in the picture drawn now
     uint32_t width_ = 0, height_ = 0;
     uint32_t wanted_x_ = 1, wanted_y_ = 1, refused_x_ = 0, refused_y_ = 0, anisotropy_ = 1;
     // The 3D scene of this frame, for FSR 3.
@@ -118,9 +127,13 @@ private:
     struct SceneCamera {
         scene_motion::Mat clip{};
         uint32_t draws = 0;
+        pirates::d3d9::Matrix projection{};
     };
     std::vector<SceneCamera> scene_cameras_;
     ObjectMotion motion_;
+    pirates::d3d9::CornerShade corners_;
+    pirates::d3d9::SceneGlow light_;
+    float shade_ = 0, glow_ = 0;  // 0: none
     uint32_t scene_width_ = 0, scene_height_ = 0;  // as it is drawn
     clock::Clock::time_point scene_time_{};
     pirates::d3d9::Targets scene_targets_;

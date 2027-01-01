@@ -224,6 +224,9 @@ std::string level_text(int32_t level) { return level < 0 ? "career" : std::to_st
 constexpr std::string_view kFilms[] = {"all", "story", "none"};
 // colour_aid's values, in Settings::ColourAid's order.
 constexpr std::string_view kColourAids[] = {"off", "protanopia", "deuteranopia", "tritanopia"};
+constexpr std::string_view kCornerShades[] = {"off", "light", "strong"};
+constexpr std::string_view kTextureDetails[] = {"original", "sharper", "sharpest"};
+constexpr std::string_view kTextureEnlargings[] = {"off", "flat", "all"};
 // touch_controls' values, in Settings::Touch's order.
 constexpr std::string_view kCorners[] = {"top_left", "top_right", "bottom_left", "bottom_right"};  // overlay_corner's
 constexpr std::string_view kTouch[] = {"auto", "always", "off"};
@@ -345,6 +348,12 @@ void default_display(Settings& s) {
     s.gamma = d.gamma;
     s.saturation = d.saturation;
     s.colour_aid = d.colour_aid;
+    s.colour_aid_strength = d.colour_aid_strength;
+    s.warmth = d.warmth;
+    s.sepia = d.sepia;
+    s.sharpening = d.sharpening;
+    s.screenshot_large = d.screenshot_large;
+    s.screenshot_hud = d.screenshot_hud;
     s.vsync = d.vsync;
     s.frame_rate = d.frame_rate;
     s.frame_rate_limit = d.frame_rate_limit;
@@ -360,6 +369,11 @@ void default_display(Settings& s) {
     s.screenshot_button = d.screenshot_button;
     s.graphics_card = d.graphics_card;
     s.anisotropy = d.anisotropy;
+    s.texture_levels = d.texture_levels;
+    s.corner_shade = d.corner_shade;
+    s.glow = d.glow;
+    s.texture_detail = d.texture_detail;
+    s.texture_enlarging = d.texture_enlarging;
     s.texture_packs = d.texture_packs;
     s.dump_textures = d.dump_textures;
     s.aspect_w = d.aspect_w;
@@ -442,6 +456,12 @@ void set_original_display(Settings& s, bool original) {
         s.brightness = s.contrast = s.gamma = s.saturation = 100;  // (not colour_aid: a player who needs it needs it here too)
         s.frame_rate = Settings::FrameRate::Original;
         s.anisotropy = 1;
+        s.texture_levels = false;
+        s.corner_shade = s.glow = 0;
+        s.texture_detail = 0;
+        s.texture_enlarging = Settings::TextureEnlarging::Off;
+        s.warmth = 0;
+        s.sepia = s.sharpening = 0;
         s.texture_packs = false;
         s.aspect_w = 4;
         s.aspect_h = 3;
@@ -462,6 +482,14 @@ void set_original_display(Settings& s, bool original) {
     s.saturation = enhanced->saturation;
     s.frame_rate = enhanced->frame_rate;
     s.anisotropy = enhanced->anisotropy;
+    s.texture_levels = enhanced->texture_levels;
+    s.corner_shade = enhanced->corner_shade;
+    s.glow = enhanced->glow;
+    s.texture_detail = enhanced->texture_detail;
+    s.texture_enlarging = enhanced->texture_enlarging;
+    s.warmth = enhanced->warmth;
+    s.sepia = enhanced->sepia;
+    s.sharpening = enhanced->sharpening;
     s.texture_packs = enhanced->texture_packs;
     s.aspect_w = enhanced->aspect_w;
     s.aspect_h = enhanced->aspect_h;
@@ -522,6 +550,17 @@ std::string settings_text(const Settings& s) {
          "# Colours that a kind of colour blindness confuses, moved apart: off,\n"
          "# protanopia, deuteranopia or tritanopia.\n"
          "colour_aid = " << kColourAids[size_t(s.colour_aid)] << "\n"
+         "# How far apart, 0-100 percent.\n"
+         "colour_aid_strength = " << s.colour_aid_strength << "\n"
+         "# -100 (bluer) to 100 (redder), and an old print's brown, 0-100.\n"
+         "warmth = " << s.warmth << "\n"
+         "sepia = " << s.sepia << "\n"
+         "# The picture sharpened where FSR 1 or 3 doesn't do it, 0-100.\n"
+         "sharpening = " << s.sharpening << "\n"
+         "# Screenshots (F12): on: drawn anew at four times the game's own size; off:\n"
+         "# as the window shows it. And with the game's own 2D over the scene or without.\n"
+         "screenshot_large = " << on(s.screenshot_large) << "\n"
+         "screenshot_hud = " << on(s.screenshot_hud) << "\n"
          "# on: at the display's refresh, no tearing; off: the lowest latency.\n"
          "vsync = " << on(s.vsync) << "\n"
          "# Frames per second: original (the game's own), 60, display (the\n"
@@ -558,7 +597,18 @@ std::string settings_text(const Settings& s) {
          "menu_language = " << (s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system") << "\n"
          "# Texture filtering: 1 (the game's own), 2, 4, 8 or 16.\n"
          "anisotropy = " << s.anisotropy << "\n"
-         "# texture_packs: PNG files named <width>x<height>_<hash>.png in\n"
+         "# Soft shade in the 3D world's corners and under things: off, light or strong.\n"
+         "corner_shade = " << kCornerShades[std::min<size_t>(s.corner_shade, 2)] << "\n"
+         "# A glow around what is bright in the 3D world, 0-100.\n"
+         "glow = " << s.glow << "\n"
+         "# on: smaller sizes are made for textures that have none: less glitter far away.\n"
+         "texture_levels = " << on(s.texture_levels) << "\n"
+         "# The 3D world's textures: original, sharper or sharpest (finer far away).\n"
+         "texture_detail = " << kTextureDetails[std::min<size_t>(s.texture_detail, 2)] << "\n"
+         "# Textures shown larger than they are, by a wider filter: off, flat (letters,\n"
+         "# pages, the map) or all.\n"
+         "texture_enlarging = " << kTextureEnlargings[size_t(s.texture_enlarging)] << "\n"
+         "# texture_packs: PNG or DDS files named <width>x<height>_<hash>.png (or .dds) in\n"
          "# textures/load in the data folder (or in folders in it) are drawn in\n"
          "# their textures' place, at any size. dump_textures: every texture drawn\n"
          "# is saved there, so named, to textures/dump, once.\n"
@@ -836,6 +886,12 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 if (ok) s.colour_aid = Settings::ColourAid(at - std::begin(kColourAids));
                 expect = "off, protanopia, deuteranopia or tritanopia";
             }
+            else if (key == "colour_aid_strength") ok = number(0, 100, &s.colour_aid_strength);
+            else if (key == "warmth") ok = read_int(v, -100, 100, &s.warmth), expect = "-100 to 100";
+            else if (key == "sepia") ok = number(0, 100, &s.sepia);
+            else if (key == "sharpening") ok = number(0, 100, &s.sharpening);
+            else if (key == "screenshot_large") ok = flag(&s.screenshot_large);
+            else if (key == "screenshot_hud") ok = flag(&s.screenshot_hud);
             else if (key == "vsync") ok = flag(&s.vsync);
             else if (key == "frame_rate") {
                 expect = "original, 60, display, unlimited or limit";
@@ -875,6 +931,25 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = read_uint(v, 1, 16, &asked) && std::has_single_bit(asked);
                 if (ok) s.anisotropy = asked;
                 expect = "1, 2, 4, 8 or 16";
+            }
+            else if (key == "corner_shade") {
+                const auto at = std::ranges::find(kCornerShades, std::string_view(lv));
+                ok = at != std::end(kCornerShades);
+                if (ok) s.corner_shade = uint32_t(at - std::begin(kCornerShades));
+                expect = "off, light or strong";
+            }
+            else if (key == "glow") ok = number(0, 100, &s.glow);
+            else if (key == "texture_levels") ok = flag(&s.texture_levels);
+            else if (key == "texture_detail") {
+                const auto at = std::ranges::find(kTextureDetails, std::string_view(lv));
+                ok = at != std::end(kTextureDetails);
+                if (ok) s.texture_detail = uint32_t(at - std::begin(kTextureDetails));
+                expect = "original, sharper or sharpest";
+            } else if (key == "texture_enlarging") {
+                const auto at = std::ranges::find(kTextureEnlargings, std::string_view(lv));
+                ok = at != std::end(kTextureEnlargings);
+                if (ok) s.texture_enlarging = Settings::TextureEnlarging(at - std::begin(kTextureEnlargings));
+                expect = "off, flat or all";
             }
             else if (key == "texture_packs") ok = flag(&s.texture_packs);
             else if (key == "dump_textures") ok = flag(&s.dump_textures);

@@ -19,6 +19,7 @@ constexpr std::uint32_t not_available = 0x8876086a; // D3DERR_NOTAVAILABLE
 constexpr std::uint32_t clear_target = 1;           // D3DCLEAR_TARGET
 constexpr std::uint32_t linear = 2;                 // D3DTEXF_LINEAR
 constexpr std::uint32_t anisotropic = 3;            // D3DTEXF_ANISOTROPIC
+constexpr std::uint32_t most_beside = 1024;        // A texture drawn to, no larger, grows with the picture.
 constexpr std::uint32_t most_writes = 8;            // A texture written more often than that is a film or a canvas.
 
 // Names of texture packs are made of it: a file format, the same everywhere (as the sisters' pack_bytes_hash).
@@ -76,6 +77,8 @@ public:
     std::shared_ptr<Image> image;
     std::shared_ptr<Image> change;  // Drawn in its place.
     std::uint64_t change_epoch{};   // When that was asked for.
+    std::shared_ptr<Image> levelled; // Itself with smaller levels, which it lacks, for the scene.
+    std::uint64_t levels_epoch{};
     std::uint64_t hash{};
     std::uint32_t writes{};
     bool scaled{};
@@ -112,6 +115,14 @@ void PictureRenderer::set_textures(
     const one_thread::Use use("PictureRenderer::set_textures");
     change_ = std::move(change);
     ++change_epoch_;
+    release_call();
+}
+
+void PictureRenderer::set_levels(
+    std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> levels) {
+    const one_thread::Use use("PictureRenderer::set_levels");
+    levels_ = std::move(levels);
+    ++levels_epoch_;
     release_call();
 }
 
@@ -181,8 +192,11 @@ bool PictureRenderer::supports_image(const ImageDesc& description) const { retur
 
 std::shared_ptr<Image> PictureRenderer::create_image(const ImageDesc& description) {
     const one_thread::Use use("PictureRenderer::create_image");
-    const bool own_size = !of_picture(description) && of_copy_ && description.kind == ImageKind::flat &&
-                          description.render_target && description.levels == 1 && of_copy_();
+    // What the game draws for itself (a mirror, a portrait, a shadow) is as fine as the picture it ends up in. A depth
+    // image goes with it. Nothing is, at the game's own size.
+    const bool beside = !of_picture(description) && width_ && description.kind == ImageKind::flat && description.levels == 1;
+    const bool own_size = beside && (description.depth_stencil || (description.render_target &&
+                                     (std::max(description.width, description.height) <= most_beside || (of_copy_ && of_copy_()))));
     bool scaled = own_size || of_picture(description);
     auto real = make(description, scaled, scale_x_, scale_y_);
     if (!real && own_size) { // (Too large for the card: as the guest asked.)
@@ -267,6 +281,8 @@ std::uint32_t PictureRenderer::write_image(const ImageView& destination, const I
         image.hash = 0;
         image.change = nullptr;
         image.change_epoch = 0;
+        image.levelled = nullptr;
+        image.levels_epoch = 0;
         const auto layout = level_layout(description, 0);
         const auto format = format_info(description.format);
         if (image.writes <= most_writes && layout && format && !region.left && !region.top &&
@@ -402,7 +418,8 @@ void PictureRenderer::black_sides(const std::shared_ptr<Image>& picture, const P
     release_call();
 }
 
-const std::shared_ptr<Image>& PictureRenderer::drawn_texture(const std::shared_ptr<Image>& texture) {
+const std::shared_ptr<Image>& PictureRenderer::drawn_texture(const std::shared_ptr<Image>& texture, bool scene,
+                                                             SamplerState& sampler) {
     auto& image = wrapped(texture);
     if (!image.sampled.load(std::memory_order_relaxed)) {
         image.sampled.store(true, std::memory_order_relaxed);
@@ -412,17 +429,35 @@ const std::shared_ptr<Image>& PictureRenderer::drawn_texture(const std::shared_p
         image.change = std::move(change.image);
         image.change_epoch = change.settled ? change_epoch_ : 0;
     }
-    return change_ && image.change ? image.change : image.image;
+    if (change_ && image.change) {
+        // (One made larger than the texture it stands for would glitter where that is shown at its own size.)
+        if (image.description().levels == 1 && image.change->description().levels > 1 && sampler.minify >= linear) {
+            sampler.mip = linear;
+        }
+        return image.change;
+    }
+    if (scene && levels_ && image.hash && image.description().levels == 1 && sampler.minify >= linear) {
+        if (image.levels_epoch != levels_epoch_) {
+            auto made = levels_(inner_, {image.description(), image.hash}, {image.image});
+            image.levelled = std::move(made.image);
+            image.levels_epoch = made.settled ? levels_epoch_ : 0;
+        }
+        if (image.levelled) {
+            sampler.mip = linear;
+            return image.levelled;
+        }
+    }
+    return image.image;
 }
 
-void PictureRenderer::refine(SamplerState& sampler, const Wrapped& texture) const noexcept {
-    const auto levels = texture.change ? texture.change->description().levels : texture.description().levels;
-    if (!sampler.mip || levels < 2) {
+void PictureRenderer::refine(SamplerState& sampler, const Image& texture) const noexcept {
+    if (!sampler.mip || texture.description().levels < 2) {
         return;
     }
     if (scene_) {
         sampler.lod_bias += scene_->lod_bias;
     }
+    sampler.lod_bias += detail_;
     if (anisotropy_ > 1 && sampler.minify >= linear && sampler.max_anisotropy < anisotropy_) {
         sampler.minify = anisotropic;
         sampler.max_anisotropy = anisotropy_;
@@ -477,11 +512,9 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
     if (call_.vertex_program != call.vertex_program) {
         call_.vertex_program = call.vertex_program;
     }
-    if (call_.pixel_program != call.pixel_program) {
-        call_.pixel_program = call.pixel_program;
-    }
     call_.vertex_constants = call.vertex_constants;
     call_.pixel_constants = call.pixel_constants;
+    bool soft = plan.enlarge && call.pixel_program && call.pixel_program->fine;
     const auto sampled = (call.pixel_program ? call.pixel_program->sampler_mask : 0u) & 0xffffu;
     for (auto left = sampled | held_; left; left &= left - 1) {
         const auto i = static_cast<std::size_t>(std::countr_zero(left));
@@ -491,12 +524,13 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
             continue;
         }
         held_ |= 1u << i;
-        if (const auto& real = drawn_texture(call.textures[i]); call_.textures[i] != real) {
+        call_.samplers[i] = call.samplers[i];
+        if (const auto& real = drawn_texture(call.textures[i], plan.refine, call_.samplers[i]);
+            call_.textures[i] != real) {
             call_.textures[i] = real;
         }
-        call_.samplers[i] = call.samplers[i];
         if (plan.refine) {
-            refine(call_.samplers[i], wrapped(call.textures[i]));
+            refine(call_.samplers[i], *call_.textures[i]);
         }
         if (plan.edged && scale_x_ * scale_y_ > 1) {
             constexpr std::uint32_t wrap = 1, clamp = 3; // D3DTEXTUREADDRESS
@@ -504,6 +538,11 @@ std::uint32_t PictureRenderer::draw(const DrawCall& call) {
             sampler.address_u = sampler.address_u == wrap ? clamp : sampler.address_u;
             sampler.address_v = sampler.address_v == wrap ? clamp : sampler.address_v;
         }
+        soft = soft && call.samplers[i].magnify >= linear;
+    }
+    const auto fine = soft && sampled ? call.pixel_program->fine() : nullptr;
+    if (const auto& program = fine ? fine : call.pixel_program; call_.pixel_program != program) {
+        call_.pixel_program = program;
     }
     const auto& first = call.targets.color[0].image ? call.targets.color[0].image : call.targets.depth.image;
     if (first && (wrapped(first).scaled || plan.view != PictureView{})) {

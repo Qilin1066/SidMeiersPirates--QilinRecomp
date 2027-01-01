@@ -161,7 +161,8 @@ int main() {
         for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =", "scanlines =", "mask =",
                                 "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "dump_textures =", "aspect =", "resolution =", "hud =", "rumble =",
                                 "hud_placement =", "hud_inset_x =", "hud_inset_y =", "volume =", "language =", "pointer_speed =",
-                                "graphics_card =", "pause_asleep ="})
+                                "graphics_card =", "pause_asleep =", "texture_levels =", "texture_detail =", "texture_enlarging =", "corner_shade =", "glow =",
+                                "warmth =", "sepia =", "sharpening =", "colour_aid_strength =", "screenshot_large =", "screenshot_hud ="})
             CHECK(has(text, key));
         // Every control of the Xbox controller has a line, and the defaults give the keyboard the face buttons.
         for (uint32_t c = 0; c < kControlCount; ++c) CHECK(has(text, control_name(Control(c))));
@@ -187,6 +188,9 @@ int main() {
         s.performance_overlay = true;
         s.anisotropy = 16;
         s.texture_packs = false, s.dump_textures = true;
+        s.texture_levels = true, s.texture_detail = 2, s.texture_enlarging = Settings::TextureEnlarging::All;
+        s.corner_shade = 1, s.glow = 30, s.warmth = -20, s.sepia = 15, s.sharpening = 60, s.colour_aid_strength = 40;
+        s.screenshot_large = true, s.screenshot_hud = false;
         s.aspect_w = 21, s.aspect_h = 9;
         s.resolution = 3;
         s.hud = Settings::Hud::Middle;
@@ -216,6 +220,9 @@ int main() {
         CHECK(warnings.empty());
         CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16);
         CHECK(!b.texture_packs && b.dump_textures);
+        CHECK(b.texture_levels && b.texture_detail == 2 && b.texture_enlarging == Settings::TextureEnlarging::All);
+        CHECK(b.corner_shade == 1 && b.glow == 30 && b.warmth == -20 && b.sepia == 15 && b.sharpening == 60 && b.colour_aid_strength == 40);
+        CHECK(b.screenshot_large && !b.screenshot_hud);
         CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
         CHECK(b.hud_placement == Settings::HudPlacement::Custom && b.hud_inset_x == 5 && b.hud_inset_y == 25);
         CHECK(b.pointer_speed == 250);
@@ -412,6 +419,8 @@ int main() {
         changed.fsr3 = Settings::Fsr3::Quality, changed.look = Settings::Look::Crt, changed.scanlines = changed.mask = 1;
         changed.vsync = changed.low_latency = changed.texture_packs = false, changed.performance_overlay = changed.dump_textures = true;
         changed.frame_rate = Settings::FrameRate::Unlimited, changed.anisotropy = 8, changed.aspect_w = 16, changed.aspect_h = 9;
+        changed.texture_levels = changed.screenshot_large = true, changed.texture_detail = 1, changed.texture_enlarging = Settings::TextureEnlarging::Flat;
+        changed.corner_shade = 2, changed.glow = changed.sepia = changed.sharpening = changed.colour_aid_strength = 9, changed.warmth = 5, changed.screenshot_hud = false;
         changed.resolution = 2, changed.hud = Settings::Hud::Middle, changed.hud_placement = Settings::HudPlacement::Custom;
         changed.hud_inset_x = changed.hud_inset_y = 3;
         changed.volume = 1;

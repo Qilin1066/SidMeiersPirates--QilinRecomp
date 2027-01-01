@@ -75,6 +75,18 @@ int main(int argc, char** argv) {
     bool is_grey = true;
     for (size_t k = 0; k < bw.rgba.size(); k += 4) is_grey &= std::abs(bw.rgba[k] - bw.rgba[k + 1]) <= 1 && std::abs(bw.rgba[k] - bw.rgba[k + 2]) <= 1;
     check(is_grey, "saturation 0 is black and white");
+    gfx::Picture warm = plain;
+    warm.saturation = 0, warm.warmth = 0.5f;
+    p.set_picture(warm);
+    const gfx::Image warmer = shown("warm", kW, kH);
+    bool redder = true;
+    for (size_t k = 0; k < bw.rgba.size(); k += 4)
+        if (bw.rgba[k] > 40 && bw.rgba[k] < 200) redder &= warmer.rgba[k] > bw.rgba[k] && warmer.rgba[k + 2] < bw.rgba[k + 2];
+    check(redder, "warmth makes greys redder");
+    gfx::Picture sharp = plain;
+    sharp.sharpening = 1;
+    p.set_picture(sharp);
+    check(apart(shown("sharp", kW, kH), want).most > 1, "sharpened at its own size");
     p.set_picture(plain);
     uint8_t ramp[3][256];
     for (auto& channel : ramp)

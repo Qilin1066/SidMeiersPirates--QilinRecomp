@@ -20,11 +20,14 @@ inline void choose_quality(Settings& s, Quality q) {
     s.fsr3 = Settings::Fsr3::Off;
     s.fsr3_fg = false;
     s.anisotropy = q == Quality::Light ? 1 : q == Quality::Balanced ? 4 : 16;
+    s.texture_levels = q != Quality::Light;
+    s.texture_enlarging = q == Quality::Best ? Settings::TextureEnlarging::All : Settings::TextureEnlarging::Off;
 }
 inline bool has_quality(const Settings& s, Quality q) {
     Settings t;
     choose_quality(t, q);
-    return s.resolution == t.resolution && s.fsr == t.fsr && s.smaa == t.smaa && s.fsr3 == t.fsr3 && s.fsr3_fg == t.fsr3_fg && s.anisotropy == t.anisotropy;
+    return s.resolution == t.resolution && s.fsr == t.fsr && s.smaa == t.smaa && s.fsr3 == t.fsr3 && s.fsr3_fg == t.fsr3_fg && s.anisotropy == t.anisotropy &&
+           s.texture_levels == t.texture_levels && s.texture_enlarging == t.texture_enlarging;
 }
 
 // No picture waits for the screen, and none is held for one made in between.

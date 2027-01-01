@@ -58,6 +58,18 @@ The mouse goes the other way: a message's place in the picture becomes the place
 
 Textures with smaller levels that the world is drawn with are sampled with as many as asked for. The 2D isn't, nor a texture the game samples by its nearest texel.
 
+### Finer textures
+
+* **Less glitter far away.** About half of the game's textures come without smaller sizes: floors, walls, decks, sails and ropes among them. `host/texture_levels.hpp` makes them, in the texture's own format, on a thread of its own; one texture is read a frame. Its own size stays as it is. A cut-out keeps as much of itself at every size.
+* **Textures far away.** The levels of the scene's textures are put off by half a level or a whole one.
+* **Enlarged textures.** A program's variant (`Program::fine`) draws a texture that is shown larger than it is with a bicubic filter of sixteen texels, and makes sharp edges of its alpha (letters) as narrow as the picture allows. Where the texture is shown at about its own size or smaller nothing changes.
+
+Textures the game draws into (the ships' mirror images, shadows, portraits; 256 or 512 pixels wide) are made larger by the render resolution's multiple, and their depth with them.
+
+### Over the 3D scene
+
+Soft shade in corners and a glow around what is bright (`gfx/d3d9/d3d9_scene_effects.hpp`) are laid over the finished scene, where FSR 3 would take it, before the 2D. The shade is worked out from the scene's depth with the projection most of it is drawn with, at every pixel from 16 places around it, and fades out towards the far plane. What is blended over the scene (smoke) is shaded with what is behind it.
+
 ### FSR 3
 
 The draws of the world's camera, up to the first of the 2D's or to where the game empties the depth under it, go into the top left of the picture's image at the size and with the jitter the presenter asks for (`Presenter::scene`), textures' levels moved with it. `Presenter::end_scene` then makes the whole picture, and the 2D is drawn on that. The camera's motion is from this and the last frame's view and projection (`host/scene_motion.hpp`), of the camera most of the scene is drawn with: a sky has its own. A frame without the world (a page, a film) isn't touched.
@@ -76,7 +88,7 @@ Shadows are not in it: they have the motion of the ground.
 
 ### Texture packs
 
-A texture is known by its size and a hash of its first level as the game wrote it, its format included. Files are `<width>x<height>_<hash>.png`, read from `textures/load` in the data folder and the folders in it, and saved to `textures/dump` (`host/texture_packs.hpp`). A texture written more than eight times (a film, a canvas), one written in parts, cubes and volumes are left out.
+A texture is known by its size and a hash of its first level as the game wrote it, its format included. Files are `<width>x<height>_<hash>.png`, or `.dds` (DXT1 to DXT5, or 32 bits a pixel; its largest size is used), read from `textures/load` in the data folder and the folders in it, and saved to `textures/dump` (`host/texture_packs.hpp`). A texture written more than eight times (a film, a canvas), one written in parts, cubes and volumes are left out. Every replacement gets its smaller sizes, whatever its sides.
 
 ### Language
 

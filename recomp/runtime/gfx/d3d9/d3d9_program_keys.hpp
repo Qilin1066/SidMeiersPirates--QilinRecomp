@@ -162,6 +162,11 @@ struct ShaderInfo;
                                                                   const ShaderInfo* info, std::uint32_t varyings,
                                                                   bool covering);
 
+// Program::fine of the program with that key. Null for a shader model that samples by itself.
+[[nodiscard]] std::shared_ptr<Program> build_fine_pixel_program(const PixelKey& key,
+                                                                std::span<const std::uint32_t> bytecode,
+                                                                const ShaderInfo* info);
+
 // All that a program is made from, without the numbers of one session: its key, with 1 for the shader, and the
 // bytecode.
 struct Recipe {

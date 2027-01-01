@@ -630,6 +630,9 @@ Val ShaderCode::Translator::lookup(unsigned stage, Val vector) {
     const Id type = sampler.kind == ImageKind::cube ? c_.b.t_sampler_cube()
         : sampler.kind == ImageKind::volume ? c_.b.t_sampler3d() : c_.b.t_sampler2d();
     if (sampler.kind == ImageKind::flat) vector = c_.xy(vector);
+    if (sampler.kind == ImageKind::flat && links_.fine) {
+        return c_.sample_fine(c_.b.load(type, sampler.variable), vector);
+    }
     return {c_.b.op(op::ImageSampleImplicitLod, c_.v4, {c_.b.load(type, sampler.variable), vector.id}), 4};
 }
 Val ShaderCode::Translator::projected(unsigned stage) {

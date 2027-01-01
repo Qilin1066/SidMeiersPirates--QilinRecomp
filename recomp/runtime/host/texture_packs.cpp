@@ -4,6 +4,7 @@
 #include "texture_packs.hpp"
 
 #include "png_read.hpp"
+#include "texture_decode.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -184,6 +185,48 @@ bool load_png(const std::filesystem::path& requested, uint32_t& width, uint32_t&
     return true;
 }
 
+// A DDS file, as tools for the game's own textures write them: DXT1 to DXT5, or 32 bits a pixel. Its largest size.
+bool load_dds(const std::filesystem::path& requested, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba,
+              std::string& error) {
+    size_t size = 0;
+    const std::unique_ptr<void, decltype(&SDL_free)> file(SDL_LoadFile(qilin::utf8_path(png_path(requested)).c_str(), &size), SDL_free);
+    if (!file) return error = SDL_GetError(), false;
+    const auto* const bytes = static_cast<const std::byte*>(file.get());
+    const auto word = [&](size_t at) {
+        uint32_t v = 0;
+        std::memcpy(&v, bytes + at, 4);
+        return v;
+    };
+    if (size < 128 || word(0) != 0x20534444u || word(4) != 124) return error = "it isn't a DDS file", false;
+    const uint32_t h = word(12), w = word(16), flags = word(80), code = word(84), bits = word(88), red = word(92);
+    if (!w || !h || w > 16384 || h > 16384)
+        return error = "the picture is " + std::to_string(w) + "x" + std::to_string(h) + " (each side must be 1 to 16384 pixels)", false;
+    size_t from = 128;
+    uint32_t format = 0;
+    bool swapped = false;
+    if (flags & 4 && code == 0x30315844u) {  // "DX10": the format by DXGI's number
+        if (size < 148) return error = "it's too short to be a DDS file", false;
+        const uint32_t dxgi = word(128);
+        from = 148;
+        if (dxgi == 28 || dxgi == 29) format = 21, swapped = true;
+        else if (dxgi == 87 || dxgi == 91) format = 21;
+        else format = dxgi >= 70 && dxgi <= 72 ? dxt('1') : dxgi >= 73 && dxgi <= 75 ? dxt('3') : dxgi >= 76 && dxgi <= 78 ? dxt('5') : 0;
+    } else if (flags & 4) {
+        format = dxt_kind(code) ? code : 0;
+    } else if (flags & 0x40 && bits == 32 && (red == 0xFF0000 || red == 0xFF)) {
+        format = flags & 1 ? 21 : 22, swapped = red == 0xFF;
+    }
+    if (!format) return error = "its format isn't one this reads (DXT1 to DXT5, or 32 bits a pixel)", false;
+    auto pixels = decode_texture(format, w, h, std::span(bytes, size).subspan(from));
+    if (!pixels) return error = "it's cut short", false;
+    if (swapped)
+        for (uint32_t& v : *pixels) v = (v & 0xFF00FF00u) | (v & 0xFF) << 16 | (v >> 16 & 0xFF);
+    rgba = std::move(*pixels);
+    width = w, height = h;
+    error.clear();
+    return true;
+}
+
 }  // namespace
 
 std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
@@ -195,7 +238,7 @@ std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
 bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint64_t& hash) {
     const auto x = name.find('x'), underscore = name.find('_');
     if (x == 0 || x > 5 || underscore <= x + 1 || underscore > x + 6 ||
-        name.size() - underscore != 21 || (!name.ends_with(".png") && !name.ends_with(".PNG")))
+        name.size() - underscore != 21 || (!name.ends_with(".png") && !name.ends_with(".PNG") && !name.ends_with(".dds") && !name.ends_with(".DDS")))
         return false;
     const auto parse = [](std::string_view text, auto& value, int base) {
         const auto end = text.data() + text.size();
@@ -256,14 +299,17 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
         const size_t to = from + size_t{w} * h;
         for (uint32_t y = 0; y < nh; ++y)
             for (uint32_t x = 0; x < nw; ++x) {
-                uint32_t sum[4] = {};
+                // (A colour counts as much as it is seen: what lies under a cut-out part doesn't show at its edge.)
+                uint32_t sum[4] = {}, seen[3] = {};
                 for (uint32_t dy = 0; dy < 2; ++dy)
                     for (uint32_t dx = 0; dx < 2; ++dx) {
                         const uint32_t v = px[from + size_t{std::min(2 * y + dy, h - 1)} * w + std::min(2 * x + dx, w - 1)];
                         for (unsigned k = 0; k < 4; ++k) sum[k] += v >> (8 * k) & 0xffu;
+                        for (unsigned k = 0; k < 3; ++k) seen[k] += (v >> (8 * k) & 0xffu) * (v >> 24);
                     }
                 uint32_t v = 0;
-                for (unsigned k = 0; k < 4; ++k) v |= ((sum[k] + 2) / 4) << (8 * k);
+                for (unsigned k = 0; k < 4; ++k)
+                    v |= (k < 3 && sum[3] ? (seen[k] + sum[3] / 2) / sum[3] : (sum[k] + 2) / 4) << (8 * k);
                 px[to + size_t{y} * nw + x] = v;
             }
         from = to;
@@ -489,9 +535,10 @@ void TexturePacks::run() {
             continue;
         }
         auto image = std::make_unique<PackImage>();
-        if (load_png(job.file, image->width, image->height, image->pixels, error)) {
-            const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
-            image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
+        auto kind = job.file.extension().string();
+        std::ranges::transform(kind, kind.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; });
+        if ((kind == ".dds" ? load_dds : load_png)(job.file, image->width, image->height, image->pixels, error)) {
+            image->levels = job.mipmapped ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
             if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
         } else {
             // (Null: the game's own texture stays.)

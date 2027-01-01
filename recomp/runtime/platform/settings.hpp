@@ -92,6 +92,12 @@ struct Settings {
     uint32_t saturation = 100;                               // 0 (black and white) to 200
     // Colours that a kind of colour blindness confuses, moved apart.
     enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
+    uint32_t colour_aid_strength = 100;  // how far apart, 0-100 percent
+    int32_t warmth = 0;                // -100 (bluer) to 100 (redder)
+    uint32_t sepia = 0;                // an old print's brown over it, 0-100 percent
+    uint32_t sharpening = 0;           // of the finished picture where neither FSR sharpens it, 0-100 percent
+    // Screenshots: drawn anew at four times the game's own size in place of the window's, and with the game's 2D or without.
+    bool screenshot_large = false, screenshot_hud = true;
     bool vsync = true;                 // at the display's refresh, no tearing; off: the lowest latency
     // Frames per second: the game's own, 60, the display's refresh rate, or
     // as many as the computer draws (capped at the refresh rate with vsync),
@@ -130,6 +136,12 @@ struct Settings {
     // under (gfx::Renderer::cards); empty: the best one. From the next start.
     std::string graphics_card;
     uint32_t anisotropy = 1;           // texture filtering: 1 (the game's own), 2, 4, 8 or 16
+    bool texture_levels = false;       // smaller sizes made for the textures that have none (host/texture_levels.hpp)
+    uint32_t corner_shade = 0;         // soft shade in the 3D world's corners: 0 none, 1 light, 2 strong
+    uint32_t glow = 0;                 // around what is bright in the 3D world, 0-100 percent
+    uint32_t texture_detail = 0;       // the scene's textures from finer sizes: 0 the game's own, 1 half a size, 2 a whole one
+    // Textures shown larger than they are, by a wider filter: none, those of the 2D (letters, pages, the map), or all.
+    enum class TextureEnlarging : uint8_t { Off, Flat, All } texture_enlarging = TextureEnlarging::Off;
     // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
     // data folder drawn in their textures' place; every texture drawn saved to
     // textures/dump, once.

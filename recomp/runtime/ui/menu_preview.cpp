@@ -186,6 +186,9 @@ int main(int argc, char** argv) {
         hooks.anisotropy = [](uint32_t) {};
         hooks.scene = [](platform::Settings::Fsr3) {};
         hooks.textures = [](bool, bool) {};
+        hooks.texture_filter = [](bool, float, platform::Settings::TextureEnlarging) {};
+        hooks.scene_effects = [](float, float) {};
+        hooks.hide_2d = [](bool) {};
         hooks.reload_textures = hooks.capture = [] {};
         hooks.languages = {1, 2, 3, 4, 5};
     }

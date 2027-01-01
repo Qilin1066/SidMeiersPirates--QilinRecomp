@@ -105,7 +105,7 @@ if(TARGET PiratesD3d9Vulkan)
     if(TARGET PiratesLegacyShaders)
         add_executable(qilin_d3d9_device_tests ${PIRATES_ROOT}/recomp/runtime/gfx/d3d9_device_tests.cpp)
         target_include_directories(qilin_d3d9_device_tests PRIVATE ${PIRATES_ROOT}/recomp/runtime)
-        target_link_libraries(qilin_d3d9_device_tests PRIVATE qilin_d3d9_device PiratesLegacyShaders qilin_warnings)
+        target_link_libraries(qilin_d3d9_device_tests PRIVATE qilin_d3d9_device PiratesD3d9Programs PiratesLegacyShaders qilin_warnings)
         add_test(NAME qilin_d3d9_device_tests COMMAND qilin_d3d9_device_tests)
         set_tests_properties(qilin_d3d9_device_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
                              ENVIRONMENT "QILIN_VK_VALIDATION=1;VK_LAYER_VALIDATE_SYNC=1")

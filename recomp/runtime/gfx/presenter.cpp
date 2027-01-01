@@ -523,7 +523,7 @@ private:
     Target fsr_images_[2];              // their outputs
     VkResult fsr_objects(uint32_t width, uint32_t height);  // made, at this size, before the frame's commands
     bool fsr_ready(uint32_t width, uint32_t height);        // the same; false: the frame is shown without FSR 1
-    Target& run_fsr(Target& frame);
+    Target& run_fsr(Target& frame, bool sharpen_alone = false);
     // SMAA 1x (smaa/): edge detection, blending weights and neighbourhood
     // blending, three full-screen passes over the frame at its own size,
     // before FSR and the present pass.
@@ -808,7 +808,7 @@ private:
     VkShaderModule present_vertex_ = VK_NULL_HANDLE;
     bool ramped_ = false;  // a gamma ramp, or the picture's settings, has changed a level
     uint32_t gamma_texture_ = 0;
-    bool recoloured() const { return picture_.saturation != 1.0f || picture_.colour_aid != Picture::ColourAid::Off; }
+    bool recoloured() const { return picture_.saturation != 1.0f || picture_.colour_aid != Picture::ColourAid::Off || picture_.warmth != 0.0f || picture_.sepia > 0.0f; }
     bool make_ramp(const uint8_t ramp[3][256]);  // gamma_texture_: the game's ramp, then the picture's brightness, contrast and gamma
     uint8_t gamma_[3][256] = {};
     bool gamma_set_ = false;
@@ -2539,8 +2539,26 @@ std::array<float, 9> colour_rows(const Picture& p) {
         for (size_t i = 0; i < 3; ++i)
             for (size_t j = 0; j < 3; ++j) lost[i][j] -= sees[i][j];
         M aid = times(p.colour_aid == Picture::ColourAid::Tritanopia ? blue_yellow : red_green, lost);
+        const float strength = std::clamp(p.colour_aid_strength, 0.0f, 1.0f);
+        for (auto& row : aid)
+            for (float& v : row) v *= strength;
         for (size_t i = 0; i < 3; ++i) aid[i][i] += 1;
         m = times(aid, m);
+    }
+    if (p.sepia > 0) {
+        const float much = std::min(p.sepia, 1.0f);
+        constexpr float brown[3] = {1.07f, 0.97f, 0.78f};
+        M old{};
+        for (size_t i = 0; i < 3; ++i)
+            for (size_t j = 0; j < 3; ++j) old[i][j] = one[i][j] * (1 - much) + brown[i] * luma[j] * much;
+        m = times(old, m);
+    }
+    if (p.warmth != 0) {  // (A white as bright as it was.)
+        const float w = std::clamp(p.warmth, -1.0f, 1.0f);
+        std::array<float, 3> lamp{1 + 0.18f * w, 1 + 0.02f * w, 1 - 0.28f * w};
+        const float bright = luma[0] * lamp[0] + luma[1] * lamp[1] + luma[2] * lamp[2];
+        for (size_t i = 0; i < 3; ++i)
+            for (float& v : m[i]) v *= lamp[i] / bright;
     }
     std::array<float, 9> rows{};
     for (size_t i = 0; i < 3; ++i)
@@ -2849,6 +2867,7 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     const bool fsr = picture_.fsr && picture_.scaling != Picture::Scaling::Integer && dw >= frame.width && dh >= frame.height &&
                      (dw > frame.width || dh > frame.height) &&
                      fsr_ready(uint32_t(dw), uint32_t(dh));
+    const bool sharpened = !fsr && !picture_.fsr3 && picture_.sharpening > 0 && fsr_ready(frame.width, frame.height);
     const bool smaa = picture_.smaa && smaa_ready(frame);
     // Sampled as it is (smooth) where FSR made it the shown size, or with smooth pixels and no CRT.
     const bool crt = picture_.look == Picture::Look::Crt, smooth = fsr || (picture_.smooth && !crt);
@@ -2873,7 +2892,7 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     record();
     transition(frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Target& smoothed = smaa ? run_smaa(frame) : frame;
-    Target& source = fsr ? run_fsr(smoothed) : smoothed;
+    Target& source = fsr ? run_fsr(smoothed) : sharpened ? run_fsr(smoothed, true) : smoothed;
     auto barrier = [&](VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
                        VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access) {
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -3070,13 +3089,13 @@ VkResult VulkanPresenter::fsr_objects(uint32_t width, uint32_t height) {
     return VK_SUCCESS;
 }
 
-Target& VulkanPresenter::run_fsr(Target& frame) {
+Target& VulkanPresenter::run_fsr(Target& frame, bool sharpen_alone) {
     SamplerDesc linear;
     linear.u = linear.v = Address::Clamp;
     linear.anisotropy = 0;
     const VkSampler smp = sampler(linear);
     Target* in = &frame;
-    for (uint32_t pass = 0; pass < 2; ++pass) {
+    for (uint32_t pass = sharpen_alone ? 1 : 0; pass < 2; ++pass) {
         Target& out = fsr_images_[pass];
         transition(out, VK_IMAGE_LAYOUT_GENERAL);
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -3099,7 +3118,7 @@ Target& VulkanPresenter::run_fsr(Target& frame) {
         vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
         uint32_t push[20] = {};
         if (pass == 0) fsr::easu_constants(frame.width, frame.height, out.width, out.height, push);
-        else fsr::rcas_constants(picture_.sharpness, push);
+        else fsr::rcas_constants(sharpen_alone ? picture_.sharpening : picture_.sharpness, push);
         push[16] = out.width, push[17] = out.height;
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[pass]);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &set, 0, nullptr);

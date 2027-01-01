@@ -129,7 +129,11 @@ Id Builder::var(Storage s, Id type, Id initializer) {
     return r;
 }
 void Builder::var_at(Id reserved, Storage s, Id type) { emit(globals_, op::Variable, {t_ptr(s, type), reserved, uint32_t(s)}); }
-void Builder::capability(uint32_t which) { capabilities_.push_back(which); }
+void Builder::capability(uint32_t which) {
+    for (const uint32_t had : capabilities_)
+        if (had == which) return;
+    capabilities_.push_back(which);
+}
 void Builder::decorate(Id target, uint32_t decoration, std::initializer_list<uint32_t> args) {
     std::vector<uint32_t> ops{target, decoration};
     ops.insert(ops.end(), args.begin(), args.end());

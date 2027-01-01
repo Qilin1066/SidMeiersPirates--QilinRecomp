@@ -130,6 +130,10 @@ struct Program {
     // Null where there is none. Made when it is first asked for.
     std::function<std::shared_ptr<const Program>(bool covering)> motion{};
     std::uint8_t place_before{0xff};
+
+    // Pixel: the same program, but where a flat texture is enlarged it is drawn with a wider filter, whose edges are
+    // smooth and narrow. It takes the same constants. Null where there is none. Made when it is first asked for.
+    std::function<std::shared_ptr<const Program>()> fine{};
 };
 using ProgramRef = std::shared_ptr<const Program>; // Programs are cached; the pointer is a pipeline key.
 
@@ -232,6 +236,7 @@ struct DrawCall {
     Targets targets;
     Viewport viewport;
     std::optional<Rect> scissor;
+    bool reads_depth{}; // Not D3D9's: a texture may be a depth image, whose first component is the depth.
     std::optional<Placement> placement; // In place of the viewport's rectangle; scissor is then set and alone clips.
     OutputState output;
     std::uint32_t primitive{};       // D3DPRIMITIVETYPE, including fans.

@@ -550,8 +550,9 @@ constexpr std::uint32_t argument_alpha = 0x20;
 
 class PixelProgram {
 public:
-    explicit PixelProgram(const PixelKey& key, std::optional<MotionVaryings> motion = {}, bool covering = false)
-        : key_(key), motion_(motion), covering_(covering), c_(ProgramStage::pixel), block_(c_, 1) {}
+    explicit PixelProgram(const PixelKey& key, std::optional<MotionVaryings> motion = {}, bool covering = false,
+                          bool fine = false)
+        : key_(key), motion_(motion), covering_(covering), fine_(fine), c_(ProgramStage::pixel), block_(c_, 1) {}
 
     BuiltProgram bytecode(std::span<const std::uint32_t> words, const ShaderInfo& info);
     BuiltProgram fixed_function();
@@ -569,6 +570,7 @@ private:
     const PixelKey& key_;
     std::optional<MotionVaryings> motion_;
     bool covering_{};
+    bool fine_{}; // Program::fine
     Code c_;
     Uniforms block_;
     std::uint32_t varyings_{};
@@ -685,6 +687,7 @@ BuiltProgram PixelProgram::bytecode(std::span<const std::uint32_t> words, const 
         if (input.centroid) centroid_ |= 1u << input.location;
     }
     links.input = [this](std::uint32_t location) { return varying(location); };
+    links.fine = fine_;
     ShaderCode shader(c_, words, std::move(links));
     for (const auto& input : info.inputs) {
         auto value = varying(input.location);
@@ -817,8 +820,10 @@ BuiltProgram PixelProgram::fixed_function() {
         }
         const Id type = kind == ImageKind::cube ? c_.b.t_sampler_cube()
             : kind == ImageKind::volume ? c_.b.t_sampler3d() : c_.b.t_sampler2d();
-        texels[index] = {c_.b.op(op::ImageSampleImplicitLod, c_.v4, {c_.b.load(type, image.variable), coordinates.id}),
-                         4};
+        const Id loaded = c_.b.load(type, image.variable);
+        texels[index] = fine_ && kind == ImageKind::flat
+            ? c_.sample_fine(loaded, coordinates)
+            : Val{c_.b.op(op::ImageSampleImplicitLod, c_.v4, {loaded, coordinates.id}), 4};
         if (scale.id) texels[index] = c_.mul(texels[index], scale);
         add_constant(index);
     }
@@ -870,6 +875,13 @@ BuiltProgram build_pixel_program(const PixelKey& key, std::span<const std::uint3
                                  const ShaderInfo* info) {
     PixelProgram program(key);
     return info ? program.bytecode(bytecode, *info) : program.fixed_function();
+}
+
+std::shared_ptr<Program> build_fine_pixel_program(const PixelKey& key, std::span<const std::uint32_t> bytecode,
+                                                  const ShaderInfo* info) {
+    if (info && info->model > 1) return nullptr;
+    PixelProgram program(key, {}, false, true);
+    return (info ? program.bytecode(bytecode, *info) : program.fixed_function()).program;
 }
 
 std::shared_ptr<Program> build_motion_vertex_program(const VertexKey& key, std::span<const std::uint32_t> bytecode,

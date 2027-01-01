@@ -76,6 +76,10 @@ public:
     void store(Id pointer, Val value) { b.store(pointer, value.id); }
     Id variable(std::uint32_t n, Id initializer) { return b.var(spv::Storage::Private, type(n), initializer); }
 
+    // A flat texture at `at`, from its loaded sampler. Where it is shown larger than it is, a bicubic filter in place of
+    // the sampler's, and edges of its alpha no wider than they are in a texture of the picture's own size.
+    Val sample_fine(Id sampler, Val at);
+
     // Variables of the stage interface, each made once.
     Id builtin(spv::Storage storage, Id type, std::uint32_t which);
     Id input(std::uint32_t location);

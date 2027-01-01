@@ -111,11 +111,23 @@ void GamePicture::connect(ui::GameHooks& hooks) {
         if (wait) wait(rate);
     };
     hooks.anisotropy = [this](uint32_t most) { anisotropy_ = most; };
+    hooks.texture_filter = [this](bool levels, float finer, platform::Settings::TextureEnlarging enlarging) {
+        between_.wait();
+        levels_.use(levels), finer_ = finer, enlarging_ = enlarging;
+    };
+    hooks.hide_2d = [this](bool hide) { hide_2d_ = hide; };
     // (The presenter has the setting itself: Picture::fsr3.)
     hooks.scene = [this](platform::Settings::Fsr3 fsr3) {
         between_.wait();
         fsr3_ = fsr3 != platform::Settings::Fsr3::Off;
-        if (device_) device_->sample_depth(fsr3_);
+        keep_depth();
+    };
+    hooks.scene_effects = [this](float shade, float glow) {
+        between_.wait();
+        shade_ = shade, glow_ = glow;
+        if (shade <= 0) corners_.clear();
+        if (glow <= 0) light_.clear();
+        keep_depth();
     };
     hooks.textures = [this](bool use, bool save) { between_.wait(), textures_.configure(folder_, use, save); };
     hooks.reload_textures = [this] { between_.wait(), textures_.reload(); };
@@ -123,12 +135,13 @@ void GamePicture::connect(ui::GameHooks& hooks) {
 
 d3d9::Renderer& GamePicture::start(gfx::D3D9Device& device, gfx::Presenter& presenter) {
     device_ = &device, presenter_ = &presenter;
-    device.sample_depth(fsr3_);
+    keep_depth();
     renderer_ = std::make_unique<d3d9::PictureRenderer>(device.renderer());
     if (width_) renderer_->set_picture(width_, height_);
     renderer_->set_anisotropy(anisotropy_);
     renderer_->set_copies([] { return game_view().copying(); });
     textures_.update(*renderer_);
+    levels_.update(*renderer_);
     refused_x_ = refused_y_ = 0;
     renderer_->set_tap(&motion_);
     between_.start(*renderer_);
@@ -150,6 +163,8 @@ void GamePicture::stop() {
     between_.stop();
     step_color_ = {}, step_depth_.reset(), sides_.reset();
     copy_ = {}, copy_sides_.reset();
+    levels_.stop();
+    corners_.clear(), light_.clear();
     renderer_.reset();
     scene_open_ = scene_over_ = scene_expected_ = false;
     scene_draws_ = 0, scene_cameras_.clear();
@@ -237,14 +252,14 @@ Piece GamePicture::piece(const d3d9::DrawCall& call, const std::optional<Box>& b
 }
 
 void GamePicture::scene_draw(const Between::Facts& facts, const d3d9::DrawCall& call, const scene_motion::Mat& clip) {
-    if (!fsr3_) return;
+    if (!watches_scene()) return;
     const auto kind = facts.kind;
-    if (!scene_open_ && !scene_over_ && scene_expected_) open_scene();
+    if (fsr3_ && !scene_open_ && !scene_over_ && scene_expected_) open_scene();
     if (kind == DrawingCamera::Kind::Scene) {
         ++scene_draws_;
         // (A sky has a camera of its own, which doesn't move: the scene's is the one most is drawn with.)
         auto seen = std::ranges::find(scene_cameras_, clip, &SceneCamera::clip);
-        if (seen == scene_cameras_.end()) seen = scene_cameras_.insert(seen, {clip, 0});
+        if (seen == scene_cameras_.end()) seen = scene_cameras_.insert(seen, {clip, 0, facts.projection});
         ++seen->draws;
         if (call.targets.depth) scene_targets_ = call.targets;
         if (scene_open_) motion_.next({facts.object, facts.particles, facts.between, !facts.vertex_shader, facts.world, clip});
@@ -255,7 +270,7 @@ void GamePicture::scene_draw(const Between::Facts& facts, const d3d9::DrawCall& 
 
 // The game empties the depth under its 2D before it draws any of that: FSR 3 needs it as the scene left it.
 void GamePicture::before_clear(const d3d9::Targets& targets, std::span<const d3d9::Rect> rects, uint32_t flags) {
-    if (!fsr3_ || scene_over_ || !scene_draws_ || !(flags & kClearDepth) || targets.depth.image != scene_targets_.depth.image) return;
+    if (!watches_scene() || scene_over_ || !scene_draws_ || !(flags & kClearDepth) || targets.depth.image != scene_targets_.depth.image) return;
     const bool whole = std::ranges::any_of(rects, [&](const d3d9::Rect& r) {
         return r.left <= 0 && r.top <= 0 && r.right >= int32_t(width_) && r.bottom >= int32_t(height_);
     });
@@ -286,7 +301,7 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
     if (!picture && !copy && !kept) return;
     const auto kind = facts.pretransformed ? DrawingCamera::Kind::Other : game.camera().kind;
     Between::Facts& more = between_.next();
-    if (kept || (fsr3_ && kind == DrawingCamera::Kind::Scene)) {
+    if (kept || (watches_scene() && kind == DrawingCamera::Kind::Scene)) {
         more.view = facts.view, more.projection = facts.projection, more.world = facts.world;
         more.kind = kind, more.picture = picture;
         more.pretransformed = facts.pretransformed, more.vertex_shader = facts.vertex_shader;
@@ -294,12 +309,15 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
     }
     if (!picture && !copy) return;
     const bool scene = kind == DrawingCamera::Kind::Scene;
-    if (picture && !kept && fsr3_) more.kind = kind, scene_draw(more, call, scene_motion::clip_matrix(facts.view, facts.projection));
+    if (picture && !kept && watches_scene()) more.kind = kind, scene_draw(more, call, scene_motion::clip_matrix(facts.view, facts.projection));
     if (scene) game.layout().world();
     if (picture && scene && game.widen() > 1 && call.vertex_count <= kPainted && call.textures[0] && painted(bounds(call, facts, width_, height_))) game.layout().painted();
     d3d9::DrawPlan plan;
     plan.refine = scene;
     plan.exact = facts.pretransformed;
+    using Enlarging = platform::Settings::TextureEnlarging;
+    plan.enlarge = enlarging_ == Enlarging::All || (enlarging_ == Enlarging::Flat && !scene);
+    if (picture && scene) scene_seen_ = true;
     const HudOptions& hud = game.layout().options();
     const bool moved = game.widen() != 1 || !hud.plain();
     if (!scene && (moved || renderer_->scale_x() * renderer_->scale_y() > 1)) {
@@ -320,6 +338,7 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
         copy_ = call.targets.color[0];
         copy_sides_ = game.layout().sides() ? std::optional(game.layout().film()) : std::nullopt;
     }
+    if (hide_2d_ && picture && !scene && scene_seen_) plan.skip = true;
     if (!kept) return renderer_->plan(plan);
     more.plan = plan;
 }
@@ -332,7 +351,23 @@ void GamePicture::open_scene() {
     scene_width_ = asked.width, scene_height_ = asked.height;
 }
 
+void GamePicture::add_effects() {
+    const auto most = std::ranges::max_element(scene_cameras_, {}, &SceneCamera::draws);
+    if ((shade_ <= 0 && glow_ <= 0) || most == scene_cameras_.end() || !scene_targets_.color[0].image) return;
+    d3d9::Targets inner;
+    inner.color[0] = d3d9::PictureRenderer::inner(scene_targets_.color[0]), inner.depth = d3d9::PictureRenderer::inner(scene_targets_.depth);
+    const uint32_t width = scene_open_ ? scene_width_ : width_ * renderer_->scale_x(), height = scene_open_ ? scene_height_ : height_ * renderer_->scale_y();
+    if (shade_ > 0) (void)corners_.draw(device_->renderer(), inner, width, height, most->projection, 16, shade_);
+    if (glow_ > 0) (void)light_.draw(device_->renderer(), inner.color[0], width, height, glow_);
+}
+
 void GamePicture::end_scene() {
+    add_effects();
+    if (!fsr3_) {
+        scene_over_ = true;
+        scene_cameras_.clear();
+        return;
+    }
     const bool drawn_small = scene_open_;
     scene_open_ = false, scene_over_ = true;
     renderer_->set_scene(std::nullopt);
@@ -394,7 +429,7 @@ gfx::Frame GamePicture::finish(const d3d9::ImageView& color, const std::shared_p
 // (Beside the game's thread the size stays: a setting for it may come at any time.)
 gfx::Frame GamePicture::hand_over(const d3d9::ImageView& color, const std::shared_ptr<d3d9::Image>& depth, bool beside) {
     // Also a scene drawn as large as ever: the presenter begins with FSR 3 in the frame after one it was told of.
-    if (scene_open_ || (fsr3_ && scene_draws_ && !scene_over_)) end_scene();
+    if (scene_open_ || (watches_scene() && scene_draws_ && !scene_over_)) end_scene();
     if (sides_) renderer_->black_sides(color.image, *sides_);
     if (!beside) rescale();
     const auto behind = d3d9::PictureRenderer::inner(depth);
@@ -473,10 +508,13 @@ void GamePicture::picture_done() {
 
 void GamePicture::next_layout() {
     renderer_->set_anisotropy(anisotropy_);
+    renderer_->set_detail(-finer_);
+    scene_seen_ = false;
     GameView& game = game_view();
     game.layout().next_frame();
     between_.set_part_view(view_of(game.layout().middle()));
     textures_.update(*renderer_);
+    levels_.update(*renderer_);
 }
 
 }  // namespace qilin::host

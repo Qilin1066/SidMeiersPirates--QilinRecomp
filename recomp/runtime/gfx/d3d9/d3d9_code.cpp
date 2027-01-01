@@ -107,6 +107,61 @@ Val Code::select(Id condition, Val yes, Val no) {
     return {b.op(op::Select, type(yes.n), {condition, yes.id, no.id}), yes.n};
 }
 
+Val Code::sample_fine(Id sampler, Val at) {
+    constexpr Id lod = 2; // Image operand bit.
+    b.capability(50); // ImageQuery
+    const Val plain{b.op(op::ImageSampleImplicitLod, v4, {sampler, at.id}), 4};
+    const Id ints = b.t_ivec(2);
+    const Val size{b.op(op::ConvertSToF, v2, {b.op(op::ImageQuerySizeLod, ints, {b.op(op::Image, b.t_image2d(), {sampler}), b.c_int(0)})}), 2};
+    const auto texel = mul(at, size);
+    const Val across{b.op(op::DPdx, v2, {texel.id}), 2};
+    const Val down{b.op(op::DPdy, v2, {texel.id}), 2};
+    const auto step = call(spv::glsl::FMax, dot(across, across), dot(down, down)); // Texels from pixel to pixel, squared.
+    const Id result = variable(4, num(0, 4).id);
+    store(result, plain);
+    constexpr float least = 0.8f; // Nearly as large as it is: as it is.
+    b.begin_if(compare(op::FOrdLessThan, step, num(least)));
+    {
+        const auto place = sub(texel, num(0.5f));
+        const auto corner = call(spv::glsl::Floor, place);
+        const auto part_way = sub(place, corner);
+        const auto inverse = div(num(1, 2), size);
+        const auto cubic = [&](float a, float c, float d, float e) { // a + t (c + t (d + t e))
+            return add(num(a, 2), mul(part_way, add(num(c, 2), mul(part_way, add(num(d, 2), mul(part_way, num(e, 2)))))));
+        };
+        const std::array weights{cubic(0, -0.5f, 1, -0.5f), cubic(1, 0, -2.5f, 1.5f), cubic(0, 0.5f, 2, -1.5f),
+                                 cubic(0, 0, -0.5f, 0.5f)};
+        Val sum{}, low{}, high{}, lowest{}, highest{};
+        for (std::uint32_t y = 0; y < 4; ++y) {
+            for (std::uint32_t x = 0; x < 4; ++x) {
+                const auto centre = add(corner, vec({static_cast<float>(x) - 0.5f, static_cast<float>(y) - 0.5f}));
+                const Val tap{b.op(op::ImageSampleExplicitLod, v4, {sampler, mul(centre, inverse).id, lod, num(0).id}), 4};
+                const auto part = mul(tap, mul(lane(weights[x], 0), lane(weights[y], 1)));
+                sum = sum.id ? add(sum, part) : part;
+                lowest = lowest.id ? call(spv::glsl::FMin, lowest, tap) : tap;
+                highest = highest.id ? call(spv::glsl::FMax, highest, tap) : tap;
+                if (x == 0 || x == 3 || y == 0 || y == 3) continue;
+                low = low.id ? call(spv::glsl::FMin, low, tap) : tap;
+                high = high.id ? call(spv::glsl::FMax, high, tap) : tap;
+            }
+        }
+        // No brighter or darker than the four texels around the place.
+        const auto colour = call(spv::glsl::FMax, call(spv::glsl::FMin, sum, high), low);
+        // An edge of the alpha from hardly anything to nearly all (a letter, a cut-out) gets as much steeper as it is larger.
+        const auto least_alpha = w(lowest), most_alpha = w(highest);
+        const auto range = sub(most_alpha, least_alpha);
+        const auto edge = saturate(div(sub(range, num(0.5f)), num(0.3f)));
+        const auto larger = call(spv::glsl::FMin, inverse_sqrt(max(step, 1e-6f)), num(4));
+        const auto steep = mix(num(1), larger, edge);
+        const auto middle = mul(add(least_alpha, most_alpha), num(0.5f));
+        const auto alpha = call(spv::glsl::FMax, call(spv::glsl::FMin, add(middle, mul(sub(w(sum), middle), steep)), most_alpha), least_alpha);
+        const auto much = saturate(mul(sub(num(least), step), num(2.5f)));
+        store(result, mix(plain, join({xyz(colour), alpha}), splat(much, 4)));
+    }
+    b.end_if();
+    return load(result, 4);
+}
+
 Id Code::builtin(spv::Storage storage, Id type, std::uint32_t which) {
     auto& id = builtins_[which];
     if (!id) {

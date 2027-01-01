@@ -251,7 +251,9 @@ private:
     void waited(bool connected);  // ... up to here, with a word why
     void game_page();
     void changed();
-    void save_screenshot();  // the last frame shown, as the window shows it but without the menu
+    void take_screenshot();  // at once, or when a picture drawn for it has been shown
+    void hide_hud(bool hide);
+    void save_screenshot(bool drawn_for_it = false);  // the last frame shown, as the window shows it but without the menu
     void bind_pad(platform::Control bound);  // capture_ takes the controller's `bound` (a control taken by it swaps)
     // Controllers read through Windows' XInput directly (Input::direct_pad):
     // Back and Start, a press while the picture is looked at, or the input
@@ -349,6 +351,8 @@ private:
     bool away_ = false, away_seen_ = false;  // the window without the focus, by its events and as tick last saw it
     bool pad_there_ = false;                 // the controller in the hand is connected, as tick last saw it
     bool screenshot_wanted_ = false;  // F12, or the display page's button
+    uint64_t screenshot_at_ = 0;      // when the picture drawn for it is there (SDL's ticks; 0: none)
+    bool hud_hidden_ = false;         // by the player, until the game is closed
     std::string last_screenshot_;     // its file's name
     std::string screenshot_note_;     // what became of it, for the page
     float preview_scroll_ = -1, screen_scale_ = 0;  // preview_view's

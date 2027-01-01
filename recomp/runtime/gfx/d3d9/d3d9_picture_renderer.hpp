@@ -33,6 +33,7 @@ struct DrawPlan {
     bool edged{};    // ... and shows its texture once at most: that is not to repeat at the border, where the game's own size
                      // mixes the texture's other side into the first pixel.
     bool exact{};    // Its vertices are the guest's own pixels, and allow for Direct3D 9's half a pixel themselves.
+    bool enlarge{};  // Its textures by Program::fine, where they are larger than they are.
 };
 
 // FSR 3's way to draw a scene: in the top left of the picture, moved by less than a pixel.
@@ -81,6 +82,14 @@ public:
         const one_thread::Use use("set_anisotropy");
         anisotropy_ = most;
     }
+    // How far the smaller levels of the scene's textures are put off: below 0 they stay finer for longer.
+    void set_detail(float bias) noexcept {
+        const one_thread::Use use("set_detail");
+        detail_ = bias;
+    }
+    // Asked for the smaller levels of a texture of the scene that has none, until it is settled: the same texture with
+    // them. Null: none gets any.
+    void set_levels(std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> levels);
     // Until set to null, draws into the picture go where FSR 3 wants them.
     void set_scene(const std::optional<SceneTarget>& scene) noexcept {
         const one_thread::Use use("set_scene");
@@ -155,8 +164,8 @@ private:
     [[nodiscard]] Box place(const Wrapped& target, const Box& game, const PictureView& view) const noexcept;
     [[nodiscard]] std::shared_ptr<Image> plain_copy(const Wrapped& image);
     void take_targets(const Targets& from);
-    const std::shared_ptr<Image>& drawn_texture(const std::shared_ptr<Image>& texture);
-    void refine(SamplerState& sampler, const Wrapped& texture) const noexcept;
+    const std::shared_ptr<Image>& drawn_texture(const std::shared_ptr<Image>& texture, bool scene, SamplerState& sampler);
+    void refine(SamplerState& sampler, const Image& texture) const noexcept;
 
     Renderer& inner_;
     std::uint32_t width_{};
@@ -170,6 +179,9 @@ private:
     PictureView part_view_;
     std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> change_;
     std::uint64_t change_epoch_{1};
+    std::function<TextureChange(Renderer&, const TextureFacts&, const ImageView&)> levels_;
+    std::uint64_t levels_epoch_{1};
+    float detail_{};
     std::vector<std::weak_ptr<Wrapped>> scaled_;
     std::function<bool()> of_copy_;
     DrawCall call_; // The last draw as it was passed on: shared pointers are only counted when they change.
