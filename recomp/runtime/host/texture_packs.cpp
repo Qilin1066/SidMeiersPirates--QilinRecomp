@@ -400,8 +400,13 @@ bool TexturePacks::update() {
             // Index regular files recursively. For duplicate names, use a
             // stable relative-path order independent of directory enumeration.
             std::error_code ec;
-            if (reread && !load_.empty() && std::filesystem::is_directory(load_, ec)) {
-                for (auto it = std::filesystem::recursive_directory_iterator(load_, std::filesystem::directory_options::skip_permission_denied, ec);
+            std::vector<std::filesystem::path> roots;
+            if (reread && !load_.empty()) roots = more_, roots.insert(roots.begin(), load_);
+            for (const std::filesystem::path& root : roots) {
+                if (!std::filesystem::is_directory(root, ec)) continue;
+                const auto before = index_.size();
+                std::unordered_set<std::string> here;  // (between two folders the first one's stands, and nothing is wrong)
+                for (auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
                      !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
                     std::error_code entry_error;
                     if (!it->is_regular_file(entry_error)) continue;
@@ -410,17 +415,19 @@ bool TexturePacks::update() {
                     const std::string file = qilin::utf8_path(it->path().filename());
                     if (!pack_hash(file, w, h, hash)) continue;
                     const std::string name = pack_name(w, h, hash);
-                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
+                    if (const auto [at, fresh] = index_.emplace(name, it->path()); fresh) {
+                        here.insert(name);
+                    } else if (here.contains(name)) {
                         auto ignored = it->path();
-                        if (ignored.lexically_relative(load_).generic_string<std::filesystem::path::value_type>() <
-                            at->second.lexically_relative(load_).generic_string<std::filesystem::path::value_type>())
+                        if (ignored.lexically_relative(root).generic_string<std::filesystem::path::value_type>() <
+                            at->second.lexically_relative(root).generic_string<std::filesystem::path::value_type>())
                             std::swap(at->second, ignored);
                         qilin::log_error("qilin: texture packs: using %s for %s; ignoring %s\n",
                                      qilin::utf8_path(at->second).c_str(), name.c_str(), qilin::utf8_path(ignored).c_str());
                     }
                 }
-                if (ec) qilin::log_error("qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load_).c_str(), ec.message().c_str());
-                qilin::log_error("qilin: texture packs: %zu replacements in %s\n", index_.size(), qilin::utf8_path(load_).c_str());
+                if (ec) qilin::log_error("qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(root).c_str(), ec.message().c_str());
+                qilin::log_error("qilin: texture packs: %zu replacements in %s\n", index_.size() - before, qilin::utf8_path(root).c_str());
             }
             if (!dump_.empty()) {
                 ec.clear();

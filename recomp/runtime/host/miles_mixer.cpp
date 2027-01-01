@@ -162,6 +162,8 @@ Voice g_next = 0;
 Output g_output = nullptr;
 std::atomic<float> g_volume{1}, g_balance{0};
 std::atomic<bool> g_mono{false}, g_night{false}, g_headphones{false}, g_soft_ends{false};
+std::atomic<bool> g_thumps{false};
+std::atomic<float> g_thump{0};
 audio::NightMode g_night_mode;
 audio::Limiter g_limiter;
 audio::Headphones g_headphones_on;
@@ -315,6 +317,20 @@ void mix_leaving(float* out, uint32_t frames) {
     std::erase_if(g_leaving, [](const Leaving& l) { return !l.left || l.v.state != State::playing; });
 }
 
+// The low part of the sounds, and how far it stands out from how it has been of late: a gun or a mast that falls, not the sea.
+void hear_thump(const float* sounds, uint32_t frames) {
+    static float low = 0, usual = 0;
+    float most = 0;
+    for (uint32_t i = 0; i < frames; ++i) {
+        low += ((sounds[2 * i] + sounds[2 * i + 1]) / 2 - low) * 0.026f;  // (200 Hz)
+        most = std::max(most, std::fabs(low));
+    }
+    const float over = std::clamp((most - 1.6f * usual - 0.02f) * 5.0f, 0.0f, 1.0f);
+    usual += (most - usual) * 0.01f;
+    const float before = g_thump * 0.965f;
+    g_thump = over > before ? over : before < 0.04f ? 0.0f : before;
+}
+
 void mix_block(float* out, uint32_t frames) {
     std::memset(out, 0, sizeof(float) * 2 * frames);
     if (std::exchange(g_has_tail, false)) {
@@ -333,7 +349,17 @@ void mix_block(float* out, uint32_t frames) {
         }
         return;
     }
-    for (auto& [id, v] : g_voices) mix_voice(id, v, out, frames);
+    if (!g_thumps) {
+        for (auto& [id, v] : g_voices) mix_voice(id, v, out, frames);
+        return;
+    }
+    float struck[2 * kBlock] = {};
+    for (auto& [id, v] : g_voices)
+        if (!v.music && !v.ring) mix_voice(id, v, struck, frames);
+    hear_thump(struck, frames);
+    for (auto& [id, v] : g_voices)
+        if (v.music || v.ring) mix_voice(id, v, out, frames);
+    for (uint32_t i = 0; i < 2 * frames; ++i) out[i] += struck[i];
 }
 void finish_block(float* out, uint32_t frames) {
     for (uint32_t i = 0; i < 2 * frames; ++i) {
@@ -836,6 +862,11 @@ void set_sides(bool mono, float balance) {
     g_mono = mono;
     g_balance = std::clamp(balance, -1.0f, 1.0f);
 }
+void listen_for_thumps(bool on) {
+    g_thumps = on;
+    if (!on) g_thump = 0;
+}
+float thump() { return g_thump; }
 void set_night_mode(bool on) { g_night = on; }
 void set_soft_ends(bool on) { g_soft_ends = on; }
 void set_music(Voice id, bool music) {

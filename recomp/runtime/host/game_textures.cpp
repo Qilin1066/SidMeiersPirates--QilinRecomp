@@ -6,6 +6,7 @@
 
 #include "d3d9_state.hpp"
 #include "log.hpp"
+#include "platform/mods.hpp"
 #include "texture_decode.hpp"
 
 namespace qilin::host {
@@ -39,6 +40,7 @@ std::shared_ptr<d3d9::Image> upload(d3d9::Renderer& renderer, const PackImage& p
 
 void GameTextures::configure(const std::filesystem::path& folder, bool use, bool save) {
     const auto textures = folder / "textures";
+    packs_.also_from(platform::mods::texture_roots());
     packs_.configure(use ? textures / "load" : std::filesystem::path(), save ? textures / "dump" : std::filesystem::path());
 }
 

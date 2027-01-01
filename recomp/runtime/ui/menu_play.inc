@@ -14,7 +14,7 @@ void play_note(const char* text) {
 
 // The keys that hurry and pause the game, caught as the mute's is.
 std::string* Menu::play_key(int capture) {
-    return capture == kHurryCapture ? &s_.play.hurry_key : capture == kPauseCapture ? &s_.play.pause_key : nullptr;
+    return capture == kHurryCapture ? &s_.play.hurry_key : capture == kPauseCapture ? &s_.play.pause_key : capture == kTradeCapture ? &s_.play.trade_key : nullptr;
 }
 
 void Menu::play_key_row(const char* label, int capture) {
@@ -60,6 +60,7 @@ void Menu::play_page() {
     speed_slider("Battles on land", &play.land_speed);
     speed_slider("Sneaking", &play.sneak_speed);
     if (ImGui::Checkbox("Sail no faster than 100% while a ship is near", &play.slow_near_ships)) changed();
+    if (ImGui::Checkbox("And near the port of my course", &play.slow_near_course)) changed();
     play_note("100% is the game's own speed. Everything in that part of the game goes as much faster or slower, your enemies too.");
 #if !defined(QILIN_MENU_HANDHELD)
     play_key_row("Three times as fast while held:", kHurryCapture);
@@ -112,8 +113,21 @@ void Menu::play_page() {
     play_note("At sea they load at once: your quick save, or the save from your last port. With Caps Lock on, A does too.");
     if (ImGui::Checkbox("Questions take no answer in their first half second", &play.calm_questions)) changed();
     play_note("A key meant for the ship no longer answers one that just came up.");
+    if (ImGui::Checkbox("Warn when the hull or the sails are badly damaged", &play.warn_damage)) changed();
+    if (ImGui::Checkbox("Warn when the crew is too small for the fleet", &play.warn_hands)) changed();
+    static const char* const kUndivided[] = {"Off", "6 months", "12 months", "18 months", "24 months"};
+    int undivided = int(std::min(play.warn_undivided / 6, 4u));
+    if (list("Remind me to divide the plunder, every", &undivided, kUndivided, 5)) play.warn_undivided = uint32_t(undivided) * 6, changed();
+    if (ImGui::Checkbox("Tell me near a port where somebody I seek was last seen", &play.tell_people)) changed();
     int shown = int(play.message_time);
     if (ImGui::SliderInt("How long messages stay", &shown, 100, 250, "%d%%", ImGuiSliderFlags_AlwaysClamp)) play.message_time = uint32_t(shown), changed();
+
+    ImGui::SeparatorText("At the merchant's");
+    if (ImGui::Checkbox("Show where each good costs the most and the least", &play.trade_hint)) changed();
+    play_note("Of the ports you know, as the game's own map has their prices.");
+#if !defined(QILIN_MENU_HANDHELD)
+    play_key_row("Buy or sell all of the good under the pointer:", kTradeCapture);
+#endif
 
     ImGui::SeparatorText("Starting");
     static const char* const kFilms[] = {"All of them", "Without the makers' at the start", "None"};
@@ -127,37 +141,67 @@ void Menu::play_page() {
         platform::default_play(s_), changed();
 }
 
+void Menu::read_notes(const std::string& file, std::vector<char>& into) const {
+    std::string text;
+    (void)platform::read_file(folder_ / std::filesystem::path(std::u8string(file.begin(), file.end())), text);
+    into.assign(kNotes, '\0');
+    // (Not cut inside a letter.)
+    size_t size = std::min(text.size(), kNotes - 1);
+    while (size < text.size() && size && (uint8_t(text[size]) & 0xC0) == 0x80) --size;
+    std::copy_n(text.begin(), size, into.begin());
+}
+
+// What to be told of in some months' time.
+void Menu::reminders() {
+    if (!hooks_.remind || !hooks_.reminders || !hooks_.forget) return;
+    ImGui::SeparatorText("Remind me");
+    ::ImGui::SetNextItemWidth(-FLT_MIN);
+    (void)::ImGui::InputText("##remind", reminder_.data(), reminder_.size());
+    (void)ImGui::SliderInt("Months from now", &reminder_months_, 1, 24, "%d", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::BeginDisabled(!reminder_[0]);
+    if (ImGui::Button("Remind me then")) hooks_.remind(reminder_months_, reminder_.data()), reminder_.fill('\0');
+    ImGui::EndDisabled();
+    dim_beside("(at sea, as the month begins)");
+    const auto all = hooks_.reminders();
+    for (size_t k = 0; k < all.size(); ++k) {
+        ImGui::PushID(int(k));
+        ::ImGui::TextWrapped("%s", all[k].text.c_str());
+        ImGui::Text("In months: %d", all[k].months);
+        beside(button_width("Forget it"));
+        if (ImGui::Button("Forget it")) hooks_.forget(k);
+        ImGui::PopID();
+    }
+}
+
 // What the game said at sea, and the player's own notes, kept in notes.txt beside the settings.
 void Menu::journal_page() {
     if (!notes_read_) {
         notes_read_ = true;
-        std::string text;
-        (void)platform::read_file(folder_ / "notes.txt", text);
-        notes_.assign(kNotes, '\0');
-        // (Not cut inside a letter.)
-        size_t size = std::min(text.size(), kNotes - 1);
-        while (size < text.size() && size && (uint8_t(text[size]) & 0xC0) == 0x80) --size;
-        std::copy_n(text.begin(), size, notes_.begin());
+        read_notes("notes.txt", notes_);
     }
     if (const auto crew = hooks_.crew ? hooks_.crew() : std::vector<std::string>(); !crew.empty()) {
         ImGui::SeparatorText("Your crew");
         for (const std::string& each : crew) ImGui::TextWrapped("%s", each.c_str());
     }
-    if (const auto prices = hooks_.prices ? hooks_.prices() : std::vector<std::string>(); !prices.empty()) {
-        ImGui::SeparatorText("Prices in the towns I know");
-        static const char* const kHeads[] = {"Town", "Food", "Luxuries", "Goods", "Spice", "Sugar"};
-        if (ImGui::BeginTable("##prices", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            for (const char* head : kHeads) ImGui::TableSetupColumn(head);
-            ::ImGui::TableHeadersRow();
-            for (const std::string& each : prices) ::ImGui::TableNextColumn(), ::ImGui::TextUnformatted(each.c_str());
-            ImGui::EndTable();
-        }
-        dim("(gold for a ton, as the map shows them for one town)");
-    }
     ImGui::SeparatorText("My notes");
     const float line = ImGui::GetTextLineHeight();
     if (::ImGui::InputTextMultiline("##notes", notes_.data(), notes_.size(), ImVec2(-FLT_MIN, 10 * line), ImGuiInputTextFlags_WordWrap)) notes_changed_ = true;
     dim("(kept when the menu closes, for all careers)");
+    if (const CaptainsBook* const book = hooks_.book ? &hooks_.book() : nullptr; book && book->under_way) {
+        // A file for each career, by its captain and the year it began: what a file's name can't have is left out.
+        std::string whose = "notes ";
+        for (const char ch : book->captain)
+            if (uint8_t(ch) >= 0x80 || ch == ' ' || ch == '-' || (ch >= '0' && ch <= '9') || ((ch | 32) >= 'a' && (ch | 32) <= 'z')) whose += ch;
+        whose += " " + std::to_string(book->first_year) + ".txt";
+        if (own_notes_of_ != whose) {
+            keep_notes();
+            own_notes_of_ = whose;
+            read_notes(whose, own_notes_);
+        }
+        ImGui::SeparatorText("Notes for this career");
+        if (::ImGui::InputTextMultiline("##own", own_notes_.data(), own_notes_.size(), ImVec2(-FLT_MIN, 8 * line), ImGuiInputTextFlags_WordWrap)) own_notes_changed_ = true;
+        reminders();
+    }
     const auto list = [](const auto& hook) {  // the newest first
         const std::vector<std::string>* const log = hook ? &hook() : nullptr;
         if (!log || log->empty()) return dim("None yet.");
@@ -172,6 +216,9 @@ void Menu::journal_page() {
 }
 
 void Menu::keep_notes() {
+    if (std::exchange(own_notes_changed_, false) &&
+        !platform::atomic_write(folder_ / std::filesystem::path(std::u8string(own_notes_of_.begin(), own_notes_of_.end())), std::string_view(own_notes_.data())))
+        own_notes_changed_ = true, banner("Your notes couldn't be saved.");
     if (!std::exchange(notes_changed_, false)) return;
     if (!platform::atomic_write(folder_ / "notes.txt", std::string_view(notes_.data()))) notes_changed_ = true, banner("Your notes couldn't be saved.");
 }
@@ -193,12 +240,19 @@ bool Menu::pause_pressed(const SDL_Event& e) {
     return true;
 }
 
-// At sea, and in large letters in a dance or a duel: a few lines at the top, in the middle, where the game has nothing of its own.
-void Menu::draw_status(const std::string& text, bool large) {
+// The player's key for all of a good, at the merchant's; anywhere else the game has it.
+bool Menu::trade_pressed(const SDL_Event& e) {
+    const std::string& key = s_.play.trade_key;
+    return e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !open_ && capture_ < 0 && !typing_ && !key.empty() && hooks_.trade_all &&
+           e.key.scancode == SDL_GetScancodeFromName(key.c_str()) && hooks_.trade_all();
+}
+
+// A few lines in the middle where the game has nothing of its own: at sea at the top, at the merchant's at the foot.
+void Menu::draw_status(const char* name, const std::string& text, float height, bool large) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + 8), ImGuiCond_Always, ImVec2(0.5f, 0));
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + 8 + height * (vp->WorkSize.y - 16)), ImGuiCond_Always, ImVec2(0.5f, height));
     ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("##status", nullptr,
+    ImGui::Begin(name, nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     if (large) ::ImGui::PushFont(nullptr, ::ImGui::GetStyle().FontSizeBase * 2.5f);

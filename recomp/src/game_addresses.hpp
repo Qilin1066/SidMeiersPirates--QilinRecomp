@@ -68,6 +68,17 @@ inline constexpr uint32_t kQueueIn = 0x8E8EC4, kQueueOut = 0x8E8EC8;
 // Behind the Sleep of the loop that waits up to 5 s for music asked of the queue (0x4A21C0), 5 ms at a time: the
 // thread has it ready some rounds after the queue is empty.
 inline constexpr uint32_t kMusicWait = 0x4A22C5;
+// Behind the SleepEx (10 ms) of the loop that waits for that thread to be through with a round (0x515CB0).
+inline constexpr uint32_t kRoundWait = 0x515FFE;
+// Where a thread of the engine's own is told to end and is waited for (0x4FA9F0): it looks when its nap is over.
+inline constexpr uint32_t kThreadEnd = 0x4FAA43;
+// Behind the Sleep (20 ms) of a frame (0x4D1240) while there is something to load: for the threads that load it, one of
+// which a frame begins.
+inline constexpr uint32_t kFrameLoads = 0x4D1485;
+// Behind the Sleeps (10 or 5 ms) that end each round of the loops without a length of their own: the pages (0x430190),
+// the cuts aboard and ashore, the stories.
+inline constexpr uint32_t kFrameNaps[] = {0x431097, 0x41922D, 0x425427, 0x426602, 0x427BBD, 0x44B689, 0x44F78E, 0x44FF7E,
+                                          0x450A8E, 0x451472, 0x452576, 0x452E87, 0x4C5BE6, 0x4C9AD3, 0x4F0A8D};
 // Behind the naps of the thread that makes the land (100 ms after a round in 0x516C70, 30 ms between two pieces in
 // 0x517B80) and of the queue's (30 ms after a round).
 inline constexpr uint32_t kLandNaps[] = {0x516DCE, 0x517CD2}, kQueueNap = 0x497E19;
@@ -107,7 +118,28 @@ inline constexpr KeysFor kKeysFor[] = {
 // off in this build. The first one's state, as that look would leave it: whether there is one, the left stick across
 // (16 bits), and the speeds it wants of the two motors (16 bits each; 0x4F0AF0 sets them).
 inline constexpr uint32_t kPadThere = 0x8CA338, kPadLeftAcross = 0x8CA34A, kPadMotors = 0x8CA398;
+// What the pointer is over as the game last worked it out: a panel's number at sea and in a ship battle (-1: none, so the
+// world), and with no panel what of the world (1: a ship in reach, which a click attacks). And a byte: the wheel scrolls a page.
+inline constexpr uint32_t kSeaPanel = 0x72568C, kSeaUnderPointer = 0x725720, kBattlePanel = 0x725828, kWheelScrolls = 0x8E8FE8;
 inline constexpr float kPadDeadZone = 0.375f;  // of its sticks, the rest stretched over the whole way
+
+// ---- The archives: some bytes of an entry read on from where it was (the archive in edi, the entry in esi, how many in
+// eax, 0 for all of them; where to): 300,000 times as the menu's scene is loaded. The archive's file is an object of the
+// engine's with these two functions in its table, and the mutex at kArchiveMutex.
+inline constexpr uint32_t kArchiveRead = 0x4FE190, kFileSeek = 0x4F1220, kFileRead = 0x4F10F0;
+inline constexpr uint32_t kFileSeekSlot = 0x1C, kFileReadSlot = 0x20;
+inline constexpr uint32_t kFileOpen = 4, kFileInMemory = 8, kFileFirst = 0xC, kFileLast = 0x10, kFileAt = 0x14, kArchiveMutex = 0x30;
+inline constexpr uint32_t kEntryAt = 0x14, kEntrySize = 0x18, kEntryPlace = 0x1C;
+// The thread storage with the engine's own thread, none on the first (-1: not in use yet); of it, its state (0 and 3:
+// it isn't to be stopped) and the event that stops it.
+inline constexpr uint32_t kThreadSlot = 0x726C28, kThreadState = 0x14, kThreadStop = 0x20;
+
+// ---- Work on the points of a mesh. One of the pieces the ground ashore is joined of (in ecx; al: in its own place)
+// times its own transform: the rotation, the place and the scale at kMeshTransform, the points and normals of the data
+// at kMeshData. And the sphere around points (the sphere in ecx; how many points, the points).
+inline constexpr uint32_t kTurnPiece = 0x501B40, kSphereAround = 0x548120;
+inline constexpr uint32_t kMeshTransform = 0x6C, kMeshData = 0xBC;
+inline constexpr uint32_t kDataCount = 0xC, kDataPoints = 0x20, kDataNormals = 0x24, kDataFlags = 0x32;
 
 // ---- Loops that wait for a step's time: where each goes on after it asked for the time and after its Sleep, and the
 // step in milliseconds
@@ -170,12 +202,6 @@ inline constexpr uint32_t kNearestShip = 0x8B9988, kNearestDistance = 0x8B9984;
 // At sea these letters read a save at once, without asking, and what was played since is gone: the one of the quick save
 // (Shift+S), and the one the game writes as it enters a port. (With Caps Lock on, the second is the key that attacks.)
 inline constexpr uint32_t kLoadsQuick = 'L', kLoadsArrival = 'A';
-// The towns: a row each for what the map has of it (its flags: kTownKnown, as 0x4456C0 asks before it shows its prices),
-// its prices (five words: food, luxuries, goods, spice, sugar) and its name, whose letters kTownName points at.
-inline constexpr uint32_t kTowns = 44;
-inline constexpr uint32_t kTownFlags = 0x860B70, kTownFlagsRow = 32, kTownKnown = 0x101;
-inline constexpr uint32_t kTownPrices = 0x85BFB6, kTownPricesRow = 148;
-inline constexpr uint32_t kTownName = 0x8DBD08 + 8, kTownNameRow = 12;
 // The message on paper at sea: its text, and for how many more steps it is shown (a byte), 100 from its start.
 inline constexpr uint32_t kSeaMessage = 0x876BF8, kSeaMessageSteps = 0x8CA9E8;
 // A month's end (0x460480) writes one of these two (of 3 months and less, and more) with the months of food left, and
@@ -192,6 +218,35 @@ inline constexpr uint32_t kFormat = 0x4F6090, kTexts = 0x8E9F58, kTextWritten = 
 inline constexpr uint32_t kSave = 0x401EE0;
 // Flags of a byte from Config.ini: without the makers' films (read once, after the start), without any.
 inline constexpr uint32_t kSkipLogos = 0x8CA929, kSkipFilms = 0x8CAB6E;
+
+// ---- The career's world, for the captain's book (host/captains_book.cpp). Of each table, where it begins and how far
+// one of it is from the next.
+inline constexpr uint32_t kTowns = 0x860B68, kTownSize = 0x20, kTownCount = 128, kPortCount = 44;  // the ports come first
+inline constexpr uint32_t kTownX = 0, kTownY = 4, kTownFlags = 8, kTownNation = 0xC, kTownPeople = 0xD, kTownSoldiers = 0xE;
+inline constexpr uint32_t kTownWealth = 0x14, kTownKind = 0x18;      // kind: below 4 a nation's port
+inline constexpr uint32_t kTownVisited = 1, kTownKnown = 0x101;      // what its map tells of a town by (0x4461C0)
+inline constexpr uint32_t kTownInRuins = 0x80000000, kNoShipwright = 0xC0000000;
+inline constexpr uint32_t kAllTownsKnown = 0x20;                     // of kCareerFlags
+inline constexpr uint32_t kTrades = 0x85BF70, kTradeSize = 0x94;     // the same towns' trade and governors
+inline constexpr uint32_t kTradeNumber = 4, kTradeDaughter = 8, kTradeMerchantsGold = 0x24, kTradeStock = 0x28;
+inline constexpr uint32_t kTradePrices = 0x46, kTradeRecruits = 0x52, kTradeAcres = 0x20;
+inline constexpr uint32_t kTownNames = 0x8DBD08, kShipNames = 0x8DB618, kPirateNames = 0x8CB100, kNameSize = 12, kNameText = 8;
+inline constexpr uint32_t kWantedNames = 0x8CB19C, kEvilNames = 0x8CB178, kCaptainEntry = 0x726638;
+inline constexpr uint32_t kFleet = 0x8142F8, kFleetSize = 0x45C, kFleetCount = 8;
+inline constexpr uint32_t kFleetX = 0xC, kFleetY = 0x10, kFleetSails = 0x20, kFleetHull = 0x22, kFleetCrew = 0x26, kFleetUpgrades = 0x2C;
+inline constexpr uint32_t kShipX = 0x814304, kShipY = 0x814308, kMapUnit = 1000000;  // the flagship's place, in a town's measure
+inline constexpr uint32_t kShipKinds = 0x723B08, kShipKindSize = 0x44, kShipKindCount = 27;
+inline constexpr uint32_t kKindNeeds = 0, kKindCrew = 0xC, kKindHold = 0x14;
+inline constexpr uint32_t kStanding = 0x869A78, kRank = 0x869A88, kAccords = 0x85A168;  // accords: 8 numbers for each nation
+inline constexpr uint32_t kPlunderOfAll = 0x869B14;
+inline constexpr uint32_t kSought = 0x861B78, kSoughtSize = 0x24, kSoughtCount = 32;
+inline constexpr uint32_t kSoughtHome = 4, kSoughtKnown = 8, kSoughtWho = 0x10, kSoughtTime = 0x14, kSoughtGoing = 0x20, kSoughtSeen = 0x22;
+inline constexpr uint32_t kQuests = 0x85A270, kQuestSize = 0x148, kQuestPieces = 0x110;
+inline constexpr uint32_t kDeeds = 0x862D10, kDeedSize = 0x1C, kDeedCount = 0x85A100, kDeedText = 0x43B8E0;
+// In kTexts: the names its texts can have in them, of a kind (a list of words), a name and, for that kind, its list.
+inline constexpr uint32_t kTextNames = 0x3C, kTextNameCount = 0x44, kTextNameList = 3;
+// The merchant's window (0x4DCF20): the return into its maker, its numbers, and its two buttons' work: one sold, one bought.
+inline constexpr uint32_t kMerchantMade = 0x4DD065, kMerchantKept = 0x28, kSellOne = 0x4DFF80, kBuyOne = 0x4E0030;
 
 // ---- The engine's objects, by their tables of functions
 inline constexpr uint32_t kTriShape = 0x6C2478, kTriStrips = 0x6C1A00, kParticles = 0x6C5A90;

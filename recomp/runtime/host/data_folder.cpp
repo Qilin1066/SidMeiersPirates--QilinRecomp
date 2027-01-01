@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <future>
 #include <system_error>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "platform/earlier_saves.hpp"
 #include "platform/file_store.hpp"
 #include "platform/file_worker.hpp"
+#include "platform/mods.hpp"
 #include "platform/saves.hpp"
 #include "questions.hpp"
 #include "strf.hpp"
@@ -89,6 +91,9 @@ void tell_player(const std::string& text, bool box) {
     if (box) questions::tell(false, std::string(game::kTitle), text);
 }
 
+namespace {
+std::future<std::string> g_writable;  // why nothing can be written to the data folder; "": it can
+}
 bool claim_data_folder(const fs::path& data, bool box) {
     std::error_code ec;
     const fs::path whole = fs::absolute(data, ec);
@@ -101,26 +106,37 @@ bool claim_data_folder(const fs::path& data, bool box) {
         return false;
     }
     if (!note.empty()) log_out("qilin_run: %s\n", note.c_str());
-    const fs::path probe = data / ".write-test";
-    // (Not made durable, as what is kept is: that takes 10 to 150 ms.)
-    std::FILE* const f = open_file(probe, "wb");
-    const bool taken = f && std::fwrite("qilin", 1, 5, f) == 5;
-    if (!(f && std::fclose(f) == 0 && taken)) {
-        const auto space = fs::space(data, ec);
-        const bool full = !ec && space.available < 64 * 1024;
-        tell_player("Nothing can be saved: the data folder " + shown +
-                        (full ? " is on a disk with no free space. Free some, or progress in this session is lost."
-                              : " can't be written to. Check its permissions, or choose another folder; until then, "
-                                "progress is lost when the game closes."),
-                    box);
-        return true;
+    // (A virus scanner that looks at the new file holds it for 50 to 250 ms: on a thread of its own, while the graphics
+    // card's driver is loaded.)
+    const auto look = [data, shown]() -> std::string {
+        const fs::path probe = data / ".write-test";
+        // (Not made durable, as what is kept is: that takes 10 to 150 ms.)
+        std::FILE* const f = open_file(probe, "wb");
+        const bool taken = f && std::fwrite("qilin", 1, 5, f) == 5;
+        std::error_code error;
+        if (f && std::fclose(f) == 0 && taken) return fs::remove(probe, error), std::string();
+        const auto space = fs::space(data, error);
+        const bool full = !error && space.available < 64 * 1024;
+        return "Nothing can be saved: the data folder " + shown +
+               (full ? " is on a disk with no free space. Free some, or progress in this session is lost."
+                     : " can't be written to. Check its permissions, or choose another folder; until then, "
+                       "progress is lost when the game closes.");
+    };
+    try {
+        g_writable = std::async(std::launch::async, look);
+    } catch (const std::system_error&) {  // (no thread to be had: when it is asked)
+        g_writable = std::async(std::launch::deferred, look);
     }
-    fs::remove(probe, ec);
     if (!note.empty()) return true;
     if (const size_t stale = platform::remove_stale_temporaries(data) + saves::remove_unfinished(data))
         log_out("qilin_run: removed %zu unfinished file%s an earlier run left in the data folder\n", stale,
                 stale == 1 ? "" : "s");
     return true;
+}
+
+void tell_if_unwritable(bool box) {
+    if (!g_writable.valid()) return;
+    if (const std::string why = g_writable.get(); !why.empty()) tell_player(why, box);
 }
 
 std::string little_space(const fs::path& data) {
@@ -135,6 +151,13 @@ std::string take_in_dropped(const fs::path& data, const fs::path& from) {
     const std::string name = utf8_path(from.filename());
     std::string why;
     auto files = saves::open(from, &why);
+    // (No saves in it: a mod, where there is something of one.)
+    if (!files || saves::list(*files).empty()) {
+        std::string no_mod;
+        if (const auto mod = platform::mods::take_in(data, from, &no_mod))
+            return "The mod " + *mod + " was added. It is there from the next start: F1, Mods.";
+        return "Nothing was taken from " + name + ": " + (no_mod.contains("nothing in it") ? "it holds no saves, and nothing of a mod" : no_mod) + ".";
+    }
     if (files && files->size() == 1) why = saves::damage(std::string_view(files->front().bytes).substr(0, 512), files->front().bytes.size());
     if (!files || (files->size() == 1 && !why.empty())) return "No saves were taken from " + name + ": " + why + ".";
     const auto count = saves::import_beside(*std::move(files), data, &why);

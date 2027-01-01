@@ -902,6 +902,25 @@ void yield() {
     wait_for_turn(me, lk);
 }
 
+bool others_ready() {
+    const std::lock_guard lk(s().mu);
+    return best_ready() != nullptr;
+}
+// (Without the lock: handles and what they name change on guest threads alone, one of which runs at a time.)
+bool would_get(uint32_t handle) {
+    const auto it = s().handles.find(handle);
+    return it != s().handles.end() && t_self && signalled(*it->second, t_self);
+}
+void leap(std::chrono::nanoseconds d) {
+    if (clock::is_virtual()) return;
+    {
+        const std::lock_guard lk(s().mu);
+        clock::leap(d);
+        process_time(clock::now());
+    }
+    s().clock_cv.notify_one();
+}
+
 bool wait_on(uint32_t key, uint32_t ms) {
     Thread* me = self("a wait outside a guest thread");
     Lock lk(s().mu);

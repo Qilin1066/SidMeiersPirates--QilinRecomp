@@ -16,7 +16,9 @@
 #include "file_store.hpp"
 #include "file_time.hpp"
 #include "log.hpp"
+#include "mods.hpp"
 #include "path.hpp"
+#include "save_shelf.hpp"
 
 namespace qilin::platform::saves {
 namespace fs = std::filesystem;
@@ -86,17 +88,40 @@ bool is_utf8(std::string_view text) {
     }
     return true;
 }
-// A path in an archive as the game's own, or "" for anything else: "<save>.pirates_savegame" without the folders
-// above it, the Hall of Champions in the same way, or "Custom/..." (the player's flags and faces); not a name that would leave the folder, or that a host
-// reads as something else than one name (a drive, a stream, a device).
-std::string own_name(std::string_view name) {
-    if (!is_utf8(name)) return {};  // (a path made of it throws)
+// One name of a path that every host can have: not one that would leave the folder, or that a host reads as something else
+// than a name (a drive, a stream, a device).
+bool good_part(const std::string& part) {
+    if (part.empty() || part.size() > 200 || part.find_first_not_of('.') == std::string::npos || part.back() == '.' || part.back() == ' ')
+        return false;
+    for (const char ch : part)
+        if (uint8_t(ch) < 0x20 || std::string_view("<>:\"|?*").contains(ch)) return false;
+    const std::string stem = lower(std::string_view(part).substr(0, part.find('.')));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return false;
+    return !(stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '0' && stem[3] <= '9');
+}
+std::vector<std::string> parts_of(std::string_view name) {
     std::vector<std::string> parts;
     for (size_t at = 0; at <= name.size();) {
         const size_t end = std::min(name.find_first_of("/\\", at), name.size());
         parts.emplace_back(name.substr(at, end - at));
         at = end + 1;
     }
+    return parts;
+}
+std::string joined(const std::vector<std::string>& parts, size_t first) {
+    std::string out;
+    for (size_t k = first; k < parts.size(); ++k) {
+        if (!good_part(parts[k])) return {};
+        out += (out.empty() ? "" : "/") + parts[k];
+    }
+    return out;
+}
+std::string any_name(std::string_view name) { return is_utf8(name) ? joined(parts_of(name), 0) : std::string(); }
+// A path in an archive as the game's own, or "" for anything else: "<save>.pirates_savegame" without the folders
+// above it, the Hall of Champions in the same way, or "Custom/..." (the player's flags and faces).
+std::string own_name(std::string_view name) {
+    if (!is_utf8(name)) return {};  // (a path made of it throws)
+    const std::vector<std::string> parts = parts_of(name);
     size_t first = parts.size();
     if (is_save(parts.back()) || lower(parts.back()) == kChampions) {
         first = parts.size() - 1;
@@ -104,23 +129,7 @@ std::string own_name(std::string_view name) {
         for (size_t k = 0; k + 1 < parts.size() && first == parts.size(); ++k)
             if (lower(parts[k]) == "custom") first = k;
     }
-    if (first == parts.size()) return {};
-    std::string out;
-    for (size_t k = first; k < parts.size(); ++k) {
-        const std::string& part = parts[k];
-        if (part.empty() || part.size() > 200 || part.find_first_not_of('.') == std::string::npos ||
-            part.back() == '.' || part.back() == ' ')
-            return {};
-        for (const char ch : part)
-            if (uint8_t(ch) < 0x20 || std::string_view("<>:\"|?*").contains(ch)) return {};
-        const std::string stem = lower(std::string_view(part).substr(0, part.find('.')));
-        if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return {};
-        if (stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '0' &&
-            stem[3] <= '9')
-            return {};
-        out += (out.empty() ? "" : "/") + part;
-    }
-    return out;
+    return joined(parts, first);
 }
 
 // The file `name` under `folder`, each folder and the file itself by the
@@ -538,7 +547,7 @@ std::string pack(const std::vector<File>& files) {
     return out;
 }
 
-std::optional<std::vector<File>> unpack(std::string_view in, std::string* error) {
+static std::optional<std::vector<File>> unpacked(std::string_view in, std::string (*name_of)(std::string_view), uint64_t most, std::string* error) {
     const auto fail = [&](const char* why) {
         say(error, why);
         return std::nullopt;
@@ -558,7 +567,7 @@ std::optional<std::vector<File>> unpack(std::string_view in, std::string* error)
                        extra = get16(in, at + 30), comment = get16(in, at + 32), local_at = get32(in, at + 42);
         if (end - at - 46 < name_size) return fail("the .zip file is damaged");
         File f;
-        f.name = own_name(in.substr(at + 46, name_size));
+        f.name = name_of(in.substr(at + 46, name_size));
         at += size_t(46) + name_size + extra + comment;
         if (f.name.empty()) continue;  // a folder's entry, or not the game's
         if (const size_t slash = f.name.rfind('/'); of_mac(std::string_view(f.name).substr(slash == std::string::npos ? 0 : slash + 1))) continue;
@@ -567,7 +576,7 @@ std::optional<std::vector<File>> unpack(std::string_view in, std::string* error)
         if (local_at > in.size() || in.size() - local_at < 30 || in.substr(local_at, 4) != "PK\3\4")
             return fail("the .zip file is damaged");
         const size_t body = size_t(local_at) + 30 + get16(in, local_at + 26) + get16(in, local_at + 28);
-        if (body > in.size() || in.size() - body < packed || (total += size) > kMost || (method == 0 && packed != size))
+        if (body > in.size() || in.size() - body < packed || (total += size) > most || (method == 0 && packed != size))
             return fail("the .zip file is damaged");
         if (method == 0) f.bytes = in.substr(body, size);
         else if (!inflate(in.substr(body, packed), f.bytes, size)) return fail("the .zip file is damaged");
@@ -578,8 +587,15 @@ std::optional<std::vector<File>> unpack(std::string_view in, std::string* error)
     sort(files);
     if (std::ranges::adjacent_find(files, {}, &File::name) != files.end())
         return fail("the .zip file holds a file twice");
-    if (files.empty()) return fail("it holds no saves of this game");
     return files;
+}
+std::optional<std::vector<File>> unpack(std::string_view in, std::string* error) {
+    auto files = unpacked(in, own_name, kMost, error);
+    if (files && files->empty()) say(error, "it holds no saves of this game"), files.reset();
+    return files;
+}
+std::optional<std::vector<File>> unzip(std::string_view in, std::string* error) {
+    return unpacked(in, any_name, uint64_t(2) << 30, error);
 }
 
 std::optional<std::vector<File>> open(const fs::path& given, std::string* error) {
@@ -716,6 +732,7 @@ fs::path being_written(const fs::path& save) {
 bool put_in_place(const fs::path& data, const fs::path& save) {
     const fs::path written = being_written(save);
     if (!keep_history(data, save)) log_error("qilin_run: the save before this one couldn't be kept in save-history\n");
+    if (is_save(utf8_path(save.filename()))) made_with(data, utf8_path(save.stem()), mods::running());
     // (Another program may hold the old one for a moment: a virus scanner, a backup.)
     for (int tries = 0; tries < 20; ++tries) {
         std::error_code ec;

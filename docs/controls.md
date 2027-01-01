@@ -30,6 +30,20 @@ A control left at its default follows the scene: the port sees which keys the ga
 
 Without a number pad, the digits 1 to 9 are its keys in every scene that is played, and so are the letters Q W E, A S D and Z X C (by their place on the keyboard) in a sword fight, a dance and a town to sneak through; S is the way down in the last two. The game uses none of them there. At sea and on land letters stay the game's own. `letter_keypad` turns it off.
 
+## Keys of the player's own
+
+Under **My own keys in each part of the game** on the Controls page every action of a scene (`recomp/runtime/platform/scene_actions.hpp`) can be given keys, mouse buttons and the wheel's two ways beside the game's own (`[keyboard]` in `pirates.ini`). A key that does two things in a scene, or that the game itself uses there for something else, says so in the list. Sets made ready put the steering on W A S D, or everything on the left hand or on the number pad. They go by the key's place, so W A S D is Z Q S D on a French keyboard. While a name is typed they are letters.
+
+The game's letters are made from the keys themselves (`GameInput::type`) except while it asks for a name: a Russian or Greek keyboard gives the Latin letters by their place, Caps Lock doesn't turn an attack (a) into the loading of a save (A), and a Japanese or Chinese way of writing takes no key away.
+
+More on the Controls page, each off until chosen unless it says otherwise:
+
+- **In menus the wheel goes up and down** (`wheel_chooses`, on): on its pages the wheel scrolls as before. The original changed the view at sea behind the menu.
+- **The ship follows the held button** (`follow_pointer`, on for phones and tablets): the game sets a course for a click on the water, and is given one after the other while the left button or a finger is held. In a town to sneak through the captain walks to the pointer.
+- **One press turns, the next ends it** (`taps_hold`), **Ignore a second press within** (`key_bounce`), **Sticky Keys don't ask while I play** (`quiet_sticky`, Windows) and **The Windows key stays in the game** (`keep_system_keys`).
+- **Show the keys over the picture** (`key_help`): the scene's keys, or the controller's buttons while one is used.
+- For controllers: where a trigger presses (`trigger_point`), blows and broadsides that go on while a button is held (`strike_again`), a second use of A, B, X and Y at sea while Back is held (`back_layer`: back to the ship, quest log, quick save, quick load), rumble with the loud sounds (`rumble_more`), the pointer by turning the controller (`gyro`), steering by tilting it or the phone (`tilt_steers`), and keys for paddles, a touchpad's click and the share button (`paddle1_keys` and the like).
+
 In full screen with more than one screen the mouse stays on the game's while it is played, so a click at the edge isn't another program's (`keep_pointer`). The menu and another window let it go.
 
 A touchpad's and a fine wheel's small steps are put together to whole notches: the game goes one step for each message of the wheel.
@@ -52,6 +66,8 @@ On a phone, a tablet or a computer's touch screen a finger on the game's picture
 | one that rests or is drawn along | the left button held, the pointer with it |
 | two at once | the right button, where the first one is |
 | two drawn apart or together, or both up or down | the wheel: nearer, further, a list's rows |
+
+In menus one finger drawn up or down is the wheel too; on the Piracopedia's pages one drawn across turns the page. To hold the button there, let the finger rest first or draw it across.
 
 A touch on one of the controls on the screen is never also a click, and one that lands on the bars beside the picture is nobody's. On iPads and iPhones the controls' two sticks come to the thumb wherever it lands, so while they are there only the tap is the mouse's; RT and LT are its buttons. On Android the rest of the screen is the picture's, also while another finger holds a control or a controller is connected; with the app's floating sticks on, the lower part of it is theirs, but for the tap.
 

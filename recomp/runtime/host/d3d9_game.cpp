@@ -176,6 +176,9 @@ struct Game {
     double showing = 0.3;            // of it what stays this thread's where the picture is drawn beside it
     bool drawing = false;            // one is being drawn so, or waits to be shown
     double work = 0, pictures_ms = 0;  // the game's own in a step; the pictures' in this one
+    bool slept = false;         // in this step's wait
+    bool unseen = false;        // nothing was shown since the wait before it
+    uint64_t shown_before = 0;  // the frames as that one began
 };
 
 D3D9Options g_options;
@@ -352,6 +355,14 @@ const game::at::StepWait* polled_wait(const rt::Context& c) {
     return site == std::ranges::end(game::at::kPolledWaits) ? nullptr : site;
 }
 
+// A loop that begins goes through some steps before it shows anything, and waited out the time of each with the last
+// scene's picture standing. The steps stay as they are, their time too: the game's clock moves on by it at once, but for
+// what the game's other threads have to do meanwhile.
+void pass_unseen(uint32_t ms) {
+    if (sched::others_ready()) sched::yield();
+    else sched::leap(std::chrono::milliseconds(ms));
+}
+
 // The pictures due until `end`, made; `over`: when the game's step is.
 void pictures_until(Game& g, clock::Clock::time_point end, clock::Clock::time_point over) {
     using std::chrono::milliseconds;
@@ -387,6 +398,7 @@ void step_asked(rt::Context& c) {
     const auto* const site = polled ? polled : step_wait(c, &game::at::StepWait::asked);
     if (!site) return;
     Game& g = *g_game;
+    if (!std::exchange(g.slept, false)) g.unseen = std::exchange(g.shown_before, frames_shown()) == frames_shown();
     const auto now = clock::now();
     g.stepped = true, g.step = site->step;
     if (site->asked == game::at::kStepWaits[2].asked) game_view().land_battle();
@@ -414,6 +426,10 @@ bool wait_for_step(rt::Context& c, uint32_t ms) {
     if (!g_game || !sched::on_main_thread()) return false;
     if (comfort::sleeping(c)) return true;
     const auto* const site = step_wait(c, &game::at::StepWait::slept);
+    if (site) {
+        g_game->slept = true;
+        if (g_game->unseen && !g_game->drawing && !clock::is_virtual()) return pass_unseen(ms), true;
+    }
     if (!game_picture().keeps_steps() || g_game->presenter->lost()) return false;
     if (!site && (ms < 2 || ms > 1000 || !game_picture().two_steps())) return false;
     Game& g = *g_game;

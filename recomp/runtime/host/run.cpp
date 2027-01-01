@@ -28,12 +28,15 @@
 #include "data_folder.hpp"
 #include "fatal.hpp"
 #include "game_file.hpp"
+#include "game_addresses.hpp"
 #include "host.hpp"
 #include "load.hpp"
+#include "mesh_work.hpp"
 #include "miles_mixer.hpp"
 #include "path.hpp"
 #include "platform/file_store.hpp"
 #include "platform/file_worker.hpp"
+#include "platform/mods.hpp"
 #include "platform/settings.hpp"
 #include "questions.hpp"
 #include "sched.hpp"
@@ -55,7 +58,45 @@ using namespace qilin;
 #include "game_addresses.hpp"
 #include "game_picture.hpp"
 #include "game_repairs.hpp"
+#include "game_texts.hpp"
 #endif
+
+namespace qilin::host {
+namespace {
+// (Neither in virtual time, which counts the work the game does.)
+bool turn_piece(rt::Context& c) {
+    namespace at = game::at;
+    if (!(c.eax & 0xFF) || clock::is_virtual()) return false;
+    const uint32_t piece = c.ecx, data = ld32(c, piece + at::kMeshData);
+    uint32_t transform[13];
+    for (uint32_t k = 0; k < 13; ++k) transform[k] = ld32(c, piece + at::kMeshTransform + 4 * k);
+    const uint32_t count = ld16(c, data + at::kDataCount);
+    if (!count || !mesh::changes_nothing(transform)) return false;
+    if (!mesh::turn_by_nothing(win::range(c, ld32(c, data + at::kDataPoints), count * 12), win::range(c, ld32(c, data + at::kDataNormals), count * 12), count))
+        return false;
+    st16(c, data + at::kDataFlags, uint16_t(((ld16(c, data + at::kDataFlags) | 3) & 0xFFF) | 0x4000));
+    ret(c, piece, 0);
+    return true;
+}
+bool sphere_around(rt::Context& c) {
+    const uint32_t count = arg(c, 0);
+    float sphere[4];
+    if (int32_t(count) <= 0 || count > 0x100000 || clock::is_virtual()) return false;
+    if (!mesh::sphere_around(win::range(c, arg(c, 1), count * 12), count, c.fpcw, sphere)) return false;
+    std::memcpy(win::range(c, c.ecx, 16), sphere, 16);
+    ret(c, c.eax, 8);
+    return true;
+}
+bool instead(rt::Context& c, uint32_t function) {
+    switch (function) {
+    case game::at::kArchiveRead: return win::read_archive(c);
+    case game::at::kTurnPiece: return turn_piece(c);
+    case game::at::kSphereAround: return sphere_around(c);
+    default: return false;
+    }
+}
+}  // namespace
+}  // namespace qilin::host
 
 // The lifter calls these around the functions game.hpp names (Conventions).
 namespace qilin::rt {
@@ -63,6 +104,7 @@ namespace qilin::rt {
 void before_entry(Context& c, uint32_t function) {
     if (function == game::at::kText) host::settle_one(c), host::comfort::text(c);
     host::game_view().before(c, function);
+    host::say_game_text(c, function);
     if (function == game::at::kShowText) host::comfort::said(c);
 }
 void after_return(Context& c, uint32_t function) { host::game_view().after(c, function); }
@@ -70,7 +112,7 @@ void after_return(Context& c, uint32_t function) { host::game_view().after(c, fu
 void before_entry(Context&, uint32_t) {}
 void after_return(Context&, uint32_t) {}
 #endif
-bool instead_of(Context&, uint32_t) { return false; }
+bool instead_of(Context& c, uint32_t function) { return host::instead(c, function); }
 }  // namespace qilin::rt
 
 #if defined(QILIN_D3D9)
@@ -223,6 +265,7 @@ void ask_for_room() {
     std::printf("qilin_run: the game ended with %u after %llu frames\n", unsigned(code), static_cast<unsigned long long>(host::frames_shown()));
     host::leaving_at("open files");
     std::fflush(nullptr);
+    platform::mods::end_well();
     host::leaving_at("the process's end");
     host::end_at_once(int(code));
 }
@@ -256,6 +299,7 @@ int start(const Options& o) {
     host::ShellOptions shell;
     shell.banner = host::watch_for_stops(data, seen);
     if (shell.banner.empty() && seen) shell.banner = host::little_space(data);
+    const bool stopped = platform::mods::stopped_with_mods(data);
     if (window) host::begin_start(data);
 #if defined(QILIN_D3D9)
     gfx::load_driver_ahead();  // while the rest of this and the window are made
@@ -265,6 +309,7 @@ int start(const Options& o) {
     if (seen) host::offer_original_saves(data, program->parent_path(), native_path(o.documents ? o.documents : ""));
     host::catch_quit_requests(window);
 
+    if (const std::string word = platform::mods::begin(data, program->parent_path(), stopped); !word.empty() && seen) shell.banner = word;
     start_step("the data folder");
 
     std::string error;
@@ -283,6 +328,9 @@ int start(const Options& o) {
     config.user = data;
     config.program = std::string(game::kExecutable);
     host::win::register_all(config);
+#if defined(QILIN_D3D9)
+    host::load_game_texts();
+#endif
     start_step("the game's memory");
     shell.data = data;
     shell.window = window, shell.hidden = o.hidden, shell.unseen = o.unseen;
@@ -309,7 +357,10 @@ int start(const Options& o) {
 #if defined(QILIN_D3D9)
     auto& video = host::win::d3d9_options();
     video.configure = host::configure_presenter;
-    video.made = host::presenter_made;
+    video.made = [](gfx::Presenter& presenter) {
+        host::tell_if_unwritable(g_asks);
+        host::presenter_made(presenter);
+    };
     video.present = host::show_frame;
     video.present_between = host::show_between;
     video.step_over = host::step_over;
@@ -341,10 +392,18 @@ int start(const Options& o) {
     host::game_hooks().hurry = host::comfort::hurry;
     host::game_hooks().status = host::comfort::status;
     host::game_hooks().hint = host::comfort::hint;
-    host::game_hooks().prices = host::comfort::prices;
     host::game_hooks().crew = host::comfort::crew;
     host::game_hooks().sea_log = host::comfort::sea_log;
     host::game_hooks().talk_log = host::comfort::talk_log;
+    host::game_hooks().book = host::comfort::captains_book;
+    host::game_hooks().course = host::comfort::set_course;
+    host::game_hooks().remind = host::comfort::remind;
+    host::game_hooks().reminders = host::comfort::reminders;
+    host::game_hooks().forget = host::comfort::forget;
+    host::game_hooks().trade_hint = host::comfort::trade_hint;
+    host::game_hooks().trade_all = host::comfort::trade_all;
+    host::game_hooks().reload_texts = host::load_game_texts;
+    host::game_hooks().list_texts = host::list_game_texts;
     host::comfort::choose(host::shell_settings().play);
 #endif
     if (!host::import_address("d3d9.dll", "Direct3DCreate9")) host::register_import("d3d9.dll", "Direct3DCreate9", no_direct3d);

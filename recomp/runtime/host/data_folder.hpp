@@ -12,9 +12,11 @@ namespace qilin::host {
 void tell_player(const std::string& text, bool box);
 
 // The folder for this run alone: two copies of the game would write over each other's saves and settings. False, the
-// player told, while another has it. One nothing can be written to is said too. What a stopped run left half written
-// goes.
+// player told, while another has it. What a stopped run left half written goes. Whether anything can be written there is
+// looked at meanwhile.
 bool claim_data_folder(const std::filesystem::path& data, bool box);
+// Waits for that, and tells the player if nothing can.
+void tell_if_unwritable(bool box);
 
 // Saving will soon fail for want of room on the data folder's disk: a line for the menu's banner; "": there is enough.
 std::string little_space(const std::filesystem::path& data);

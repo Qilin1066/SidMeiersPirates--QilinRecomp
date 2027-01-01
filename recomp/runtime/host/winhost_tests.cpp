@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <span>
 #include <string>
@@ -33,6 +34,7 @@
 #include "../audio/limiter.hpp"
 #include "mp3_test_data.inc"
 #include "path.hpp"
+#include "mesh_work.hpp"
 #include "read_ahead.hpp"
 #include "platform/file_store.hpp"
 #include "platform/file_worker.hpp"
@@ -260,6 +262,7 @@ void test_files() {
     CHECK(out != 0);
     crt("fwrite", {text("a\nb"), 1, 3, out});
     crt("fclose", {out});
+    platform::file_writes().wait();
     CHECK(std::filesystem::file_size(g_folder / "user" / "documents" / "log.txt") == 4);
 
     const uint32_t found = room(320);
@@ -284,6 +287,21 @@ void test_files() {
     CHECK(std::filesystem::exists(g_folder / "game" / "Assets" / "hello.txt"));
 }
 
+void test_mesh_work() {
+    // What turning by nothing leaves: a zero's sign only, and that by the rule of (0 z + 0 y) + x.
+    float points[6] = {1.5f, -0.0f, -2, -0.0f, 0.0f, 3}, normals[6] = {-0.0f, -1, -0.0f, -0.0f, 1, 0};
+    CHECK(mesh::turn_by_nothing(reinterpret_cast<uint8_t*>(points), reinterpret_cast<uint8_t*>(normals), 2));
+    CHECK(points[0] == 1.5f && !std::signbit(points[1]) && points[2] == -2 && !std::signbit(points[3]));
+    CHECK(std::signbit(normals[0]) && std::signbit(normals[2]) && !std::signbit(normals[3]));
+    float sphere[4];
+    const float box[9] = {-1, 0, 0, 3, 0, 0, 1, 2, 0};
+    CHECK(mesh::sphere_around(reinterpret_cast<const uint8_t*>(box), 3, 0x003F, sphere));
+    CHECK(sphere[0] == 1 && sphere[1] == 1 && sphere[2] == 0 && sphere[3] == std::sqrt(5.0f));
+    CHECK(!mesh::sphere_around(reinterpret_cast<const uint8_t*>(box), 3, 0x027F, sphere));  // another precision
+    points[4] = std::numeric_limits<float>::infinity();
+    CHECK(!mesh::turn_by_nothing(reinterpret_cast<uint8_t*>(points), reinterpret_cast<uint8_t*>(normals), 2));
+}
+
 void test_read_ahead() {
     const std::filesystem::path folder = g_folder / "user" / "ahead";
     std::filesystem::create_directories(folder);
@@ -301,6 +319,13 @@ void test_read_ahead() {
     ahead.post(files);
     ahead.wait();
     CHECK(ahead.files_read() == 2);
+    CHECK(!ahead.kept(files[0], 1));
+    ReadAhead two(1);  // room for one of them: the one asked for last
+    two.post({files[0]}), two.wait();
+    const auto a = two.kept(files[0], 1);
+    CHECK(a && a->front() == 'a' && !two.kept(files[0], 2));
+    two.post({files[1]}), two.wait();
+    CHECK(two.kept(files[1], 1) && !two.kept(files[0], 1) && a->front() == 'a');
     // The large ones: to the end on a slow disk, no further than the first 24 MB on a fast one.
     if (std::FILE* const f = open_file(files[0], "wb")) {
         const std::vector<char> piece(size_t(25) << 20, 'x');
@@ -1516,14 +1541,11 @@ void test_saves() {
         if (e.is_regular_file() && e.file_size() == 5) ++kept;
     CHECK(kept == 1);
 #if defined(_WIN32)
-    // A save that can't be written (here a locked range): fclose says so, and the one before stays.
+    // A save that can't be written (here a locked range): the one before stays.
+    std::FILE* const held = open_file(platform::saves::being_written(save), "wb");
+    CHECK(held && _locking(_fileno(held), _LK_NBLCK, 100) == 0);
     const uint32_t third =
         crt("fopen", {text("C:\\My Documents\\My Games\\Pirates\\Game\\one.pirates_savegame"), text("wb")});
-    std::filesystem::path written;
-    for (const auto& e : std::filesystem::directory_iterator(folder))
-        if (e.path() != save) written = e.path();
-    std::FILE* const held = open_file(written, "r+b");
-    CHECK(held && _locking(_fileno(held), _LK_NBLCK, 100) == 0);
     crt("fwrite", {text("the third one"), 1, 13, third});
     // (It stays in memory: the game hears of no failure, and it is written once it can be.)
     CHECK(int32_t(crt("fclose", {third})) == 0);
@@ -1700,7 +1722,8 @@ int main(int argc, char** argv) {
         test_mapped_files();
         test_text();
         test_heap();
-        test_read_ahead();
+        test_mesh_work();
+    test_read_ahead();
         test_files();
 #if defined(_WIN32)
         test_failed_copies();

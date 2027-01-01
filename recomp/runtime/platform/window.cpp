@@ -7,6 +7,13 @@
 #include "power_saving.hpp"
 #include "screen_rest.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <atomic>
@@ -318,9 +325,52 @@ Window::~Window() {
 #if defined(__APPLE__) && !defined(QILIN_IOS)
     if (metal_view_) SDL_Metal_DestroyView(static_cast<SDL_MetalView>(metal_view_));
 #endif
+    play_keys(false, false);
     if (window_) SDL_DestroyWindow(window_);
 #if defined(__APPLE__) && !defined(QILIN_IOS)
     if (vulkan_held_) SDL_Vulkan_UnloadLibrary();
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+// The keys that offer Sticky Keys, Filter Keys and Toggle Keys. One of them that the player uses stays as it is. For this
+// session alone: nothing is written to the player's own settings.
+STICKYKEYS g_sticky{};
+FILTERKEYS g_filter{};
+TOGGLEKEYS g_toggle{};
+template <class Keys>
+void quiet(UINT get, UINT set, Keys& was, DWORD on, DWORD hotkey) {
+    was = {};
+    was.cbSize = sizeof was;
+    if (!SystemParametersInfoW(get, sizeof was, &was, 0) || (was.dwFlags & on) || !(was.dwFlags & hotkey)) {
+        was.cbSize = 0;
+        return;
+    }
+    Keys now = was;
+    now.dwFlags &= ~hotkey;
+    SystemParametersInfoW(set, sizeof now, &now, 0);
+}
+template <class Keys>
+void as_before(UINT set, Keys& was) {
+    if (was.cbSize) SystemParametersInfoW(set, sizeof was, &was, 0);
+    was.cbSize = 0;
+}
+}  // namespace
+#endif
+void Window::play_keys(bool quiet_sticky, bool keep_system) {
+    const bool played = window_ && !hidden_ && has_focus();
+    if (const bool on = played && keep_system; on != system_kept_) system_kept_ = on, SDL_SetWindowKeyboardGrab(window_, on);
+    const bool on = played && quiet_sticky;
+    if (std::exchange(sticky_quiet_, on) == on) return;
+#if defined(_WIN32)
+    if (on) {
+        quiet(SPI_GETSTICKYKEYS, SPI_SETSTICKYKEYS, g_sticky, SKF_STICKYKEYSON, SKF_HOTKEYACTIVE);
+        quiet(SPI_GETFILTERKEYS, SPI_SETFILTERKEYS, g_filter, FKF_FILTERKEYSON, FKF_HOTKEYACTIVE);
+        quiet(SPI_GETTOGGLEKEYS, SPI_SETTOGGLEKEYS, g_toggle, TKF_TOGGLEKEYSON, TKF_HOTKEYACTIVE);
+    } else {
+        as_before(SPI_SETSTICKYKEYS, g_sticky), as_before(SPI_SETFILTERKEYS, g_filter), as_before(SPI_SETTOGGLEKEYS, g_toggle);
+    }
 #endif
 }
 

@@ -1,0 +1,70 @@
+// An explanation for each option of the settings menu whose name doesn't say enough, shown beside it under the mouse or
+// after a moment with the keyboard or a controller; and the menu read aloud (platform/speech.hpp). Included by menu.cpp, in
+// its namespace.
+
+namespace {
+struct Help {
+    std::string_view option;  // its name as the page has it
+    const char* text;
+};
+constexpr Help kHelp[] = {
+    {"Aspect ratio", "How wide the picture is. On a wider one you see more of the world at the sides; nothing is stretched."},
+    {"HUD (wider than 4:3)", "Where the game's own signs go on a wide picture."},
+    {"Render resolution", "How finely the game is drawn. Higher is sharper, and more work for the graphics card."},
+    {"Smooth (bilinear; off: sharp pixels)", "Only matters where the picture is drawn smaller or larger than it is shown."},
+    {"Anti-aliasing", "Smooths the stair steps at slanting edges. SMAA costs little. FSR 3 smooths the most, and draws the scene smaller where you choose so, which spares a slow graphics card."},
+    {"AMD FSR 1 upscaling", "Enlarges a picture drawn smaller than the window with sharper edges. Useful with a low render resolution."},
+    {"FSR sharpness", "How much FSR sharpens what it enlarges. Lower it if edges look too hard."},
+    {"Sharpening", "Makes fine lines clearer. Too much gives edges a bright rim."},
+    {"Gamma (higher: the dark parts lighter)", "For a screen that shows nights and rooms too dark: bright parts stay as they are."},
+    {"Colour blindness aid", "Shifts the colours that are hard to tell apart towards ones you can see."},
+    {"Vsync (off: the lowest latency, may tear)", "Each picture waits for the screen to be ready. Leave it on unless buttons feel late."},
+    {"Frame rate", "How many pictures a second are drawn. The game's own speed stays the same; more makes its movement smoother."},
+    {"Full screen at a multiple of 60 Hz", "Changes the screen's rate in full screen so that every picture stays equally long. Without it, movement can stutter on a 144 Hz screen, say."},
+    {"Low latency (at most one frame waiting)", "Buttons act sooner. Switch it off if the picture stutters on a slow graphics card."},
+    {"Frame times (F3)", "A small counter: how many pictures a second there are, and how long the slowest take."},
+    {"Anisotropic filtering", "Keeps the ground and the sea sharp where they lie at a slant to you. It costs next to nothing."},
+    {"Less glitter far away", "Gives every texture smaller copies for the distance, so that far rigging and roofs don't flicker."},
+    {"Texture packs", "Shows pictures of your own in place of the game's: put them into textures/load, or into a mod."},
+    {"Save the textures drawn", "Writes each texture the game shows to textures/dump, to paint over. Switch it off again: it fills the disk."},
+    {"Stick dead zone", "How far a stick is pushed before it counts. Raise it if something moves while you touch nothing."},
+    {"Stick sensitivity", "How quickly the answer grows as a stick is pushed. Lower is better for small corrections."},
+    {"Sound latency", "How long before you hear it a sound is made ready. Raise it if the sound crackles."},
+    {"Pause when the computer sleeps", "Otherwise the game goes on at once when the computer wakes up."},
+    {"Least delay", "Switches off what holds the picture back: for duels and dances, where a moment counts."},
+    {"Reload", "Reads the folder textures/load again: a picture you have just changed shows at once."},
+    {"Copy details for a report", "Copies your system, the version and the settings that differ from the defaults, to paste where you report a fault. Nothing is sent."},
+    {"Back up the saves now", "Writes all saves into one dated .zip in save-backups. The game does this by itself at its start, when something changed."},
+};
+}  // namespace
+
+// The explanation of the option just drawn.
+void Menu::explain(std::string_view label) {
+    help_.clear();
+    const ImGuiContext& g = *::ImGui::GetCurrentContext();
+    const bool focused = ::ImGui::IsItemFocused();
+    if (focused && g.LastItemData.ID != focus_item_) focus_item_ = g.LastItemData.ID, focus_since_ = SDL_GetTicks();
+    const auto* const help = std::ranges::find(kHelp, label, &Help::option);
+    if (finger_menu_ || help == std::end(kHelp) || ::ImGui::IsItemActive()) return;
+    const bool by_keys = focused && g.NavCursorVisible && g.NavHighlightItemUnderNav && SDL_GetTicks() - focus_since_ > 900;
+    if (!by_keys && (g.NavHighlightItemUnderNav || !ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))) return;
+    help_ = help->text;
+    if (by_keys) {  // (under the option, or above it at the window's foot; the mouse's is beside its pointer)
+        const ImGuiViewport& all = *::ImGui::GetMainViewport();
+        const ImVec2 least = ::ImGui::GetItemRectMin(), most = ::ImGui::GetItemRectMax();
+        const bool above = most.y + 6 * ::ImGui::GetFontSize() > all.WorkPos.y + all.WorkSize.y;
+        ::ImGui::SetNextWindowPos(ImVec2(least.x, above ? least.y - 4 : most.y + 4), ImGuiCond_Always, ImVec2(0, above ? 1.0f : 0.0f));
+    }
+    ImGui::SetTooltip("%s", help->text);
+}
+
+void Menu::speak(const std::string& words) {
+    using Read = platform::Settings::ReadAloud;
+    if (s_.read_aloud == Read::Never || (s_.read_aloud == Read::WithReader && !platform::speech::screen_reader()) || words.empty() || words == said_) return;
+    said_ = words;
+    platform::speech::say(words, size_t(qilin::text::g_language.load(std::memory_order_relaxed)));
+}
+// The page just turned to, before its first option is gone to.
+void Menu::speak_page(const char* name) {
+    if (std::exchange(page_said_, page_) != page_) speak(qilin::text::say(name) + ".");
+}

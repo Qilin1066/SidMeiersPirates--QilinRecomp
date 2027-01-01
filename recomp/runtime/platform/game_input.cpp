@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "log.hpp"
+#include "scene_actions.hpp"
 
 namespace qilin::platform {
 
@@ -157,6 +158,18 @@ constexpr uint16_t kTheirs[] = {SDL_SCANCODE_KP_7, SDL_SCANCODE_KP_8, SDL_SCANCO
                                 SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_7, SDL_SCANCODE_KP_8, SDL_SCANCODE_KP_9};
 constexpr ptrdiff_t kLettersProper = 9;
 bool pointer_press(uint16_t press) { return press >= kPressPointerUp && press <= kPressPointerRight; }
+// What the buttons are at sea while Back is held: what a controller has no button for. (Shift goes down before its letter.)
+struct Second {
+    Control control;
+    const char* label;
+    uint16_t presses[2];
+};
+constexpr Second kSecond[] = {
+    {kCtlA, "Back to the ship", {SDL_SCANCODE_R}},
+    {kCtlX, "Quick save", {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_S}},
+    {kCtlY, "Quick load", {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_L}},
+    {kCtlB, "Quest log", {SDL_SCANCODE_F11}},
+};
 bool steers(uint32_t c) { return (c >= kCtlUp && c <= kCtlRight) || (c >= kCtlLeftStickUp && c <= kCtlLeftStickRight); }
 }  // namespace
 
@@ -169,7 +182,7 @@ const char* GameInput::does(Scene scene, Control control) const {
         const char* word;
     };
     static constexpr Word kWords[] = {
-        {Scene::Screens, kCtlA, "OK"}, {Scene::Screens, kCtlB, "Back"},
+        {Scene::Screens, kCtlA, "OK"}, {Scene::Screens, kCtlB, "Go back"},
         {Scene::Sailing, kCtlA, "Attack"}, {Scene::Sailing, kCtlX, "Pause"}, {Scene::Sailing, kCtlY, "View"},
         {Scene::Sailing, kCtlWhite, "Status"}, {Scene::Sailing, kCtlBlack, "Map"}, {Scene::Sailing, kCtlBack, "Telescope"},
         {Scene::Sailing, kCtlStart, "Pause"}, {Scene::Sailing, kCtlLeftThumb, "Further off"}, {Scene::Sailing, kCtlRightThumb, "Nearer"},
@@ -188,8 +201,14 @@ const char* GameInput::does(Scene scene, Control control) const {
     return at == std::end(kWords) ? nullptr : at->word;
 }
 
+const char* GameInput::second(Control control) const {
+    const auto* const at = std::ranges::find(kSecond, control, &Second::control);
+    return ways_.back_layer && follows_ && at != std::end(kSecond) ? at->label : nullptr;
+}
+
 void GameInput::set_scene(Scene s) {
     if (std::exchange(scene_, s) == s) return;
+    let_latches_go();
     helm_ = 0, way_ = way_next_ = kPressNone;
 }
 
@@ -233,10 +252,134 @@ void GameInput::set_keys(const std::vector<std::string> (&names)[kControlCount])
     for (uint32_t c = 0; c < kControlCount; ++c) usual_ways_ &= usual_[c] || !steers(c);
 }
 
+void GameInput::set_ways(const Ways& ways) {
+    if (ways_.taps_hold && !ways.taps_hold) let_latches_go();
+    ways_ = ways;
+}
+void GameInput::set_extra_keys(const std::vector<std::string> (&names)[kPadInputCount - kExtraPaddle1]) {
+    for (size_t k = 0; k < extra_presses_.size(); ++k) {
+        extra_presses_[k].clear();
+        for (const std::string& name : names[k])
+            if (const uint16_t press = press_named(name)) extra_presses_[k].push_back(press);
+    }
+}
+
+// ------------------------------------------------------------ the player's own keys
+void GameInput::set_own_keys(const std::map<std::string, std::vector<std::string>>& keys) {
+    for (auto& scene : own_) scene.clear();
+    for (size_t k = 0; k < kSceneActionCount; ++k) {
+        const auto at = keys.find(kSceneActions[k].name);
+        if (at == keys.end()) continue;
+        for (const std::string& name : at->second)
+            if (const uint16_t press = press_named(name); press && press < kPressPointerUp)
+                own_[size_t(kSceneActions[k].scene)].emplace_back(press, uint16_t(k));
+    }
+}
+void GameInput::act(size_t action, bool down) {
+    const auto& presses = kSceneActions[action].presses;
+    if (down) {
+        for (const uint16_t press : presses) set(kOwn, press, true);
+        return;
+    }
+    // (Another key of the player's may hold the same.)
+    for (size_t k = presses.size(); k-- > 0;) {
+        const bool still = std::ranges::any_of(own_held_, [&](const auto& held) {
+            return std::ranges::any_of(held.second, [&](uint16_t a) { return std::ranges::find(kSceneActions[a].presses, presses[k]) != kSceneActions[a].presses.end(); });
+        });
+        if (!still) set(kOwn, presses[k], false);
+    }
+}
+bool GameInput::own(uint16_t press, bool down, bool repeat, bool shift) {
+    if (!down) {
+        const auto held = own_held_.find(press);
+        if (held == own_held_.end()) return false;
+        const std::vector<uint16_t> actions = held->second;
+        own_held_.erase(held);
+        for (const uint16_t a : actions) act(a, false);
+        return true;
+    }
+    if (repeat) {
+        const auto held = own_held_.find(press);
+        if (held == own_held_.end()) return false;
+        for (const uint16_t a : held->second) {
+            GameEvent again;
+            const auto& presses = kSceneActions[a].presses;
+            again.press = presses[1] ? presses[1] : presses[0], again.down = again.repeat = true, again.keyboard = false, again.x = x_, again.y = y_;
+            events_.push_back(again);
+        }
+        return true;
+    }
+    if (typing_ || own_[size_t(scene_)].empty()) return false;
+    // (The game's quick save and quick load, where the letter without Shift has been given something else.)
+    if (shift && scene_ == Scene::Sailing && (press == SDL_SCANCODE_S || press == SDL_SCANCODE_L)) return false;
+    std::vector<uint16_t> actions;
+    for (const auto& [key, action] : own_[size_t(scene_)])
+        if (key == press) actions.push_back(action);
+    if (actions.empty()) return false;
+    if (press >= kPressWheelUp) {  // a notch is no key held down
+        for (const uint16_t a : actions) tap(a);
+        return true;
+    }
+    own_held_[press] = actions;
+    for (const uint16_t a : actions) act(a, true);
+    return true;
+}
+// An action done for a moment: long enough for the game to see the key held, where it looks for that.
+void GameInput::tap(uint16_t action) {
+    for (const uint16_t press : kSceneActions[action].presses) {
+        if (!press) continue;
+        const auto at = std::ranges::find(taps_, press, &std::pair<uint16_t, float>::first);
+        if (at != taps_.end()) {
+            at->second = 0.09f;
+            continue;
+        }
+        set(kTap, press, true);
+        taps_.emplace_back(press, 0.09f);
+    }
+}
+
+// A key that chatters, or a hand that trembles: pressed again sooner than anybody means to. `at`: in milliseconds.
+bool GameInput::bounced(uint16_t press, bool down, uint64_t at) {
+    if (!ways_.bounce || typing_) return !down && ignored_[press] && (ignored_.reset(press), true);
+    if (!down) {
+        if (ignored_[press]) return ignored_.reset(press), true;
+        let_go_at_[press] = at;
+        return false;
+    }
+    const auto last = let_go_at_.find(press);
+    if (last == let_go_at_.end() || at - std::min(last->second, at) >= ways_.bounce) return false;
+    ignored_.set(press);
+    return true;
+}
+
+// What lasts from one press to the next, if the player wants that: the turn of the helm, and the run of a captain who sneaks.
+bool GameInput::latches(uint16_t press) const {
+    if (!ways_.taps_hold) return false;
+    if (scene_ == Scene::Sneaking) return press == SDL_SCANCODE_LSHIFT || press == SDL_SCANCODE_RSHIFT || press == SDL_SCANCODE_KP_8 || press == SDL_SCANCODE_UP;
+    return (scene_ == Scene::Sailing || scene_ == Scene::Battle) &&
+           (press == SDL_SCANCODE_KP_4 || press == SDL_SCANCODE_KP_6 || press == SDL_SCANCODE_LEFT || press == SDL_SCANCODE_RIGHT);
+}
+void GameInput::let_latches_go() {
+    for (uint16_t press = 1; press < kPressWheelUp; ++press)
+        if (by_[kLatch][press]) set(kLatch, press, false);
+}
+
 void GameInput::set(Source source, uint16_t press, bool down) {
     if (press == kPressNone || press >= kPressWheelUp) return;
+    const bool pressed = down && !by_[source][press];
     by_[source][press] = down;
-    const bool now = std::ranges::any_of(by_, [&](const auto& s) { return s[press]; });
+    const bool by_hand = source != kScript && source != kLatch && source != kWalk && source != kTilt;
+    const bool latched = latches(press);
+    if (by_hand && latched && pressed) {
+        // (The other side ends the turn, as the helm put back.)
+        constexpr uint16_t kSides[][2] = {{SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_6}, {SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT},
+                                              {SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_4}, {SDL_SCANCODE_RIGHT, SDL_SCANCODE_LEFT}};
+        for (const auto& [one, other] : kSides)
+            if (press == one && by_[kLatch][other]) return set(kLatch, other, false);
+        return set(kLatch, press, !by_[kLatch][press]);
+    }
+    const bool now = latched ? by_[kScript][press] || by_[kLatch][press] || by_[kWalk][press] || by_[kTilt][press]
+                             : std::ranges::any_of(by_, [&](const auto& s) { return s[press]; });
     if (now == down_[press]) return;
     down_[press] = now;
     GameEvent e;
@@ -244,6 +387,7 @@ void GameInput::set(Source source, uint16_t press, bool down) {
     e.press = press, e.down = now, e.x = x_, e.y = y_;
     e.keyboard = source == kPlayer;  // (a letter that is the number pad's types what that key does, not its own)
     events_.push_back(e);
+    if (press == kPressMouseLeft && now) course_x_ = x_, course_y_ = y_, course_wait_ = 0.2f;
 }
 
 void GameInput::point(float x, float y, float dx, float dy) {
@@ -275,7 +419,41 @@ void GameInput::turn_wheel(float notches) {
     wheel_part_ += notches;
     const float whole = std::trunc(wheel_part_);
     wheel_part_ -= whole;
-    for (int k = std::min(int(std::abs(whole)), 4); k > 0; --k) wheel(whole > 0 ? 1.0f : -1.0f);
+    for (int k = std::min(int(std::abs(whole)), 4); k > 0; --k) {
+        if (own(whole > 0 ? kPressWheelUp : kPressWheelDown, true, false, false)) continue;
+        // A menu's lines have no use for the wheel, which turned the view at sea nearer behind them.
+        if (ways_.wheel_chooses && scene_ == Scene::Screens && !typing_ && !over_page_) {
+            for (const bool down : {true, false}) {
+                GameEvent e;
+                e.press = uint16_t(whole > 0 ? SDL_SCANCODE_UP : SDL_SCANCODE_DOWN), e.down = down, e.keyboard = false, e.x = x_, e.y = y_;
+                events_.push_back(e);
+            }
+            continue;
+        }
+        wheel(whole > 0 ? 1.0f : -1.0f);
+    }
+}
+
+// The character of a key for the game's commands, which tell capitals from small letters. SDL gives the keys of a keyboard
+// of other letters (Russian, Greek) the Latin ones by their place.
+void GameInput::type(const SDL_Event& e) {
+    if (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) return;
+    const bool shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;
+    char32_t c = 0;
+    if (e.key.key >= SDLK_A && e.key.key <= SDLK_Z) {
+        c = e.key.key - (shift ? 32u : 0u);
+    } else {
+        const SDL_Keycode made = SDL_GetKeyFromScancode(e.key.scancode, shift ? SDL_KMOD_SHIFT : SDL_KMOD_NONE, false);
+        if (e.key.scancode >= SDL_SCANCODE_A && e.key.scancode <= SDL_SCANCODE_Z && made >= 0x250 && !(made & SDLK_SCANCODE_MASK))
+            c = char32_t((shift ? 'A' : 'a') + (e.key.scancode - SDL_SCANCODE_A));
+        else if (made >= 0x20 && made < 0x7F) c = made;
+        else if (e.key.scancode == SDL_SCANCODE_KP_PLUS) c = '+';
+        else if (e.key.scancode == SDL_SCANCODE_KP_MINUS) c = '-';
+    }
+    if (!c) return;
+    GameEvent text;
+    text.kind = GameEvent::Kind::Text, text.text = c;
+    events_.push_back(text);
 }
 
 bool GameInput::letter(uint16_t press, bool down, bool repeat) {
@@ -312,6 +490,13 @@ void GameInput::on_event(const SDL_Event& e) {
             const SDL_Scancode s = e.key.scancode;
             if (s <= SDL_SCANCODE_UNKNOWN || s >= SDL_SCANCODE_COUNT) return;
             const uint16_t press = uint16_t(s);
+            const bool plain = !(e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI));
+            if (!e.key.repeat && bounced(press, e.type == SDL_EVENT_KEY_DOWN, e.key.timestamp / 1'000'000)) return;
+            if (e.key.repeat && ignored_[press]) return;
+            if (e.type == SDL_EVENT_KEY_UP || plain)
+                if (own(press, e.type == SDL_EVENT_KEY_DOWN, e.key.repeat, (e.key.mod & SDL_KMOD_SHIFT) != 0)) return;
+            // (The game's letters are made here or by the system: with its own Caps Lock on too, those of a controller were capitals.)
+            if (s == SDL_SCANCODE_CAPSLOCK) return;
             if (letter(press, e.type == SDL_EVENT_KEY_DOWN && !(e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)), e.key.repeat)) return;
             if (e.type == SDL_EVENT_KEY_UP) return set(kPlayer, press, false);
             // (With Cmd or the Windows key it is the system's: a Mac's Cmd+Shift+3 and Cmd+H come here too, and the game
@@ -319,14 +504,20 @@ void GameInput::on_event(const SDL_Event& e) {
             if ((e.key.mod & SDL_KMOD_GUI) && s != SDL_SCANCODE_LGUI && s != SDL_SCANCODE_RGUI) return;
             // (Alt+Enter and F11 are the window's: full screen.)
             if ((s == SDL_SCANCODE_F11 && !(e.key.mod & SDL_KMOD_SHIFT)) || ((s == SDL_SCANCODE_RETURN || s == SDL_SCANCODE_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT))) return;
-            if (!e.key.repeat) return set(kPlayer, press, true);
-            if (!by_[kPlayer][press]) return;  // held since the menu was up: none of the game's
+            if (!e.key.repeat) {
+                set(kPlayer, press, true);
+                if (!typing_) type(e);
+                return;
+            }
+            if (!by_[kPlayer][press] || latches(press)) return;  // held since the menu was up, or going on by itself: none of the game's
             GameEvent again;
             again.press = press, again.down = again.repeat = true, again.x = x_, again.y = y_;
             events_.push_back(again);
+            if (!typing_) type(e);
             return;
         }
         case SDL_EVENT_TEXT_INPUT:
+            if (!typing_) return;  // (made from the keys: type)
             if (std::ranges::any_of(lettered_, [](uint16_t k) { return k != kPressNone; })) return;  // (typed by a letter that is the number pad's)
             for (const char* p = e.text.text; p;) {
                 const Uint32 c = SDL_StepUTF8(&p, nullptr);
@@ -349,7 +540,20 @@ void GameInput::on_event(const SDL_Event& e) {
             aimed_ = false;
             if (const float x = across(e.button.x), y = along(e.button.y); std::clamp(x, 0.0f, 1.0f) != x_ || std::clamp(y, 0.0f, 1.0f) != y_)
                 point(x, y, 0, 0);
-            return set(kPlayer, kButtons[e.button.button], e.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+            const uint16_t press = kButtons[e.button.button];
+            const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            if (bounced(press, down, e.button.timestamp / 1'000'000) || own(press, down, false, false)) return;
+            return set(kPlayer, press, down);
+        }
+        case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+            if (e.gsensor.sensor == SDL_SENSOR_GYRO) turned(e.gsensor.data[0], e.gsensor.data[1], e.gsensor.sensor_timestamp);
+            else if (e.gsensor.sensor == SDL_SENSOR_ACCEL) tilt_ = -e.gsensor.data[0] / SDL_STANDARD_GRAVITY;
+            return;
+        // (A phone's own has its axes by the phone held upright, however it is held.)
+        case SDL_EVENT_SENSOR_UPDATE: {
+            const SDL_DisplayOrientation held = SDL_GetCurrentDisplayOrientation(SDL_GetPrimaryDisplay());
+            tilt_ = (held == SDL_ORIENTATION_LANDSCAPE ? e.sensor.data[1] : held == SDL_ORIENTATION_LANDSCAPE_FLIPPED ? -e.sensor.data[1] : -e.sensor.data[0]) / SDL_STANDARD_GRAVITY;
+            return;
         }
         // A controller's touchpad moves the pointer as a laptop's does, and is its left button pressed down.
         case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
@@ -375,6 +579,7 @@ void GameInput::on_event(const SDL_Event& e) {
 
 void GameInput::touch(const PictureTouch& t) {
     using Kind = PictureTouch::Kind;
+    if (place_.w > 0 && place_.h > 0 && swipe(t, (t.x - place_.x) / place_.w, (t.y - place_.y) / place_.h)) return;
     if (t.kind == Kind::Up) {
         finger_ends_ = true;
         if (finger_press_ && !finger_new_ && finger_left_ <= 0) set(kFinger, std::exchange(finger_press_, kPressNone), false);
@@ -401,11 +606,99 @@ void GameInput::touch(const PictureTouch& t) {
     finger_left_ = 0.08f, finger_new_ = true, finger_ends_ = t.kind == Kind::Tap;
 }
 
+// It was no swipe: the button goes down where the finger landed.
+void GameInput::press_swiped() {
+    swipe_ = Swipe::None;
+    point(swipe_x_, swipe_y_, (swipe_x_ - x_) * place_.game_width, (swipe_y_ - y_) * place_.game_height);
+    finger_press_ = kPressMouseLeft, finger_left_ = 0.08f, finger_new_ = true, finger_ends_ = false;
+    set(kFinger, finger_press_, true);
+}
+// In menus and on pages a finger drawn up or down is the wheel, and one drawn across a page that the wheel scrolls turns it. True: it was that, and
+// not the mouse's button held, which it is where it stays in its place.
+bool GameInput::swipe(const PictureTouch& t, float x, float y) {
+    using Kind = PictureTouch::Kind;
+    if (t.kind == Kind::Left && scene_ == Scene::Screens && !typing_ && x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+        swipe_ = Swipe::Waits, swipe_x_ = x, swipe_y_ = y, swipe_wait_ = 0.12f;
+        return true;
+    }
+    if (swipe_ == Swipe::None) return false;
+    if (t.kind == Kind::Move) {
+        constexpr float kNotch = 0.06f, kPage = 0.15f;
+        if (const float notches = std::trunc((y - swipe_y_) / kNotch); notches != 0 && swipe_ != Swipe::Done) {
+            swipe_y_ += notches * kNotch, swipe_ = Swipe::Turns;
+            turn_wheel(notches);
+        } else if (swipe_ == Swipe::Waits && !over_page_ && std::abs(x - swipe_x_) > 0.03f) {  // (a slider drawn along)
+            press_swiped();
+            return false;
+        } else if (swipe_ == Swipe::Waits && std::abs(x - swipe_x_) > kPage) {
+            swipe_ = Swipe::Done;
+            const uint16_t page = x > swipe_x_ ? kPressMouseX1 : kPressMouseX2;  // (as a page is turned: the one before comes from the left)
+            set(kFinger, page, true), set(kFinger, page, false);
+        }
+        swipe_wait_ = 0;
+        return true;
+    }
+    const bool tapped = std::exchange(swipe_, Swipe::None) == Swipe::Waits && t.kind == Kind::Up;
+    // (Drawn a little, and to nothing: it was meant for what it began on.)
+    if (tapped) touch({Kind::Tap, place_.x + swipe_x_ * place_.w, place_.y + swipe_y_ * place_.h});
+    return t.kind == Kind::Up;
+}
+
+// The left button held and drawn on: at sea and in a ship battle the game sets a course for a click on the water, so it is
+// given one after the other. Where a captain sneaks it knows no mouse at all: there the keys are pressed that bring him to
+// the pointer. He stands in the picture's middle, a little below it, and the view turns with him.
+void GameInput::follow_pointer(float seconds) {
+    const bool held = ways_.follow_pointer && down_[kPressMouseLeft];
+    if (held && (scene_ == Scene::Sailing || scene_ == Scene::Battle)) {
+        course_wait_ -= seconds;
+        if (course_wait_ > 0 || !over_world_ || std::hypot(x_ - course_x_, y_ - course_y_) < 0.02f) return;
+        for (const bool down : {false, true}) {
+            GameEvent e;
+            e.kind = GameEvent::Kind::Button, e.press = kPressMouseLeft, e.down = down, e.x = x_, e.y = y_;
+            events_.push_back(e);
+        }
+        course_x_ = x_, course_y_ = y_, course_wait_ = 0.15f;
+        return;
+    }
+    bool ahead = false, left = false, right = false;
+    if (held && scene_ == Scene::Sneaking) {
+        constexpr float kMiddle = 0.5f, kStands = 0.64f;
+        const float across = (x_ - kMiddle) * (place_.h > 0 ? place_.w / place_.h : 4.0f / 3.0f), up = (kStands - y_) * 1.4f;  // (seen from above, aslant)
+        if (std::hypot(across, up) > 0.06f) {
+            const float off = std::atan2(across, up);  // from straight ahead, right positive
+            const float enough = by_[kWalk][SDL_SCANCODE_KP_4] || by_[kWalk][SDL_SCANCODE_KP_6] ? 0.12f : 0.3f;
+            right = off > enough, left = off < -enough, ahead = std::abs(off) < 1.2f;
+        }
+    }
+    for (const auto& [press, on] : {std::pair{uint16_t(SDL_SCANCODE_KP_8), ahead}, std::pair{uint16_t(SDL_SCANCODE_KP_4), left}, std::pair{uint16_t(SDL_SCANCODE_KP_6), right}})
+        if (by_[kWalk][press] != on) set(kWalk, press, on);
+}
+
+// A controller turned in the hand, in radians a second: up and down round its own axis from left to right, and round the upright one.
+void GameInput::turned(float x, float y, uint64_t at) {
+    const uint64_t since = at - std::min(std::exchange(turned_at_, at), at);
+    if (ways_.gyro == Ways::Gyro::Off || (ways_.gyro == Ways::Gyro::Screens && scene_ != Scene::Screens && scene_ != Scene::Land)) return;
+    const float seconds = float(double(since) / 1e9);
+    if (seconds <= 0 || seconds > 0.1f || std::hypot(x, y) < 0.035f) return;  // (one that lies still trembles a little)
+    const float way = 1.2f * seconds * float(speed_) / 100.0f;  // of the picture's height
+    const float dx = -y * way * place_.game_height, dy = -x * way * place_.game_height;
+    aimed_ = true;
+    point(x_ + dx / std::max(place_.game_width, 1.0f), y_ + dy / std::max(place_.game_height, 1.0f), dx, dy);
+}
+
+// (Let go a little straighter than it began.)
+void GameInput::steer_by_tilt() {
+    const bool on = ways_.tilt && (scene_ == Scene::Sailing || scene_ == Scene::Battle);
+    for (const auto& [press, lean] : {std::pair{uint16_t(SDL_SCANCODE_KP_4), -tilt_}, std::pair{uint16_t(SDL_SCANCODE_KP_6), tilt_}})
+        if (const bool over = on && lean > (by_[kTilt][press] ? 0.15f : 0.25f); over != by_[kTilt][press]) set(kTilt, press, over);
+}
+
 PadState GameInput::all_ports(const Input& input) {
     PadState all;
     for (uint32_t port = 0; port < Input::kPorts; ++port) {
         const PadState s = input.state(port);
         all.buttons |= s.buttons;
+        all.extras |= s.extras;
         for (int i = 0; i < 8; ++i) all.analog[i] = std::max(all.analog[i], s.analog[i]);
         for (int i = 0; i < 4; ++i)
             if (std::abs(int(s.thumbs[i])) > std::abs(int(all.thumbs[i]))) all.thumbs[i] = s.thumbs[i];
@@ -457,15 +750,22 @@ void GameInput::come_again(const std::bitset<kPressCount>& wanted, float seconds
     if (scene_ == Scene::Screens || scene_ == Scene::Land)
         for (const uint16_t press : kTheirs)
             if (press != SDL_SCANCODE_KP_5 && wanted[press]) held = press;
-    if (std::exchange(again_, held) != held || held == kPressNone) {
-        again_wait_ = 0.45f;
-        return;
-    }
-    if ((again_wait_ -= seconds) > 0) return;
-    again_wait_ = scene_ == Scene::Land ? 0.3f : 0.12f;
-    GameEvent e;
-    e.press = held, e.down = e.repeat = true, e.keyboard = false, e.x = x_, e.y = y_;
-    events_.push_back(e);
+    const auto once_more = [&](uint16_t press) {
+        GameEvent e;
+        e.press = press, e.down = e.repeat = true, e.keyboard = false, e.x = x_, e.y = y_;
+        events_.push_back(e);
+    };
+    if (std::exchange(again_, held) != held || held == kPressNone) again_wait_ = 0.45f;
+    else if ((again_wait_ -= seconds) <= 0) again_wait_ = scene_ == Scene::Land ? 0.3f : 0.12f, once_more(held);
+    // A blow or a broadside, if the player wants to hold the button for it: the keyboard's own way for its keys.
+    uint16_t strike = kPressNone;
+    if (ways_.again)
+        for (const SDL_Scancode blow : {SDL_SCANCODE_KP_1, SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_5, SDL_SCANCODE_KP_7, SDL_SCANCODE_SPACE, SDL_SCANCODE_F})
+            if (wanted[blow] && ((scene_ == Scene::Duel && blow != SDL_SCANCODE_SPACE && blow != SDL_SCANCODE_F) ||
+                                  (scene_ == Scene::Battle && (blow == SDL_SCANCODE_KP_5 || blow == SDL_SCANCODE_SPACE)) ||
+                                  (scene_ == Scene::Land && blow == SDL_SCANCODE_F))) strike = uint16_t(blow);
+    if (std::exchange(strike_, strike) != strike || strike == kPressNone) strike_wait_ = 0.35f;
+    else if ((strike_wait_ -= seconds) <= 0) strike_wait_ = 0.25f, once_more(strike);
 }
 
 void GameInput::update(const PadState& pad, float seconds) {
@@ -475,18 +775,51 @@ void GameInput::update(const PadState& pad, float seconds) {
         finger_left_ -= seconds;
         if (!std::exchange(finger_new_, false) && finger_ends_ && finger_left_ <= 0) set(kFinger, std::exchange(finger_press_, kPressNone), false);
     }
+    for (auto& [press, left] : taps_)
+        if ((left -= seconds) <= 0) set(kTap, press, false);
+    std::erase_if(taps_, [](const auto& t) { return t.second <= 0; });
+    if (swipe_ == Swipe::Waits && swipe_wait_ > 0 && (swipe_wait_ -= seconds) <= 0) {  // (it rests where it is: the button held)
+        press_swiped();
+    }
+    follow_pointer(seconds);
+    steer_by_tilt();
     std::bitset<kPressCount> wanted;
+    // Back held at sea: the buttons are others then, and it is itself only when let go again with none of them pressed.
+    const bool layer = ways_.back_layer && follows_ && scene_ == Scene::Sailing && usual_[kCtlBack];
+    const bool back = layer && control_push(pad, kCtlBack) >= 0.5f;
+    if (back) {
+        if (!pushed_[kCtlBack]) back_used_ = false, back_held_ = 0;
+        back_held_ += seconds;
+    } else if (layer && pushed_[kCtlBack] && !std::exchange(back_used_, true) && back_held_ < 0.6f) {
+        for (size_t k = 0; k < kSceneActionCount; ++k)
+            if (std::string_view(kSceneActions[k].name) == "sail_telescope") tap(uint16_t(k));
+    }
+    for (size_t k = 0; k < extra_presses_.size(); ++k)
+        if ((extra_pushed_[k] = (pad.extras >> k & 1) != 0))
+            for (const uint16_t press : extra_presses_[k])
+                if (!pointer_press(press)) wanted.set(press);
     float right = 0, down = 0;
     for (uint32_t c = 0; c < kControlCount; ++c) {
         const float push = control_push(pad, Control(c));
         // Pressed past half way, let go below three eighths: one resting at the line doesn't chatter.
         const bool was = pushed_[c];
-        pushed_[c] = push >= (was ? 0.375f : 0.5f);
+        const float line = c == kCtlLeftTrigger || c == kCtlRightTrigger ? float(ways_.trigger_point) / 100.0f : 0.5f;
+        pushed_[c] = push >= (was ? 0.75f * line : line);
         // (What it presses is settled as it is pushed: a button still held as the next scene begins isn't pressed there.)
         const std::vector<uint16_t>& own = presses_of(c);
         if (pushed_[c] && !was) {
             if (scene_ == Scene::Screens && steers(c)) aimed_ = false;
             holding_[c] = own;
+            if (layer && c == kCtlBack) {
+                holding_[c].clear();
+            } else if (back) {
+                if (const auto* const second = std::ranges::find(kSecond, Control(c), &Second::control); second != std::end(kSecond)) {
+                    holding_[c].clear();
+                    for (const uint16_t press : second->presses)
+                        if (press) holding_[c].push_back(press);
+                    back_used_ = true;
+                }
+            }
         } else if (!pushed_[c]) {
             holding_[c].clear();
         }
@@ -504,6 +837,8 @@ void GameInput::update(const PadState& pad, float seconds) {
     }
     hold_helm(pad);
     if (follows_ && usual_ways_ && scene_ == Scene::Land) wanted.set(eight_ways(pad, seconds));
+    // (Shift before the letter it makes a capital, and after it.)
+    if (wanted[SDL_SCANCODE_LSHIFT] && !by_[kController][SDL_SCANCODE_LSHIFT]) set(kController, SDL_SCANCODE_LSHIFT, true);
     for (uint16_t press = 1; press < kPressWheelUp; ++press)
         if (wanted[press] != by_[kController][press]) set(kController, press, wanted[press]);
     come_again(wanted, seconds);
@@ -545,8 +880,10 @@ void GameInput::let_go() {
     finger_press_ = kPressNone;
     wheel_wait_ = {};
     lettered_.fill(kPressNone);
+    own_held_.clear(), taps_.clear(), ignored_.reset(), let_go_at_.clear();
+    swipe_ = Swipe::None, back_used_ = true;
     helm_ = 0, way_ = way_next_ = again_ = kPressNone;
-    for (uint8_t source : {kPlayer, kController, kFinger, kLetter, kTouchpad})
+    for (uint8_t source : {kPlayer, kController, kFinger, kLetter, kTouchpad, kOwn, kLatch, kWalk, kTilt, kTap})
         for (uint16_t press = 1; press < kPressWheelUp; ++press)
             if (by_[source][press]) set(Source(source), press, false);
 }

@@ -64,22 +64,40 @@ MoltenVK, Vulkan over Apple's Metal.
 Controls
 --------
 The keyboard and the mouse play as in the original game, with the keys of
-its own KeyMap.ini: the numeric keypad above all.
+its own KeyMap.ini: the numeric keypad above all. Without a keypad the
+digits 1 to 9 are its keys, and in a sword fight, a dance and a town to
+sneak through so are Q W E, A S D and Z X C. Settings menu, Controls, "My
+own keys in each part of the game" gives any action more keys, mouse
+buttons or the wheel; there are ready sets for W A S D and for one hand.
 
 A controller SDL knows (Xbox, PlayStation, Switch, generic) presses those
 keys and moves the pointer:
 
-  Controller              Presses
-  left stick, D-pad       keypad 8 2 4 6 (up, down, left, right)
+  Everywhere
+  left stick, D-pad       the ship, the steps, the way; a menu's lines
   right stick             the mouse pointer
-  A, B                    keypad 5 and F, Escape
-  X, Y                    keypad 7, keypad 9
-  shoulder buttons        keypad 1 (left), keypad 3 (right)
   right, left trigger     left and right mouse button
-  Start, Back             Enter, Tab
-  stick clicks            left Shift (left), V (right)
+  B                       Escape: back
+  Start                   pause; Enter in menus
 
-Each of them can press something else: settings menu, Controls.
+  Its other buttons follow the scene (LB, RB: the shoulder buttons):
+
+                 A        X           Y         LB          RB
+  Sailing        attack   pause       view      status      map
+  Ship battle    fire     chain shot  view      grape shot  round shot
+  Sword fight    parry    chop        thrust    slash       taunt
+  Dance                   a turn      a turn    a turn      a turn
+  Land battle    fire     rest        view      next unit   next target
+  Sneaking       run
+  Menus          Enter    page back   page on   scroll up   scroll down
+
+  At sea, Back is the telescope. At sea and in ship battles a click of the
+  left stick moves the view further off, one of the right stick nearer.
+
+Each of them can press something else, and "The buttons follow the scene"
+can be turned off: settings menu, Controls. Paddles, a touchpad's click, a
+second use of four buttons while Back is held at sea, and steering or
+pointing by moving the controller are set there too, all off at first.
 
 F1, Cmd with a comma (F1 is the screen's brightness on many keyboards), or
 Back and Start together on a controller: the settings menu, in

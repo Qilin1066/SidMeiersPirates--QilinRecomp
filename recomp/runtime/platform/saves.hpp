@@ -63,6 +63,8 @@ std::vector<Save> list(const std::vector<File>& files);
 // is tested) or has a password.
 std::string pack(const std::vector<File>& files);
 std::optional<std::vector<File>> unpack(std::string_view archive, std::string* error);
+// Any .zip whole: every file by its path there, those with a name no system takes left out.
+std::optional<std::vector<File>> unzip(std::string_view archive, std::string* error);
 // The saves in a file pack made, a save by itself, a folder of saves, or another data folder.
 std::optional<std::vector<File>> open(const std::filesystem::path& source, std::string* error);
 

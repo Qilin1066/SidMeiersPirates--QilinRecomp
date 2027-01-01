@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "captains_book.hpp"
 #include "gfx.hpp"
 #include "settings.hpp"
 
@@ -74,11 +75,26 @@ struct GameHooks {
     std::function<std::string()> hint;
     // The same crew's prospects, a line each; empty without a career.
     std::function<std::vector<std::string>()> crew;
-    // What the merchants' wares cost where the captain has been: six to a town, its name and the five prices.
-    std::function<std::vector<std::string>()> prices;
+    // What the captain knows of the world and has done in it; a course set for one of its ports (-1: none).
+    std::function<const CaptainsBook&()> book;
+    std::function<void(int32_t place)> course;
+    // What the player wants to be told after so many months at sea, and what of it is still to come.
+    struct Reminder {
+        int32_t months = 0;  // from now
+        std::string text;
+    };
+    std::function<void(int32_t months, const std::string& text)> remind;
+    std::function<std::vector<Reminder>()> reminders;
+    std::function<void(size_t which)> forget;
+    // At the merchant's: what the known ports pay, in English; and all of the good under the pointer traded (false: not there).
+    std::function<std::string()> trade_hint;
+    std::function<bool()> trade_all;
     // The messages the game has shown this captain at sea, the newest last, each with its month.
     std::function<const std::vector<std::string>&()> sea_log;
     std::function<const std::vector<std::string>&()> talk_log;  // and what the captain was told in taverns and elsewhere
+    // The game's own texts in other words: the files with them read again; and each text it shows written down for one.
+    std::function<void()> reload_texts;
+    std::function<void(bool on)> list_texts;
     // The game drives a controller's motors (in its ship battles: win::motors).
     bool rumble = false;
 };

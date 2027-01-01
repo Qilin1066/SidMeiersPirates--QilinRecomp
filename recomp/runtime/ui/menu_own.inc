@@ -1,5 +1,5 @@
 // Parts of the settings menu that only this project has: an option put back by itself, the player's own sets of
-// settings, the window's size, the saves at a glance, what the frame times show. Included by menu.cpp, in its namespace.
+// settings, the window's size, what the frame times show. Included by menu.cpp, in its namespace.
 
 // --------------------------------------------------- one option back to its default
 const platform::Settings& Menu::usual() {
@@ -7,7 +7,7 @@ const platform::Settings& Menu::usual() {
     return all;
 }
 bool Menu::wants_reset() const {
-    if (nav_busy_) return false;
+    if (nav_busy_ || indexing_) return false;
     return ImGui::IsItemClicked(ImGuiMouseButton_Right) ||
            (ImGui::IsItemFocused() && (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)));
 }
@@ -23,12 +23,16 @@ void Menu::resets(T platform::Settings::*... of) {
     }
     mark_changed();
 }
-void Menu::mark_changed() const {
+void Menu::mark_changed() {
+    if (indexing_) {
+        if (!index_.empty()) index_.back().changed = true;
+        return;
+    }
     const ImVec2 least = ImGui::GetItemRectMin(), most = ImGui::GetItemRectMax();
     const float x = ImGui::GetCursorScreenPos().x, pad = ImGui::GetStyle().WindowPadding.x;
     ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x - 0.5f * pad, least.y), ImVec2(x - 0.2f * pad, most.y), IM_COL32(255, 217, 102, 255));
     if (!finger_menu_ && !::ImGui::GetCurrentContext()->NavHighlightItemUnderNav && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-        ImGui::SetTooltip("Not at its default: a right-click or Delete puts it back.");
+        ImGui::SetTooltip("%s", (help_ + (help_.empty() ? "" : " ") + "Not at its default: a right-click or Delete puts it back.").c_str());
 }
 void Menu::reset_help() {
     dim(finger_menu_ ? "(a yellow bar at an option's left: it isn't at its default)"
@@ -175,35 +179,4 @@ void Menu::controller_news(const SDL_Event& e) {
     } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED && !s_.auto_pause && !touch_device_) {
         banner("A controller is gone.", "controller");  // (with auto_pause the menu opens instead)
     }
-}
-
-// --------------------------------------------------------------------- saves
-void Menu::saves_list() {
-    if (saves_.empty()) return;
-    const std::string head = (saves_.size() == 1 ? std::string("1 saved game") : std::to_string(saves_.size()) + " saved games") + "##saves";
-    if (ImGui::TreeNode(head.c_str())) {
-        for (const platform::saves::Listed& each : saves_) {
-            ::ImGui::Bullet();
-            if (!each.damage.empty()) {
-                warn(each.name + " (" + each.when + "): damaged, " + each.damage + ". An earlier state of it may be in the list below.");
-                continue;
-            }
-            std::string line = each.name + " (" + each.when + ")";
-            for (const std::string* part : {&each.title.captain, &each.title.place, &each.title.date})
-                if (!part->empty()) line += (part == &each.title.captain ? ": " : ", ") + *part;
-            ::ImGui::TextWrapped("%s", line.c_str());
-        }
-        ImGui::TreePop();
-    }
-    if (ImGui::Button("Back up the saves now")) {
-        std::vector<platform::saves::File> files;
-        std::string why;
-        std::filesystem::path made;
-        if (!platform::saves::collect(platform::saves::game_folder(folder_), files, &why) ||
-            !platform::saves::back_up(platform::saves::backup_folder(folder_), files, platform::saves::kKeepBackups, &made, &why))
-            saves_note_ = "The saves couldn't be copied to save-backups: " + why;
-        else if (made.empty()) saves_note_ = "The newest backup in save-backups has them as they are already.";
-        else saves_note_ = "The saves are in " + qilin::utf8_path(made.filename()) + " in save-backups, in the data folder.";
-    }
-    if (!saves_note_.empty()) warn(saves_note_);
 }

@@ -26,6 +26,7 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -97,6 +98,27 @@ public:
     // wherever the game is played, and the letters Q W E, A S D and Z X C in a duel, a dance and a town to sneak
     // through, where it has no use for them.
     void set_follows_scene(bool controls, bool letters);
+    // The player's own keys for what is done in each scene (scene_actions.hpp; Settings::own_keys), as names.
+    void set_own_keys(const std::map<std::string, std::vector<std::string>>& keys);
+    // How keys, buttons and the pointer are taken, of Settings: each at its default as the game has it.
+    struct Ways {
+        bool taps_hold = false;        // steering and running go on from one press to the next
+        bool again = false;            // a button held strikes and fires again and again
+        uint32_t bounce = 0;           // ms: a key or mouse button that comes again sooner isn't a press
+        bool follow_pointer = false;   // the left button held: the ship follows the pointer, the sneaking captain walks to it
+        bool wheel_chooses = true;     // in menus the wheel goes up and down
+        uint32_t trigger_point = 50;   // percent: how far a trigger is a press
+        bool back_layer = false;       // Back held gives other buttons a second meaning at sea
+        enum class Gyro : uint8_t { Off, Screens, Always } gyro = Gyro::Off;  // a controller turned moves the pointer
+        bool tilt = false;             // ... and tilted steers the ship
+    };
+    void set_ways(const Ways& ways);
+    void set_extra_keys(const std::vector<std::string> (&names)[kPadInputCount - kExtraPaddle1]);  // the paddles', the touchpad's, the share button's
+    // A name is being typed: the characters come as the keyboard makes them (Text). Else the game's letters are made here
+    // from the keys: as they are printed, or by their place on a keyboard of other letters, whatever Caps Lock says.
+    void set_typing(bool on) { typing_ = on; }
+    // What the pointer is over, as the game has it: the world itself at sea, and a page that the wheel scrolls.
+    void set_pointer_over(bool world, bool page) { over_world_ = world, over_page_ = page; }
     void set_stick_helm(bool on) { stick_helm_ = on; }  // the left stick is the helm at sea (helm), not two keys
     // A controller's touchpad pressed is a click (not where the player has made it one of the controls).
     void set_touchpad_clicks(bool on) { touchpad_clicks_ = on; }
@@ -105,6 +127,7 @@ public:
     // What a control does in that scene, in a word or two of English (of the menu's phrases); nullptr where there is
     // nothing to say, or the player has given it something else to press.
     const char* does(Scene scene, Control control) const;
+    const char* second(Control control) const;  // the same for a button pressed while Back is held, at sea
     // The helm, -1 (hard to port) to 1, in halves as the game takes it: at sea and in a battle a stick pushed half way
     // turns the ship gently, which no key can. Its own steering by keys is left out then.
     float helm() const { return helm_; }
@@ -134,7 +157,7 @@ public:
     float y() const { return y_; }
 
 private:
-    enum Source : uint8_t { kPlayer, kController, kScript, kFinger, kLetter, kTouchpad, kSources };
+    enum Source : uint8_t { kPlayer, kController, kScript, kFinger, kLetter, kTouchpad, kOwn, kLatch, kWalk, kTilt, kTap, kSources };
     void set(Source source, uint16_t press, bool down);
     void point(float x, float y, float dx, float dy);
     void wheel(float notches);
@@ -144,6 +167,18 @@ private:
     uint16_t eight_ways(const PadState& pad, float seconds);
     void hold_helm(const PadState& pad);
     void come_again(const std::bitset<kPressCount>& wanted, float seconds);
+    bool own(uint16_t press, bool down, bool repeat, bool shift);  // one the player has given something to do in this scene
+    void act(size_t action, bool down);
+    bool bounced(uint16_t press, bool down, uint64_t at);
+    bool latches(uint16_t press) const;
+    void let_latches_go();
+    void tap(uint16_t press);
+    void type(const SDL_Event& e);
+    void follow_pointer(float seconds);
+    void turned(float x, float y, uint64_t at);
+    void steer_by_tilt();
+    bool swipe(const PictureTouch& t, float x, float y);
+    void press_swiped();
 
     Place place_;
     std::array<std::vector<uint16_t>, kControlCount> presses_;
@@ -178,6 +213,26 @@ private:
     bool finger_new_ = false, finger_ends_ = false;
     float x_ = 0.5f, y_ = 0.5f;
     std::vector<GameEvent> events_;
+
+    Ways ways_;
+    bool typing_ = true, over_world_ = false, over_page_ = false;
+    // By scene: a key and the action (of kSceneActions) it is for. And which action each key held now does.
+    std::array<std::vector<std::pair<uint16_t, uint16_t>>, size_t(Scene::Count)> own_;
+    std::map<uint16_t, std::vector<uint16_t>> own_held_;
+    std::array<std::vector<uint16_t>, kPadInputCount - kExtraPaddle1> extra_presses_;
+    std::bitset<kPadInputCount - kExtraPaddle1> extra_pushed_;
+    std::map<uint16_t, uint64_t> let_go_at_;  // bounced: when each key went up, in ms
+    std::bitset<kPressCount> ignored_;        // ... and those whose press wasn't one
+    std::vector<std::pair<uint16_t, float>> taps_;  // keys pressed for a moment, and how much of it is left
+    float strike_wait_ = 0;
+    uint16_t strike_ = kPressNone;
+    float course_x_ = 0, course_y_ = 0, course_wait_ = 0;  // where the ship was last sent by the pointer
+    bool back_used_ = false;
+    float back_held_ = 0;
+    uint64_t turned_at_ = 0;
+    float tilt_ = 0;                          // right positive, 1: on its side
+    enum class Swipe : uint8_t { None, Waits, Turns, Done } swipe_ = Swipe::None;
+    float swipe_x_ = 0, swipe_y_ = 0, swipe_wait_ = 0;
 };
 
 // How far a control is pushed, 0 to 1.

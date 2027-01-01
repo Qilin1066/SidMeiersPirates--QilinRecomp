@@ -36,13 +36,17 @@
 #include "cursor_timer.hpp"
 #include "earlier_saves.hpp"
 #include "ios_texts.hpp"
+#include "save_shelf.hpp"
 #include "saves.hpp"
 #include "file_store.hpp"
 #include "file_worker.hpp"
 #include "input.hpp"
 #include "linux_pads.hpp"
+#include "mods.hpp"
 #include "pause_rest.hpp"
 #include "quick_presses.hpp"
+#include "speech.hpp"
+#include "text_table.hpp"
 #include "wheel.hpp"
 #include "window_place.hpp"
 #include "path.hpp"
@@ -1066,6 +1070,93 @@ int main() {
         CHECK(S::saving_rate(R::Original, 0) == R::Original && S::saving_rate(R::Display, 0) == R::Sixty && S::saving_rate(R::Unlimited, 0) == R::Sixty);
         CHECK(S::picture_rate(R::Sixty, 0, false) == 60 && S::picture_rate(R::Display, 0, true) == 0 && S::picture_rate(R::Original, 0, true) == 120);
         CHECK(S::saving_rate(R::Limit, 40) == R::Limit && S::saving_rate(R::Limit, 90) == R::Sixty && S::picture_rate(R::Limit, 90, false) == 90);
+    }
+    // The player's mods (mods.hpp): where their files go, who wins, and a start after one that stopped.
+    {
+        const fs::path data = root / "mods-data", game = root / "mods-game", mine = mods::folder(data);
+        const auto put = [](const fs::path& file, const std::string& bytes) {
+            fs::create_directories(file.parent_path());
+            CHECK(atomic_write(file, bytes));
+        };
+        std::string dds(128, '\0');
+        dds.replace(0, 4, "DDS "), dds.replace(84, 4, "DXT5");
+        const auto archive = [](const std::string& name, const std::string& bytes) {
+            std::string out;
+            const auto number = [&out](uint32_t v) {
+                for (int k = 0; k < 4; ++k) out += char(v >> (8 * k));
+            };
+            number(2), number(1), number(uint32_t(name.size()));
+            for (const char ch : name) out += char(ch + 1);
+            while (out.size() % 4) out += '\0';
+            number(0), number(0), number(uint32_t(bytes.size())), number(uint32_t(out.size() + 4));
+            return out + bytes;
+        };
+        put(game / "Assets" / "Art.fpk", archive("sail.dds", dds));
+        put(game / "Assets" / "Shaders" / "sea.ini", "calm");
+        put(mine / "one" / "sails" / "Sail.dds", dds), put(mine / "one" / "Sea.ini", "rough"), put(mine / "one" / "setup.exe", "MZ");
+        put(mine / "two" / "sail.dds", dds), put(mine / "two" / "flag.dds", "no picture"), put(mine / "two" / "mod.ini", "name = Two\nversion=1.1\n");
+        put(mine / "three" / "new.fpk", archive("map.dds", dds));
+        mods::Found found = mods::look(data, game);
+        CHECK(found.mods.size() == 3 && found.loose.empty());
+        auto layer = mods::arrange(found.mods);
+        CHECK(layer.size() == 3 && layer.contains("custom\\sail.dds") && layer.contains("assets\\shaders\\sea.ini") && layer.contains("custom\\map.dds"));
+        CHECK(layer["custom\\map.dds"].at == 36 && layer["custom\\map.dds"].size == 128);
+        const auto& two = *std::ranges::find(found.mods, "two", &mods::Mod::name);
+        CHECK(two.title == "Two" && two.version == "1.1" && two.faults.size() == 1 && two.lost.size() == 1 && two.lost[0].to == "one");
+        CHECK(found.mods[0].name == "one" && found.mods[0].faults.size() == 1);
+        std::swap(found.mods[0], *std::ranges::find(found.mods, "two", &mods::Mod::name));  // (two wins now)
+        std::ranges::find(found.mods, "three", &mods::Mod::name)->on = false;
+        CHECK(mods::keep(data, found) && !mods::stopped_with_mods(data));
+        CHECK(mods::begin(data, game, false).empty() && mods::running() == (std::vector<std::string>{"two", "one"}) && mods::layer().size() == 2);
+        CHECK(mods::layer().at("custom\\sail.dds").file.parent_path().filename() == "two");
+        put(data / "starting.txt", "");
+        CHECK(mods::stopped_with_mods(data) && !mods::begin(data, game, true).empty() && mods::layer().empty() && mods::look(data, game).paused);
+        CHECK(!mods::stopped_with_mods(data) && mods::begin(data, game, false).empty() && mods::running().empty());
+        found.paused = false;
+        CHECK(mods::keep(data, found) && mods::begin(data, game, false).empty() && mods::running().size() == 2);
+        mods::end_well();
+        CHECK(!mods::stopped_with_mods(data));
+        std::string why;
+        CHECK(!mods::take_in(data, game / "Assets" / "Shaders" / "none", &why) && !why.empty());
+        CHECK(mods::take_in(data, mine / "two" / "sail.dds", &why) == "sail" && mods::take_in(data, mine / "one", &why) == "one (2)");
+        CHECK(mods::remove(data, "one") && mods::look(data, game).mods.size() == 4);
+
+        // The names and notes of the player's own, copies, and saves taken away and back (save_shelf.hpp).
+        const fs::path saved = saves::game_folder(data);
+        put(saved / "Nevis.pirates_savegame", "a");
+        CHECK(saves::keep_note(data, "Nevis", "Before the siege", "one\ntwo\\three"));
+        saves::made_with(data, "Nevis", {"two"});
+        CHECK(saves::copy_save(data, "Nevis") == "Nevis (2)" && saves::notes_of(data)["Nevis (2)"] == (saves::Note{"Before the siege", "one\ntwo\\three", {"two"}}));
+        CHECK(saves::bin_save(data, "Nevis") && !fs::exists(saved / "Nevis.pirates_savegame") && !saves::notes_of(data).contains("Nevis"));
+        put(saved / "Nevis.pirates_savegame", "b");
+        const auto away = saves::binned(data);
+        CHECK(away.size() == 1 && away[0].name == "Nevis" && saves::unbin(data, away[0]) == "Nevis (3)");
+        CHECK(saves::notes_of(data)["Nevis (3)"].title == "Before the siege" && saves::binned(data).empty());
+        CHECK(saves::bin_save(data, "Nevis") && saves::empty_bin(data) && saves::binned(data).empty());
+    }
+    // The game's texts in other words (text_table.hpp).
+    {
+        TextTable t;
+        t.add("; note\nWelcome, {0}!=Willkommen, {0}!\nYou have {0} gold and {1} men.\t=\t{1} Mann, {0} Gold.\nTortuga = Schildkröteninsel\nempty =\na\\=b = Łódź – „x“\nOne\\nTwo = Zwei\\nEins\n");
+        t.add("Tortuga = another");
+        CHECK(t.size() == 5 && t.say("Tortuga") == "Schildkr\xF6teninsel" && t.say("empty").empty() && t.say("a=b") == "L\xF3" "dz - \"x\x93");
+        CHECK(t.say("Welcome, Tortuga!") == "Willkommen, Schildkr\xF6teninsel!" && t.say("Welcome, !").empty() && t.say("One\nTwo") == "Zwei\nEins");
+        CHECK(t.say("You have 12 gold and 7 men.") == "7 Mann, 12 Gold.");
+        CHECK(t.say("Welcome, Anne!  Nothing known. You have 1 gold and 2 men.\nTortuga") == "Willkommen, Anne!  Nothing known. 2 Mann, 1 Gold.\nSchildkr\xF6teninsel");
+        t.add("You are now {0} years old and in excellent health. = Du bist {0} Jahre alt und bei bester Gesundheit.\n");
+        CHECK(t.say("Your crew is fine, and likes you. You are now 18 years\nold and in excellent health. Good.\nTortuga") ==
+              "Your crew is fine, and likes you. Du bist 18 Jahre alt\nund bei bester Gesundheit. Good.\nSchildkr\xF6teninsel");
+        int sentences = 0;
+        (void)TextTable::each_sentence("Visited St. Kitts. Pirates! are there.  Why?", [&](std::string_view) { return ++sentences, std::string(); });
+        CHECK(sentences == 3);
+        CHECK(TextTable::pattern_of("12,500 gold on 3.5 of 4.") == "{0} gold on {1} of {2}.");
+        CHECK(from_game_letters("\xF6\x93") == "ö“" && TextTable::side(TextTable::line_of("a=b\\\nc")) == "a=b\\\nc");
+    }
+    // The system's voice, unheard (speech.hpp). A computer without one makes nothing.
+    if (const size_t word = speech::spoken_bytes("Yes", 0); word) {
+        CHECK(speech::spoken_bytes("The brightness is at a <hundred> & ten.", 1) > word);
+    } else {
+        std::printf("no voice on this computer: not tried\n");
     }
     // When the screen may go off while the game waits (pause_rest.hpp).
     {

@@ -114,6 +114,9 @@ public:
     // In full screen, with another screen beside it: the mouse stays on the game's while it is played. (The original had
     // the screen to itself. Here a click past its edge was another program's, and the game lost the focus.)
     void keep_pointer(bool on) { keep_pointer_ = on; }
+    // While the game is played: Windows' Sticky Keys and the like aren't offered for a Shift pressed five times, and the
+    // system's own key doesn't leave the game. Put back as soon as it isn't, or the window hasn't the focus.
+    void play_keys(bool quiet_sticky, bool keep_system);
     // F11 (with Shift it is the game's), or Alt with either Enter: the keys that switch full screen.
     static bool fullscreen_keys(const SDL_Event& e);
     ::SDL_Window* sdl() const { return window_; }
@@ -171,6 +174,7 @@ private:
     bool pointer_kept_ = false, kept_on_screen_ = false;  // as last looked at, and with another screen there
     bool grabbed_ = false;                                 // as the window was last told
     void grab_pointer();
+    bool sticky_quiet_ = false, system_kept_ = false;
     CursorTimer cursor_;
     bool cursor_shown_ = true;
     bool hidden_ = false;         // made hidden (create's `hidden`): never focused

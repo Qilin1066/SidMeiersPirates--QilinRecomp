@@ -34,6 +34,7 @@
 
 union SDL_Event;
 struct SDL_Gamepad;
+struct SDL_Sensor;
 
 namespace qilin::platform {
 
@@ -155,6 +156,8 @@ public:
     void set_touch(const PadState& s);
     // The phone's own motor plays controller 1's rumble while none is connected (Android).
     void set_phone_rumble(bool on);
+    // Whether controllers say how they are turned (gyro) and how they lean (tilt), and with `phone` the device itself the latter.
+    void set_sensors(bool gyro, bool tilt, bool phone);
     void touch_tick() { motor_.tick(); }  // under a button pressed on the screen
 
 private:
@@ -194,6 +197,9 @@ private:
     mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // each port's remapped buttons last read (remap_pad's held)
     void say_unknown(uint32_t id);
     std::vector<std::string> refused_pads_;
+    bool gyro_ = false, tilt_ = false;
+    SDL_Sensor* phone_lean_ = nullptr;
+    void tell_sensors(::SDL_Gamepad* pad) const;
     void attach(uint32_t id);
     void detach(uint32_t id);
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)

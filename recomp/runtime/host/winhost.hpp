@@ -129,6 +129,10 @@ void finish_registry();
 // ---- Time (win32_kernel.cpp).
 // Asked first when the game sleeps; true: it has waited so long already.
 void set_sleep_hook(bool (*hook)(rt::Context& c, uint32_t ms));
+// How long the sleep is to last that ends a round of a page or a cut, of `ms` in the game.
+void set_nap_length(uint32_t (*length)(uint32_t ms));
+// The game's function at game::at::kArchiveRead, whole. False: nothing was done, and its own is to run.
+bool read_archive(rt::Context& c);
 // Told when the game asks for the time (win32_multimedia.cpp).
 void set_time_hook(void (*hook)(rt::Context& c));
 uint64_t system_file_time();       // 100 ns since 1601, UTC

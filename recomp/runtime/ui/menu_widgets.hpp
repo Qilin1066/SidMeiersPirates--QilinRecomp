@@ -20,6 +20,17 @@ namespace qilin::widgets {
 
 using namespace ::ImGui;
 
+// Told of each option and heading right after it is drawn (ImGui's last item is it still): for a search through the
+// pages, say, or a way from heading to heading.
+// A choice is a row of an open list, Own something named by the player or the system. `value`: what it is set to.
+enum class Drawn : unsigned char { Option, Heading, Choice, Own };
+inline void (*g_drawn)(Drawn what, const char* label, const char* value) = nullptr;
+inline bool drawn(const char* label, bool result, Drawn what = Drawn::Option, const char* value = "") {
+    if (g_drawn) g_drawn(what, label, value);
+    return result;
+}
+inline const char* on_off(bool on) { return on ? "On" : "Off"; }
+
 // `words` in lines no wider than `room` (0: as they are).
 inline std::string broken(std::string words, float room) {
     std::size_t line = 0;
@@ -155,11 +166,26 @@ inline void SetTooltip(const char* format, ...) {
     const float screen = ::ImGui::GetMainViewport()->WorkSize.x * 0.8f, readable = 40 * ::ImGui::GetFontSize();
     ::ImGui::SetTooltip("%s", broken(words, screen < readable ? screen : readable).c_str());
 }
-inline void SeparatorText(const char* words) { ::ImGui::SeparatorText(broken(text::say(words), ::ImGui::GetContentRegionAvail().x - 2 * ::ImGui::GetStyle().SeparatorTextPadding.x).c_str()); }
+inline void SeparatorText(const char* words) { ::ImGui::SeparatorText(broken(text::say(words), ::ImGui::GetContentRegionAvail().x - 2 * ::ImGui::GetStyle().SeparatorTextPadding.x).c_str()), (void)drawn(words, true, Drawn::Heading); }
+
+template <class T>
+std::string shown_as(const char* format, T value) {
+    char out[64] = "";
+    const std::string words = text::say(format);
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+    std::snprintf(out, sizeof out, words.c_str(), value);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+    return out;
+}
 
 inline bool Button(const char* label) {
     place_button(label);
-    return ::ImGui::Button(named(label, button_room()).c_str());
+    return drawn(label, ::ImGui::Button(named(label, button_room()).c_str()));
 }
 // (Dear ImGui cuts a small button's words at the button's foot, and with them the tails of g, j and p:
 // here they are drawn over it whole, a little higher.)
@@ -172,43 +198,51 @@ inline bool SmallButton(const char* label) {
     const ImVec2 at = ::ImGui::GetItemRectMin();
     ::ImGui::GetWindowDrawList()->AddText(ImVec2(at.x + ::ImGui::GetStyle().FramePadding.x, at.y - static_cast<float>(static_cast<int>(::ImGui::GetFontSize() / 8))),
                                           ::ImGui::GetColorU32(ImGuiCol_Text), name.c_str(), name.c_str() + name.find("##"));
-    return pressed;
+    return drawn(label, pressed, Drawn::Choice);
 }
 inline bool Checkbox(const char* label, bool* on) {
     place_tick(label);
-    return ::ImGui::Checkbox(named(label, tick_room()).c_str(), on);
+    return drawn(label, ::ImGui::Checkbox(named(label, tick_room()).c_str(), on), Drawn::Option, on_off(*on));
 }
 inline bool RadioButton(const char* label, bool on) {
     place_tick(label);
-    return ::ImGui::RadioButton(named(label, tick_room()).c_str(), on);
+    return drawn(label, ::ImGui::RadioButton(named(label, tick_room()).c_str(), on), Drawn::Option, on_off(on));
 }
 inline bool RadioButton(const char* label, int* value, int mine) {
     place_tick(label);
-    return ::ImGui::RadioButton(named(label, tick_room()).c_str(), value, mine);
+    return drawn(label, ::ImGui::RadioButton(named(label, tick_room()).c_str(), value, mine), Drawn::Option, on_off(*value == mine));
 }
-inline bool Selectable(const char* label, bool selected = false, ImGuiSelectableFlags flags = 0) { return ::ImGui::Selectable(named(label).c_str(), selected, flags); }
+inline bool Selectable(const char* label, bool selected = false, ImGuiSelectableFlags flags = 0) { return drawn(label, ::ImGui::Selectable(named(label).c_str(), selected, flags), Drawn::Choice, selected ? "On" : ""); }
+// The same with a name that isn't the menu's own: not translated.
+inline bool own_choice(const char* name, bool selected = false) { return drawn(name, ::ImGui::Selectable(name, selected), Drawn::Own, selected ? "On" : ""); }
 inline bool SliderInt(const char* label, int* value, int least, int most, const char* format = "%d", ImGuiSliderFlags flags = 0) {
-    return ::ImGui::SliderInt(named(label, give_way(label)).c_str(), value, least, most, text::say(format).c_str(), flags);
+    return drawn(label, ::ImGui::SliderInt(named(label, give_way(label)).c_str(), value, least, most, text::say(format).c_str(), flags), Drawn::Option, g_drawn ? shown_as(format, *value).c_str() : "");
 }
 inline bool SliderFloat(const char* label, float* value, float least, float most, const char* format = "%.3f", ImGuiSliderFlags flags = 0) {
-    return ::ImGui::SliderFloat(named(label, give_way(label)).c_str(), value, least, most, text::say(format).c_str(), flags);
+    return drawn(label, ::ImGui::SliderFloat(named(label, give_way(label)).c_str(), value, least, most, text::say(format).c_str(), flags), Drawn::Option, g_drawn ? shown_as(format, double(*value)).c_str() : "");
 }
 inline bool InputText(const char* label, char* typed, std::size_t size, ImGuiInputTextFlags flags = 0, ImGuiInputTextCallback callback = nullptr, void* data = nullptr) {
-    return ::ImGui::InputText(named(label, give_way(label)).c_str(), typed, size, flags, callback, data);
+    return drawn(label, ::ImGui::InputText(named(label, give_way(label)).c_str(), typed, size, flags, callback, data), Drawn::Option, typed);
 }
 inline bool BeginCombo(const char* label, const char* shown) {
-    return ::ImGui::BeginCombo(named(label, give_way(label)).c_str(), text::say(shown).c_str());
+    // (An open list is a window of its own, and the last item is in it.)
+    return ::ImGui::BeginCombo(named(label, give_way(label)).c_str(), text::say(shown).c_str()) || drawn(label, false, Drawn::Option, shown);
 }
 inline bool Combo(const char* label, int* value, const char* const* items, int count) {
-    std::vector<std::string> words;
-    std::vector<const char*> list;
-    for (int i = 0; i < count; ++i) words.push_back(text::say(items[i]));
-    for (const std::string& each : words) list.push_back(each.c_str());
-    return ::ImGui::Combo(named(label, give_way(label)).c_str(), value, list.data(), count);
+    bool chosen = false;
+    if (!BeginCombo(label, *value >= 0 && *value < count ? items[*value] : "")) return false;
+    for (int i = 0; i < count; ++i) {
+        ::ImGui::PushID(i);
+        if (Selectable(items[i], i == *value) && i != *value) *value = i, chosen = true;
+        if (i == *value) ::ImGui::SetItemDefaultFocus();
+        ::ImGui::PopID();
+    }
+    ::ImGui::EndCombo();
+    return chosen;
 }
 inline bool BeginTabItem(const char* label, bool* open = nullptr, ImGuiTabItemFlags flags = 0) { return ::ImGui::BeginTabItem(named(label).c_str(), open, flags); }
-inline bool CollapsingHeader(const char* label, ImGuiTreeNodeFlags flags = 0) { return ::ImGui::CollapsingHeader(named(label).c_str(), flags); }
-inline bool TreeNode(const char* label) { return ::ImGui::TreeNode(named(label).c_str()); }
+inline bool CollapsingHeader(const char* label, ImGuiTreeNodeFlags flags = 0) { return drawn(label, ::ImGui::CollapsingHeader(named(label).c_str(), flags)); }
+inline bool TreeNode(const char* label) { return drawn(label, ::ImGui::TreeNode(named(label).c_str()), Drawn::Choice); }
 inline bool TreeNode(const char* name, const char* format, ...) IM_FMTARGS(2);
 inline bool TreeNode(const char* name, const char* format, ...) {
     va_list args;

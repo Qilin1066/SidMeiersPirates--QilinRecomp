@@ -238,7 +238,8 @@ int main() {
                         .battle_level = 0, .duel_level = 1, .land_level = 2, .sneak_level = 3, .dance_level = 4,
                         .films = Settings::Play::Films::None, .autosave_ports = true, .autosave_minutes = 15, .status = true, .warn_food = 3, .tell_food = true, .warn_mood = true,
                         .message_time = 200, .sea_life = true, .dance_steps = true, .dance_words = true, .dance_early = true, .duel_hints = true,
-                        .quick_scenes = true, .ask_load = true, .calm_questions = true, .large_text = true, .keep_career = true};
+                        .quick_scenes = true, .ask_load = true, .calm_questions = true, .large_text = true, .keep_career = true, .slow_near_course = true, .warn_damage = true, .warn_hands = true, .warn_undivided = 12, .tell_people = true,
+                        .trade_hint = true, .trade_key = "Tab", .know_all = true};
             std::vector<std::string> said;
             CHECK(parse_settings(settings_text(own), said).play == own.play && said.empty());
             CHECK(parse_settings("[play]\nduel_level = 5\nfilms = some\nsailing_speed = 401\n", said).play == Settings::Play{} && said.size() == 3);
@@ -301,14 +302,14 @@ int main() {
         namespace fs = std::filesystem;
         const fs::path base = fs::temp_directory_path() / ("qilin-pirates-settings-sets-" + std::to_string(std::random_device{}()));
         Settings s = default_settings();
-        s.overlay_corner = Settings::Corner::BottomRight, s.overlay_short = s.menu_contrast = s.spare_battery = s.rest_away = s.hold_pointer = true;
+        s.overlay_corner = Settings::Corner::BottomRight, s.overlay_short = s.menu_contrast = s.spare_battery = s.rest_away = s.hold_pointer = true, s.read_aloud = Settings::ReadAloud::Always;
         s.pointer_size = 3, s.screenshot_button = "paddle2", s.sound_device = "Television", s.graphics_card = "Old card", s.fullscreen = true;
         CHECK(!kept_set(base, 1, s) && keep_set(base, 1, s) && !kept_set(base, 2, s));
         Settings now = default_settings();
         now.sound_device = "Headset", now.menu_language = 2;
         const auto back = kept_set(base, 1, now);
         CHECK(back && back->sound_device == "Headset" && back->graphics_card.empty() && back->menu_language == 2 && back->fullscreen == now.fullscreen);
-        now.overlay_corner = s.overlay_corner, now.overlay_short = now.menu_contrast = now.spare_battery = now.rest_away = now.hold_pointer = true;
+        now.overlay_corner = s.overlay_corner, now.overlay_short = now.menu_contrast = now.spare_battery = now.rest_away = now.hold_pointer = true, now.read_aloud = Settings::ReadAloud::Always;
         now.pointer_size = 3, now.screenshot_button = "paddle2";
         CHECK(back && settings_text(*back) == settings_text(now));
         default_all(now);
@@ -741,6 +742,13 @@ int main() {
             CHECK(parse_settings(settings_text(t), notes).name_keyboard == keyboard && notes.empty());
         }
         CHECK(parse_settings("[controls]\nname_keyboard = sometimes\n", notes).name_keyboard == Settings::NameKeyboard::Auto && notes.size() == 1);
+        notes.clear();
+        t.own_keys = {{"sail_left", {"A", "Mouse button 4"}}, {"menu_ok", {","}}};
+        t.extra_keys[1] = {"Tab", "Keypad 5"}, t.gyro = Settings::Gyro::Screens, t.key_help = Settings::KeyHelp::Start, t.key_bounce = 80, t.trigger_point = 20;
+        const Settings keys = parse_settings(settings_text(t), notes);
+        CHECK(notes.empty() && keys.own_keys == t.own_keys && keys.extra_keys[1] == t.extra_keys[1] && keys.gyro == t.gyro && keys.key_help == t.key_help &&
+              keys.key_bounce == 80 && keys.trigger_point == 20);
+        CHECK(parse_settings("[keyboard]\nsail_sideways = A\n", notes).own_keys.empty() && notes.size() == 1);
         notes.clear();
         const Settings odd = parse_settings("[controls]\ntouch_controls = Always\ntouch_size = 40\ntouch_opacity = 0\n", notes);
         CHECK(notes.size() == 2 && odd.touch == Settings::Touch::Always && odd.touch_size == 100 && odd.touch_opacity == 60);

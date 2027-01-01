@@ -430,6 +430,7 @@ struct {
     bool playing = false;
     uint32_t questions = 0;
     std::chrono::steady_clock::time_point asked{};
+    PointerOver over;
 } g_play;
 
 int16_t helm_as_stick(float helm) {
@@ -471,6 +472,9 @@ bool note_play(rt::Context& c) {
     const auto words = [&](uint32_t where, void* to, bool write) {
         write ? std::memcpy(c.mem + where, to, 2) : std::memcpy(to, c.mem + where, 2);
     };
+    g_play.over.world = g_play.scene == platform::Scene::Sailing  ? ld32(c, at::kSeaPanel) == ~0u && ld32(c, at::kSeaUnderPointer) != 1
+                        : g_play.scene == platform::Scene::Battle && ld32(c, at::kBattlePanel) == ~0u;
+    g_play.over.page = c.mem[at::kWheelScrolls] != 0;
     words(at::kPadMotors, &g_play.left, false), words(at::kPadMotors + 2, &g_play.right, false);
     if (int16_t across = helm_as_stick(g_play.helm); across != g_play.across && ld32(c, at::kPadThere) != 0) {
         if (!g_play.across) g_play.quiet = 2;
@@ -1062,6 +1066,7 @@ platform::Scene scene() { return g_play.scene; }
 void set_calm_questions(bool on) { g_calm_questions = on; }
 void set_letter_hook(bool (*hook)(uint32_t)) { g_letter_hook = hook; }
 bool on_map() { return g_play.map; }
+PointerOver pointer_over() { return g_play.over; }
 void steer(float helm) { g_play.helm = helm; }
 std::pair<uint16_t, uint16_t> motors() {
     // (A game that stands still, as in a film, would leave them running.)

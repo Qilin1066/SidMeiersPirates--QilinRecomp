@@ -78,6 +78,12 @@ void set_letter_hook(bool (*hook)(uint32_t letter));
 // A question that comes up in play takes no key or click in its first half second.
 void set_calm_questions(bool on);
 bool on_map();  // the map looked for a key last
+// What the game's pointer is over: open water or land at sea and in a ship battle, where a click only sets the course; and
+// a page that the wheel scrolls. Main thread.
+struct PointerOver {
+    bool world = false, page = false;
+};
+PointerOver pointer_over();
 // The helm, for the game's own steering by a stick: -1 (hard to port) to 1, as its stick would stand. Main thread.
 void steer(float helm);
 // The speeds the game wants a controller's two motors to turn at, 0 to 65535: the left (slow, heavy) and the right.

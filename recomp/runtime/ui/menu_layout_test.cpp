@@ -81,6 +81,30 @@ private:
 };
 
 // The game's side of every setting, or of none.
+// A career long under way, with the longest names.
+CaptainsBook long_book() {
+    CaptainsBook b;
+    b.under_way = true, b.captain = "Bartholomew Roberts", b.date = "September 1684", b.first_year = 1660;
+    b.hold = {40, 120, 300, 12, 800, 64}, b.crew = 1240, b.gold = 250000, b.hold_room = 12, b.hold_all = 1348, b.crew_needed = 1300, b.crew_room = 1600;
+    b.wealth = 210000, b.next_wealth = 231000, b.specialists = 0x55, b.course = 1;
+    for (uint32_t k = 0; k < 30; ++k) {
+        CaptainsBook::Port p;
+        p.place = k, p.name = k % 2 ? "Santiago de los Caballeros" : "Port Royal", p.nation = int32_t(k % 8), p.x = int32_t(10 * k);
+        p.way = {1250 - int32_t(k), k % 8}, p.people = 16000, p.soldiers = 1200, p.wealth = int32_t(k % 4), p.market = p.visited = p.known = true;
+        p.prices = {int32_t(k % 9) + 1, 24, 18, 46, int32_t(k % 14) + 1, 4}, p.upgrade = int32_t(k % 8), p.daughter = k % 5 ? -1 : int32_t(k % 7) + 1;
+        p.merchants_gold = 5200, p.recruits = 120, p.stock = {99, 65, 99, 24, 99, 148};
+        b.ports.push_back(p);
+    }
+    for (uint32_t k = 0; k < 8; ++k) b.fleet.push_back({"Queen Anne's Revenge", "Ship of the Line", 300, 120, 375, 180, 45, 60, k * 31});
+    b.nations[0] = {-120, 1, {0, -1, -1, 1}}, b.nations[1] = {40, 9, {-1, 0, 1, 1}}, b.nations[2] = {2, 1, {}}, b.nations[3] = {12, 4, {}};
+    b.people = {{"Baron Raymondo", "", "Santiago de los Caballeros", "Gran Granada", "Villahermosa", 4, 1, {840, 3}}, {"Blackbeard", "", "", "", "Nassau", -1, UINT32_MAX, {}}};
+    b.quests = {{0, 2}, {1, 4}, {2, 0}, {3, 3}};
+    b.milestones = {{"September 1684: Married Governor of Santiago de los Caballeros's beautiful daughter.", 100}};
+    b.counts = {120, 30, 4, 22, 3, 2, 5, 1, 1, 3, 1, 2, 64, {40, 20, 30, 10, 20, 0, 0, 0}};
+    b.upgrade_names.fill("Copper Plating"), b.specialist_names.fill("Quartermaster"), b.rank_names.fill("Marquis");
+    return b;
+}
+
 GameHooks all_hooks() {
     GameHooks h;
     h.aspect = [](float) {};
@@ -100,18 +124,20 @@ GameHooks all_hooks() {
     h.reload_textures = h.capture = [] {};
     h.languages = {1, 2, 3, 4, 5};
     h.rumble = true;
+    h.reload_texts = [] {}, h.list_texts = [](bool) {};
     h.play = [](const platform::Settings::Play&) {};
     h.crew = [] {
         return std::vector<std::string>{"Crew: 240, unhappy", "Without more gold they stay content for months: 12",
                                         "Divided now, you keep 12500 gold and each of them has 104."};
     };
-    h.prices = [] {
-        std::vector<std::string> rows;
-        for (int k = 0; k < 20; ++k) rows.insert(rows.end(), {"Santiago de la Vega", "12", "118", "64", "45", "27"});
-        return rows;
-    };
     static const std::vector<std::string> log(3, "December 24, 1660: A Spanish treasure fleet has left Cartagena for Havana.");
     h.talk_log = h.sea_log = [] -> const std::vector<std::string>& { return log; };
+    static const CaptainsBook book = long_book();
+    h.book = [] -> const CaptainsBook& { return book; };
+    h.course = [](int32_t) {};
+    h.remind = [](int32_t, const std::string&) {};
+    h.reminders = [] { return std::vector<GameHooks::Reminder>{{3, "Back to Port Royal: the governor promised a letter for the one in Santiago."}}; };
+    h.forget = [](size_t) {};
     return h;
 }
 
@@ -145,12 +171,15 @@ struct MenuLayoutTest {
         io.DisplaySize = ImVec2(screen.w, screen.h);
         set_menu_scale(menu_scale(int(screen.w), int(screen.h), screen.dpi, 100), menu.finger_menu_);
         // A few frames (a window's size settles over two), then every window's.
+        bool trees = false;
         const auto page = [&](const char* name, const std::function<void()>& before, void (Menu::*draw)() = &Menu::draw_menu) {
             for (int frame = 0; frame < 6; ++frame) {
                 io.DeltaTime = 1.0f / 60;
                 ::ImGui::NewFrame();
                 if (frame == 1 && before) before();
+                if (trees) ::ImGui::LogToBuffer(9);  // (which opens every tree)
                 (menu.*draw)();
+                if (trees) ::ImGui::LogFinish();
                 ::ImGui::Render();
                 if (auto* textures = ::ImGui::GetDrawData()->Textures)
                     for (ImTextureData* t : *textures)
@@ -285,10 +314,37 @@ struct MenuLayoutTest {
         menu.sets_ = {"2026-12-24 18:03", "", "2026-12-23 21:15"};
         settings.sound_device = "Speakers (Realtek High Definition Audio)", settings.balance = -40;
         page("Game, with saves", {});
+        menu.save_notes_ = {{"Port Royal", {"Before the siege of Cartagena de Indias", "The Marquis de Montalban is at San Juan, and the governor's daughter waits for a ring.", {"New sails"}}}};
+        menu.binned_ = {{"D:/SAVE7.pst", "SAVE7", "2026-12-24 18:03"}};
+        trees = true;
+        page("Game, every save open", {});
+        trees = false;
         page("Game, back to the defaults", press_on(2, "This page back to the defaults"));
         asked("the game");
         page("Play", tab(3));
-        page("Journal", tab(4));
+        page("Captain", tab(4));
+        menu.chosen_port_ = 1, settings.play.know_all = true;
+        static const char* const kParts[] = {"Captain, prices", "Captain, ports", "Captain, nations", "Captain, fleet", "Captain, quests", "Captain, career"};
+        for (int part = 0; part < 6; ++part) page(kParts[part], [&] { menu.book_part_ = part; });
+        page("Journal", tab(5));
+        menu.mods_listed_ = true;
+        page("Mods, none", tab(6));
+        platform::mods::Mod mod;
+        mod.name = "sails", mod.title = "New sails for every nation of the Caribbean", mod.version = "2.1", mod.author = "Anne Bonny", mod.about = "Sails with the colours of the time.";
+        mod.on = true, mod.kinds = {12, 3, 1, 2, 1, 40, 5}, mod.texts = true;
+        mod.faults = {"flag_england_large.dds isn't used: its DDS format is newer than the game: save it as DXT1, DXT3 or DXT5"};
+        mod.lost = {{"flags", "flag_spain.dds", 1}, {"other sails", "sail_main.dds", 12}};
+        menu.mods_.mods = {mod, mod}, menu.mods_.mods[1].name = "flags", menu.mods_.loose = {"flag_dutch.dds"}, menu.mods_.paused = true;
+        trees = true;
+        page("Mods", {});
+        trees = false;
+        page("Search", tab(7));
+        expect(menu.index_.size() > 80 && std::ranges::any_of(menu.index_, &Menu::Indexed::changed), "the search knows the options of every page");
+        std::strcpy(menu.find_.data(), "a");
+        page("Search, much found", {});
+        menu.select_page_ = 1, menu.find_target_ = "Scanlines";
+        page("Search, gone to", {});
+        expect(menu.page_ == 1 && menu.find_target_.empty(), "an option found is gone to");
         page("Quit?", press("Quit the game"));
         asked("quit");
         ::ImGui::DestroyContext();
@@ -346,6 +402,39 @@ struct MenuLayoutTest {
             io.ClearInputKeys(), io.ClearInputMouse();
             menu.focus_next_ = true;
         };
+        // The keys on a long page: from heading to heading, to the search, and its first find. (A phone with a controller:
+        // laid out for fingers the menu has neither.)
+        {
+            const bool fingers = std::exchange(menu.finger_menu_, false);
+            const auto chord = [&](ImGuiKey key) {
+                io.AddKeyEvent(ImGuiMod_Ctrl, true), io.AddKeyEvent(key, true), frames(2);
+                io.AddKeyEvent(key, false), io.AddKeyEvent(ImGuiMod_Ctrl, false), frames(2);
+            };
+            const auto expect = [&](bool ok, const char* what) {
+                if (!ok) std::printf("FAIL %s (page %d, heading %d)\n", what, menu.page_, menu.focus_heading_), ++failures;
+            };
+            visit(), menu.select_page_ = 1, frames(6);
+            chord(ImGuiKey_DownArrow);
+            const ImGuiID first = g.NavId;
+            const int one = menu.focus_heading_;
+            chord(ImGuiKey_DownArrow), chord(ImGuiKey_DownArrow);
+            expect(one == 1 && menu.focus_heading_ == 3 && g.NavId != first && g.NavCursorVisible, "Ctrl+Down goes from heading to heading");
+            tap(ImGuiKey_GamepadL2), tap(ImGuiKey_GamepadL2);
+            expect(menu.focus_heading_ == one && g.NavId == first, "the left trigger goes back");
+            chord(ImGuiKey_F);
+            expect(menu.page_ == 7, "Ctrl+F opens the search");
+            io.AddInputCharactersUTF8("vsync"), frames(3);
+            expect(std::string(menu.find_.data()) == "vsync", "the search's field takes what is typed at once");
+            tap(ImGuiKey_Enter);
+#if defined(QILIN_MENU_HANDHELD)
+            constexpr int kVsyncHeading = 2;  // (there is no "Window" above it)
+#else
+            constexpr int kVsyncHeading = 3;
+#endif
+            expect(menu.page_ == 1 && menu.focus_heading_ == kVsyncHeading, "Enter goes to the first option found");
+            menu.select_page_ = 0, frames(4);
+            menu.finger_menu_ = fingers;
+        }
         const char* const kWays[] = {"the mouse", "the mouse, then moved", "the mouse, then clicked beside", "a key"};
         for (const ImGuiKey press : {ImGuiKey_Enter, ImGuiKey_GamepadFaceDown}) {
             const auto fail = [&](const char* where, const char* what) { std::printf("FAIL %s, %s: %s\n", where, ::ImGui::GetKeyName(press), what), ++failures; };

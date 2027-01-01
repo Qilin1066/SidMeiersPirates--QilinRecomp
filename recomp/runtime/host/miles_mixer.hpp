@@ -82,6 +82,10 @@ void catch_up();                    // mixes up to now
 void pause(bool paused);            // the menu: everything stands still
 void set_volume(float volume);      // the player's own, 1: as the game has it
 void set_sides(bool mono, float balance);  // -1 left .. 1 right
+// How hard the sounds strike now, without the music: 0 to 1, gone again in a quarter of a second. Listened for only while
+// asked to (a controller's rumble by what is heard).
+void listen_for_thumps(bool on);
+float thump();
 void set_night_mode(bool on);
 // A voice of music, broken off, fades for a second or so while this is on; the voice itself is over at once all the same.
 void set_soft_ends(bool on);

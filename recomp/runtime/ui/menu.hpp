@@ -25,9 +25,13 @@
 #include "earlier_saves.hpp"
 #include "game_hooks.hpp"
 #include "game_input.hpp"
+#include "scene_actions.hpp"
 #include "input.hpp"
+#include "mods.hpp"
+#include "save_shelf.hpp"
 #include "saves.hpp"
 #include "settings.hpp"
+#include "speech.hpp"
 #include "touch_controls.hpp"
 
 // A phone or tablet: the menu without what only a computer has (a window, screens to choose, F keys).
@@ -52,6 +56,7 @@ void choose_language(uint32_t setting);
 
 class Menu {
 public:
+    void played_by(bool controller) { controller_plays_ = controller; }
     // `apply` puts settings into effect (the renderer's picture, the sound's
     // volume, the controls); it's called whenever one changes. `input`, if
     // given, is where a controller SDL doesn't list (Windows' XInput, read
@@ -172,7 +177,8 @@ private:
     void mute_settings();
     void quick_choices();
     // menu_play.inc:
-    static constexpr int kHurryCapture = 1001, kPauseCapture = 1002;  // capture_ as for the mute's key
+    static constexpr int kOwnCapture = 2000, kExtraCapture = 3000;  // ... for an action of the player's own keys (scene_actions.hpp), and for a paddle
+    static constexpr int kHurryCapture = 1001, kPauseCapture = 1002, kTradeCapture = 1003;  // capture_ as for the mute's key
     std::string* play_key(int capture);
     void play_key_row(const char* label, int capture);
     void speed_slider(const char* label, uint32_t* percent);
@@ -181,11 +187,78 @@ private:
     void journal_page();
     void keep_notes();
     bool pause_pressed(const SDL_Event& e);
-    void draw_status(const std::string& text, bool large);
-    static constexpr int kPages = 5;
+    bool trade_pressed(const SDL_Event& e);
+    void draw_status(const char* name, const std::string& text, float height, bool large = false);  // height: 0 at the top, 1 at the foot
+    void reminders();
+    void read_notes(const std::string& file, std::vector<char>& into) const;
+    static constexpr int kPages = 8, kModsPage = 6, kSearchPage = 7;
+    static const std::pair<const char*, void (Menu::*)()>* pages();  // their names and what draws them
+    // menu_find.inc:
+    struct Indexed {
+        std::string label, heading;  // in English
+        int page = 0;
+        bool changed = false;  // not at its default
+    };
+    void watch_options(bool page);
+    void drawn(int what, const char* label, const char* value);
+    void explain(std::string_view label);  // menu_help.inc
+    void speak(const std::string& words);
+    void speak_page(const char* name);
+    std::string help_;      // the explanation shown for the option just drawn, "" for none
+    std::string said_;      // the last thing said aloud, and the heading it was under
+    std::string heading_name_, said_heading_, question_;
+    int page_said_ = -1;
+    unsigned int focus_item_ = 0;
+    uint64_t focus_since_ = 0;
+    void heading_keys();
+    void index_pages(const std::pair<const char*, void (Menu::*)()>* pages);
+    void search_page();
+    void read_place();
+    void keep_place();
+    std::vector<Indexed> index_;
+    std::string index_heading_, find_target_;  // the option to go to as its page is drawn
+    std::string place_kept_;                   // what menu-place.txt has
+    std::array<char, 64> find_{};
+    std::array<float, kPages> scroll_{};       // how far down each page was left
+    int index_page_ = 0, to_scroll_ = 0;       // to_scroll_: frames until a page just turned to is where it was left
+    int heading_ = 0, focus_heading_ = 0, to_heading_ = -1;  // drawn so far; the one the player is under; the one to go to
+    bool indexing_ = false, indexed_ = false, place_read_ = false;
+    // menu_mods.inc:
+    void mods_page();
+    void save_details(const platform::saves::Listed& save);
+    void keep_save_note();
+    platform::mods::Found mods_;
+    std::pair<std::string, std::string> mod_readme_;  // the mod it is of, and its text
+    std::string mods_note_;
+    bool mods_listed_ = false, texts_listed_ = false;  // (the texts are, in this run)
+    platform::saves::Notes save_notes_;
+    std::vector<platform::saves::Binned> binned_;
+    std::string save_open_;  // the save whose name and note are being looked at
+    std::array<char, 96> save_title_{};
+    std::array<char, 2000> save_text_{};
+    std::array<char, 64> saves_filter_{};
+    int saves_order_ = 0;
     static constexpr size_t kNotes = 16384;
     std::vector<char> notes_;
     bool notes_read_ = false, notes_changed_ = false;
+    std::vector<char> own_notes_;  // the career's under way, and whose those are
+    std::string own_notes_of_;
+    bool own_notes_changed_ = false;
+    std::array<char, 200> reminder_{};
+    int reminder_months_ = 3;
+    // menu_captain.inc:
+    void captain_page();
+    void port_cell(const CaptainsBook::Port& port);
+    void book_prices(const CaptainsBook& book);
+    void book_ports(const CaptainsBook& book);
+    void book_port(const CaptainsBook& book);
+    void book_nations(const CaptainsBook& book);
+    void book_fleet(const CaptainsBook& book);
+    void book_quests(const CaptainsBook& book);
+    void book_career(const CaptainsBook& book);
+    static std::string book_text(const CaptainsBook& book);
+    int book_part_ = 0, ports_of_ = 0;
+    int32_t chosen_port_ = -1;
     bool paused_ = false;  // the menu is open in place of a pause, and isn't shown
     // A controller as the controls page shows it: its sticks (x, y positive up, left then right), its triggers from 0 to 1.
     struct PadView {
@@ -225,7 +298,7 @@ private:
     static const platform::Settings& usual();  // every setting at its default
     bool wants_reset() const;
     void part() { part_ |= wants_reset(); }
-    void mark_changed() const;
+    void mark_changed();
     void reset_help();
     void take(platform::Settings to);  // all settings at once; what is the window's and the file's stays
     void sets_section();
@@ -327,6 +400,15 @@ private:
     std::string game_title_;
     const GameHooks& hooks_;
     platform::GameInput* game_ = nullptr;
+    bool controller_plays_ = false, came_for_pad_ = false;  // the latter: the menu opened as the controller went, and nothing was done in it
+    platform::Scene help_scene_ = platform::Scene::Any;
+    uint64_t help_until_ = 0;
+    std::string help_text();
+    void draw_help(const std::string& text);
+    void own_keys_list();
+    void own_key_row(size_t action);
+    void more_pad_settings();
+    bool touch_faint_ = false;
     bool ok_ = false, sdl_backend_ = false, vulkan_backend_ = false;
     bool open_ = false, quit_ = false, close_asked_ = false, peek_ = false, drawing_ = false;
     // The window's full screen as last seen: what the player changes (F11,

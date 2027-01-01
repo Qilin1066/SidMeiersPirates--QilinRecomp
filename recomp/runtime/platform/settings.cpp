@@ -20,6 +20,7 @@
 #include "file_store.hpp"
 #include "path.hpp"
 #include "log.hpp"
+#include "scene_actions.hpp"
 
 namespace qilin::platform {
 namespace {
@@ -231,6 +232,7 @@ constexpr std::string_view kTextureEnlargings[] = {"off", "flat", "all"};
 constexpr std::string_view kCorners[] = {"top_left", "top_right", "bottom_left", "bottom_right"};  // overlay_corner's
 constexpr std::string_view kTouch[] = {"auto", "always", "off"};
 // name_keyboard's, in Settings::NameKeyboard's order.
+constexpr std::string_view kKeyHelps[] = {"off", "start", "always"}, kGyros[] = {"off", "screens", "always"};
 constexpr std::string_view kNameKeyboards[] = {"automatic", "always", "never"};
 
 // touch_moved's: the parts moved, by name, each with how far in and up.
@@ -261,7 +263,7 @@ bool read_touch_moves(const std::string& text, TouchMoves* out) {
 }
 
 bool known_section(std::string_view section) {
-    return section == "display" || section == "controls" || section == "sound" || section == "game" || section == "play";
+    return section == "display" || section == "controls" || section == "keyboard" || section == "sound" || section == "game" || section == "play";
 }
 // "auto" (0:0), or W:H with both 1-10000.
 bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
@@ -319,6 +321,22 @@ void default_controls(Settings& s) {
     s.stick_helm = d.stick_helm;
     s.letter_keypad = d.letter_keypad;
     s.keep_pointer = d.keep_pointer;
+    s.own_keys = d.own_keys;
+    s.taps_hold = d.taps_hold;
+    s.strike_again = d.strike_again;
+    s.key_bounce = d.key_bounce;
+    s.follow_pointer = d.follow_pointer;
+    s.wheel_chooses = d.wheel_chooses;
+    s.quiet_sticky = d.quiet_sticky;
+    s.keep_system_keys = d.keep_system_keys;
+    s.key_help = d.key_help;
+    s.trigger_point = d.trigger_point;
+    s.back_layer = d.back_layer;
+    s.gyro = d.gyro;
+    s.tilt_steers = d.tilt_steers;
+    s.rumble_more = d.rumble_more;
+    for (auto& keys : s.extra_keys) keys.clear();
+    s.touch_idle_fades = d.touch_idle_fades;
     s.name_keyboard = d.name_keyboard;
     s.touch = d.touch;
     s.touch_size = d.touch_size;
@@ -364,6 +382,7 @@ void default_display(Settings& s) {
     s.overlay_corner = d.overlay_corner;
     s.overlay_short = d.overlay_short;
     s.menu_contrast = d.menu_contrast;
+    s.read_aloud = d.read_aloud;
     s.spare_battery = d.spare_battery;
     s.rest_away = d.rest_away;
     s.screenshot_button = d.screenshot_button;
@@ -596,6 +615,8 @@ std::string settings_text(const Settings& s) {
          "menu_size = " << s.menu_size << "\n"
          "# on: the settings menu in black, white and yellow, with nothing showing through.\n"
          "menu_contrast = " << on(s.menu_contrast) << "\n"
+         "# The settings menu read aloud by the system's voice: reader (while a screen reader runs), always or never.\n"
+         "read_aloud = " << (s.read_aloud == Settings::ReadAloud::Always ? "always" : s.read_aloud == Settings::ReadAloud::Never ? "never" : "reader") << "\n"
          "# The settings menu's own language: system, english, german, french, spanish or italian.\n"
          "menu_language = " << (s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system") << "\n"
          "# Texture filtering: 1 (the game's own), 2, 4, 8 or 16.\n"
@@ -618,7 +639,7 @@ std::string settings_text(const Settings& s) {
          "texture_packs = " << on(s.texture_packs) << "\n"
          "dump_textures = " << on(s.dump_textures) << "\n"
          "# The picture's shape, width:height: auto (the screen's own, or the window's),\n"
-         "# 4:3 (the original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 2:5 to\n"
+         "# 4:3 (the original), 16:10, 16:9, 21:9, 32:9, or any other from 2:5 to\n"
          "# 6:1. Wider than 4:3, the game's cameras see more at the sides; narrower, more\n"
          "# above and below.\n"
          "aspect = ";
@@ -682,6 +703,39 @@ std::string settings_text(const Settings& s) {
          "letter_keypad = " << on(s.letter_keypad) << "\n"
          "# on: in full screen the mouse's pointer stays on the game's screen while it is played.\n"
          "keep_pointer = " << on(s.keep_pointer) << "\n"
+         "# on: the left mouse button held at sea, or a finger, has the ship follow it, and in a town\n"
+         "# to sneak through the captain walks to it.\n"
+         "follow_pointer = " << on(s.follow_pointer) << "\n"
+         "# on: in menus the mouse's wheel goes up and down.\n"
+         "wheel_chooses = " << on(s.wheel_chooses) << "\n"
+         "# on: one press starts a turn of the helm or a run, and the next ends it.\n"
+         "taps_hold = " << on(s.taps_hold) << "\n"
+         "# on: a controller's button held strikes or fires again and again.\n"
+         "strike_again = " << on(s.strike_again) << "\n"
+         "# A key or mouse button pressed again sooner than this isn't a press, for keys that\n"
+         "# chatter and hands that tremble: 0-500 milliseconds.\n"
+         "key_bounce = " << s.key_bounce << "\n"
+         "# Windows, on: Sticky Keys, Filter Keys and Toggle Keys don't ask to be turned on by\n"
+         "# Shift or Num Lock while the game is played. Put back as the game closes or is left.\n"
+         "quiet_sticky = " << on(s.quiet_sticky) << "\n"
+         "# on: the Windows key doesn't leave the game while it is played (Alt+Tab does).\n"
+         "keep_system_keys = " << on(s.keep_system_keys) << "\n"
+         "# What the keys or the controller's buttons do, over the picture: off, start (for a\n"
+         "# while as each part of the game begins) or always.\n"
+         "key_help = " << kKeyHelps[size_t(s.key_help)] << "\n"
+         "# How far a trigger is pressed for a press, 10-90 percent of its way.\n"
+         "trigger_point = " << s.trigger_point << "\n"
+         "# on: while Back is held at sea, A is back to the ship, X the quick save, Y the quick\n"
+         "# load and B the quest log.\n"
+         "back_layer = " << on(s.back_layer) << "\n"
+         "# A controller turned in the hand moves the mouse's pointer: off, screens (in menus\n"
+         "# and battles on land) or always. And on: a controller or a phone tilted steers the ship.\n"
+         "gyro = " << kGyros[size_t(s.gyro)] << "\n"
+         "tilt_steers = " << on(s.tilt_steers) << "\n"
+         "# on: the controller also rumbles with the game's loud sounds.\n"
+         "rumble_more = " << on(s.rumble_more) << "\n"
+         "# on: the controls on the screen are fainter while nobody touches them.\n"
+         "touch_idle_fades = " << on(s.touch_idle_fades) << "\n"
          "# on: the game pauses, with the settings menu up, when another window takes\n"
          "# the focus or the controller in use goes.\n"
          "auto_pause = " << on(s.auto_pause) << "\n"
@@ -715,12 +769,29 @@ std::string settings_text(const Settings& s) {
         for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << write_string(s.keys[c][k]);
         o << "\n";
     }
+    o << "# The same for buttons only some controllers have.\n";
+    for (size_t k = 0; k < std::size(s.extra_keys); ++k) {
+        o << pad_input_name(Control(kExtraPaddle1 + k)) << "_keys = ";
+        for (size_t n = 0; n < s.extra_keys[k].size(); ++n) o << (n ? ", " : "") << write_string(s.extra_keys[k][n]);
+        o << "\n";
+    }
     o << "# The controllers' button (or stick direction, or trigger) for each control:\n"
          "# one of the names above (the controller's own, in the Xbox layout), or none, or a\n"
          "# button only some controllers have: paddle1 to paddle4, touchpad, misc (share).\n";
     for (uint32_t c = 0; c < kControlCount; ++c)
         o << "pad_" << control_name(Control(c)) << " = " << pad_input_name(s.pad[c]) << "\n";
     kept("controls");
+    o << "\n[keyboard]\n"
+         "# Keys of your own for what is done in each part of the game, beside the game's:\n"
+         "# the names of keys or of the mouse's buttons and wheel as above, several separated by\n"
+         "# commas; empty: none.\n";
+    for (const SceneAction& action : kSceneActions) {
+        o << action.name << " = ";
+        if (const auto at = s.own_keys.find(action.name); at != s.own_keys.end())
+            for (size_t k = 0; k < at->second.size(); ++k) o << (k ? ", " : "") << write_string(at->second[k]);
+        o << "\n";
+    }
+    kept("keyboard");
     o << "\n[sound]\n"
          "# 0-200; above 100: louder than the game.\n"
          "volume = " << s.volume << "\n"
@@ -813,7 +884,22 @@ std::string settings_text(const Settings& s) {
          "# The game's small writing larger.\n"
          "large_text = " << on(play.large_text) << "\n"
          "# The last career's difficulty, skill and time are chosen on a new one's page.\n"
-         "keep_career = " << on(play.keep_career) << "\n";
+         "keep_career = " << on(play.keep_career) << "\n"
+         "# With a course set in the menu: near its port no faster than the game's own speed.\n"
+         "slow_near_course = " << on(play.slow_near_course) << "\n"
+         "# More warnings: a hull or sails half gone, too few hands for the fleet, and so many\n"
+         "# months since the plunder was divided (0: none, to 60).\n"
+         "warn_damage = " << on(play.warn_damage) << "\n"
+         "warn_hands = " << on(play.warn_hands) << "\n"
+         "warn_undivided = " << play.warn_undivided << "\n"
+         "# Told near a port where somebody sought was last seen.\n"
+         "tell_people = " << on(play.tell_people) << "\n"
+         "# At the merchant's: what the ports you know pay, and a key that sells or buys all of\n"
+         "# the good under the pointer. Empty: none.\n"
+         "trade_hint = " << on(play.trade_hint) << "\n"
+         "trade_key = " << write_string(play.trade_key) << "\n"
+         "# The menu's Captain page also shows what your captain can't know.\n"
+         "know_all = " << on(play.know_all) << "\n";
     kept("play");
     // Sections this version doesn't have, in the order the file had them.
     std::vector<std::string_view> others;
@@ -857,10 +943,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         // Names and words are read whatever their case ("Scaling = Fit", as a
         // hand edit may have it); the keyboard keys and the sound device keep theirs.
         const std::string key = lower(trim(line.substr(0, eq))), written = trim(line.substr(eq + 1));
-        const bool text_value = (section == "sound" && (key == "device" || key == "mute_key")) || (section == "play" && (key == "hurry_key" || key == "pause_key")) || (section == "display" && key == "graphics_card") ||
+        const bool text_value = (section == "sound" && (key == "device" || key == "mute_key")) || (section == "play" && (key == "hurry_key" || key == "pause_key" || key == "trade_key")) || (section == "display" && key == "graphics_card") ||
                                 (section == "controls" && std::ranges::any_of(std::views::iota(0u, uint32_t(kControlCount)), [&](uint32_t c) {
                                      return key == control_name(Control(c));
-                                 }));
+                                 })) || (section == "controls" && key.ends_with("_keys")) || section == "keyboard";
         const std::string v = text_value ? written : without_semicolon_comment(written), lv = lower(v);
         bool ok = true, known = true;
         // What a refused value should have been, for the warning ("0-100", "on or off").
@@ -872,6 +958,21 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         const auto number = [&](uint32_t lo, uint32_t hi, uint32_t* out) {
             expect = std::to_string(lo) + "-" + std::to_string(hi);
             return read_uint(v, lo, hi, out);
+        };
+        const auto key_list = [&](std::vector<std::string>* out) {
+            expect = "key names separated by commas, any quotes closed";
+            std::vector<std::string> keys;
+            for (size_t start = 0; start < v.size();) {
+                const size_t size = separator(std::string_view(v).substr(start), ',');
+                std::string k;
+                if (!read_string(trim(v.substr(start, size)), k)) return false;
+                if (!k.empty() && std::ranges::none_of(keys, [&](const std::string& existing) { return same_key(k, existing); }))
+                    keys.push_back(std::move(k));
+                if (size == std::string::npos) break;
+                start += size + 1;
+            }
+            *out = std::move(keys);
+            return true;
         };
         if (section == "display") {
             if (key == "fullscreen") ok = flag(&s.fullscreen);
@@ -949,6 +1050,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             }
             else if (key == "overlay_short") ok = flag(&s.overlay_short);
             else if (key == "menu_contrast") ok = flag(&s.menu_contrast);
+            else if (key == "read_aloud") {
+                ok = lv == "reader" || lv == "always" || lv == "never";
+                if (ok) s.read_aloud = lv == "always" ? Settings::ReadAloud::Always : lv == "never" ? Settings::ReadAloud::Never : Settings::ReadAloud::WithReader;
+            }
             else if (key == "spare_battery") ok = flag(&s.spare_battery);
             else if (key == "rest_away") ok = flag(&s.rest_away);
             else if (key == "screenshot_button") s.screenshot_button = lv;
@@ -1034,6 +1139,40 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = flag(&s.letter_keypad);
             } else if (key == "keep_pointer") {
                 ok = flag(&s.keep_pointer);
+            } else if (key == "follow_pointer") {
+                ok = flag(&s.follow_pointer);
+            } else if (key == "wheel_chooses") {
+                ok = flag(&s.wheel_chooses);
+            } else if (key == "taps_hold") {
+                ok = flag(&s.taps_hold);
+            } else if (key == "strike_again") {
+                ok = flag(&s.strike_again);
+            } else if (key == "key_bounce") {
+                ok = number(0, 500, &s.key_bounce);
+            } else if (key == "quiet_sticky") {
+                ok = flag(&s.quiet_sticky);
+            } else if (key == "keep_system_keys") {
+                ok = flag(&s.keep_system_keys);
+            } else if (key == "key_help") {
+                const auto at = std::ranges::find(kKeyHelps, std::string_view(lv));
+                ok = at != std::end(kKeyHelps);
+                if (ok) s.key_help = Settings::KeyHelp(at - std::begin(kKeyHelps));
+                expect = "off, start or always";
+            } else if (key == "trigger_point") {
+                ok = number(10, 90, &s.trigger_point);
+            } else if (key == "back_layer") {
+                ok = flag(&s.back_layer);
+            } else if (key == "gyro") {
+                const auto at = std::ranges::find(kGyros, std::string_view(lv));
+                ok = at != std::end(kGyros);
+                if (ok) s.gyro = Settings::Gyro(at - std::begin(kGyros));
+                expect = "off, screens or always";
+            } else if (key == "tilt_steers") {
+                ok = flag(&s.tilt_steers);
+            } else if (key == "rumble_more") {
+                ok = flag(&s.rumble_more);
+            } else if (key == "touch_idle_fades") {
+                ok = flag(&s.touch_idle_fades);
             } else if (key == "auto_pause") {
                 ok = flag(&s.auto_pause);
             } else if (key == "pause_asleep") {
@@ -1074,30 +1213,23 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 expect = "a control's name (as in the key lines), paddle1-4, touchpad, misc or none";
                 ok = known && from < kPadInputCount;
                 if (ok) s.pad[c] = Control(from);
+            } else if (key.ends_with("_keys")) {
+                size_t k = 0;
+                while (k < std::size(s.extra_keys) && key != std::string(pad_input_name(Control(kExtraPaddle1 + k))) + "_keys") ++k;
+                known = k < std::size(s.extra_keys);
+                ok = known && key_list(&s.extra_keys[k]);
             } else {
                 uint32_t c = 0;
                 while (c < kControlCount && key != control_name(Control(c))) ++c;
-                if (c == kControlCount) {
-                    ok = known = false;
-                } else {
-                    expect = "key names separated by commas, any quotes closed";
-                    std::vector<std::string> keys;
-                    for (size_t start = 0; start < v.size();) {
-                        const size_t size = separator(std::string_view(v).substr(start), ',');
-                        std::string k;
-                        if (!read_string(trim(v.substr(start, size)), k)) {
-                            ok = false;
-                            break;
-                        }
-                        if (!k.empty() &&
-                            std::ranges::none_of(keys, [&](const std::string& existing) { return same_key(k, existing); }))
-                            keys.push_back(std::move(k));
-                        if (size == std::string::npos) break;
-                        start += size + 1;
-                    }
-                    if (ok) s.keys[c] = std::move(keys);
-                }
+                known = c < kControlCount;
+                ok = known && key_list(&s.keys[c]);
             }
+        } else if (section == "keyboard") {
+            const SceneAction* const action = scene_action(key);
+            std::vector<std::string> keys;
+            known = action != nullptr;
+            ok = known && key_list(&keys);
+            if (ok && !keys.empty()) s.own_keys[action->name] = std::move(keys);
         } else if (section == "sound") {
             if (key == "volume") ok = number(0, 200, &s.volume);
             else if (key == "mute_unfocused") ok = flag(&s.mute_unfocused);
@@ -1168,6 +1300,14 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "calm_questions") ok = flag(&play.calm_questions);
             else if (key == "large_text") ok = flag(&play.large_text);
             else if (key == "keep_career") ok = flag(&play.keep_career);
+            else if (key == "slow_near_course") ok = flag(&play.slow_near_course);
+            else if (key == "warn_damage") ok = flag(&play.warn_damage);
+            else if (key == "warn_hands") ok = flag(&play.warn_hands);
+            else if (key == "warn_undivided") ok = number(0, 60, &play.warn_undivided);
+            else if (key == "tell_people") ok = flag(&play.tell_people);
+            else if (key == "trade_hint") ok = flag(&play.trade_hint);
+            else if (key == "trade_key") ok = read_string(v, play.trade_key), expect = "a key's name, any quotes closed";
+            else if (key == "know_all") ok = flag(&play.know_all);
             else ok = known = false;
         } else {
             ok = known = false;

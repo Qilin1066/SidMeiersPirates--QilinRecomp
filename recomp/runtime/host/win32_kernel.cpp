@@ -210,6 +210,7 @@ Nap* nap_of(uint32_t from) {
 void wait_for_single_object(rt::Context& c) {
     const uint32_t h = arg(c, 0), from = ld32(c, c.esp);
     if (Nap* const nap = nap_of(from)) return ret(c, nap->wait(c, h, arg(c, 1)), 8);
+    if (from == game::at::kThreadEnd) g_land_nap.end(), g_queue_nap.end();
     const uint32_t result = sched::wait(c, {&h, 1}, false, arg(c, 1));
     if (result == sched::kWaitFailed) set_last_error(c, kErrorInvalidHandle);
     ret(c, result, 8);
@@ -255,13 +256,41 @@ bool queue_wait(rt::Context& c) {
     } while (waiting() && clock::now() < end);
     return true;
 }
-bool load_wait(rt::Context& c) { return !clock::is_virtual() && (land_wait(c) || queue_wait(c)); }
+// The sleep of a frame that loads is for the threads that do it, one of which each such frame begins: on as soon as
+// they are through, and the next has its turn.
+bool frame_load_wait(rt::Context& c) {
+    if (ld32(c, c.esp) != game::at::kFrameLoads) return false;
+    const auto end = clock::now() + std::chrono::milliseconds(arg(c, 0));
+    while (sched::others_ready() && clock::now() < end) sched::yield();
+    return true;
+}
+bool load_wait(rt::Context& c) { return !clock::is_virtual() && (land_wait(c) || queue_wait(c) || frame_load_wait(c)); }
+uint32_t (*g_nap_length)(uint32_t) = nullptr;
+// The pages and the cuts sleep 10 or 5 ms after each picture, to leave the processor to others. With more than sixty
+// pictures a second, or on a slow processor, the next one came late for it: no longer than there is time to spare.
+uint32_t sleep_length(const rt::Context& c) {
+    const uint32_t ms = arg(c, 0);
+    if (!g_nap_length || (ms != 10 && ms != 5) || clock::is_virtual() || !sched::on_main_thread()) return ms;
+    return std::ranges::find(game::at::kFrameNaps, ld32(c, c.esp)) == std::end(game::at::kFrameNaps) ? ms : g_nap_length(ms);
+}
 bool (*g_sleep_hook)(rt::Context&, uint32_t) = nullptr;
 void sleep(rt::Context& c) {
-    if (!load_wait(c) && (!g_sleep_hook || !g_sleep_hook(c, arg(c, 0)))) sched::sleep(c, arg(c, 0));
+    if (!load_wait(c)) {
+        const uint32_t ms = sleep_length(c);
+        const bool nap = ms != arg(c, 0);
+        if (!g_sleep_hook || !g_sleep_hook(c, ms)) {
+            // (The next picture's time has come then: before the thread that makes the land, which has a turn of 20 ms.)
+            if (nap) sched::pace_until(clock::now() + std::chrono::milliseconds(ms));
+            else sched::sleep(c, ms);
+        }
+    }
     ret(c, 0, 4);
 }
-void sleep_ex(rt::Context& c) { ret(c, sched::sleep(c, arg(c, 0), arg(c, 1) != 0), 8); }
+void sleep_ex(rt::Context& c) {
+    const bool round = ld32(c, c.esp) == game::at::kRoundWait && !clock::is_virtual();
+    if (round) g_land_nap.end();
+    ret(c, sched::sleep(c, round ? 1 : arg(c, 0), arg(c, 1) != 0), 8);
+}
 
 // ------------------------------------------------------------ thread storage: 64 slots in the thread's block
 std::array<bool, 64> g_slots{};
@@ -815,6 +844,40 @@ std::string command_line() {
 }
 uint64_t system_file_time() { return uint64_t(clock::system_time()); }
 void set_sleep_hook(bool (*hook)(rt::Context&, uint32_t)) { g_sleep_hook = hook; }
+void set_nap_length(uint32_t (*length)(uint32_t ms)) { g_nap_length = length; }
+
+// The engine reads its archives through this some bytes at a time, each time with a wait for a mutex, two calls through
+// a table and the mutex let go again. Done here in one piece, where the file lies in memory and nobody has the mutex: only
+// one of the game's threads runs at a time, and this one isn't made to give way in the middle. All else, and virtual
+// time, which counts that work, is left to the game's own.
+bool read_archive(rt::Context& c) {
+    using namespace game::at;
+    if (clock::is_virtual()) return false;
+    const uint32_t archive = c.edi, entry = c.esi, to = arg(c, 0);
+    if (!entry || !to) return false;
+    const uint32_t table = ld32(c, archive);
+    if (ld32(c, table + kFileSeekSlot) != kFileSeek || ld32(c, table + kFileReadSlot) != kFileRead) return false;
+    if (!ld32(c, archive + kFileOpen) || !ld32(c, archive + kFileInMemory)) return false;
+    if (const uint32_t slot = ld32(c, kThreadSlot); slot < g_slots.size())
+        if (const uint32_t thread = ld32(c, c.fs_base + kSlots + 4 * slot)) {
+            const uint32_t state = ld32(c, thread + kThreadState);
+            if (state != 0 && state != 3 && sched::would_get(ld32(c, thread + kThreadStop))) return false;
+        }
+    if (!sched::would_get(ld32(c, archive + kArchiveMutex))) return false;
+    const uint32_t at = ld32(c, entry + kEntryAt), size = ld32(c, entry + kEntrySize);
+    if (at > size) return false;
+    uint32_t bytes = c.eax ? c.eax : size;
+    if (at + bytes > size) bytes = size - at;
+    if (bytes) {
+        const uint32_t first = ld32(c, archive + kFileFirst), last = ld32(c, archive + kFileLast);
+        const uint32_t from = std::min(std::max(first + ld32(c, entry + kEntryPlace) + at, first), last);
+        std::memcpy(c.mem + to, c.mem + from, bytes);
+        st32(c, archive + kFileAt, from + bytes);
+        st32(c, entry + kEntryAt, at + bytes);
+    }
+    ret(c, bytes, 4);
+    return true;
+}
 
 uint32_t tick_count() {
     // As if Windows had been running for half a minute: a count of 0 is "never" in many programs.

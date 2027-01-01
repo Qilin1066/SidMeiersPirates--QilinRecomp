@@ -96,6 +96,7 @@ struct Shell {
     ui::EarlyWait early;
     Steady::time_point turn_began{};     // when the last frame had been shown
     double turn_ms = 0;                  // the game's last turn
+    uint32_t napped = 0;                 // of it, its nap as it was asked for (nap_length)
     double card_ms = 0, showing_ms = 0;  // the graphics card's work as of the last picture; of it in showing them
     win::Size desktop{1920, 1080};
     bool by_controller = false, tapped = false;  // what the player last used, and whether the picture was just touched
@@ -133,6 +134,11 @@ private:
     static inline int depth_ = 0;
 };
 
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+constexpr bool kHandheld = true;
+#else
+constexpr bool kHandheld = false;
+#endif
 // ------------------------------------------------------------ settings
 void sound_settings(const platform::Settings& s) {
     const bool silent = s.muted || (s.mute_unfocused && !g->focused);
@@ -175,6 +181,13 @@ void apply_settings() {
     g->input.set_phone_rumble(s.phone_rumble);
     g->game.set_follows_scene(s.scene_buttons, s.letter_keypad);
     g->game.set_stick_helm(s.stick_helm);
+    g->game.set_own_keys(s.own_keys);
+    g->game.set_extra_keys(s.extra_keys);
+    g->game.set_ways({.taps_hold = s.taps_hold, .again = s.strike_again, .bounce = s.key_bounce, .follow_pointer = s.follow_pointer,
+                      .wheel_chooses = s.wheel_chooses, .trigger_point = s.trigger_point, .back_layer = s.back_layer,
+                      .gyro = platform::GameInput::Ways::Gyro(s.gyro), .tilt = s.tilt_steers});
+    win::mixer::listen_for_thumps(s.rumble && s.rumble_more);
+    g->input.set_sensors(s.gyro != platform::Settings::Gyro::Off, s.tilt_steers, kHandheld && has_player());
     g->game.set_touchpad_clicks(std::ranges::find(s.pad, uint32_t(platform::kExtraTouchpad), [](auto c) { return uint32_t(c); }) == std::end(s.pad));
     if (g->window) g->window->keep_pointer(s.keep_pointer && has_player());
     g->input.set_stick_deadzone(s.stick_deadzone);
@@ -608,16 +621,11 @@ bool on_event(const SDL_Event& e) {
         platform::file_writes().post([data = g->options.data, from = native_path(e.drop.data)] { return take_in_dropped(data, from); });
     const bool taken = g->menu && g->menu->handle(e);
     // (Controllers are heard without the focus.)
-    const bool pads = e.type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && e.type <= SDL_EVENT_GAMEPAD_TOUCHPAD_UP;
+    const bool pads = e.type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && e.type <= SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
     if (!taken && !(pads && (!g->input.focused() || (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && g->in_menu)))) g->game.on_event(e);
     return taken;
 }
 
-#if defined(__ANDROID__) || defined(QILIN_IOS)
-constexpr bool kHandheld = true;
-#else
-constexpr bool kHandheld = false;
-#endif
 // What the keyboards on the screen go by (text_field.hpp).
 // A phone's on-screen controls are a controller of SDL's as well (TouchPad.java, touch_controls.hpp): who plays with
 // them has fingers on the screen.
@@ -758,8 +766,14 @@ void pump() {
     if (!g || g->stopped || g->pumping || !sched::on_main_thread()) return;
     g->pumping = true;
     run_script();
+    const bool name_asked = !g->in_menu && win::typing_field().has_value();
+    g->game.set_typing(name_asked);
+    g->game.set_scene(win::scene());
+    const win::PointerOver over = win::pointer_over();
+    g->game.set_pointer_over(over.world, over.page);
     if (g->window && !g->quitting) {
         g->window->pump(&g->input, on_event);
+        g->window->play_keys(g->settings.quiet_sticky && !g->in_menu && !g->asking, g->settings.keep_system_keys && !g->in_menu && !g->asking);
 #if defined(QILIN_IOS)
         wait_in_background();
 #endif
@@ -788,7 +802,11 @@ void pump() {
         win::steer(g->game.helm());
         // (Not on the desk of somebody who plays with the keyboard. In steps: a Bluetooth controller is slow to answer
         // while it is told of every small change.)
-        const auto [heavy, light] = g->by_controller || !real_controller() ? win::motors() : std::pair<uint16_t, uint16_t>{};
+        if (g->menu) g->menu->played_by(g->by_controller);
+        const bool shakes = g->by_controller || !real_controller();
+        auto [heavy, light] = shakes ? win::motors() : std::pair<uint16_t, uint16_t>{};
+        if (shakes && g->settings.rumble_more)
+            if (const float loud = win::mixer::thump(); loud > 0) heavy = std::max(heavy, uint16_t(loud * 0xB000)), light = std::max(light, uint16_t(loud * 0x7000));
         const auto step = [](uint16_t speed) { return uint16_t(std::min((uint32_t(speed) + 0xFFF) / 0x1000 * 0x1000, 0xFFFFu)); };
         // The controller in the hand: they all play as one, and the first may lie on a shelf.
         for (uint32_t port = 0; port < platform::Input::kPorts; ++port)
@@ -801,7 +819,7 @@ void pump() {
         // (A phone or tablet with a keyboard connected takes no text while none is asked for, as that would bring its own
         // keyboard up: the game never heard its letter keys.)
         const bool text = !g->window || SDL_TextInputActive(g->window->sdl());
-        win::post_game_events(events, g->width, g->height, text || !kHandheld);
+        win::post_game_events(events, g->width, g->height, !name_asked || text || !kHandheld);
         if (keys) type_name(pad);
         follow_cursor();
     }
@@ -927,6 +945,14 @@ void pace() {
     if (g->next_frame > now) sched::pace_until(g->next_frame);
 }
 
+// What a page's nap of `ms` after a picture may take, for the next one to come in time. (A round takes what the last one
+// did: turn_ms, its nap among it.)
+uint32_t nap_length(uint32_t ms) {
+    const double turn = g->rate < 0 ? 0 : 1000.0 / double(g->rate == 0 ? 60.0f : g->rate);
+    const double left = turn - (g->turn_ms - double(g->napped)) - 3;
+    return g->napped = uint32_t(std::clamp(left, 1.0, double(ms)));
+}
+
 // The computer slept since the last frame: its clock went on and the steady one may not have.
 void look_at_sleep() {
     const auto now = Steady::now();
@@ -1003,6 +1029,7 @@ bool start_shell(const ShellOptions& options, std::string* why) {
     platform::AudioOut::set_cushion(g->settings.sound_latency);  // (before the device opens)
     if (options.sound) win::use_sound_device(g->settings.sound_device.c_str());
     win::set_window_hooks(hooks);
+    win::set_nap_length(nap_length);
     apply_settings();
     return true;
 }

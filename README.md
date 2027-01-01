@@ -72,7 +72,8 @@ All in the F1 menu, in English, German, French, Spanish or Italian, and kept in 
 
 - **Display:** full screen or a window; any shape from an upright phone's to three screens in a row, with the cameras seeing more at the sides or above and below; where the HUD goes and how large it is; a wider view at sea and in battles; the resolution the game is drawn at; anisotropic filtering; SMAA, AMD FSR 1 and FSR 3 with frame generation; scanlines; vsync, low latency and the frame rate; texture packs.
 - **Controls:** other keys for each control, rumble, dead zone, sensitivity and pointer speed, the controls on a touch screen.
-- **Game:** the volume and balance, mono, a night mode, muting and pausing by itself.
+- **Game:** the volume and balance, mono, a night mode, muting and pausing by itself; the saves with a name and a note of your own, copied, taken away and put back.
+- **Mods** and **Search** (Ctrl+F): every option by its words, and those you have changed.
 
 In sailing, the duel, the battles on land and walking in a town the game makes about 32 steps a second with every setting, because its work there goes by frames. With a higher frame rate chosen, the port draws pictures between those steps ([`docs/timing.md`](docs/timing.md)).
 
@@ -89,6 +90,16 @@ Saves and settings are kept apart from the game and from the download, and an up
 | Android | the app's own storage; **Back up saves and settings** in the app writes them to a `.zip` |
 
 `documents` in it is what the game sees as your Documents folder, with its saves in `My Games`. At sea, Shift+S saves and Shift+L loads that save. The port keeps backups (`save-backups`); the launcher's **More** page copies all saves to one file, takes them in again, and brings in the saves of the original game on this computer. These are copied, never moved or changed.
+
+### Mods
+
+A mod is a folder of files: textures (`.dds`, `.tga`), models, sounds (`.wav`; music and speech as `.mp3` or `.flac` too), films, the game's `.ini` files, or a whole `.fpk` archive. Drop the folder or its `.zip` on the window of the game, or put it into `mods` in the data folder; inside it the folders may be as they like, only the files' names count. The F1 menu's **Mods** page switches each on and off and puts them in order: where two have the same file, the first one wins, and the page says so. What the game couldn't use is named there with the reason. The game's own files are never changed, and nothing is loaded that is a program. Changes hold from the next start; after a run that stopped with mods the next starts without them.
+
+Files in the `Custom` folders of the original game go on working as they did; the one in your Documents wins over mods.
+
+- `mod.ini` in a mod may give its `name`, `version`, `author` and `description`.
+- `texts.txt` in a mod, or in the data folder, puts other words in place of the game's, a line for each: `Gold: {0} = Gold: {0} pieces`. `{0}` to `{9}` stand for what changes, `\n` breaks a line, and a line that begins with `;` is a note. The **Mods** page can write down each text the game shows, as a file to fill in. The game's fonts have the letters of western Europe; others are written without their accents.
+- PNG or DDS files named as the **Display** page's texture packs name them (`<width>x<height>_<hash>`) work in a mod too.
 
 ## Status
 

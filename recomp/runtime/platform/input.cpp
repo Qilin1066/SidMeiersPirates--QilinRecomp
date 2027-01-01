@@ -303,6 +303,7 @@ Input::~Input() {
     stop_rumble();
     for (Port& p : ports_)
         if (p.pad) SDL_CloseGamepad(p.pad);
+    set_sensors(false, false, false);
     if (started_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -329,6 +330,7 @@ void Input::attach(uint32_t id) {
         // holds is taken up here. The other ports' start at rest.
         if (n) p.left = p.right = 0;
         apply_rumble(n);
+        tell_sensors(p.pad);
         SDL_SetGamepadPlayerIndex(p.pad, int(n));  // the player light, where the controller has one
         const char* name = SDL_GetGamepadName(p.pad);
         qilin::log_out("qilin_run: controller %u: %s\n", n + 1, name ? name : "(unnamed)");
@@ -339,6 +341,29 @@ void Input::attach(uint32_t id) {
     if (std::ranges::find(unused_, id) == unused_.end()) {
         unused_.push_back(id);
         qilin::log_out("qilin_run: a fifth controller isn't used (the Xbox has four ports)\n");
+    }
+}
+
+// (Off unless asked for: a wireless controller's battery lasts longer.)
+void Input::tell_sensors(SDL_Gamepad* pad) const {
+    for (const auto& [kind, on] : {std::pair{SDL_SENSOR_GYRO, gyro_}, std::pair{SDL_SENSOR_ACCEL, tilt_}})
+        if (SDL_GamepadHasSensor(pad, kind) && SDL_GamepadSensorEnabled(pad, kind) != on) SDL_SetGamepadSensorEnabled(pad, kind, on);
+}
+void Input::set_sensors(bool gyro, bool tilt, bool phone) {
+    gyro_ = gyro, tilt_ = tilt;
+    for (const Port& p : ports_)
+        if (p.pad && p.id) tell_sensors(p.pad);
+    const bool lean = tilt && phone;
+    if (!lean && phone_lean_) {
+        SDL_CloseSensor(phone_lean_), phone_lean_ = nullptr;
+        SDL_QuitSubSystem(SDL_INIT_SENSOR);
+    } else if (lean && !phone_lean_ && SDL_InitSubSystem(SDL_INIT_SENSOR)) {
+        int count = 0;
+        SDL_SensorID* const all = SDL_GetSensors(&count);
+        for (int k = 0; all && k < count && !phone_lean_; ++k)
+            if (SDL_GetSensorTypeForID(all[k]) == SDL_SENSOR_ACCEL) phone_lean_ = SDL_OpenSensor(all[k]);
+        SDL_free(all);
+        if (!phone_lean_) SDL_QuitSubSystem(SDL_INIT_SENSOR);
     }
 }
 
@@ -566,8 +591,12 @@ PadState Input::state(uint32_t port) const {
         stick_response(&s.thumbs[0], &s.thumbs[1], stick_sensitivity_);
         stick_response(&s.thumbs[2], &s.thumbs[3], stick_sensitivity_);
     }
+    // (The paddles and the like that stand for none of the controls keep to themselves: they have keys of their own.)
+    uint8_t spare = s.extras;
+    for (const Control from : pad_)
+        if (from >= kExtraPaddle1 && from < kPadInputCount) spare &= uint8_t(~(1u << (from - kExtraPaddle1)));
     s = remap_pad(s, pad_, pad_held_[port].load(std::memory_order_relaxed));
-    s.extras = 0;
+    s.extras = spare;
     pad_held_[port].store(s.buttons, std::memory_order_relaxed);
     if (!focused_) {  // connected, with nothing held
         const bool connected = s.connected;

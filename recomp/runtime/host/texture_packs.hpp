@@ -59,6 +59,9 @@ public:
     // (`reload`). Direct3D's thread takes it up at its next update().
     void configure(const std::filesystem::path& load, const std::filesystem::path& dump);
     void reload();
+    // Folders looked through after the load folder, as part of it: the mods' (platform/mods.hpp), the one that wins
+    // first. Before the first configure.
+    void also_from(std::vector<std::filesystem::path> folders) { more_ = std::move(folders); }
 
     // ---- Direct3D's thread ----
     // Takes up a change: the load folder indexed again, what was read dropped.
@@ -97,6 +100,7 @@ private:
     bool reread_ = false;  // the load folder changed or a reload was asked: the replacements read again
     // Direct3D's thread's.
     std::filesystem::path load_, dump_;
+    std::vector<std::filesystem::path> more_;
     std::unordered_map<std::string, std::filesystem::path> index_;
     struct Ready {
         std::unique_ptr<PackImage> image;

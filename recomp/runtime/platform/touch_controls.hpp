@@ -151,6 +151,11 @@ public:
         if (was == Show::All && show_ != Show::All) release();
     }
     Show show() const { return show_; }
+    // A real keyboard or mouse is used: the controls leave until the screen is touched again.
+    void away() {
+        if (fingers_.empty()) touched_ = false;
+    }
+    bool untouched(uint64_t now) const { return fingers_.empty() && now - std::min(last_, now) > 3000; }
 
     // A finger, in the window's units. The one that brings the controls up
     // presses none of them: nobody has seen yet where they are. It means the
@@ -160,7 +165,7 @@ public:
     // (some phones list a controller that isn't one). `picture`: not a pen's,
     // which is the mouse there already.
     void down(uint64_t id, float x, float y, uint64_t now, bool picture = true) {
-        up(id, false, now);
+        up(id, false, now), last_ = now;
         if (show_ != Show::All) {
             const bool on_settings = show_ == Show::SettingsOnly && within(TouchKey::Settings, x, y, 14);
             if (touch_device_) {
@@ -221,6 +226,7 @@ public:
     // `lifted`: by the player. Not lifted, it was cancelled (the system took
     // it for a gesture of its own): the settings button isn't pressed.
     void up(uint64_t id, bool lifted, uint64_t now) {
+        last_ = now;
         for (const Finger& f : fingers_) {
             if (f.id != id) continue;
             if (f.use == Use::Picture || (f.use == Use::Second && (press_ == Press::Right || press_ == Press::Two || press_ == Press::Turns))) picture_up(f, lifted);
@@ -309,6 +315,7 @@ private:
         bool still;      // it hasn't moved since, but for a thumb's own trembling
     };
 
+    uint64_t last_ = 0;  // a finger landed or left
     void say(PictureTouch::Kind kind, float x, float y) { picture_.push_back({kind, x, y}); }
     const Finger* using_as(Use use) const {
         const auto at = std::ranges::find(fingers_, use, &Finger::use);

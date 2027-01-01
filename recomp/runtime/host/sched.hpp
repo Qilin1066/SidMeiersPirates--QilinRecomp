@@ -61,6 +61,12 @@ uint32_t wait(rt::Context& c, std::span<const uint32_t> handles, bool all, uint3
 uint32_t sleep(rt::Context& c, uint32_t ms, bool alertable = false);  // Sleep(0) gives way
 void sleep_until(Clock::time_point t);
 void yield();
+// Another of the game's threads has something to do and waits for the processor.
+bool others_ready();
+// Whether the calling guest thread would have the object at once (WaitForSingleObject(handle, 0), taking nothing).
+bool would_get(uint32_t handle);
+// The clock moved on, and the waits that are over by then ended: for a time in which nothing happens. Not in virtual time.
+void leap(std::chrono::nanoseconds d);
 // Ends as soon as `wake` is called for the same key, or at the deadline: for
 // critical sections (the section's address) and a message queue (the window
 // thread's number), which have no handle. True: woken.

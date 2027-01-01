@@ -322,6 +322,209 @@ int main() {
         g.on_event(pad);
         CHECK(near(g.x(), before - 0.1f) && g.pointer_by_controller());
     }
+    {  // The game's letters made from the keys: capitals by Shift alone, and nothing of the system's own text.
+        GameInput g;
+        g.set_picture({0, 0, 800, 600, 800, 600});
+        g.set_typing(false);
+        g.set_scene(Scene::Sailing);
+        const auto press = [&](SDL_Scancode code, SDL_Keymod mod = SDL_KMOD_NONE) {
+            SDL_Event e = key(code, true, false, mod);
+            e.key.key = SDL_GetKeyFromScancode(code, SDL_KMOD_NONE, false);
+            g.on_event(e);
+            e = key(code, false, false, mod);
+            g.on_event(e);
+            return g.take();
+        };
+        auto e = press(SDL_SCANCODE_S);
+        CHECK(e.size() == 3 && e[1].kind == Kind::Text && e[1].text == U's');
+        e = press(SDL_SCANCODE_S, SDL_KMOD_CAPS);
+        CHECK(e.size() == 3 && e[1].text == U's');
+        e = press(SDL_SCANCODE_S, SDL_KMOD_LSHIFT);
+        CHECK(e.size() == 3 && e[1].text == U'S');
+        CHECK(press(SDL_SCANCODE_CAPSLOCK).empty() && press(SDL_SCANCODE_S, SDL_KMOD_LCTRL).size() == 2);
+        SDL_Event text;
+        std::memset(&text, 0, sizeof text);
+        text.type = SDL_EVENT_TEXT_INPUT, text.text.text = "x";
+        g.on_event(text);
+        CHECK(g.take().empty());
+
+        // Keys of the player's own, in their scene alone; the letter itself is gone there, but not the quick save.
+        g.set_own_keys({{"sail_left", {"A", "Mouse button 4"}}, {"sail_reef", {"S"}}, {"sail_save", {"B"}}, {"sail_map", {"Wheel up"}}});
+        e = press(SDL_SCANCODE_A);
+        CHECK(e.size() == 2 && e[0].press == SDL_SCANCODE_KP_4 && e[0].down && !e[1].down);
+        CHECK(press(SDL_SCANCODE_S, SDL_KMOD_LSHIFT).size() == 3);
+        e = press(SDL_SCANCODE_B);
+        CHECK(e.size() == 4 && e[0].press == SDL_SCANCODE_LSHIFT && e[1].press == SDL_SCANCODE_S && e[2].press == SDL_SCANCODE_S && !e[3].down);
+        // Two keys for one thing: until both are let go.
+        g.on_event(key(SDL_SCANCODE_A, true));
+        g.on_event(button(SDL_BUTTON_X1, true, 0, 0));
+        g.on_event(key(SDL_SCANCODE_A, false));
+        CHECK(g.held(SDL_SCANCODE_KP_4));
+        g.on_event(button(SDL_BUTTON_X1, false, 0, 0));
+        CHECK(!g.held(SDL_SCANCODE_KP_4));
+        g.take();
+        SDL_Event turn;
+        std::memset(&turn, 0, sizeof turn);
+        turn.type = SDL_EVENT_MOUSE_WHEEL, turn.wheel.y = 1;
+        g.on_event(turn);
+        CHECK(g.held(SDL_SCANCODE_KP_3));
+        g.update(PadState{}, 0.2f);
+        CHECK(!g.held(SDL_SCANCODE_KP_3));
+        g.set_scene(Scene::Battle);
+        g.take();
+        CHECK(press(SDL_SCANCODE_A).size() == 3);
+        // While a name is typed it is a letter like the others.
+        g.set_scene(Scene::Sailing);
+        g.set_typing(true);
+        e = press(SDL_SCANCODE_A);
+        CHECK(e.size() == 2 && e[0].press == SDL_SCANCODE_A);
+    }
+    {  // The ways keys are taken.
+        GameInput g;
+        g.set_picture({0, 0, 800, 600, 800, 600});
+        g.set_typing(false);
+        g.set_scene(Scene::Sailing);
+        GameInput::Ways ways;
+        ways.taps_hold = true;
+        g.set_ways(ways);
+        const auto push = [&](SDL_Scancode code, bool down, uint64_t ms = 0) {
+            SDL_Event e = key(code, down);
+            e.key.timestamp = ms * 1'000'000;
+            g.on_event(e);
+        };
+        push(SDL_SCANCODE_KP_4, true), push(SDL_SCANCODE_KP_4, false);
+        CHECK(g.held(SDL_SCANCODE_KP_4));
+        push(SDL_SCANCODE_KP_6, true), push(SDL_SCANCODE_KP_6, false);  // (the other side ends it)
+        CHECK(!g.held(SDL_SCANCODE_KP_4) && !g.held(SDL_SCANCODE_KP_6));
+        push(SDL_SCANCODE_KP_6, true), push(SDL_SCANCODE_KP_6, false);
+        CHECK(g.held(SDL_SCANCODE_KP_6));
+        push(SDL_SCANCODE_KP_6, true), push(SDL_SCANCODE_KP_6, false);
+        CHECK(!g.held(SDL_SCANCODE_KP_6));
+        push(SDL_SCANCODE_KP_6, true), push(SDL_SCANCODE_KP_6, false);
+        g.set_scene(Scene::Screens);
+        CHECK(!g.held(SDL_SCANCODE_KP_6));
+        ways = {};
+        ways.bounce = 100;
+        g.set_ways(ways);
+        g.take();
+        push(SDL_SCANCODE_SPACE, true, 1000), push(SDL_SCANCODE_SPACE, false, 1050);
+        const size_t once = g.take().size();
+        push(SDL_SCANCODE_SPACE, true, 1080), push(SDL_SCANCODE_SPACE, false, 1090);
+        CHECK(once == 3 && g.take().empty());
+        push(SDL_SCANCODE_SPACE, true, 1200), push(SDL_SCANCODE_SPACE, false, 1250);
+        CHECK(g.take().size() == 3);
+        // The wheel in a menu chooses, and scrolls a page.
+        SDL_Event turn;
+        std::memset(&turn, 0, sizeof turn);
+        turn.type = SDL_EVENT_MOUSE_WHEEL, turn.wheel.y = -1;
+        g.on_event(turn);
+        auto e = g.take();
+        CHECK(e.size() == 2 && e[0].press == SDL_SCANCODE_DOWN && e[0].down && !e[1].down);
+        g.set_pointer_over(false, true);
+        g.on_event(turn);
+        e = g.take();
+        CHECK(e.size() == 1 && e[0].kind == Kind::Wheel);
+        // The ship follows the button held, over the water alone.
+        ways = {};
+        ways.follow_pointer = true;
+        g.set_ways(ways);
+        g.set_scene(Scene::Sailing);
+        g.on_event(button(SDL_BUTTON_LEFT, true, 400, 300));
+        g.take();
+        SDL_Event move;
+        std::memset(&move, 0, sizeof move);
+        move.type = SDL_EVENT_MOUSE_MOTION, move.motion.x = 600, move.motion.y = 300;
+        g.on_event(move);
+        g.update(PadState{}, 0.3f);
+        CHECK(g.take().size() == 1);
+        g.set_pointer_over(true, false);
+        g.update(PadState{}, 0.3f);
+        e = g.take();
+        CHECK(e.size() == 2 && !e[0].down && e[1].down && near(e[1].x, 0.75f));
+        g.on_event(button(SDL_BUTTON_LEFT, false, 600, 300));
+        // To sneak: ahead of him he walks, beside him he turns.
+        g.set_scene(Scene::Sneaking);
+        g.on_event(button(SDL_BUTTON_LEFT, true, 400, 60));
+        g.update(PadState{}, 0.016f);
+        CHECK(g.held(SDL_SCANCODE_KP_8) && !g.held(SDL_SCANCODE_KP_4) && !g.held(SDL_SCANCODE_KP_6));
+        move.motion.x = 780, move.motion.y = 380;
+        g.on_event(move);
+        g.update(PadState{}, 0.016f);
+        CHECK(!g.held(SDL_SCANCODE_KP_8) && g.held(SDL_SCANCODE_KP_6));
+        g.on_event(button(SDL_BUTTON_LEFT, false, 780, 380));
+        g.update(PadState{}, 0.016f);
+        CHECK(!g.held(SDL_SCANCODE_KP_6));
+    }
+    {  // Back held at sea, a paddle's own key, a trigger's point, and a controller that leans.
+        GameInput g;
+        g.set_keys(settings.keys);
+        g.set_follows_scene(true, false);
+        g.set_typing(false);
+        g.set_scene(Scene::Sailing);
+        GameInput::Ways ways;
+        ways.back_layer = true, ways.trigger_point = 80, ways.tilt = true;
+        g.set_ways(ways);
+        std::vector<std::string> extra[kPadInputCount - kExtraPaddle1];
+        extra[0] = {"C"};
+        g.set_extra_keys(extra);
+        PadState pad;
+        pad.buttons = kPadBack;
+        g.update(pad, 0.016f);
+        CHECK(g.take().empty());
+        pad.analog[kPadX] = 255;
+        g.update(pad, 0.016f);
+        auto e = g.take();
+        CHECK(e.size() == 2 && e[0].press == SDL_SCANCODE_LSHIFT && e[1].press == SDL_SCANCODE_S);
+        g.update(PadState{}, 0.016f);
+        e = g.take();
+        CHECK(e.size() == 2 && !e[0].down && !e[1].down);
+        pad = {};
+        pad.buttons = kPadBack;
+        g.update(pad, 0.016f);
+        g.update(PadState{}, 0.016f);
+        CHECK(g.held(SDL_SCANCODE_TAB));  // (alone it is the telescope still)
+        g.update(PadState{}, 0.2f);
+        CHECK(!g.held(SDL_SCANCODE_TAB));
+        pad = {};
+        pad.extras = 1;
+        g.update(pad, 0.016f);
+        CHECK(g.held(SDL_SCANCODE_C));
+        g.update(PadState{}, 0.016f);
+        g.take();
+        pad = {};
+        pad.analog[kPadLeftTrigger] = 180;
+        g.update(pad, 0.016f);
+        CHECK(g.take().empty());
+        pad.analog[kPadLeftTrigger] = 220;
+        g.update(pad, 0.016f);
+        CHECK(!g.take().empty());
+        g.update(PadState{}, 0.016f);
+        SDL_Event lean;
+        std::memset(&lean, 0, sizeof lean);
+        lean.type = SDL_EVENT_GAMEPAD_SENSOR_UPDATE, lean.gsensor.sensor = SDL_SENSOR_ACCEL, lean.gsensor.data[0] = -5;
+        g.on_event(lean);
+        g.update(PadState{}, 0.016f);
+        CHECK(g.held(SDL_SCANCODE_KP_6));
+        lean.gsensor.data[0] = 0;
+        g.on_event(lean);
+        g.update(PadState{}, 0.016f);
+        CHECK(!g.held(SDL_SCANCODE_KP_6));
+    }
+    {  // A finger in a menu: drawn down it turns the wheel, and a tap is a tap.
+        GameInput g;
+        g.set_picture({0, 0, 800, 600, 800, 600});
+        g.set_typing(false);
+        g.set_scene(Scene::Screens);
+        using Touch = PictureTouch::Kind;
+        g.touch({Touch::Left, 400, 300});
+        g.touch({Touch::Move, 400, 400});
+        g.touch({Touch::Up, 0, 0});
+        const auto e = g.take();
+        CHECK(e.size() == 4 && e[0].press == SDL_SCANCODE_UP && e[2].press == SDL_SCANCODE_UP);
+        g.touch({Touch::Left, 400, 300});
+        g.update(PadState{}, 0.1f), g.update(PadState{}, 0.1f);
+        CHECK(g.held(kPressMouseLeft));
+    }
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

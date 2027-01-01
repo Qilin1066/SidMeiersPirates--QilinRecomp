@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../platform/settings.hpp"
+#include "../ui/game_hooks.hpp"
 #include "host.hpp"
 
 namespace qilin::host::comfort {
@@ -28,8 +29,16 @@ bool steps_crowd(float rate);     // the game's steps come faster than `rate` pi
 
 const std::string& hint();  // what to press now and next in a dance or a duel, in English; empty: nothing
 std::string status();  // the line at sea, in English; empty anywhere else
+const ui::CaptainsBook& captains_book();  // as things stand now
+void set_course(int32_t place);           // -1: none
+// What the player asked to be told of: in so many months, and what is still to come.
+void remind(int32_t months, const std::string& text);
+std::vector<ui::GameHooks::Reminder> reminders();
+void forget(size_t which);
+std::string trade_hint();  // at the merchant's, in English; empty anywhere else
+bool trade_all();          // all of the good under the pointer there; false: not there
+
 std::vector<std::string> crew();  // the same crew's prospects, for the menu's journal; empty without a career
-std::vector<std::string> prices();  // a row for each town whose prices the captain knows: its name, then the five
 const std::vector<std::string>& sea_log();
 const std::vector<std::string>& talk_log();  // what this captain was told
 uint32_t step_ms(uint32_t step);  // how long a step of the game's that it takes so many ms for is now

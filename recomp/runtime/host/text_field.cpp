@@ -118,7 +118,10 @@ bool follow_typing(const Typing& now) {
     }
     // Typed characters come as the system makes them from its keyboard. The menu's own text fields end that. On a phone
     // it would hold its keyboard over the picture; and on a Steam Deck, which tells SDL to open Steam's for any text.
-    if (!kPhone && !now.in_menu && !SDL_TextInputActive(window)) {
+    // Only while a name is asked for: else the game's letters are made from the keys themselves, and a way of writing that
+    // gathers several keys to a sign (Japanese, Chinese) would take them away.
+    if (!kPhone && !now.in_menu && !field && SDL_TextInputActive(window)) SDL_StopTextInput(window);
+    if (!kPhone && field && !SDL_TextInputActive(window)) {
         SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
         SDL_StartTextInput(window);
         SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);

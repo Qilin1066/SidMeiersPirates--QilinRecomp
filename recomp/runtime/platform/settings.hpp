@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -127,6 +128,8 @@ struct Settings {
     enum class Corner : uint8_t { TopLeft, TopRight, BottomLeft, BottomRight } overlay_corner = Corner::TopLeft;
     bool overlay_short = false;
     bool menu_contrast = false;        // the settings menu, the notices and the counter in black, white and yellow, with nothing showing through
+    // The settings menu read aloud as its options are gone to (speech.hpp).
+    enum class ReadAloud : uint8_t { WithReader, Always, Never } read_aloud = ReadAloud::WithReader;
     uint32_t pointer_size = 1;         // the game's pointer, this many times as large as the picture has it, 1-4
     bool spare_battery = false;        // 60 pictures a second at most while the computer runs on its battery
     bool rest_away = false;            // and 30 while another window has the focus
@@ -188,6 +191,29 @@ struct Settings {
     // The digits are the number pad wherever the game is played, and Q W E, A S D and Z X C in a duel, a dance and a
     // town to sneak through, for a keyboard without one.
     bool letter_keypad = true;
+    // [keyboard] The player's own keys for what is done in each part of the game: an action's name (scene_actions.hpp), and
+    // keys or the mouse's buttons and wheel as above. The game's own keys for it go on working.
+    std::map<std::string, std::vector<std::string>> own_keys;
+    bool taps_hold = false;      // steering and running go on from one press to the next
+    bool strike_again = false;   // a controller's button held strikes and fires again and again
+    uint32_t key_bounce = 0;     // ms: a key or mouse button pressed again sooner isn't a press, 0-500
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    bool follow_pointer = true;  // the left button (a finger) held: the ship follows it, and the captain who sneaks walks to it
+#else
+    bool follow_pointer = false;
+#endif
+    bool wheel_chooses = true;   // the wheel goes up and down in menus
+    bool quiet_sticky = false;   // Windows' Sticky Keys and the like don't ask in the middle of the game
+    bool keep_system_keys = false;  // the Windows key doesn't leave the game
+    enum class KeyHelp : uint8_t { Off, Start, Always } key_help = KeyHelp::Off;  // what the keys do, over the picture
+    uint32_t trigger_point = 50; // percent of its way at which a trigger is pressed, 10-90
+    bool back_layer = false;     // Back held gives A, B, X and Y a second meaning at sea
+    enum class Gyro : uint8_t { Off, Screens, Always } gyro = Gyro::Off;  // a controller turned in the hand moves the pointer
+    bool tilt_steers = false;    // a controller or a phone tilted steers the ship
+    bool rumble_more = false;    // rumble by the loud sounds of the game, where it has none of its own
+    // What the paddles, the touchpad pressed and the share button press by themselves (kExtraPaddle1 on).
+    std::vector<std::string> extra_keys[kPadInputCount - kExtraPaddle1];
+    bool touch_idle_fades = false;  // the controls on the screen are fainter while nobody touches them
     bool keep_pointer = true;    // full screen on one of several screens: the pointer stays on the game's while it is played
     PadMap pad = default_pad_map();                // the controllers' (pad_a = a ... in the file)
     // The game pauses by itself, under the settings menu, when the window
@@ -255,6 +281,14 @@ struct Settings {
         bool calm_questions = false;    // a question that comes up in play takes no answer in its first half second
         bool large_text = false;        // the game's small writing larger
         bool keep_career = false;       // the last career's choices stand on the next one's page
+        bool slow_near_course = false;  // sailing no faster than the game's own speed near the port a course is set for
+        bool warn_damage = false;       // the flagship's hull or sails half gone
+        bool warn_hands = false;        // fewer hands than the fleet needs
+        uint32_t warn_undivided = 0;    // months since the plunder was divided; 0: no warning
+        bool tell_people = false;       // near a port where somebody sought was last seen
+        bool trade_hint = false;        // at the merchant's, what the known ports pay
+        std::string trade_key;          // at the merchant's, all of the good under the pointer; empty: none
+        bool know_all = false;          // the captain's book also has what the captain can't know
         bool operator==(const Play&) const = default;
     };
     Play play;

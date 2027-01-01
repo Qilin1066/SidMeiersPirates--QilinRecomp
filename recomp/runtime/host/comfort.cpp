@@ -5,11 +5,14 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <charconv>
 #include <filesystem>
 #include <optional>
 
 #include "../platform/file_store.hpp"
 #include "../platform/saves.hpp"
+#include "../ui/menu_text.hpp"
+#include "captains_book.hpp"
 #include "comfort_rules.hpp"
 #include "game_addresses.hpp"
 #include "journal.hpp"
@@ -45,20 +48,72 @@ uint32_t g_percent = 100;
 std::optional<std::array<uint32_t, 2>> g_level;
 
 // At sea.
+int32_t g_month = -1;
+bool g_left_port = false;
 bool g_at_sea = false, g_away = false;  // g_away: another page was up since the last step
 std::optional<std::string> g_arrival;  // the time of the save the game makes as it enters a port
 std::string g_status;
 std::optional<Career> g_career;  // as of the last step at sea
-bool g_ship_near = false;
+bool g_ship_near = false, g_course_near = false;
 Journal g_journal;
 uint32_t g_message_steps = 0;
 int32_t g_food = -1, g_mood = -1, g_career_time = -1;
 uint64_t g_sea_ms = 0;
 uint32_t g_last_ms = 0;
 
+int32_t g_hurt = -1, g_hands = -1;  // whether the ship was badly damaged, and the crew too small, when last looked
+uint32_t g_near = at::kTownCount;  // the port nearby where somebody was seen
+
+// At the merchant's.
+uint32_t g_merchant = 0;
+std::string g_trade;
+bool g_trade_asked = false;
+
 // A new career's page.
 bool g_choosing = false;
 std::array<uint32_t, 3> g_chosen{};
+
+// ---- What the player has set down for a career, in captain.txt beside the settings: a line for each, the career (its
+// captain and the year it began), what it is, a number and a text, with a tab between them.
+struct Line {
+    std::string career, what;
+    int32_t number = 0;
+    std::string text;
+};
+std::vector<Line> g_lines;
+bool g_lines_read = false;
+std::filesystem::path lines_file() { return g_folder / "captain.txt"; }
+
+std::vector<Line>& lines() {
+    if (std::exchange(g_lines_read, true)) return g_lines;
+    std::string text;
+    if (!platform::read_file(lines_file(), text)) return g_lines;
+    for (size_t from = 0; from < text.size();) {
+        const size_t end = std::min(text.find('\n', from), text.size());
+        const std::string each = text.substr(from, end - from);
+        from = end + 1;
+        const size_t a = each.find('\t'), b = a == std::string::npos ? a : each.find('\t', a + 1), d = b == std::string::npos ? b : each.find('\t', b + 1);
+        int32_t number = 0;
+        if (d == std::string::npos || std::from_chars(each.data() + b + 1, each.data() + d, number).ptr != each.data() + d) continue;
+        g_lines.push_back({each.substr(0, a), each.substr(a + 1, b - a - 1), number, each.substr(d + 1)});
+    }
+    return g_lines;
+}
+void keep_lines() {
+    std::string text;
+    for (const Line& each : lines()) text += each.career + "\t" + each.what + "\t" + std::to_string(each.number) + "\t" + each.text + "\n";
+    if (!platform::atomic_write(lines_file(), text)) log_error("qilin_run: %s can't be written\n", utf8_path(lines_file()).c_str());
+}
+std::string career_name(const rt::Context& c) { return book::captain(c) + " " + std::to_string(ld32(c, at::kFirstYear)); }
+
+// The port a course is set for in the career under way; -1: none.
+int32_t course(const rt::Context& c) {
+    if (lines().empty()) return -1;
+    const std::string career = career_name(c);
+    for (const Line& each : lines())
+        if (each.what == "course" && each.career == career && each.number >= 0 && each.number < int32_t(at::kTownCount)) return each.number;
+    return -1;
+}
 
 Part part_of(uint32_t asked) {
     if (asked == at::kDanceAsked) return Part::Dance;
@@ -70,7 +125,7 @@ Part part_of(uint32_t asked) {
 }
 
 uint32_t percent_of(Part part) {
-    const bool held_back = g_play.slow_near_ships && g_ship_near;
+    const bool held_back = (g_play.slow_near_ships && g_ship_near) || (g_play.slow_near_course && g_course_near);
     const uint32_t own = part == Part::Sailing    ? (held_back ? std::min(g_play.sail_speed, 100u) : g_play.sail_speed)
                          : part == Part::Duel     ? g_play.duel_speed
                          : part == Part::Land     ? g_play.land_speed
@@ -237,19 +292,63 @@ void tell_food(rt::Context& c, const Career& now) {
     st8(c, at::kSeaMessageSteps, 100);
 }
 
-void warn(rt::Context& c, const Career& now) {
+// Whether this is the same career, a moment later.
+bool warn(rt::Context& c, const Career& now) {
     const int32_t food = food_months(now), feeling = mood(now);
     // (Another career, or an earlier save of this one: nothing of the last is compared with it.)
     const bool month = now.time / int32_t(at::kMonth) != g_career_time / int32_t(at::kMonth);
     const bool same = g_career_time >= 0 && now.time >= g_career_time && now.time - g_career_time < int32_t(at::kMonth);
     g_career_time = now.time;
     const int32_t food_was = std::exchange(g_food, food), mood_was = std::exchange(g_mood, feeling);
-    if (!same) return;
+    if (!same) return false;
     if (month && g_play.tell_food) tell_food(c, now);
     if (const int32_t least = int32_t(g_play.warn_food); least && food < least && food_was >= least)
         platform::saves::tell(food < 1 ? "The food won't last another month." : food == 1 ? "The food lasts for 1 more month."
                                                                                             : "The food lasts for " + std::to_string(food) + " more months.");
     if (g_play.warn_mood && feeling < mood_was) platform::saves::tell("The crew is " + std::string(kMoods[size_t(feeling)]) + " now.");
+    return true;
+}
+
+// The line of a course: how far its port is, and where. It ends as the port is left.
+std::string course_line(rt::Context& c, bool left_a_port) {
+    g_course_near = false;
+    const int32_t place = course(c);
+    if (place < 0) return {};
+    const ui::CaptainsBook::Way way = book::way_to(c, uint32_t(place));
+    constexpr int32_t kThere = 25, kNear = 60;
+    if (left_a_port && way.leagues < kThere) return set_course(-1), std::string();
+    g_course_near = way.leagues < kNear;
+    static constexpr const char* kWays[] = {"Course: {0}, {1} leagues, north",     "Course: {0}, {1} leagues, northeast", "Course: {0}, {1} leagues, east",
+                                            "Course: {0}, {1} leagues, southeast", "Course: {0}, {1} leagues, south",     "Course: {0}, {1} leagues, southwest",
+                                            "Course: {0}, {1} leagues, west",      "Course: {0}, {1} leagues, northwest"};
+    return text::filled(kWays[way.to & 7], {book::place_name(c, uint32_t(place)), std::to_string(way.leagues)});
+}
+
+// What else a careful mate would say, each once as it comes to be so; and the player's own reminders.
+void look_around(rt::Context& c, const Career& now, bool month, bool same) {
+    if (g_play.warn_damage || g_play.warn_hands) {
+        const ui::CaptainsBook::Ship hers = book::flagship(c);
+        const int32_t hurt = hers.hull >= 50 ? 2 : hers.sails >= 50 ? 1 : 0;
+        if (std::exchange(g_hurt, hurt) < hurt && g_hurt >= 0 && same && g_play.warn_damage)
+            platform::saves::tell(hurt == 2 ? "Her hull is badly damaged." : "Her sails are badly damaged.");
+        const int32_t needed = book::hands_needed(c), few = now.crew < needed;
+        if (std::exchange(g_hands, few) < few && same && g_play.warn_hands)
+            platform::saves::tell(text::filled("Too few hands for the fleet: {0}, and {1} are needed.", {std::to_string(now.crew), std::to_string(needed)}));
+    }
+    if (month && g_play.warn_undivided && now.undivided > 0 && now.undivided % int32_t(g_play.warn_undivided) == 0)
+        platform::saves::tell("The plunder hasn't been divided for months: " + std::to_string(now.undivided));
+    if (g_play.tell_people) {
+        const auto [place, who] = book::somebody_near(c, 40);
+        if (std::exchange(g_near, place) != place && place < at::kTownCount)
+            platform::saves::tell(text::filled("{0} was last seen in {1}, close by.", {who, book::place_name(c, place)}));
+    }
+    if (month && !lines().empty()) {
+        const std::string career = career_name(c);
+        const auto due = [&](const Line& each) { return each.what == "remind" && each.career == career && each.number <= now.time; };
+        for (const Line& each : lines())
+            if (due(each)) platform::saves::tell(each.text);
+        if (std::erase_if(lines(), due)) keep_lines();
+    }
 }
 
 void at_sea(rt::Context& c) {
@@ -264,8 +363,12 @@ void at_sea(rt::Context& c) {
     g_ship_near = ld32(c, at::kNearestShip) != 0xFFFFFFFF && ld32(c, at::kNearestDistance) < kNear;
     message(c, now);
     if ((flags & at::kPausedAtSea) || !g_at_sea) return;
-    warn(c, now);
+    const bool same = warn(c, now);
+    const int32_t this_month = now.time / int32_t(at::kMonth), last_month = std::exchange(g_month, this_month);
+    const bool month = same && last_month >= 0 && last_month != this_month;
+    look_around(c, now, month, same);
     g_status.clear();
+    const std::string course_now = course_line(c, std::exchange(g_left_port, false));
     if (g_play.status) {
         g_status = "Crew: " + std::to_string(now.crew) + ", " + std::string(kMoods[size_t(mood(now))]);
         g_status += "\nGold for each of them: " + std::to_string(std::max(now.gold, 0) / std::max(now.crew, 1));
@@ -275,6 +378,7 @@ void at_sea(rt::Context& c) {
         g_status += "\nSpeed in this wind: " + std::to_string(wind_used(table, ld32(c, at::kHeading) - ld32(c, at::kWind))) + "% of her best";
         g_status += "\nMonths since the plunder was divided: " + std::to_string(now.undivided);
     }
+    if (!course_now.empty()) g_status += (g_status.empty() ? "" : "\n") + course_now;
     // (Minutes of the player's, however fast the game goes.)
     if (ms - passed < 1000) g_sea_ms += (ms - passed) * 100 / g_percent;
     // (A port is one page after another, and begins with the game's save of the arrival.)
@@ -282,6 +386,7 @@ void at_sea(rt::Context& c) {
         const std::string arrival = stamp_of("arrival");
         const bool left = g_arrival && arrival != *g_arrival;
         g_arrival = arrival;
+        g_left_port |= left;
         if (left && g_play.autosave_ports) return autosave(c);
     }
     if (g_play.autosave_minutes && g_sea_ms >= uint64_t(g_play.autosave_minutes) * 60000) autosave(c);
@@ -319,6 +424,34 @@ void new_career(rt::Context& c) {
     g_choosing = choosing;
 }
 
+// ---- The merchant's window: what the known ports pay and ask, and all of a good at once.
+std::string best_prices(rt::Context& c) {
+    static constexpr const char* kLines[] = {"Food: {0} at most in {1}, {2} at least in {3}",   "Luxuries: {0} at most in {1}, {2} at least in {3}",
+                                             "Goods: {0} at most in {1}, {2} at least in {3}",  "Spice: {0} at most in {1}, {2} at least in {3}",
+                                             "Sugar: {0} at most in {1}, {2} at least in {3}", "Cannon: {0} at most in {1}, {2} at least in {3}"};
+    const ui::CaptainsBook known = book::read(c, false);
+    std::string text;
+    for (size_t k = 0; k < ui::CaptainsBook::kGoods; ++k) {
+        const ui::CaptainsBook::Port *most = nullptr, *least = nullptr;
+        for (const ui::CaptainsBook::Port& p : known.ports) {
+            if (!p.market) continue;
+            if (!most || p.prices[k] > most->prices[k]) most = &p;
+            if (!least || p.prices[k] < least->prices[k]) least = &p;
+        }
+        if (!most) return {};
+        text += (text.empty() ? "" : "\n") +
+                text::filled(kLines[k], {std::to_string(most->prices[k]), most->name, std::to_string(least->prices[k]), least->name});
+    }
+    return text;
+}
+void merchant(rt::Context& c) {
+    const bool asked = std::exchange(g_trade_asked, false);
+    if (!g_play.trade_hint && g_play.trade_key.empty()) return void(g_merchant = 0);
+    const uint32_t window = book::merchants_window(c);
+    if (std::exchange(g_merchant, window) != window) g_trade = window && g_play.trade_hint && book::career(c) ? best_prices(c) : std::string();
+    if (asked && window) book::trade(c, window, book::pointed_at(c, window));
+}
+
 }  // namespace
 
 void choose(const Play& play) { g_play = play, win::set_calm_questions(play.calm_questions); }
@@ -330,6 +463,7 @@ void time_asked(rt::Context& c) {
     films(c);
     const Part part = part_of(ld32(c, c.esp));
     if (part == Part::None) return;
+    g_merchant = 0;
     // (A step's wait asks many times.)
     const bool first = !std::exchange(g_asked, true);
     enter(c, part);
@@ -356,6 +490,7 @@ void picture(rt::Context& c) {
     g_at_sea = false, g_away = true;
     set_percent(passing ? kPassing : percent_of(Part::None));
     new_career(c);
+    merchant(c);
 }
 
 // (The first number behind the text and its place is its size in percent; names and figures are written at 40 to 55.)
@@ -386,10 +521,62 @@ bool letter(uint32_t typed) {
 }
 
 bool sleeping(rt::Context& c) { return scenes::slept(c, g_play); }
-bool steps_crowd(float rate) { return 1000.0f / float(step_ms(at::kStepWaits[0].step)) > rate; }
+// (Not for a few in a hundred: 30 pictures a second hold its 30.3 steps back by less than anyone sees.)
+bool steps_crowd(float rate) { return 1000.0f / float(step_ms(at::kStepWaits[0].step)) > rate * 1.1f; }
 const std::string& hint() { return scenes::hint(); }
 
-std::string status() { return g_at_sea && g_play.status ? g_status : std::string(); }
+const ui::CaptainsBook& captains_book() {
+    static ui::CaptainsBook known;
+    rt::Context* const c = current_context();
+    if (!c || g_choosing || !sched::on_main_thread()) return known = {};
+    known = book::read(*c, g_play.know_all);
+    if (known.under_way) known.course = course(*c);
+    return known;
+}
+
+void set_course(int32_t place) {
+    rt::Context* const c = current_context();
+    if (!c || !book::career(*c)) return;
+    const std::string career = career_name(*c);
+    std::erase_if(lines(), [&](const Line& each) { return each.what == "course" && each.career == career; });
+    if (place >= 0) lines().push_back({career, "course", place, {}});
+    keep_lines();
+}
+
+void remind(int32_t months, const std::string& text) {
+    rt::Context* const c = current_context();
+    if (!c || !book::career(*c)) return;
+    std::string line;
+    for (const char ch : text) line += uint8_t(ch) < 0x20 ? ' ' : ch;
+    lines().push_back({career_name(*c), "remind", int32_t(ld32(*c, at::kCareerTime)) + months * int32_t(at::kMonth), line});
+    keep_lines();
+}
+std::vector<ui::GameHooks::Reminder> reminders() {
+    std::vector<ui::GameHooks::Reminder> all;
+    rt::Context* const c = current_context();
+    if (!c || !book::career(*c)) return all;
+    const std::string career = career_name(*c);
+    const int32_t now = int32_t(ld32(*c, at::kCareerTime)), month = int32_t(at::kMonth);
+    for (const Line& each : lines())
+        if (each.what == "remind" && each.career == career) all.push_back({std::max((each.number - now + month - 1) / month, 0), each.text});
+    return all;
+}
+void forget(size_t which) {
+    rt::Context* const c = current_context();
+    if (!c || !book::career(*c)) return;
+    const std::string career = career_name(*c);
+    for (auto it = lines().begin(); it != lines().end(); ++it) {
+        if (it->what != "remind" || it->career != career || which--) continue;
+        lines().erase(it);
+        return keep_lines();
+    }
+}
+
+std::string trade_hint() { return g_merchant && g_play.trade_hint ? g_trade : std::string(); }
+// (Done as the page is next shown: between two of the game's own looks at its numbers.)
+bool trade_all() { return g_merchant && (g_trade_asked = true); }
+
+std::string status() { return g_at_sea ? g_status : std::string(); }
 std::vector<std::string> crew() {
     if (!g_career || g_career->crew <= 0) return {};
     const Career& s = *g_career;
@@ -402,28 +589,6 @@ std::vector<std::string> crew() {
     lines.push_back("Divided now, you keep " + std::to_string(mine) + " gold and each of them has " +
                     std::to_string((s.gold - mine) / s.crew) + ".");
     return lines;
-}
-std::vector<std::string> prices() {
-    std::vector<std::string> out;
-    if (!g_memory || !g_career) return out;
-    const auto read = [](uint32_t where, auto value) {
-        std::memcpy(&value, g_memory + where, sizeof value);
-        return value;
-    };
-    for (uint32_t town = 0; town < at::kTowns; ++town) {
-        if (!(read(at::kTownFlags + town * at::kTownFlagsRow, uint32_t()) & at::kTownKnown)) continue;
-        std::string name;
-        const uint32_t letters = read(at::kTownName + town * at::kTownNameRow, uint32_t());
-        for (uint32_t k = 0; letters >= 0x10000 && k < 40; ++k) {
-            if (!g_memory[letters + k]) break;
-            name += char(g_memory[letters + k]);
-        }
-        if (name.empty()) continue;
-        out.push_back(journal_text(name));
-        for (uint32_t ware = 0; ware < 5; ++ware)
-            out.push_back(std::to_string(read(at::kTownPrices + town * at::kTownPricesRow + 2 * ware, int16_t())));
-    }
-    return out;
 }
 const std::vector<std::string>& sea_log() { return g_journal.sea(); }
 const std::vector<std::string>& talk_log() { return g_journal.told(); }
