@@ -5,6 +5,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <SDL3/SDL.h>
 #include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -23,6 +24,7 @@
 #include "build_line.hpp"
 #include "path.hpp"
 #include "log.hpp"
+#include "phone.hpp"
 
 // Calls fn(arg) with the stack pointer at `top` (rounded down to 16 bytes),
 // and puts the caller's back after it. The frame pointer chain runs on into
@@ -101,29 +103,70 @@ std::filesystem::path documents() {
     return std::filesystem::path(home) / "Documents";
 }
 
+namespace {
+void look_for_game(const std::filesystem::path& folder, int deeper, std::vector<std::filesystem::path>& found) {
+    std::vector<std::filesystem::path> inside;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = qilin::utf8_path(it->path().filename());
+        // (Not "._" files, the Mac's resource forks, nor the data folder.)
+        if (name.empty() || name[0] == '.' || name == "qilin" || name == "__MACOSX") continue;
+        std::error_code kind;
+        if (it->is_directory(kind)) inside.push_back(it->path());
+        else if (lower(name) == "pirates!.exe" && it->is_regular_file(kind)) {
+            found.push_back(folder);
+            return;
+        }
+    }
+    if (deeper > 0)
+        for (const auto& each : inside) look_for_game(each, deeper - 1, found);
+}
+}  // namespace
+
 std::vector<std::filesystem::path> disc_folders() {
     std::vector<std::filesystem::path> found;
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(documents(), ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = qilin::utf8_path(it->path().filename());
-        // (Not "._" folders, the Mac's resource forks, nor the data folder.)
-        if (name.empty() || name[0] == '.' || name == "qilin" || !it->is_directory(ec)) continue;
-        std::error_code inner;
-        for (std::filesystem::directory_iterator f(it->path(), inner), fend; !inner && f != fend; f.increment(inner))
-            if (lower(qilin::utf8_path(f->path().filename())) == "pirates!.exe" && f->is_regular_file(inner)) {
-                found.push_back(it->path());
-                leave_out_of_backup(it->path());
-                break;
-            }
-    }
+    look_for_game(documents(), 3, found);
     std::sort(found.begin(), found.end());
+    // (Documents itself has the saves in it, which the backup keeps.)
+    for (const auto& each : found)
+        if (each != documents()) leave_out_of_backup(each);
     return found;
+}
+
+std::string say(Text which, std::string_view with) {
+    static const std::string language = [] {
+        int count = 0;
+        SDL_Locale** const all = SDL_GetPreferredLocales(&count);
+        const std::string first = all && count > 0 && all[0]->language ? all[0]->language : "en";
+        SDL_free(all);
+        return first;
+    }();
+    return ios_text(which, language, with);
+}
+
+void watch_headphones() {
+    // The sound system's own words for it, from the library SDL plays through.
+    static const auto named = [](const char* symbol) {
+        const auto* const at = static_cast<const CFStringRef*>(dlsym(RTLD_DEFAULT, symbol));
+        return at ? *at : nullptr;
+    };
+    static const CFStringRef changed = named("AVAudioSessionRouteChangeNotification"), why = named("AVAudioSessionRouteChangeReasonKey");
+    if (!changed || !why) return;
+    CFNotificationCenterAddObserver(
+        CFNotificationCenterGetLocalCenter(), &g_title,
+        [](CFNotificationCenterRef, void*, CFNotificationName, const void*, CFDictionaryRef about) {
+            const void* const reason = about ? CFDictionaryGetValue(about, why) : nullptr;
+            int number = 0;
+            if (!reason || !CFNumberGetValue(static_cast<CFNumberRef>(reason), kCFNumberIntType, &number)) return;
+            if (number == 2) phone::tell(phone::Told::Headphones);  // (the device that played is gone)
+        },
+        changed, nullptr, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 
 void start(std::string_view title, const std::filesystem::path& data) {
     g_title = title;
     const auto log_path = (data / "log.txt").lexically_relative(documents());
-    g_log_location = "The log is in the game's folder in the Files app: " + qilin::utf8_path(log_path) + ".";
+    g_log_location = say(Text::LogAt, qilin::utf8_path(log_path));
     // The home indicator hidden, and a swipe from any edge kept for the game
     // first (a second swipe goes to the system): SDL's "2". Landscape only.
     SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
@@ -155,9 +198,9 @@ void start(std::string_view title, const std::filesystem::path& data) {
     bool kept_log = false;
     const auto say_last_stop = [&] {
         if (last_stop.empty()) return;
-        const std::string stop_title = g_title + " stopped last time";
+        const std::string stop_title = say(Text::StoppedBefore, g_title);
         std::string text = last_stop;
-        if (kept_log) text += "\n\nThat run's log is in the game's folder in the Files app: " + qilin::utf8_path((data / kPreviousLog).lexically_relative(documents())) + ".";
+        if (kept_log) text += "\n\n" + say(Text::LastLogAt, qilin::utf8_path((data / kPreviousLog).lexically_relative(documents())));
         tell(stop_title.c_str(), text.c_str());
     };
     const char* log = std::getenv("QILIN_LOG");
@@ -212,6 +255,25 @@ bool ask(const char* title, const char* text, const char* yes, const char* no) {
     return pressed == 1;
 }
 
+int choose(const std::string& title, const std::string& text, const std::vector<std::string>& choices) {
+    qilin::log_error("qilin_run: %s: %s\n", title.c_str(), text.c_str());
+    if (self_test() || choices.empty()) return -1;
+    std::vector<SDL_MessageBoxButtonData> buttons;
+    for (const std::string& each : choices) buttons.push_back({0, int(buttons.size()), each.c_str()});
+    SDL_MessageBoxData box{};
+    box.flags = SDL_MESSAGEBOX_INFORMATION;
+    box.title = title.c_str();
+    box.message = text.c_str();
+    box.numbuttons = int(buttons.size());
+    box.buttons = buttons.data();
+    int pressed = -1;
+    if (!SDL_ShowMessageBox(&box, &pressed)) {
+        qilin::log_error("qilin_run: can't show the message: %s\n", SDL_GetError());
+        return -1;
+    }
+    return pressed;
+}
+
 void keep_stop(const char* message, size_t length) {
     if (!g_last_stop_file[0]) return;
     const int fd = open(g_last_stop_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -238,7 +300,7 @@ void show_fatal(const char* message) {
     }
     std::string text = std::string(message) + "\n\n" + g_log_location;
     if (g_build_line_size) text += std::string("\n\n") + g_build_line;  // which build (build_line.hpp)
-    const std::string title = g_title + " stopped";
+    const std::string title = say(Text::Stopped, g_title);
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), text.c_str(), nullptr))
         qilin::log_error("qilin_run: can't show the message: %s\n", SDL_GetError());
 }

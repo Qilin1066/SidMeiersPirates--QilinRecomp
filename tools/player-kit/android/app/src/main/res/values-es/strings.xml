@@ -9,12 +9,18 @@
     <string name="stopping">Deteniendo…</string>
     <string name="choose_folder">Elegir la carpeta del juego</string>
     <string name="change_folder">Usar otra carpeta del juego</string>
+    <string name="choose_zip">Elegir un .zip del juego</string>
+    <string name="zip_sure">El juego de este .zip se copia en la aplicación (unos 1,3 GB) y después se compila.</string>
+    <string name="copy">Copiar</string>
     <string name="no_disc">Elige la carpeta del juego para empezar</string>
     <string name="no_disc_more">La carpeta donde está instalado Sid Meier\'s Pirates! para Windows (la edición de GOG), copiada desde tu PC a este dispositivo o a una memoria USB. Se copia en la aplicación (unos 1,3 GB).</string>
     <string name="not_built">Listo para compilar</string>
     <string name="not_built_more">Se hace una sola vez y tarda un rato. Continúa con la pantalla apagada o con otra aplicación delante.</string>
     <string name="unfinished">La compilación no ha terminado</string>
     <string name="unfinished_more">Continúa donde se detuvo: lo ya compilado se conserva.</string>
+    <string name="copy_unfinished">La copia no ha terminado</string>
+    <string name="copy_unfinished_more">Continúa donde se detuvo: lo ya copiado se conserva.</string>
+    <string name="copy_on">Continuar la copia</string>
     <string name="updated">Vuelve a compilar el juego</string>
     <string name="updated_more">La aplicación o la copia del juego es más reciente que el juego compilado aquí. Solo se compila lo que ha cambiado; tus partidas se conservan.</string>
     <string name="ready">Listo para jugar</string>
@@ -47,6 +53,16 @@
     <string name="folder_loading">La aplicación de esta carpeta aún está cargando la lista de archivos. Comprueba la conexión o copia antes la carpeta al almacenamiento del dispositivo.</string>
     <string name="no_disc_in_folder">Aquí no hay ningún Pirates!.exe. Elige la carpeta donde está instalado el juego: contiene Pirates!.exe y las carpetas Assets y miles.</string>
     <string name="several_discs">Esta carpeta contiene más de una copia del juego. Elige la que quieras usar.</string>
+    <string name="zip_none">En este .zip no hay ningún Pirates!.exe. Comprime la carpeta donde está instalado el juego, con todo su contenido.</string>
+    <string name="zip_several">Este .zip contiene más de una copia del juego. Comprime solo la que quieras usar.</string>
+    <string name="zip_unreadable">Esto no es un archivo .zip, o le falta el final. Cópialo o descárgalo otra vez.</string>
+    <string name="zip_locked">Este .zip tiene contraseña o usa una compresión poco común. Comprime otra vez la carpeta del juego sin ninguna de las dos.</string>
+    <string name="zip_damaged">%1$s está dañado en este .zip. Copia o descarga otra vez el .zip.</string>
+    <string name="release_steam">Esta es la edición de Steam, cuyo programa está cifrado y no se puede compilar. La aplicación necesita la edición de GOG.</string>
+    <string name="release_disc">Esta es una edición en disco, cuyo programa está cifrado y no se puede compilar. La aplicación necesita la edición de GOG.</string>
+    <string name="release_other">Esta es otra edición del juego, o se ha modificado su programa. La aplicación necesita la edición de GOG tal como se instala.</string>
+    <string name="release_part_missing">La carpeta del juego está incompleta: falta %1$s. Copia otra vez la carpeta entera desde tu PC.</string>
+    <string name="release_part_other">%1$s no es el que trae este juego. Vuelve a instalar el juego en tu PC y copia después su carpeta.</string>
     <string name="file_cut_short">%1$s solo se pudo leer en parte. Vuelve a intentarlo o copia el juego otra vez desde tu PC.</string>
     <string name="file_unreadable">Android no puede leer %1$s. Si está en una tarjeta, en una unidad o en línea, comprueba que siga habiendo conexión. Después elige tu juego otra vez.</string>
     <string name="file_unopened">Android no puede abrir este archivo. Elígelo de nuevo; si está en línea, descárgalo antes al dispositivo.</string>
@@ -61,6 +77,19 @@
     <string name="restore_sure">Las partidas y ajustes de aquí se sustituyen por los de la copia. Los sustituidos se conservan hasta la próxima vez en la carpeta before-restore del juego, en la aplicación Archivos.</string>
     <string name="restoring">Restaurando la copia</string>
     <string name="restored">La copia está restaurada.</string>
+    <string name="undo_restore">Deshacer la última restauración</string>
+    <string name="undo_restore_sure">Vuelven las partidas y ajustes de antes de la última restauración. Los de ahora se conservan en su lugar: deshaz otra vez para recuperarlos.</string>
+    <string name="saves_same">No hay partidas nuevas: las de este archivo ya están aquí.</string>
+    <string name="as_a_file">Guardar como archivo</string>
+    <string name="to_an_app">Enviar a otra aplicación</string>
+    <string name="auto_back_up">Copias automáticas: %1$s</string>
+    <string name="auto_off">desactivadas</string>
+    <string name="auto_failed">la última ha fallado</string>
+    <string name="auto_title">Copias automáticas</string>
+    <string name="auto_how">Al abrir esta aplicación después de jugar, tus partidas y ajustes se copian en la carpeta que elijas. Siguen allí aunque desinstales la aplicación. Se conservan dos copias, que se renuevan por turnos.</string>
+    <string name="auto_folder">Elegir una carpeta</string>
+    <string name="auto_stop">Desactivar las copias automáticas</string>
+    <string name="auto_refused">Allí no se pueden guardar copias. Elige otra carpeta.</string>
     <string name="saving">Guardando el archivo</string>
     <string name="saved">La copia está guardada.</string>
     <string name="not_a_backup">Este archivo no es una copia de las partidas de este juego, o está dañado. No se ha cambiado nada.</string>
@@ -69,10 +98,15 @@
     <string name="help">Ayuda de instalación</string>
     <string name="help_text">1. Copia la carpeta donde está instalado Sid Meier\'s Pirates! en tu PC (la edición de GOG) a este dispositivo o a una memoria USB.\n2. Elígela aquí. La aplicación comprueba que es la edición correcta y la copia; después puedes borrar la tuya del dispositivo.\n3. Después el juego se compila solo (con poca batería, toca Compilar el juego cuando quieras). La primera vez tarda un rato. Mientras tanto puedes usar otras aplicaciones; la notificación muestra el progreso.\n4. Toca Jugar.\n\nLos mandos, teclados y ratones funcionan en cuanto se conectan. Sin ellos, los controles aparecen en la pantalla: el ojo los oculta y Menú abre los ajustes. Todo lo que guarda el juego está en la aplicación Archivos con el nombre del juego.</string>
     <string name="save_log">Guardar el registro de problemas</string>
+    <string name="usual_settings">Restablecer los ajustes del juego</string>
+    <string name="usual_settings_sure">Los gráficos, el sonido y los controles vuelven a estar como al principio. Ayuda si un ajuste impide que el juego arranque. Tus partidas se conservan.</string>
+    <string name="build_anew">Volver a compilar el juego desde cero</string>
+    <string name="build_anew_sure">Para cuando el juego no arranca o no funciona bien. Se compila todo de nuevo y tarda tanto como la primera vez. Tus partidas se conservan.</string>
     <string name="cannot_write">Android no puede escribir en el lugar elegido. Elige otro.</string>
     <string name="free_space">Liberar espacio</string>
     <string name="space_compiler">Archivos de la compilación (%1$d MB)</string>
     <string name="space_disc">Los archivos del juego en la aplicación (%1$d MB)</string>
+    <string name="space_half">Una copia sin terminar del juego (%1$d MB)</string>
     <string name="space_compiler_sure">El juego sigue listo para jugar. Tras la próxima actualización de la aplicación se compila de nuevo entero, lo que tarda más.</string>
     <string name="space_unbuilt_sure">La próxima compilación empieza de nuevo desde el principio, lo que tarda más. Tus partidas se conservan.</string>
     <string name="space_disc_sure">No podrás jugar hasta que vuelvas a elegir la carpeta del juego. Tus partidas se conservan.</string>
@@ -98,6 +132,7 @@
     <string name="opacity">Opacidad: %1$d %%</string>
     <string name="control_shown">Mostrar este control</string>
     <string name="sticks_float">Los sticks empiezan donde se apoya el pulgar</string>
+    <string name="touch_mirrored">Intercambiar izquierda y derecha</string>
     <string name="touch_buzz">Vibrar al tocar</string>
     <string name="usual_places">Restablecer</string>
     <string name="undo_reset">Deshacer</string>
@@ -121,12 +156,18 @@
     <string name="copy_cut_short">Android cerró la aplicación antes de terminar de copiar el juego. Elige tu juego otra vez: mantén conectada su tarjeta o unidad y deja la aplicación en primer plano si vuelve a ocurrir.</string>
     <string name="build_cut_short">Android cerró la aplicación mientras compilaba el juego. Ábrela para continuar: lo ya compilado se conserva.</string>
     <string name="notes_off">Las notificaciones de esta aplicación están desactivadas: vuelve aquí para ver el progreso.</string>
+    <string name="notes_on">Activar las notificaciones</string>
     <string name="game_disc_gone">El almacenamiento con los archivos del juego se retiró o dejó de estar disponible durante la partida. Vuelve a conectarlo antes de jugar.</string>
     <string-array name="touch_choices">
         <item>automáticos</item>
         <item>siempre</item>
         <item>nunca</item>
     </string-array>
+    <plurals name="saves_came">
+        <item quantity="one">Se ha añadido %d partida. Las que había se conservan.</item>
+        <item quantity="many">Se han añadido %d partidas. Las que había se conservan.</item>
+        <item quantity="other">Se han añadido %d partidas. Las que había se conservan.</item>
+    </plurals>
     <plurals name="minutes_left">
         <item quantity="one">queda aproximadamente %d minuto</item>
         <item quantity="many">quedan unos %d minutos</item>

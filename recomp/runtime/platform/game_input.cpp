@@ -314,6 +314,9 @@ void GameInput::on_event(const SDL_Event& e) {
             const uint16_t press = uint16_t(s);
             if (letter(press, e.type == SDL_EVENT_KEY_DOWN && !(e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)), e.key.repeat)) return;
             if (e.type == SDL_EVENT_KEY_UP) return set(kPlayer, press, false);
+            // (With Cmd or the Windows key it is the system's: a Mac's Cmd+Shift+3 and Cmd+H come here too, and the game
+            // took them for its own 3 and H.)
+            if ((e.key.mod & SDL_KMOD_GUI) && s != SDL_SCANCODE_LGUI && s != SDL_SCANCODE_RGUI) return;
             // (Alt+Enter and F11 are the window's: full screen.)
             if ((s == SDL_SCANCODE_F11 && !(e.key.mod & SDL_KMOD_SHIFT)) || ((s == SDL_SCANCODE_RETURN || s == SDL_SCANCODE_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT))) return;
             if (!e.key.repeat) return set(kPlayer, press, true);

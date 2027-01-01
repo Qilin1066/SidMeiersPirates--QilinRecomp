@@ -11,12 +11,18 @@
     <string name="stopping">Stopping…</string>
     <string name="choose_folder">Choose the game\'s folder</string>
     <string name="change_folder">Use another game folder</string>
+    <string name="choose_zip">Choose a .zip of the game</string>
+    <string name="zip_sure">The game in this .zip is copied into the app (about 1.3 GB), then built.</string>
+    <string name="copy">Copy</string>
     <string name="no_disc">Choose your game folder to get started</string>
     <string name="no_disc_more">The folder Sid Meier\'s Pirates! for Windows (the GOG release) is installed in, copied from your PC to this device or a USB drive. It is copied into the app (about 1.3 GB).</string>
     <string name="not_built">Ready to build</string>
     <string name="not_built_more">This is done once and takes a while. It goes on with the screen off or another app in front.</string>
     <string name="unfinished">The build isn\'t finished</string>
     <string name="unfinished_more">It goes on from where it stopped: what was compiled is kept.</string>
+    <string name="copy_unfinished">The copy isn\'t finished</string>
+    <string name="copy_unfinished_more">It goes on from where it stopped: what was copied is kept.</string>
+    <string name="copy_on">Go on copying</string>
     <string name="updated">Build the game again</string>
     <string name="updated_more">The app or the copy of the game is newer than the game built here. Only what changed is compiled; your saves stay.</string>
     <string name="ready">Ready to play</string>
@@ -49,6 +55,16 @@
     <string name="folder_loading">The app this folder is in is still fetching its list of files. Check your connection, or copy the folder to the device\'s own storage first.</string>
     <string name="no_disc_in_folder">There is no Pirates!.exe here. Choose the folder the game is installed in: it holds Pirates!.exe and the folders Assets and miles.</string>
     <string name="several_discs">This folder has more than one copy of the game in it. Choose the one to use.</string>
+    <string name="zip_none">There is no Pirates!.exe in this .zip. Pack the folder the game is installed in, with all that is in it.</string>
+    <string name="zip_several">This .zip has more than one copy of the game in it. Pack only the one to use.</string>
+    <string name="zip_unreadable">This isn\'t a .zip file, or the end of it is missing. Copy or download it once more.</string>
+    <string name="zip_locked">This .zip has a password or is packed in an unusual way. Pack the game\'s folder again without either.</string>
+    <string name="zip_damaged">%1$s is damaged in this .zip. Copy or download the .zip once more.</string>
+    <string name="release_steam">This is the Steam release, whose program is locked and can\'t be built. The app needs the GOG release.</string>
+    <string name="release_disc">This is a disc release, whose program is locked and can\'t be built. The app needs the GOG release.</string>
+    <string name="release_other">This is another release of the game, or its program was changed. The app needs the GOG release as it is installed.</string>
+    <string name="release_part_missing">The game\'s folder isn\'t complete: %1$s is missing. Copy the whole folder from your PC once more.</string>
+    <string name="release_part_other">%1$s isn\'t the one this game comes with. Install the game again on your PC, then copy its folder.</string>
     <string name="file_cut_short">%1$s could only be read in part. Try again, or copy the game from your PC once more.</string>
     <string name="file_unreadable">Android can\'t read %1$s. If it is on a card, a drive or online, check that this is still connected. Then choose the folder again.</string>
     <string name="file_unopened">Android can\'t open this file. Choose it again; if it is online, download it to the device first.</string>
@@ -63,6 +79,19 @@
     <string name="restore_sure">The saves and settings here are replaced by the backup\'s. The replaced ones are kept until the next time, in the folder before-restore of the game\'s place in the Files app.</string>
     <string name="restoring">Restoring the backup</string>
     <string name="restored">The backup is restored.</string>
+    <string name="undo_restore">Undo the last restore</string>
+    <string name="undo_restore_sure">The saves and settings from before the last restore come back. Those here now are kept in their place: undo once more to return to them.</string>
+    <string name="saves_same">No new saves came: those in this file are here already.</string>
+    <string name="as_a_file">Save as a file</string>
+    <string name="to_an_app">Send to another app</string>
+    <string name="auto_back_up">Automatic backups: %1$s</string>
+    <string name="auto_off">off</string>
+    <string name="auto_failed">the last one failed</string>
+    <string name="auto_title">Automatic backups</string>
+    <string name="auto_how">When you open this app after playing, your saves and settings are backed up into a folder you choose. They stay there when the app is uninstalled. Two backups are kept, in turns.</string>
+    <string name="auto_folder">Choose a folder</string>
+    <string name="auto_stop">Turn automatic backups off</string>
+    <string name="auto_refused">Backups can\'t be kept there. Choose another folder.</string>
     <string name="saving">Saving the file</string>
     <string name="saved">The backup is saved.</string>
     <string name="not_a_backup">This file isn\'t a backup of this game\'s saves, or it is damaged. Nothing was changed.</string>
@@ -71,10 +100,15 @@
     <string name="help">Setup help</string>
     <string name="help_text">1. Copy the folder Sid Meier\'s Pirates! is installed in on your PC (the GOG release) to this device or a USB drive.\n2. Choose it here. The app checks that it is the right release and copies it; you can delete yours from the device after that.\n3. The game is built next, by itself (with a low battery, tap Build game when you are ready). It takes a while the first time. You can use other apps meanwhile; the notification shows how far it is.\n4. Tap Play.\n\nControllers, keyboards and mice work as soon as they are connected. Without one, controls are drawn on the screen: the eye hides them, and Menu opens the settings. Everything the game keeps is in the Files app under this game\'s name.</string>
     <string name="save_log">Save troubleshooting log</string>
+    <string name="usual_settings">Reset the game\'s settings</string>
+    <string name="usual_settings_sure">Graphics, sound and controls go back to how they were at first, which helps when a setting keeps the game from starting. Your saves stay.</string>
+    <string name="build_anew">Build the game again from the start</string>
+    <string name="build_anew_sure">For a game that doesn\'t start or run as it should. All of it is compiled again, which takes as long as the first time. Your saves stay.</string>
     <string name="cannot_write">Android can\'t write to the place you chose. Choose another.</string>
     <string name="free_space">Free up storage</string>
     <string name="space_compiler">Files of the build (%1$d MB)</string>
     <string name="space_disc">The app\'s copy of the game\'s files (%1$d MB)</string>
+    <string name="space_half">An unfinished copy of the game (%1$d MB)</string>
     <string name="space_compiler_sure">The game stays ready to play. After the app\'s next update it is built in full again, which takes longer.</string>
     <string name="space_unbuilt_sure">The next build starts from the beginning again, which takes longer. Your saves stay.</string>
     <string name="space_disc_sure">The game can\'t be played until you choose its folder again. Your saves stay.</string>
@@ -100,6 +134,7 @@
     <string name="opacity">Opacity: %1$d%%</string>
     <string name="control_shown">Show this control</string>
     <string name="sticks_float">Sticks start where the thumb lands</string>
+    <string name="touch_mirrored">Swap left and right</string>
     <string name="touch_buzz">Vibrate at a touch</string>
     <string name="usual_places">Reset</string>
     <string name="undo_reset">Undo reset</string>
@@ -123,12 +158,17 @@
     <string name="copy_cut_short">Android ended the app before the game was copied whole. Choose its folder again: keep its card or drive connected, and leave the app in front if it happens once more.</string>
     <string name="build_cut_short">Android ended the app while it built the game. Open the app to go on: what was compiled is kept.</string>
     <string name="notes_off">Notifications are off for this app: come back here to see how far it is.</string>
+    <string name="notes_on">Turn notifications on</string>
     <string name="game_disc_gone">The storage with the game\'s files was taken out or went away while the game was running. Put it back before you play again.</string>
     <string-array name="touch_choices">
         <item>automatic</item>
         <item>always</item>
         <item>never</item>
     </string-array>
+    <plurals name="saves_came">
+        <item quantity="one">%d save was added. Those that were here stay.</item>
+        <item quantity="other">%d saves were added. Those that were here stay.</item>
+    </plurals>
     <plurals name="minutes_left">
         <item quantity="one">about %d minute left</item>
         <item quantity="other">about %d minutes left</item>

@@ -5,6 +5,9 @@
 
 #include <cstdint>
 #include <string>
+#include <thread>
+
+#include "log.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -19,6 +22,7 @@
 #else
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 #endif
@@ -84,6 +88,18 @@ void helper_thread() {
 void game_thread() {
 #if !defined(_WIN32)
     raise_this_thread(ThreadRole::game);
+#endif
+}
+
+void ask_for_game_mode() {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Its service may have to start first: nobody waits for that. It sees the program's end by itself.
+    std::thread([] {
+        name_thread("game mode");
+        void* const library = dlopen("libgamemode.so.0", RTLD_NOW | RTLD_LOCAL);
+        const auto begin = library ? reinterpret_cast<int (*)()>(dlsym(library, "real_gamemode_request_start")) : nullptr;
+        if (begin) log_out("qilin_run: GameMode %s\n", begin() == 0 ? "is on" : "isn't there or refused");
+    }).detach();
 #endif
 }
 

@@ -41,6 +41,7 @@
 #include "quick_choice.hpp"
 #include "refused_text.hpp"
 #include "screenshot_name.hpp"
+#include "text_size.hpp"
 #include "window.hpp"
 #include "log.hpp"
 
@@ -217,19 +218,6 @@ float shown_scale(SDL_Window* window, float screen_scale) {
     return screen_scale > 0 ? screen_scale : shown > 0 && density > 0 ? shown / density : 1.0f;
 }
 
-// Android's own text size, which the player has set for every app (GameActivity.java).
-float system_text() {
-#if defined(__ANDROID__)
-    static const float scale = [] {
-        const char* const v = std::getenv("QILIN_TEXT_SCALE");
-        return std::clamp(v ? std::strtof(v, nullptr) : 1.0f, 0.85f, 2.0f);
-    }();
-    return scale;
-#else
-    return 1.0f;
-#endif
-}
-
 // The menu's look at a scale of ImGui's own. `fingers`: rows a finger can hit.
 void high_contrast(ImGuiStyle& style) {
     const ImVec4 black(0, 0, 0, 1), white(1, 1, 1, 1), yellow(1, 1, 0, 1), blue(0, 0.2f, 0.75f, 1);
@@ -266,7 +254,7 @@ void set_menu_scale(float scale, bool fingers = false, bool contrast = false) {
 void apply_menu_size(SDL_Window* window, uint32_t percent, float screen_scale = 0, bool fingers = false, bool contrast = false) {
     int width = 0, height = 0;
     if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0) return;
-    set_menu_scale(menu_scale(width, height, shown_scale(window, screen_scale), uint32_t(std::lround(float(percent) * system_text()))), fingers, contrast);
+    set_menu_scale(menu_scale(width, height, shown_scale(window, screen_scale), uint32_t(std::lround(float(percent) * platform::system_text_size()))), fingers, contrast);
 }
 
 }  // namespace
@@ -407,6 +395,14 @@ bool Menu::handle(const SDL_Event& e) {
         if (open_) esc.key.key = SDLK_ESCAPE, esc.key.scancode = SDL_SCANCODE_ESCAPE;
         else esc.key.key = SDLK_F1, esc.key.scancode = SDL_SCANCODE_F1;
         return handle(esc);
+    }
+#endif
+#if defined(__APPLE__)
+    // The Mac's key for an app's settings, Cmd with a comma: F1 there is the screen's brightness, and an iPad's keyboard
+    // may have none.
+    if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_COMMA && (e.key.mod & SDL_KMOD_GUI) && capture_ < 0) {
+        if (!e.key.repeat) toggle();
+        return true;
     }
 #endif
     switch (e.type) {

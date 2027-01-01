@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android's game dashboard offers its battery mode for a game that says it knows it (GameActivity.savesPower), and
+     leaves the picture's size and rate to the game's own settings. -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsBatteryGameMode="true" android:supportsPerformanceGameMode="false"
+    android:allowGameDownscaling="false" android:allowGameFpsOverride="false" />

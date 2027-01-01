@@ -32,6 +32,7 @@
 #include "load.hpp"
 #include "miles_mixer.hpp"
 #include "path.hpp"
+#include "platform/file_store.hpp"
 #include "platform/file_worker.hpp"
 #include "platform/settings.hpp"
 #include "questions.hpp"
@@ -78,6 +79,7 @@ int qilin_run_main(int argc, char** argv);
 
 namespace {
 
+constexpr const char* kLastGame = "last-game.txt";  // in the data folder: where the game is that was played last
 // --prepare-shaders: the launcher allows 18 seconds. The films are skipped, so that the menu and its scene are drawn.
 constexpr int kPrepareSeconds = 12;
 constexpr const char* kPrepareScript = "ms:1000:Escape,+1000:Escape,+1000:Escape,+1000:Escape";
@@ -239,6 +241,11 @@ int start(const Options& o) {
         return 2;
     }
     if (!host::claim_data_folder(data, seen)) return 3;
+    if (seen) {
+        const std::string now = utf8_path(std::filesystem::absolute(*program, ec));
+        std::string before;
+        if (!ec && (!platform::read_file(data / kLastGame, before) || before != now)) (void)platform::atomic_write(data / kLastGame, now);
+    }
     host::ShellOptions shell;
     shell.banner = host::watch_for_stops(data, seen);
     if (shell.banner.empty() && seen) shell.banner = host::little_space(data);
@@ -282,6 +289,7 @@ int start(const Options& o) {
         return 3;
     }
     start_step("the window");
+    if (seen) host::ask_for_game_mode();
     if (o.sound) {
         if (!host::win::mixer::record(native_path(o.sound), o.voices, &error)) {
             std::fprintf(stderr, "qilin_run: %s\n", error.c_str());
@@ -473,7 +481,14 @@ int main(int argc, char** argv) try {
             o.game = line.values()[k];
         }
     }
-    if (!o.game && o.saves.what == host::SavesCommand::What::None) return usage(stderr), 2;
+    if (!o.game && o.saves.what == host::SavesCommand::What::None) {
+        // Started by itself (pinned to the taskbar or the Dock as it ran, a shortcut of its own): the last game played.
+        static std::string last;
+        const auto data = o.data ? native_path(o.data) : platform::default_data_folder();
+        std::error_code ec;
+        if (!platform::read_file(data / kLastGame, last) || !std::filesystem::exists(native_path(last), ec)) return usage(stderr), 2;
+        o.game = last.c_str();
+    }
     if (o.virtual_time || o.virtual_rate) host::clock::use_virtual(uint32_t(o.virtual_rate));
     host::sched::run_above_background();
     host::keep_timer_resolution();

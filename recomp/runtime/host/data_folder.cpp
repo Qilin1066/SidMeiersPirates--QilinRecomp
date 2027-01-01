@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <system_error>
 #include <vector>
@@ -50,6 +51,19 @@ std::string date(int64_t time) {
 fs::path documents_folder() {
     const char* const folder = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
     return folder ? native_path(folder) : fs::path();
+}
+
+// Where the original game may have saves on this computer.
+std::vector<fs::path> original_saves([[maybe_unused]] const fs::path& game, const fs::path& documents) {
+    std::vector<fs::path> found;
+    if (!documents.empty()) found = saves::original_folders(documents, game);
+#if !defined(_WIN32) && !defined(__ANDROID__) && !defined(QILIN_IOS)
+    const char* const home = std::getenv("HOME");
+    for (const fs::path& folder : saves::wine_documents(home ? native_path(home) : fs::path(), game))
+        for (const fs::path& each : saves::original_folders(folder, game))
+            if (std::ranges::find(found, each) == found.end()) found.push_back(each);
+#endif
+    return found;
 }
 
 // The saves as they are kept as a backup, then `files` in their place.
@@ -156,9 +170,8 @@ void offer_original_saves(const fs::path& data, const fs::path& game, const fs::
     if (fs::exists(data / kAskedOriginal, ec)) return;
     std::vector<saves::File> own;
     if (!saves::collect(saves::game_folder(data), own, nullptr) || !saves::list(own).empty()) return;
-    const fs::path documents = where.empty() ? documents_folder() : where;
-    if (documents.empty()) return;
-    for (const fs::path& from : saves::original_folders(documents, game)) {
+    const auto found = where.empty() ? original_saves(game, documents_folder()) : saves::original_folders(where, game);
+    for (const fs::path& from : found) {
         std::vector<saves::File> files;
         if (!saves::collect(from, files, nullptr)) continue;
         const std::string text = strf(
@@ -236,9 +249,8 @@ int run_saves_command(const SavesCommand& command, const fs::path& data, const f
     }
     if (!platform::lock_folder(data, kLock, 0)) return refuse("the game is running: close it first");
     if (command.what == What::Import && command.value.empty()) {
-        const fs::path documents = documents_folder();
-        const auto found = documents.empty() ? std::vector<fs::path>() : saves::original_folders(documents, game);
-        if (found.empty()) return refuse("the original game has no saves in this computer's documents folder");
+        const auto found = original_saves(game, documents_folder());
+        if (found.empty()) return refuse("the original game has no saves on this computer where it usually keeps them");
         size_t all = 0;
         for (const fs::path& from : found) {
             const auto count = saves::import_new(from, data, &why);

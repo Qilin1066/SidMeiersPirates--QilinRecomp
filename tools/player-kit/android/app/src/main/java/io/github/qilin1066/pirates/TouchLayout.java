@@ -30,12 +30,14 @@ final class TouchLayout {
     int size = 100;      // percent, of all of them
     int opacity = 50;    // percent
     boolean buzz = true;     // a tap felt as one is touched
+    boolean mirrored;        // the sticks, the cross and A to Y on the other side, for a left hand
     boolean floating;        // a stick's middle is where the thumb lands on its half of the screen
 
     TouchLayout() { for (int i = 0; i < COUNT; ++i) spots[i] = new Spot(); }
 
     String format() {
         StringBuilder text = new StringBuilder("all " + size + ' ' + opacity + ' ' + (buzz ? 1 : 0) + ' ' + (floating ? 1 : 0) + '\n');
+        if (mirrored) text.append("mirrored 1 0 0 0\n");
         for (int i = 0; i < COUNT; ++i) {
             Spot s = spots[i];
             text.append(String.format(Locale.ROOT, "%s %.4f %.4f %d %d%n", NAMES[i], s.x, s.y, s.size, s.off ? 1 : 0));
@@ -57,6 +59,7 @@ final class TouchLayout {
                     layout.floating = part[4].equals("1");
                     continue;
                 }
+                if (part[0].equals("mirrored")) layout.mirrored = part[1].equals("1");
                 for (int i = 0; i < COUNT; ++i) {
                     if (!part[0].equals(NAMES[i])) continue;
                     Spot s = new Spot();
@@ -76,6 +79,14 @@ final class TouchLayout {
         return layout;
     }
 
+    // What changes sides: not the triggers and the buttons along the top, which are a finger's, not a thumb's.
+    private static boolean thumbs(int spot) { return spot == LEFT_STICK || spot == RIGHT_STICK || spot == CROSS || spot >= A && spot <= Y; }
+
+    void mirror() {
+        mirrored = !mirrored;
+        for (int i = 0; i < COUNT; ++i) if (thumbs(i) && spots[i].x >= 0) spots[i].x = 1 - spots[i].x;
+    }
+
     static int within(int value, int least, int most) { return Math.max(least, Math.min(most, value)); }
 
     // Each control's {x, y, radius} in pixels in a view this large, clear of `left`... `bottom` (a camera, the
@@ -91,6 +102,10 @@ final class TouchLayout {
             Spot s = spots[i];
             float r = Math.min(RADIUS[i] * grown * s.size / 100, Math.min(wide, high) / 2);
             float x = SIDE[i] < 0 ? ACROSS[i] * unit : SIDE[i] > 0 ? wide - ACROSS[i] * unit : wide / 2 + ACROSS[i] * unit;
+            if (mirrored && thumbs(i)) {  // (B stays right of X)
+                float middle = ACROSS[Y] * unit, beside = i >= A && i <= Y ? (ACROSS[Y] - ACROSS[i]) * unit : 0;
+                x = SIDE[i] > 0 ? middle + beside : wide - middle;
+            }
             float y = DOWN[i] < 0 ? high + DOWN[i] * unit : DOWN[i] * unit;
             if (s.x >= 0) {
                 x = s.x * wide;

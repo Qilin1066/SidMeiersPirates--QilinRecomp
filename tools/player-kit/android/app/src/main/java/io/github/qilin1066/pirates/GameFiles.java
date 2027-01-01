@@ -1,7 +1,9 @@
 package io.github.qilin1066.pirates;
 
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.database.MatrixCursor;
+import android.graphics.Point;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
@@ -62,6 +64,7 @@ public final class GameFiles extends DocumentsProvider {
         String id = id(file);
         int flags = id.equals(TOP) ? 0 : Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME;
         flags |= file.isDirectory() ? Document.FLAG_DIR_SUPPORTS_CREATE : Document.FLAG_SUPPORTS_WRITE;
+        if (type(file).startsWith("image/")) flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
         cursor.newRow().add(Document.COLUMN_DOCUMENT_ID, id)
             .add(Document.COLUMN_DISPLAY_NAME, id.equals(TOP) ? getContext().getString(R.string.app_name) : file.getName())
             .add(Document.COLUMN_MIME_TYPE, type(file)).add(Document.COLUMN_SIZE, file.isDirectory() ? null : file.length())
@@ -112,6 +115,11 @@ public final class GameFiles extends DocumentsProvider {
 
     @Override public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal) throws FileNotFoundException {
         return ParcelFileDescriptor.open(file(id), ParcelFileDescriptor.parseMode(mode));
+    }
+
+    // A picture shown small in the Files app, which makes it that small itself.
+    @Override public AssetFileDescriptor openDocumentThumbnail(String id, Point size, CancellationSignal signal) throws FileNotFoundException {
+        return new AssetFileDescriptor(openDocument(id, "r", signal), 0, AssetFileDescriptor.UNKNOWN_LENGTH);
     }
 
     private static void checkName(String name) throws FileNotFoundException {

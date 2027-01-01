@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Another phone, set up from this one, gets the saves, the settings and where the on-screen controls are. Not the copy
+     of the game and what was built, which are gigabytes and another processor's; and nothing goes online. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="qilin/pirates/documents/" />
+        <include domain="file" path="qilin/pirates/registry.txt" />
+        <include domain="file" path="qilin/pirates/pirates.ini" />
+        <include domain="file" path="touch-layout.txt" />
+    </device-transfer>
+</data-extraction-rules>

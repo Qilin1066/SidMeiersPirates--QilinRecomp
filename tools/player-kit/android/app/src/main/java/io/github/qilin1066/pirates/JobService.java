@@ -45,7 +45,8 @@ public final class JobService extends Service {
         notes.cancel(END_NOTE);
         // Started again by Android, which had ended the app to make room.
         String cut = intent == null ? Job.takeCutShort(this) : null;
-        if (intent == null && Job.current() == null && !Job.BUILD.equals(cut)) {
+        boolean copies = Job.COPY.equals(cut) && LauncherActivity.canGoOn(this);
+        if (intent == null && Job.current() == null && !Job.BUILD.equals(cut) && !copies) {
             if (cut != null) {
                 note(getString(R.string.copy_cut_short));
                 Job.doing(this, cut);  // said by the app's screen too: the note may be turned off, or wiped away
@@ -60,7 +61,7 @@ public final class JobService extends Service {
             running = true;
         } catch (IllegalStateException | SecurityException e) {
             Log.w("QilinJob", "Android refused the foreground service", e);
-            if (cut != null) note(getString(R.string.build_cut_short));
+            if (cut != null) note(copies ? getString(R.string.copy_unfinished) + "\n" + getString(R.string.copy_unfinished_more) : getString(R.string.build_cut_short));
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -73,9 +74,10 @@ public final class JobService extends Service {
             SharedPreferences choices = getSharedPreferences("launcher", MODE_PRIVATE);
             int again = choices.getInt("gone-on", 0) + 1;
             if (again <= GO_ON_MOST) {
-                LauncherActivity.build(this);
+                if (copies) LauncherActivity.goOn(this);
+                else LauncherActivity.build(this);
                 choices.edit().putInt("gone-on", again).apply();
-            } else note(getString(R.string.build_cut_short));
+            } else note(copies ? getString(R.string.copy_unfinished) + "\n" + getString(R.string.copy_unfinished_more) : getString(R.string.build_cut_short));
         }
         changed();
         return Job.current() != null ? START_STICKY : START_NOT_STICKY;
@@ -141,6 +143,7 @@ public final class JobService extends Service {
             .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .setProgress(100, Math.max(percent, 0), percent < 0);
+        if (percent >= 0 && !Job.stopping()) note.setSubText(percent + " %");  // (seen with the note folded up, too)
         PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, JobService.class).setAction(STOP),
             PendingIntent.FLAG_IMMUTABLE);
         note.addAction(new Notification.Action.Builder(null, getString(R.string.stop), stop).build());

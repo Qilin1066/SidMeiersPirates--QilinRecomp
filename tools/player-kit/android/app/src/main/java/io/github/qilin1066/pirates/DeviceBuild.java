@@ -387,6 +387,52 @@ final class DeviceBuild {
         }
     }
 
+    // ---- A copy that was stopped or cut short goes on from the files it has: what was copied, and where to, stands in
+    // a note beside the game's own. Until the device starts again, as what was written last may not have reached the
+    // storage before that.
+    private static Path copyNote(Context context) { return work(context).resolve("copying"); }
+
+    private static long deviceStarted() { return (System.currentTimeMillis() - SystemClock.elapsedRealtime()) / 1000; }
+
+    // {the source's mark, where the copy is}; null for none that can go on.
+    private static String[] halfCopy(Context context) {
+        try {
+            String[] note = readText(copyNote(context)).split("\n");
+            boolean good = note.length == 3 && Math.abs(Long.parseLong(note[0]) - deviceStarted()) < 600 && new File(note[2]).isDirectory();
+            return good ? new String[] { note[1], note[2] } : null;
+        } catch (IOException | NumberFormatException e) {
+            return null;
+        }
+    }
+
+    static boolean copyUnfinished(Context context) { return halfCopy(context) != null; }
+
+    static long halfCopyBytes(Context context) throws IOException {
+        String[] half = halfCopy(context);
+        return half == null ? 0 : treeBytes(new File(half[1]).toPath());
+    }
+
+    static void removeHalfCopy(Context context) throws IOException, InterruptedException {
+        withBuildLock(context, () -> {
+            String[] half = halfCopy(context);
+            if (half != null) clearTree(new File(half[1]).toPath());
+            Files.deleteIfExists(copyNote(context));
+        });
+    }
+
+    // For DiscImport: whether `target` holds the first part of this very source (`mark`); if not, it is empty from now on.
+    static boolean goesOn(Context context, File target, String mark) throws IOException {
+        String[] half = halfCopy(context);
+        if (half != null && half[0].equals(mark) && half[1].equals(target.getPath())) return true;
+        if (half != null) clearTree(new File(half[1]).toPath());
+        emptyFolder(target.toPath());
+        writeText(copyNote(context), deviceStarted() + "\n" + mark + "\n" + target.getPath());
+        return false;
+    }
+
+    // What was copied is of no use.
+    static void dropCopy(Context context) throws IOException { Files.deleteIfExists(copyNote(context)); }
+
     interface ImportCopy {
         void copy(File temporary) throws IOException, InterruptedException;
     }
@@ -405,12 +451,13 @@ final class DeviceBuild {
             Path staged = next.resolveSibling(stagingName);
             Path receipt = root.resolve("image-selection.pending");
             Files.createDirectories(next.getParent());
-            clearTree(staged);
+            if (moved || !copyUnfinished(context)) clearTree(staged);
             clearTree(next);
 
-            boolean copied = false;
+            boolean copied = false, whole = false;
             try {
                 copy.copy(staged.toFile());
+                whole = true;
                 if (!Files.isDirectory(staged) && !presentFile(staged))
                     throw new IOException("The game copy is empty or missing.");
                 allToStorage(staged);
@@ -420,12 +467,13 @@ final class DeviceBuild {
                 toStorage(receipt);
                 Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException | InterruptedException | RuntimeException error) {
-                discardFailedImport(staged, error);
+                if (moved || whole || !copyUnfinished(context)) discardFailedImport(staged, error);
                 discardFailedImport(receipt, error);
                 if (copied) discardFailedImport(next, error);
                 throw error;
             }
             try {
+                if (!moved) dropCopy(context);
                 if (!moved) Files.deleteIfExists(root.resolve("unfinished"));  // (that was the other copy's build)
                 clearTree(active);
             } catch (IOException e) {
@@ -445,10 +493,13 @@ final class DeviceBuild {
                 Set<File> places = new HashSet<>(List.of(original));  // on every storage there is
                 for (File folder : context.getExternalFilesDirs(null))
                     if (folder != null) places.add(new File(folder, original.getName()));
+                String[] half = halfCopy(context);
+                if (half == null) dropCopy(context);
                 for (File place : places) {
                     for (String slot : new String[] { "0:", "1:" }) {
                         Path copy = imagePath(place, slot);
-                        clearTree(copy.resolveSibling(stagingName));
+                        Path staged = copy.resolveSibling(stagingName);
+                        if (half == null || !staged.toString().equals(half[1])) clearTree(staged);
                         // (Nothing imported yet: a "disc" beside the app's own folders is one the player put there.)
                         if (!copy.equals(active) && !(selection.isEmpty() && slot.equals("0:"))) clearTree(copy);
                     }
@@ -477,6 +528,15 @@ final class DeviceBuild {
     // makes them again.
     static long spareBytes(Context context) throws IOException {
         return treeBytes(work(context).resolve("kit")) + treeBytes(work(context).resolve("objects"));
+    }
+
+    // The game is there, but doesn't run as it should: nothing of what was built is used again.
+    static void forgetBuild(Context context) throws IOException, InterruptedException {
+        withBuildLock(context, () -> {
+            Files.deleteIfExists(work(context).resolve("complete"));
+            clearTree(work(context).resolve("kit"));
+            clearTree(work(context).resolve("objects"));
+        });
     }
 
     static void freeSpare(Context context) throws IOException, InterruptedException {
@@ -627,10 +687,7 @@ final class DeviceBuild {
         private void say() {
             String text = context.getString(R.string.compiling, done, files);
             long spent = SystemClock.elapsedRealtime() - started, made = doneBytes - already;
-            if (made > 0 && spent > 60_000) {
-                long minutes = Math.max(1, Math.round((double) spent / made * (bytes - doneBytes) / 60_000));
-                text += " · " + context.getResources().getQuantityString(R.plurals.minutes_left, (int) minutes, (int) minutes);
-            }
+            if (made > 0 && spent > 60_000) text += timeLeft(context, spent, made, bytes - doneBytes);
             progress.show(text, FIRST + (int) (doneBytes * (LAST - FIRST) / bytes));
         }
 
@@ -667,6 +724,12 @@ final class DeviceBuild {
                 end(unit, compiled);
             }
         }
+    }
+
+    // About how long it still takes, from `spent` milliseconds for `made` of what is `left`.
+    static String timeLeft(Context context, long spent, long made, long left) {
+        int minutes = (int) Math.max(1, Math.round((double) spent / made * left / 60_000));
+        return " · " + context.getResources().getQuantityString(R.plurals.minutes_left, minutes, minutes);
     }
 
     private static final int FIRST = 5, LAST = 97;  // the compiling's part of the build, in percent

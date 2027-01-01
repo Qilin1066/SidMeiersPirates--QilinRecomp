@@ -689,7 +689,7 @@ bool types_by_controller(const platform::GameEvent& e) {
 }
 
 void hear_phone() {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(QILIN_IOS)
     using platform::phone::Told;
     const bool pause = platform::phone::take(Told::Pause), call = platform::phone::take(Told::Call),
                headphones = platform::phone::take(Told::Headphones);

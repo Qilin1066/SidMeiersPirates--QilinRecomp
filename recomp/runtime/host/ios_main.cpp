@@ -21,6 +21,7 @@
 #include "host.hpp"
 #include "log.hpp"
 #include "path.hpp"
+#include "platform/file_store.hpp"
 #include "platform/ios.hpp"
 #include "platform/settings.hpp"
 #include "platform/window.hpp"
@@ -30,33 +31,40 @@ int qilin_run_main(int argc, char** argv);
 namespace {
 using namespace qilin;
 
-// There's no command line: the game is the one folder in Documents that holds Pirates!.exe, where the Mac app's
-// "Play on iPad" copies it and the Files app shows it. None, or more than one: a message saying what to do, and
-// "Check again". Empty in the self test.
-std::string game_folder_in_documents() {
+// There's no command line: the game is the folder in Documents that holds Pirates!.exe, where the Mac app's "Play on
+// iPad" copies it and the Files app shows it. None: a message saying what to do, and "Check again". More than one: a
+// button for each, and the one chosen is taken from then on. Empty in the self test.
+std::string game_folder_in_documents(const std::filesystem::path& data) {
+    using platform::ios::say;
+    using platform::ios::Text;
+    const std::filesystem::path kept = data / "game-folder.txt";
+    const auto within = [](const std::filesystem::path& folder) {
+        return utf8_path(folder.lexically_relative(platform::ios::documents()));
+    };
     for (;;) {
-        const std::vector<std::filesystem::path> found = platform::ios::disc_folders();
+        std::vector<std::filesystem::path> found = platform::ios::disc_folders();
         if (found.size() == 1) return utf8_path(found[0]);
-        std::string text;
-        if (found.empty()) {
-            text =
-                "The game's files aren't here yet. Put the folder of your own copy of the game (the one holding "
-                "Pirates!.exe) "
-                "in this app's folder. The Mac app's \"Play on iPad\" copies it there; the Files app can too. Then "
-                "press Check again.";
-        } else {
-            text = "There's more than one game folder in this app's folder:";
-            for (const auto& f : found) text += " " + utf8_path(f.filename()) + ",";
-            text.back() = '.';
-            text += " Leave only one there in Files, then press Check again.";
-        }
         if (platform::ios::self_test()) {
-            log_error("QILIN_IOS_SELFTEST: no game: %s\n", text.c_str());
+            log_error("QILIN_IOS_SELFTEST: no game: %zu folders\n", found.size());
             return {};
         }
-        if (!platform::ios::ask(found.empty() ? "No game" : "More than one game folder", text.c_str(), "Check again",
-                                "Quit"))
-            std::_Exit(0);
+        if (found.empty()) {
+            if (!platform::ios::ask(say(Text::NoGame).c_str(), say(Text::NoGameMore).c_str(), say(Text::CheckAgain).c_str(),
+                                    say(Text::Quit).c_str()))
+                std::_Exit(0);
+            continue;
+        }
+        std::string before;
+        if (platform::read_file(kept, before))
+            for (const auto& folder : found)
+                if (within(folder) == before) return utf8_path(folder);
+        if (found.size() > 6) found.resize(6);  // (as many as an alert shows on a phone)
+        std::vector<std::string> names;
+        for (const auto& folder : found) names.push_back(within(folder));
+        const int chosen = platform::ios::choose(say(Text::Several), say(Text::SeveralMore), names);
+        if (chosen < 0 || size_t(chosen) >= found.size()) continue;
+        (void)platform::atomic_write(kept, names[size_t(chosen)]);
+        return utf8_path(found[size_t(chosen)]);
     }
 }
 
@@ -131,7 +139,8 @@ int main(int argc, char** argv) {
     const auto data = platform::default_data_folder();
     platform::ios::start(game::kTitle, data);
     log_out("qilin_run: for iOS and iPadOS; data folder %s\n", utf8_path(data).c_str());
-    g_folder = game_folder_in_documents();
+    g_folder = game_folder_in_documents(data);
+    platform::ios::watch_headphones();
     if (platform::ios::self_test()) {
         platform::ios::log_endings();
         platform::ios::run_on_big_stack([](void*) { return self_test_memory() ? self_test_display() : 1; }, nullptr,
@@ -157,7 +166,7 @@ int main(int argc, char** argv) {
         nullptr, kStack);
     std::fflush(nullptr);
     if (code != 0) {
-        const std::string text = "The game couldn't start (code " + std::to_string(code) + "): the log says why.";
+        const std::string text = platform::ios::say(platform::ios::Text::NotStarted, std::to_string(code));
         platform::ios::show_fatal(text.c_str());
     }
     std::_Exit(code);

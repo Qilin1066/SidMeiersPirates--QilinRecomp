@@ -26,13 +26,28 @@
     </queries>
     <!-- hasFragileUserData: Android offers to keep the saves when the app is uninstalled. -->
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:banner="@drawable/banner" android:theme="@style/App"
-        android:appCategory="game" android:localeConfig="@xml/languages" android:allowBackup="false" android:hasFragileUserData="true" android:hasCode="true">
+        android:appCategory="game" android:localeConfig="@xml/languages" android:allowBackup="true" android:dataExtractionRules="@xml/transfer" android:hasFragileUserData="true" android:hasCode="true">
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode" />
         <activity android:name=".LauncherActivity" android:exported="true" android:launchMode="singleTop" android:alwaysRetainTaskState="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+            <!-- A .zip of the game or of saves, from the Files app, a browser's downloads or a chat. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="application/zip" />
+                <data android:scheme="content" android:mimeType="application/x-zip-compressed" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
         <activity android:name=".TouchLayoutActivity" android:exported="false" android:screenOrientation="sensorLandscape"
@@ -47,6 +62,9 @@
             android:preferMinimalPostProcessing="true"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
         <service android:name=".JobService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <receiver android:name=".Updated" android:exported="false">
+            <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
+        </receiver>
         <provider android:name=".GameFiles" android:authorities="${applicationId}.files" android:exported="true"
             android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
             <intent-filter>

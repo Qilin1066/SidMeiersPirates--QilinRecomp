@@ -7,7 +7,7 @@ the reading of Android's error messages, what the app and the runtime call each 
 Needs an Android SDK with a platform and build tools (ANDROID_HOME), a JDK (JAVA_HOME or
 javac on the PATH) and SDL's sources (--sdl): what of these is missing is said, and with
 nothing left to compile the result is 77, a skipped test."""
-import argparse, os, re, shutil, subprocess, sys, tempfile
+import argparse, os, re, shutil, subprocess, sys, tempfile, zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -24,10 +24,11 @@ public final class TouchLayoutCheck {
         // Width, height, density: phones, a 4:3 tablet, an unfolded phone, halves of split screens, a tiny window.
         float[][] screens = { { 2400, 1080, 2.75f }, { 1280, 720, 2 }, { 2048, 1536, 2 }, { 2176, 1812, 2.6f },
             { 1080, 1100, 2.75f }, { 1180, 1080, 2.75f }, { 600, 300, 2 } };
-        for (int size : new int[] { 50, 100 }) for (float[] screen : screens) {
+        for (boolean left : new boolean[] { false, true }) for (int size : new int[] { 50, 100 }) for (float[] screen : screens) {
             TouchLayout layout = new TouchLayout();
+            if (left) layout.mirror();
             layout.size = size;
-            String at = (int) screen[0] + "x" + (int) screen[1] + " at " + size;
+            String at = (int) screen[0] + "x" + (int) screen[1] + " at " + size + (left ? ", mirrored" : "");
             float[][] places = layout.place(screen[0], screen[1], 80, 0, 0, 20, screen[2]);
             for (int i = 0; i < places.length; ++i) {
                 float[] a = places[i];
@@ -36,6 +37,8 @@ public final class TouchLayoutCheck {
                 for (int j = 0; j < i; ++j)
                     check(Math.hypot(a[0] - places[j][0], a[1] - places[j][1]) >= a[2] + places[j][2] - 0.1f, at + ": " + i + " is over " + j);
             }
+            check(places[TouchLayout.B][0] > places[TouchLayout.X][0], at + ": B is right of X");
+            check(places[TouchLayout.LEFT_STICK][0] < places[TouchLayout.RIGHT_STICK][0] != left, at + ": the sticks' sides");
         }
         TouchLayout layout = new TouchLayout();
         layout.size = 130;
@@ -50,6 +53,8 @@ public final class TouchLayoutCheck {
         check(again.format().equals(layout.format()) && again.spots[TouchLayout.WHITE].off && again.floating && !again.buzz, "kept and read");
         float[] a = again.place(1000, 500, 0, 0, 0, 0, 1)[TouchLayout.A];
         check(Math.abs(a[0] - 250) < 0.1f && Math.abs(a[1] + a[2] - 500) < 0.1f, "a moved one's place");
+        again.mirror();
+        check(TouchLayout.parse(again.format()).mirrored && again.spots[TouchLayout.A].x == 0.75f, "the other way round");
         TouchLayout bad = TouchLayout.parse("all 9999 x 1 1\\na 7 NaN 5 0\\nnonsense\\nb 0.5 0.5 9999 0");
         check(bad.size == 200 && bad.spots[TouchLayout.A].x == -1 && bad.spots[TouchLayout.A].size == 50 &&
             bad.spots[TouchLayout.B].size == 200, "a damaged file");
@@ -437,6 +442,74 @@ public final class TypedTextCheck {
 '''
 
 
+# The game in a .zip: as Windows, 7-Zip, a Mac and a phone pack it.
+ZIP_TEST = r'''package io.github.qilin1066.pirates;
+import java.io.*; import java.nio.channels.FileChannel; import java.nio.file.*; import java.util.*;
+public final class ZipTreeCheck {
+    static final ZipTree.Words WORDS = new ZipTree.Words() {
+        public String none() { return "none"; } public String several() { return "several"; } public String unreadable() { return "unreadable"; }
+        public String locked() { return "locked"; } public String damaged(String file) { return "damaged " + file; }
+    };
+    static String read(Path file) {
+        StringBuilder all = new StringBuilder();
+        try (ZipTree zip = new ZipTree(FileChannel.open(file), WORDS)) {
+            all.append(zip.kind()).append(':');
+            Set<String> folders = new HashSet<>();
+            for (DiscSource.Entry entry : zip.entries()) {
+                int cut = entry.path.lastIndexOf('/');
+                if (cut > 0 && !folders.contains(entry.path.substring(0, cut))) all.append(" (its folder comes later)");
+                if (entry.folder) { folders.add(entry.path); continue; }
+                long size = 0;
+                try (InputStream in = zip.open(entry)) { byte[] b = new byte[70000]; for (int n; (n = in.read(b)) != -1;) size += n; }
+                all.append(' ').append(entry.path).append('=').append(size).append(size == entry.size ? "" : "!");
+            }
+        } catch (IOException e) { all.append(' ').append(e.getMessage()); }
+        return all.toString();
+    }
+    public static void main(String[] args) {
+        for (int i = 0; i < args.length; i += 2) {
+            String said = read(Paths.get(args[i]));
+            if (!said.equals(args[i + 1])) { System.out.println("WRONG: " + args[i] + ": " + said + ", not " + args[i + 1]); System.exit(1); }
+        }
+        System.out.println("The game in a .zip: read, and what can't be is said");
+    }
+}
+'''
+
+
+def zips(folder: Path) -> list:
+    """Files for ZIP_TEST, each with what it should say."""
+    folder.mkdir()
+    big = bytes(range(256)) * 1000
+    made = []
+
+    def pack(name, files, said, method=zipfile.ZIP_DEFLATED, change=lambda data: data, large=False):
+        with zipfile.ZipFile(folder / name, "w", method) as out:
+            for path, data in files:
+                with out.open(zipfile.ZipInfo(path) if method == zipfile.ZIP_STORED else path, "w", force_zip64=large) as one:
+                    one.write(data)
+        (folder / name).write_bytes(change((folder / name).read_bytes()))
+        made.extend([folder / name, said])
+
+    game = [("Games/Pirates/Pirates!.exe", b"program"), ("Games/Pirates/Assets/one.fpk", big), ("readme.txt", b"no")]
+    pack("deep.zip", game, "GAME: Pirates!.exe=7 Assets/one.fpk=256000")
+    pack("large.zip", game, "GAME: Pirates!.exe=7 Assets/one.fpk=256000", large=True)
+    pack("stored.zip", [("pirates!.EXE", b"x"), ("__MACOSX/._a", b"x"), ("A/b", b"12"), ("a/c", b"123"), ("../out", b"x")],
+         "GAME: pirates!.EXE=1 A/b=2 A/c=3", zipfile.ZIP_STORED)
+    pack("windows.zip", [("G|Pirates!.exe", b"x"), ("G|miles|m.asi", b"1234")], "GAME: Pirates!.exe=1 miles/m.asi=4",
+         change=lambda data: data.replace(b"|", b"\\"))
+    pack("two.zip", [("a/Pirates!.exe", b"x"), ("b/Pirates!.exe", b"x")], "GAME: several")
+    pack("saves.zip", [("Pirates/Jack.pirates_savegame", b"x")], "SAVES: none")
+    pack("backup.zip", [("documents/My Games/Pirates/Jack.pirates_savegame", b"x"), ("backup.txt", b"1")], "BACKUP: none")
+    pack("short.zip", game, " unreadable", change=lambda data: data[:-3000] if len(data) > 6000 else data[:-30])
+    pack("none.zip", [], "NONE: none")
+    pack("locked.zip", [("Pirates!.exe", b"x")], "GAME: locked",
+         change=lambda data: data[:data.index(b"PK\1\2") + 8] + b"\1" + data[data.index(b"PK\1\2") + 9:])
+    pack("damaged.zip", [("Pirates!.exe", b"program")], "GAME: damaged Pirates!.exe", zipfile.ZIP_STORED,
+         change=lambda data: data.replace(b"program", b"progrum"))
+    return made
+
+
 def runs(tool) -> bool:
     """The SDK's tools are x86-64 programs: a Linux on ARM64 has them and can't start them."""
     try:
@@ -521,6 +594,15 @@ def main() -> int:
             print((said.stdout + said.stderr).strip())
             if said.returncode != 0:
                 errors.append("Outside: " + said.stdout + said.stderr)
+            (generated / "ZipTreeCheck.java").write_text(ZIP_TEST, encoding="utf-8")
+            (generated / "DocumentTree.java").write_text(f'package {PACKAGE}; final class DocumentTree {{ static final String BOOT = "Pirates!.exe"; }}', encoding="utf-8")
+            built = run(javac, "-encoding", "UTF-8", "-d", work / "zip", package / "DiscSource.java", package / "ZipTree.java", package / "Trouble.java",
+                        generated / "DocumentTree.java", generated / "ZipTreeCheck.java")
+            (generated / "DocumentTree.java").unlink()
+            said = run(java, "-cp", work / "zip", PACKAGE + ".ZipTreeCheck", *zips(work / "zips")) if built.returncode == 0 else built
+            print((said.stdout + said.stderr).strip())
+            if said.returncode != 0:
+                errors.append("ZipTree: " + said.stdout + said.stderr)
             said = run(sys.executable, Path(__file__).with_name("android_build_test.py"), "--javac", javac, "--java", java)
             print((said.stdout + said.stderr).strip())
             if said.returncode not in (0, 77):  # (77: no C compiler here)

@@ -27,7 +27,7 @@ final class TouchEditor extends FrameLayout {
     private TouchControls controls;
     private final ScrollView panel;
     private final TextView sizeText, opacityText;
-    private final CheckBox shown, buzz, floating;
+    private final CheckBox shown, buzz, floating, mirrored;
     private final Button reset;
     private boolean filling;
 
@@ -63,6 +63,7 @@ final class TouchEditor extends FrameLayout {
             layout.opacity = TouchLayout.within(layout.opacity + by, TouchLayout.MIN_CLEAR, 100));
         shown = box(rows, R.string.control_shown, on -> { if (controls.chosen() >= 0) layout.spots[controls.chosen()].off = !on; });
         floating = box(rows, R.string.sticks_float, on -> layout.floating = on);
+        mirrored = box(rows, R.string.touch_mirrored, on -> { if (on != layout.mirrored) layout.mirror(); });
         buzz = box(rows, R.string.touch_buzz, on -> layout.buzz = on);
         LinearLayout ends = new LinearLayout(getContext());
         reset = button(ends, R.string.usual_places, () -> {
@@ -155,6 +156,7 @@ final class TouchEditor extends FrameLayout {
         shown.setEnabled(one >= 0);
         shown.setChecked(one < 0 || !layout.spots[one].off);
         floating.setChecked(layout.floating);
+        mirrored.setChecked(layout.mirrored);
         buzz.setChecked(layout.buzz);
         filling = false;
     }

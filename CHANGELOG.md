@@ -17,8 +17,9 @@ To be 0.1.0, the first version of the recompiled game.
 - Texture packs, and the game's textures saved out to make them.
 - Controllers, which the original doesn't support: they press the game's own keys and move the pointer, and the buttons follow the scene: the zoom at sea, the next unit on land, a thrust in a sword fight. Every control can be given other keys. Phones and tablets have a controller on the screen, and their own keyboard when the game asks for a name; with a controller, or where there is none, the port draws one.
 - A laptop's digits and letters stand in for the number pad, two fingers zoom and scroll, and the controls on the screen say what they do.
+- On Android the game can come as a `.zip`, a copy or a build that was cut short goes on where it was, and saves are backed up into a folder of your choice.
 - Full screen and back at any time, screenshots, frame times, a night mode, and a pause when you leave the window.
-- Saves, settings and the game's registry are kept in a folder of their own; the folder the game is installed in is only read. Saves are backed up by themselves, and the original game's saves can be copied in.
+- Saves, settings and the game's registry are kept in a folder of their own; the folder the game is installed in is only read. Saves are backed up by themselves, and the original game's saves can be copied in, from a Wine, Proton or CrossOver prefix too.
 
 The compatibility launcher, which starts the original 32-bit program, is an older and separate tool and stays as it was: [docs/compatibility-launcher.md](docs/compatibility-launcher.md).
 

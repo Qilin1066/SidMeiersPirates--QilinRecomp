@@ -64,6 +64,11 @@
 	<true/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<!-- The system's Game Mode: less of other apps' work while it is played, and controllers asked more often. -->
+	<key>GCSupportsGameMode</key>
+	<true/>
+	<key>LSSupportsGameMode</key>
+	<true/>
 	<!-- Controllers: played with one (the Mac app's README says which). -->
 	<key>GCSupportsControllerUserInteraction</key>
 	<true/>

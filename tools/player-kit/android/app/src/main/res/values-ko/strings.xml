@@ -9,12 +9,18 @@
     <string name="stopping">중지하는 중…</string>
     <string name="choose_folder">게임 폴더 선택</string>
     <string name="change_folder">다른 게임 폴더 사용</string>
+    <string name="choose_zip">게임의 .zip 선택</string>
+    <string name="zip_sure">이 .zip의 게임을 앱 안으로 복사한 다음(약 1.3 GB) 빌드합니다.</string>
+    <string name="copy">복사</string>
     <string name="no_disc">먼저 게임 폴더를 선택하세요</string>
     <string name="no_disc_more">Windows용 Sid Meier\'s Pirates!(GOG 버전)가 설치된 폴더를 PC에서 이 기기나 USB 드라이브로 복사한 것입니다. 앱 안으로 복사됩니다(약 1.3 GB).</string>
     <string name="not_built">빌드할 준비가 되었습니다</string>
     <string name="not_built_more">한 번만 하면 되며 시간이 좀 걸립니다. 화면을 끄거나 다른 앱을 사용해도 계속됩니다.</string>
     <string name="unfinished">빌드가 끝나지 않았습니다</string>
     <string name="unfinished_more">멈춘 곳부터 계속합니다. 이미 컴파일한 파일은 남아 있습니다.</string>
+    <string name="copy_unfinished">복사가 끝나지 않았습니다</string>
+    <string name="copy_unfinished_more">멈춘 곳부터 계속합니다. 이미 복사한 파일은 남아 있습니다.</string>
+    <string name="copy_on">복사 계속하기</string>
     <string name="updated">게임을 다시 빌드하세요</string>
     <string name="updated_more">앱이나 게임 파일이 여기서 빌드한 게임보다 새것입니다. 바뀐 부분만 컴파일하며 세이브는 그대로 남습니다.</string>
     <string name="ready">플레이할 준비가 되었습니다</string>
@@ -47,6 +53,16 @@
     <string name="folder_loading">이 폴더의 파일 목록을 아직 불러오는 중입니다. 연결을 확인하거나 먼저 기기 저장 공간으로 복사하세요.</string>
     <string name="no_disc_in_folder">여기에는 Pirates!.exe가 없습니다. 게임이 설치된 폴더(Pirates!.exe와 Assets, miles 폴더가 있는 곳)를 선택하세요.</string>
     <string name="several_discs">이 폴더에는 게임 사본이 여러 개 있습니다. 사용할 것을 선택하세요.</string>
+    <string name="zip_none">이 .zip에는 Pirates!.exe가 없습니다. 게임이 설치된 폴더를 내용까지 모두 압축하세요.</string>
+    <string name="zip_several">이 .zip에는 게임 사본이 여러 개 있습니다. 사용할 것만 압축하세요.</string>
+    <string name="zip_unreadable">.zip 파일이 아니거나 끝부분이 없습니다. 다시 복사하거나 다운로드하세요.</string>
+    <string name="zip_locked">이 .zip에는 암호가 있거나 특수한 방식으로 압축되어 있습니다. 둘 다 없이 게임 폴더를 다시 압축하세요.</string>
+    <string name="zip_damaged">이 .zip 안의 %1$s이(가) 손상되었습니다. .zip을 다시 복사하거나 다운로드하세요.</string>
+    <string name="release_steam">Steam 버전입니다. 프로그램이 잠겨 있어 빌드할 수 없습니다. GOG 버전이 필요합니다.</string>
+    <string name="release_disc">디스크 버전입니다. 프로그램이 잠겨 있어 빌드할 수 없습니다. GOG 버전이 필요합니다.</string>
+    <string name="release_other">다른 버전의 게임이거나 프로그램이 변경되었습니다. 설치한 그대로의 GOG 버전이 필요합니다.</string>
+    <string name="release_part_missing">게임 폴더가 완전하지 않습니다. %1$s이(가) 없습니다. PC에서 폴더 전체를 다시 복사하세요.</string>
+    <string name="release_part_other">%1$s이(가) 이 게임에 포함된 것과 다릅니다. PC에 게임을 다시 설치한 다음 폴더를 복사하세요.</string>
     <string name="file_cut_short">%1$s을(를) 일부만 읽을 수 있었습니다. 다시 시도하거나 PC에서 게임을 다시 복사하세요.</string>
     <string name="file_unreadable">%1$s 파일을 읽을 수 없습니다. 카드, 드라이브 또는 온라인에 있다면 아직 연결되어 있는지 확인하세요. 그런 다음 게임 파일을 다시 선택하세요.</string>
     <string name="file_unopened">이 파일을 열 수 없습니다. 다시 선택하세요. 온라인에 있는 파일이면 먼저 기기로 내려받으세요.</string>
@@ -61,6 +77,19 @@
     <string name="restore_sure">이곳의 세이브와 설정이 백업의 것으로 바뀝니다. 바뀌기 전의 것은 다음 번까지 파일 앱의 게임 위치에 있는 before-restore 폴더에 남습니다.</string>
     <string name="restoring">백업 복원 중</string>
     <string name="restored">백업을 복원했습니다.</string>
+    <string name="undo_restore">마지막 복원 취소</string>
+    <string name="undo_restore_sure">마지막 복원 이전의 세이브와 설정으로 돌아갑니다. 지금 것은 대신 보관되며, 한 번 더 취소하면 되돌아옵니다.</string>
+    <string name="saves_same">새 세이브가 없습니다. 이 파일의 세이브는 이미 있습니다.</string>
+    <string name="as_a_file">파일로 저장</string>
+    <string name="to_an_app">다른 앱으로 보내기</string>
+    <string name="auto_back_up">자동 백업: %1$s</string>
+    <string name="auto_off">꺼짐</string>
+    <string name="auto_failed">마지막 백업 실패</string>
+    <string name="auto_title">자동 백업</string>
+    <string name="auto_how">게임을 한 뒤 이 앱을 열면 세이브와 설정이 선택한 폴더에 백업됩니다. 앱을 제거해도 그곳에 남습니다. 백업은 두 개이며 번갈아 갱신됩니다.</string>
+    <string name="auto_folder">폴더 선택</string>
+    <string name="auto_stop">자동 백업 끄기</string>
+    <string name="auto_refused">그곳에는 백업을 저장할 수 없습니다. 다른 폴더를 선택하세요.</string>
     <string name="saving">파일 저장 중</string>
     <string name="saved">백업을 저장했습니다.</string>
     <string name="not_a_backup">이 파일은 이 게임의 세이브 백업이 아니거나 손상되었습니다. 아무것도 바뀌지 않았습니다.</string>
@@ -69,10 +98,15 @@
     <string name="help">설정 도움말</string>
     <string name="help_text">1. PC에서 Sid Meier\'s Pirates!(GOG 버전)가 설치된 폴더를 이 기기 또는 USB 드라이브에 복사합니다.\n2. 여기에서 선택합니다. 올바른 버전인지 확인하고 복사합니다. 그 뒤에는 원래 폴더를 기기에서 지워도 됩니다.\n3. 이어서 게임이 자동으로 빌드됩니다(배터리가 부족하면 준비되었을 때 ‘게임 빌드’를 누르세요). 처음에는 시간이 좀 걸립니다. 그동안 다른 앱을 써도 되며 진행 상황은 알림에 나옵니다.\n4. ‘플레이’를 누릅니다.\n\n컨트롤러, 키보드, 마우스는 연결하면 바로 쓸 수 있습니다. 없으면 화면에 버튼이 나타납니다. 눈 모양 버튼으로 숨기고 ‘설정’으로 설정을 엽니다. 게임이 저장하는 모든 것은 파일 앱의 게임 이름 아래에 있습니다.</string>
     <string name="save_log">문제 해결 로그 저장</string>
+    <string name="usual_settings">게임 설정 초기화</string>
+    <string name="usual_settings_sure">그래픽, 소리, 조작이 처음 상태로 돌아갑니다. 설정 때문에 게임이 시작되지 않을 때 도움이 됩니다. 세이브는 그대로 남습니다.</string>
+    <string name="build_anew">처음부터 다시 빌드</string>
+    <string name="build_anew_sure">게임이 시작되지 않거나 제대로 실행되지 않을 때 사용합니다. 모두 다시 컴파일하므로 처음만큼 걸립니다. 세이브는 그대로 남습니다.</string>
     <string name="cannot_write">선택한 위치에 쓸 수 없습니다. 다른 곳을 선택하세요.</string>
     <string name="free_space">저장 공간 비우기</string>
     <string name="space_compiler">빌드 파일(%1$d MB)</string>
     <string name="space_disc">앱 안의 게임 파일 사본(%1$d MB)</string>
+    <string name="space_half">복사하다 만 게임(%1$d MB)</string>
     <string name="space_compiler_sure">게임은 그대로 플레이할 수 있습니다. 다음에 앱을 업데이트하면 전체를 다시 빌드하므로 더 오래 걸립니다.</string>
     <string name="space_unbuilt_sure">다음 빌드는 처음부터 다시 시작하므로 더 오래 걸립니다. 저장 데이터는 그대로 남습니다.</string>
     <string name="space_disc_sure">게임 파일을 다시 선택할 때까지 플레이할 수 없습니다. 세이브는 남습니다.</string>
@@ -98,6 +132,7 @@
     <string name="opacity">불투명도: %1$d%%</string>
     <string name="control_shown">이 컨트롤 표시</string>
     <string name="sticks_float">엄지를 댄 곳에서 스틱 시작</string>
+    <string name="touch_mirrored">좌우 바꾸기</string>
     <string name="touch_buzz">터치할 때 진동</string>
     <string name="usual_places">초기화</string>
     <string name="undo_reset">초기화 취소</string>
@@ -121,12 +156,16 @@
     <string name="copy_cut_short">게임 파일 복사가 끝나기 전에 Android가 앱을 종료했습니다. 게임 파일을 다시 선택하세요. 카드나 드라이브는 연결해 두고, 또 이런 일이 생기면 앱을 화면에 띄워 두세요.</string>
     <string name="build_cut_short">게임을 빌드하는 동안 Android가 앱을 종료했습니다. 앱을 열면 계속할 수 있습니다. 이미 컴파일한 파일은 남아 있습니다.</string>
     <string name="notes_off">이 앱의 알림이 꺼져 있습니다. 진행 상황은 이 화면으로 돌아와 확인하세요.</string>
+    <string name="notes_on">알림 켜기</string>
     <string name="game_disc_gone">플레이하는 동안 게임 게임 파일이 있는 저장소가 제거되었거나 사라졌습니다. 다시 연결한 뒤 플레이하세요.</string>
     <string-array name="touch_choices">
         <item>자동</item>
         <item>항상</item>
         <item>사용 안 함</item>
     </string-array>
+    <plurals name="saves_came">
+        <item quantity="other">세이브 %d개를 추가했습니다. 기존 세이브는 그대로입니다.</item>
+    </plurals>
     <plurals name="minutes_left">
         <item quantity="other">약 %d분 남음</item>
     </plurals>

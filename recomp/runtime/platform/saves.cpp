@@ -853,6 +853,35 @@ std::vector<fs::path> original_folders(const fs::path& documents, const fs::path
     }
     return out;
 }
+std::vector<fs::path> wine_documents(const fs::path& home, const fs::path& game) {
+    std::vector<fs::path> drives, out;
+    for (fs::path at = game; at.has_relative_path(); at = at.parent_path())
+        if (at.filename() == "drive_c") drives.push_back(at);
+    const auto inside = [](const fs::path& folder, auto&& take) {
+        std::error_code ec;
+        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) take(it->path());
+    };
+    const auto prefix = [&](const fs::path& p) { drives.push_back(p / "drive_c"); };
+    if (!home.empty()) {
+        prefix(home / ".wine");
+        for (const char* each : {"Games", "Games/Heroic/Prefixes", "Games/Heroic/Prefixes/default", ".cxoffice", ".local/share/bottles/bottles",
+                                 ".var/app/com.usebottles.bottles/data/bottles/bottles", "Library/Application Support/CrossOver/Bottles"})
+            inside(home / each, prefix);
+        for (const char* each : {".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"})
+            inside(home / each / "steamapps/compatdata", [&](const fs::path& p) { prefix(p / "pfx"); });
+    }
+    std::error_code ec;
+    for (const fs::path& drive : drives) {
+        if (!fs::is_directory(drive / "users", ec)) continue;
+        inside(drive / "users", [&](const fs::path& user) {
+            for (const char* each : {"Documents", "My Documents"}) {
+                const fs::path real = fs::canonical(user / each, ec);  // (one may be a link to the other, or to the home's)
+                if (!ec && std::ranges::find(out, real) == out.end()) out.push_back(real);
+            }
+        });
+    }
+    return out;
+}
 std::optional<size_t> import_new(const fs::path& from, const fs::path& data, std::string* error) {
     auto files = open(from, error);
     if (!files) return std::nullopt;

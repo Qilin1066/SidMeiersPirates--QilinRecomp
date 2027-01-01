@@ -121,6 +121,11 @@ bool start_video(std::string* error) {
     if (g_sdl_video) return true;
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_APP_NAME, "Sid Meier's Pirates!");
+#if defined(__linux__) && !defined(__ANDROID__)
+    // The menu entry's name (the launcher's shortcut_posix.cpp): the desktop shows its icon for the window, and keeps
+    // the two together. It was the program's file name, which no desktop knows.
+    SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_IDENTIFIER_STRING, "qilinrecomp-pirates");
+#endif
 #if defined(__ANDROID__)
     // A television's remote as a keyboard: its arrows and its middle button
     // (Enter) work the menus. As a controller, SDL's default, it took port 1,
@@ -292,6 +297,14 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     }
 #endif
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    // The launcher's own picture, for a desktop without the menu entry and a Mac's Dock (Windows: in the program).
+    if (const char* const file = std::getenv("QILIN_ICON"); file && *file)
+        if (SDL_Surface* const icon = SDL_LoadPNG(file)) {
+            SDL_SetWindowIcon(w->window_, icon);
+            SDL_DestroySurface(icon);
+        }
+#endif
     w->fullscreen_ = (SDL_GetWindowFlags(w->window_) & SDL_WINDOW_FULLSCREEN) != 0;
     w->hidden_ = hidden;
     SDL_AddEventWatch(on_away_event, nullptr);

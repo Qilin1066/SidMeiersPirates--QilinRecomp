@@ -9,12 +9,18 @@
     <string name="stopping">停止しています…</string>
     <string name="choose_folder">ゲームのフォルダを選ぶ</string>
     <string name="change_folder">別のゲームフォルダを使う</string>
+    <string name="choose_zip">ゲームの .zip を選ぶ</string>
+    <string name="zip_sure">この .zip のゲームをアプリ内にコピーし (約 1.3 GB)、続けてビルドします。</string>
+    <string name="copy">コピー</string>
     <string name="no_disc">まずゲームのフォルダを選んでください</string>
     <string name="no_disc_more">Windows 版 Sid Meier\'s Pirates!（GOG 版）をインストールしたフォルダを、PC からこの端末か USB メモリにコピーしたものです。アプリ内にコピーされます (約 1.3 GB)。</string>
     <string name="not_built">ビルドの準備ができました</string>
     <string name="not_built_more">最初の一度だけで、しばらく時間がかかります。画面を消しても、ほかのアプリを使っていても続きます。</string>
     <string name="unfinished">ビルドが終わっていません</string>
     <string name="unfinished_more">止まったところから続けます。コンパイル済みのファイルは残っています。</string>
+    <string name="copy_unfinished">コピーが終わっていません</string>
+    <string name="copy_unfinished_more">止まったところから続けます。コピー済みのファイルは残っています。</string>
+    <string name="copy_on">コピーを再開</string>
     <string name="updated">ゲームをもう一度ビルドしてください</string>
     <string name="updated_more">アプリまたはゲームファイルが、ここでビルドしたゲームより新しくなっています。変わった部分だけをコンパイルし、セーブデータは残ります。</string>
     <string name="ready">プレイできます</string>
@@ -47,6 +53,16 @@
     <string name="folder_loading">このフォルダのファイル一覧をまだ読み込み中です。接続を確認するか、先に端末のストレージへコピーしてください。</string>
     <string name="no_disc_in_folder">ここには Pirates!.exe がありません。ゲームをインストールしたフォルダ (Pirates!.exe と Assets、miles フォルダがあるもの) を選んでください。</string>
     <string name="several_discs">このフォルダにはゲームのコピーが複数あります。使うものを選んでください。</string>
+    <string name="zip_none">この .zip には Pirates!.exe がありません。ゲームをインストールしたフォルダを、中身ごと圧縮してください。</string>
+    <string name="zip_several">この .zip にはゲームのコピーが複数あります。使うものだけを圧縮してください。</string>
+    <string name="zip_unreadable">.zip ファイルではないか、終わりの部分が欠けています。もう一度コピーするかダウンロードしてください。</string>
+    <string name="zip_locked">この .zip にはパスワードがあるか、特殊な方式で圧縮されています。どちらも使わずにゲームのフォルダを圧縮し直してください。</string>
+    <string name="zip_damaged">この .zip の %1$s は壊れています。.zip をもう一度コピーするかダウンロードしてください。</string>
+    <string name="release_steam">これは Steam 版です。プログラムが保護されているためビルドできません。GOG 版が必要です。</string>
+    <string name="release_disc">これはディスク版です。プログラムが保護されているためビルドできません。GOG 版が必要です。</string>
+    <string name="release_other">別の版のゲームか、プログラムが変更されています。インストールしたままの GOG 版が必要です。</string>
+    <string name="release_part_missing">ゲームのフォルダが不完全です。%1$s がありません。PC からフォルダ全体をコピーし直してください。</string>
+    <string name="release_part_other">%1$s はこのゲームに付属するものではありません。PC にゲームをインストールし直してから、フォルダをコピーしてください。</string>
     <string name="file_cut_short">%1$s は一部しか読み取れませんでした。もう一度試すか、PC からコピーし直してください。</string>
     <string name="file_unreadable">%1$s を読み取れません。カード、ドライブ、オンライン上にある場合は、まだ接続されているか確認してください。そのあと、ゲームファイルを選び直してください。</string>
     <string name="file_unopened">このファイルを開けません。選び直してください。オンライン上にある場合は、先に端末へダウンロードしてください。</string>
@@ -61,6 +77,19 @@
     <string name="restore_sure">ここにあるセーブデータと設定は、バックアップのものに置き換わります。元のものは次回まで、ファイルアプリのゲームの場所にある before-restore フォルダに残ります。</string>
     <string name="restoring">バックアップを復元中</string>
     <string name="restored">バックアップを復元しました。</string>
+    <string name="undo_restore">最後の復元を取り消す</string>
+    <string name="undo_restore_sure">最後に復元する前のセーブデータと設定に戻ります。今のものは代わりに保管され、もう一度取り消すと戻せます。</string>
+    <string name="saves_same">新しいセーブデータはありません。このファイルのものはすでにあります。</string>
+    <string name="as_a_file">ファイルとして保存</string>
+    <string name="to_an_app">別のアプリに送る</string>
+    <string name="auto_back_up">自動バックアップ: %1$s</string>
+    <string name="auto_off">オフ</string>
+    <string name="auto_failed">前回は失敗しました</string>
+    <string name="auto_title">自動バックアップ</string>
+    <string name="auto_how">遊んだ後にこのアプリを開くと、セーブデータと設定を選んだフォルダにバックアップします。アプリをアンインストールしても残ります。バックアップは 2 つで、交互に更新します。</string>
+    <string name="auto_folder">フォルダを選ぶ</string>
+    <string name="auto_stop">自動バックアップをオフにする</string>
+    <string name="auto_refused">そこにはバックアップを保存できません。別のフォルダを選んでください。</string>
     <string name="saving">ファイルを保存中</string>
     <string name="saved">バックアップを保存しました。</string>
     <string name="not_a_backup">このファイルはこのゲームのバックアップではないか、壊れています。何も変更していません。</string>
@@ -69,10 +98,15 @@
     <string name="help">セットアップのヘルプ</string>
     <string name="help_text">1. PC で Sid Meier\'s Pirates!（GOG 版）をインストールしたフォルダを、この端末か USB メモリにコピーします。\n2. ここで選びます。対応する版か確認してコピーします。その後は元のフォルダを端末から消してもかまいません。\n3.続けてゲームが自動でビルドされます（電池残量が少ないときは「ゲームをビルド」をタップしてください）。初回はしばらくかかります。その間もほかのアプリを使えます。進み具合は通知に表示されます。\n4.「プレイ」をタップします。\n\nコントローラー、キーボード、マウスは接続すればすぐ使えます。ないときは画面に操作ボタンが出ます。目のボタンで隠し、「設定」で設定を開きます。ゲームが保存するものは、ファイルアプリのゲーム名の場所にあります。</string>
     <string name="save_log">トラブルシューティング用ログを保存</string>
+    <string name="usual_settings">ゲームの設定を初期化</string>
+    <string name="usual_settings_sure">画質、音、操作が最初の状態に戻ります。設定のせいでゲームが起動しないときに役立ちます。セーブデータは残ります。</string>
+    <string name="build_anew">ゲームを最初からビルドし直す</string>
+    <string name="build_anew_sure">ゲームが起動しない、または正しく動かないときに使います。すべてをコンパイルし直すので、初回と同じくらい時間がかかります。セーブデータは残ります。</string>
     <string name="cannot_write">選んだ場所に書き込めません。別の場所を選んでください。</string>
     <string name="free_space">空き容量を増やす</string>
     <string name="space_compiler">ビルド用ファイル (%1$d MB)</string>
     <string name="space_disc">アプリ内のゲームファイルのコピー (%1$d MB)</string>
+    <string name="space_half">コピー途中のゲーム (%1$d MB)</string>
     <string name="space_compiler_sure">ゲームはそのまま遊べます。次にアプリを更新したときは、全体をビルドし直すため時間がかかります。</string>
     <string name="space_unbuilt_sure">次のビルドは最初からやり直しになり、時間がかかります。セーブデータは残ります。</string>
     <string name="space_disc_sure">もう一度ゲームファイルを選ぶまで遊べなくなります。セーブデータは残ります。</string>
@@ -98,6 +132,7 @@
     <string name="opacity">不透明度: %1$d%%</string>
     <string name="control_shown">このボタンを表示</string>
     <string name="sticks_float">親指を置いた所をスティックの中心にする</string>
+    <string name="touch_mirrored">左右を入れ替える</string>
     <string name="touch_buzz">触れたときに振動</string>
     <string name="usual_places">元に戻す</string>
     <string name="undo_reset">リセットを取り消す</string>
@@ -121,12 +156,16 @@
     <string name="copy_cut_short">ゲームファイルのコピーが終わる前に Android がアプリを終了しました。もう一度ゲームファイルを選んでください。カードやドライブは接続したままにし、また起きる場合はアプリを前面に出したままにしてください。</string>
     <string name="build_cut_short">ゲームのビルド中に Android がアプリを終了しました。アプリを開くと続けられます。コンパイル済みのファイルは残っています。</string>
     <string name="notes_off">このアプリの通知はオフです。進み具合はこの画面に戻って確認してください。</string>
+    <string name="notes_on">通知をオンにする</string>
     <string name="game_disc_gone">プレイ中に、ゲームのゲームファイルがあるストレージが取り外されたか、使えなくなりました。接続し直してからプレイしてください。</string>
     <string-array name="touch_choices">
         <item>自動</item>
         <item>常に表示</item>
         <item>表示しない</item>
     </string-array>
+    <plurals name="saves_came">
+        <item quantity="other">セーブデータを %d 件追加しました。元のものは残っています。</item>
+    </plurals>
     <plurals name="minutes_left">
         <item quantity="other">残り約 %d 分</item>
     </plurals>

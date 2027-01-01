@@ -114,6 +114,9 @@ void look_after_game_files(const std::filesystem::path& data);
 // one named after the installed game's folder (the game names it so).
 std::vector<std::filesystem::path> original_folders(const std::filesystem::path& documents,
                                                     const std::filesystem::path& game);
+// The documents folders a game run with Wine has on this Mac or Linux computer, where the original's saves are: of the
+// prefix `game` is installed in, and of those under `home` that Wine itself, Proton, Heroic, Lutris and CrossOver make.
+std::vector<std::filesystem::path> wine_documents(const std::filesystem::path& home, const std::filesystem::path& game);
 // The saves and Custom's files there copied into `data`, but for those whose names are taken. How many saves.
 std::optional<size_t> import_new(const std::filesystem::path& from, const std::filesystem::path& data,
                                  std::string* error);

@@ -23,8 +23,20 @@ final class DeviceRecipe {
                 "identify", disc.getPath(), "--json", "--build", "Sid Meier's Pirates! (GOG)"), () -> {});
         } catch (IOException e) {
             String said = answer(context);
-            throw said.isEmpty() ? e : new IOException(said, e);
+            throw said.isEmpty() ? e : new IOException(inWords(context, said), e);
         }
+    }
+
+    // The check's answer (recomp/src/identify.cpp) in the player's language; what isn't known here stays English.
+    private static String inWords(Context context, String said) {
+        String missing = "The game's folder is incomplete: ", other = " isn't the one ";
+        if (said.startsWith("This is the Steam release")) return context.getString(R.string.release_steam);
+        if (said.startsWith("This is a disc release")) return context.getString(R.string.release_disc);
+        if (said.startsWith("This is another release")) return context.getString(R.string.release_other);
+        if (said.startsWith(missing) && said.endsWith(" is missing."))
+            return context.getString(R.string.release_part_missing, said.substring(missing.length(), said.length() - " is missing.".length()));
+        if (said.contains(other)) return context.getString(R.string.release_part_other, said.substring(0, said.indexOf(other)));
+        return said;
     }
 
     // What the check said of the game's folder (another release, a part of it missing): the

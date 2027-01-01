@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
@@ -33,6 +34,9 @@ final class Saves {
     // Where the player put the on-screen controls. Not among the files counted: a version of the
     // app from before it was kept takes the backup too.
     private static final String CONTROLS = "touch-layout.txt";
+
+    // The game's own folder of saves, where a computer's are put.
+    private static final String GAME = FOLDER + "/My Games/Pirates";
 
     private Saves() {}
 
@@ -61,7 +65,7 @@ final class Saves {
     // A restore the app was ended in the middle of: what it had already replaced (kept in "replacing"
     // until it is through) goes back. Before a restore, a backup, and each start of the game, which
     // would make new, empty saves where they are missing.
-    static void recover(Context context) throws IOException {
+    static synchronized void recover(Context context) throws IOException {
         Path data = dataFolder(context).toPath(), kept = data.resolve("replacing"), staged = data.resolve("restoring");
         if (!Files.isDirectory(kept)) return;
         DeviceBuild.clearTree(staged);
@@ -75,7 +79,7 @@ final class Saves {
         DeviceBuild.clearTree(staged);
     }
 
-    static void backUp(Context context, OutputStream to) throws IOException {
+    static synchronized void backUp(Context context, OutputStream to) throws IOException {
         recover(context);
         Path data = dataFolder(context).toPath();
         List<Path> files;
@@ -104,11 +108,114 @@ final class Saves {
         }
     }
 
+    // A file's place among the game's saves, for one that comes from a computer: a save and the Hall of Champions without
+    // the folders above them, the player's own flags and faces from Custom on. Null for anything else.
+    static String ownName(String path) {
+        String[] parts = path.replace('\\', '/').split("/", -1);
+        String last = parts[parts.length - 1], lower = last.toLowerCase(Locale.ROOT);
+        int first = lower.endsWith(ZipTree.SAVE) && lower.length() > ZipTree.SAVE.length() || lower.equals("champ.ion") ? parts.length - 1 : -1;
+        for (int k = 0; first < 0 && k + 1 < parts.length; ++k) if (parts[k].equalsIgnoreCase("custom")) first = k;
+        if (first < 0) return null;
+        StringBuilder name = new StringBuilder();
+        for (int k = first; k < parts.length; ++k) {
+            if (parts[k].isEmpty() || parts[k].startsWith(".") || !parts[k].matches("[^<>:\"|?*\\x00-\\x1F]{1,120}")) return null;
+            name.append(k > first ? "/" : "").append(parts[k]);
+        }
+        return name.toString();
+    }
+
+    // A computer's saves put beside the ones here, none of which is touched: one whose name is taken becomes
+    // "name (2)", unless it is the same. How many came.
+    private static int takeIn(Path loose, Path game) throws IOException {
+        List<Path> files;
+        try (Stream<Path> all = Files.walk(loose)) {
+            files = all.filter(Files::isRegularFile).sorted().collect(Collectors.toList());
+        }
+        int came = 0;
+        for (Path file : files) {
+            Path to = game.resolve(loose.relativize(file).toString());
+            String name = to.getFileName().toString();
+            boolean save = name.toLowerCase(Locale.ROOT).endsWith(ZipTree.SAVE);
+            if (Files.exists(to) && !save) continue;
+            String stem = save ? name.substring(0, name.length() - ZipTree.SAVE.length()) : name;
+            for (int n = 2; Files.exists(to) && !same(file, to); ++n) to = to.resolveSibling(stem + " (" + n + ")" + name.substring(stem.length()));
+            if (Files.exists(to)) continue;  // it came before
+            Files.createDirectories(to.getParent());
+            Files.move(file, to, StandardCopyOption.ATOMIC_MOVE);
+            if (save) ++came;
+        }
+        return came;
+    }
+
+    private static boolean same(Path one, Path other) throws IOException {
+        return Files.size(one) == Files.size(other) && java.util.Arrays.equals(Files.readAllBytes(one), Files.readAllBytes(other));
+    }
+
+    // One save by itself, as a computer has it. How many came: one, or none where it is here already.
+    static synchronized int takeInOne(Context context, String name, InputStream from) throws IOException {
+        recover(context);
+        Path data = Files.createDirectories(dataFolder(context).toPath()), loose = data.resolve("restoring");
+        DeviceBuild.emptyFolder(loose);
+        try {
+            try (OutputStream output = Files.newOutputStream(loose.resolve(name))) {
+                byte[] buffer = new byte[65536];
+                long room = 64 << 20;
+                for (int size; (size = from.read(buffer)) != -1;) {
+                    if ((room -= size) < 0) throw new IOException(context.getString(R.string.not_a_backup));
+                    output.write(buffer, 0, size);
+                }
+            }
+            if (Files.size(loose.resolve(name)) < 512) throw new IOException(context.getString(R.string.not_a_backup));
+            return takeIn(loose, data.resolve(GAME));
+        } finally {
+            DeviceBuild.clearTree(loose);
+        }
+    }
+
+    static boolean anyBefore(Context context) { return new File(dataFolder(context), "before-restore/" + FOLDER).isDirectory(); }
+
+    // The saves and settings that the last restore replaced, back again; the ones here now become those.
+    static synchronized void undoRestore(Context context) throws IOException {
+        recover(context);
+        Path data = dataFolder(context).toPath(), before = data.resolve("before-restore"), staged = data.resolve("restoring");
+        if (!Files.isDirectory(before.resolve(FOLDER))) return;
+        DeviceBuild.clearTree(staged);
+        Files.move(before, staged, StandardCopyOption.ATOMIC_MOVE);
+        try {
+            putInPlace(context, staged);
+        } catch (IOException e) {
+            if (!Files.exists(before)) Files.move(staged, before, StandardCopyOption.ATOMIC_MOVE);
+            throw e;
+        } finally {
+            DeviceBuild.clearTree(staged);
+        }
+    }
+
+    // All of it or none: recover() undoes one that fails or is cut off here. What it replaces is before-restore then.
+    private static void putInPlace(Context context, Path staged) throws IOException {
+        Path data = dataFolder(context).toPath(), before = data.resolve("before-restore"), kept = data.resolve("replacing");
+        Files.createDirectory(kept);
+        try {
+            for (String name : names(context)) {
+                Path now = data.resolve(name), then = staged.resolve(name);
+                if (!Files.exists(then)) continue;
+                if (Files.exists(now)) Files.move(now, kept.resolve(name), StandardCopyOption.ATOMIC_MOVE);
+                Files.move(then, now, StandardCopyOption.ATOMIC_MOVE);
+            }
+            DeviceBuild.clearTree(before);
+            Files.move(kept, before, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            recover(context);
+            throw e;
+        }
+    }
+
     // Unpacked whole beside the saves first: a file that isn't a backup, or is damaged, changes
     // nothing. The saves it replaces stay in the data folder as before-restore.
-    static void restore(Context context, InputStream from) throws IOException {
+    // A .zip of a computer's saves is no such backup: they are added to the ones here. How many; -1 for a backup.
+    static synchronized int restore(Context context, InputStream from) throws IOException {
         Path data = Files.createDirectories(dataFolder(context).toPath());
-        Path staged = data.resolve("restoring"), before = data.resolve("before-restore"), kept = data.resolve("replacing");
+        Path staged = data.resolve("restoring"), loose = staged.resolve("loose");
         recover(context);
         DeviceBuild.clearTree(staged);
         Files.createDirectory(staged);
@@ -130,8 +237,10 @@ final class Saves {
                     boolean save = name.startsWith(FOLDER + "/");
                     Path file = staged.resolve(name).normalize();
                     boolean uncounted = name.equals(CONTROLS);
-                    if (entry.isDirectory() || !save && !uncounted && !name.equals(HEADER) && !name.equals(settings(context)))
-                        continue;
+                    if (entry.isDirectory()) continue;
+                    String own = save ? null : ownName(name);
+                    if (own != null) file = loose.resolve(own).normalize();
+                    else if (!save && !uncounted && !name.equals(HEADER) && !name.equals(settings(context))) continue;
                     if (!file.startsWith(save ? staged.resolve(FOLDER) : staged))
                         throw new IOException(context.getString(R.string.not_a_backup));
                     Files.createDirectories(file.getParent());
@@ -141,34 +250,23 @@ final class Saves {
                             output.write(buffer, 0, size);
                         }
                     }
+                    if (entry.getTime() > 0) file.toFile().setLastModified(entry.getTime());  // (the game's list has the last played first)
                     found |= save;
-                    if (!uncounted) ++had;
+                    if (!uncounted && own == null) ++had;
                 }
             } catch (ZipException | EOFException | IllegalArgumentException e) {
                 throw new IOException(context.getString(R.string.not_a_backup), e);
             }
+            if (!found && wanted < 0 && Files.isDirectory(loose)) return takeIn(loose, data.resolve(GAME));
             if (!found || wanted >= 0 && had != wanted) throw new IOException(context.getString(R.string.not_a_backup));
-            // All of it or none: recover() undoes one that fails or is cut off here.
-            Files.createDirectory(kept);
-            try {
-                for (String name : names(context)) {
-                    Path now = data.resolve(name), then = staged.resolve(name);
-                    if (!Files.exists(then)) continue;
-                    if (Files.exists(now)) Files.move(now, kept.resolve(name), StandardCopyOption.ATOMIC_MOVE);
-                    Files.move(then, now, StandardCopyOption.ATOMIC_MOVE);
-                }
-                DeviceBuild.clearTree(before);
-                Files.move(kept, before, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException e) {
-                recover(context);
-                throw e;
-            }
+            putInPlace(context, staged);
             // (The saves are what counts: controls that can't be put in place don't undo them.)
             if (Files.exists(staged.resolve(CONTROLS))) try {
                 Files.move(staged.resolve(CONTROLS), TouchEditor.file(context).toPath(), StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException e) {
                 android.util.Log.w("QilinSaves", "Cannot restore the on-screen controls' places", e);
             }
+            return -1;
         } finally {
             DeviceBuild.clearTree(staged);
         }

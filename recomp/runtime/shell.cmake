@@ -166,7 +166,7 @@ if(NOT TARGET SDL3::SDL3)
     endif()
 endif()
 add_library(qilin_platform STATIC ${PIRATES_ROOT}/host/src/thread_priority_desktop.cpp ${PIRATES_ROOT}/recomp/runtime/platform/window.cpp ${PIRATES_ROOT}/recomp/runtime/platform/input.cpp ${PIRATES_ROOT}/recomp/runtime/platform/settings.cpp
-    ${PIRATES_ROOT}/recomp/runtime/platform/audio_out.cpp ${PIRATES_ROOT}/recomp/runtime/platform/earlier_saves.cpp ${PIRATES_ROOT}/recomp/runtime/platform/saves.cpp
+    ${PIRATES_ROOT}/recomp/runtime/platform/audio_out.cpp ${PIRATES_ROOT}/recomp/runtime/platform/earlier_saves.cpp ${PIRATES_ROOT}/recomp/runtime/platform/saves.cpp ${PIRATES_ROOT}/recomp/runtime/platform/text_size.cpp
     ${PIRATES_ROOT}/recomp/runtime/platform/game_input.cpp)
 target_include_directories(qilin_platform PUBLIC ${PIRATES_ROOT}/recomp/runtime/platform PRIVATE ${PIRATES_ROOT}/recomp/runtime)
 if (APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")  # window.cpp makes its Vulkan surface itself there
@@ -283,7 +283,7 @@ if(NOT QILIN_IOS AND NOT ANDROID)
 endif()
 add_executable(qilin_ui_logic_tests ${PIRATES_ROOT}/recomp/runtime/ui/ui_logic_tests.cpp)
 target_include_directories(qilin_ui_logic_tests PRIVATE ${PIRATES_ROOT}/recomp/runtime/ui ${PIRATES_ROOT}/recomp/runtime/platform)
-target_link_libraries(qilin_ui_logic_tests PRIVATE qilin_warnings)
+target_link_libraries(qilin_ui_logic_tests PRIVATE $<$<BOOL:${ANDROID}>:SDL3::SDL3> qilin_warnings)
 add_test(NAME qilin_ui_logic_tests COMMAND qilin_ui_logic_tests)
 add_executable(qilin_settings_tests ${PIRATES_ROOT}/recomp/runtime/platform/settings_tests.cpp)
 target_include_directories(qilin_settings_tests PRIVATE ${PIRATES_ROOT}/recomp/runtime)

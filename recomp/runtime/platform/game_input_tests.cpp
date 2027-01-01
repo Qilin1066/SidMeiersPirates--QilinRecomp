@@ -227,6 +227,13 @@ int main() {
         game.update(PadState{}, 0.1f);
         CHECK(!game.held(kPressMouseLeft) && game.take().empty());
     }
+    {  // With Cmd or the Windows key a key is the system's; one held since before is let go all the same.
+        game.on_event(key(SDL_SCANCODE_H, true));
+        SDL_Event e = key(SDL_SCANCODE_S, true), up = key(SDL_SCANCODE_H, false);
+        e.key.mod = SDL_KMOD_LGUI | SDL_KMOD_LSHIFT, up.key.mod = SDL_KMOD_LGUI;
+        game.on_event(e), game.on_event(up);
+        CHECK(!game.held(SDL_SCANCODE_S) && !game.held(SDL_SCANCODE_H) && game.take().size() == 2);
+    }
     {  // A test run's script.
         CHECK(game.hold("Return", true) && game.held(SDL_SCANCODE_RETURN) && game.hold("Return", false) && !game.hold("Nothing", true));
         CHECK(game.take().size() == 2);

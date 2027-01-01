@@ -34,13 +34,14 @@ final class DocumentTree implements DiscSource {
     private static final class Child {
         final String id, name;
         final boolean folder;
-        final long size;
+        final long size, time;
 
-        Child(String id, String name, boolean folder, long size) {
+        Child(String id, String name, boolean folder, long size, long time) {
             this.id = id;
             this.name = name;
             this.folder = folder;
             this.size = size;
+            this.time = time;
         }
     }
 
@@ -57,7 +58,7 @@ final class DocumentTree implements DiscSource {
     private List<Child> children(String parent) throws IOException {
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
         String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
-            Document.COLUMN_SIZE };
+            Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED };
         // A folder kept online may be given in part, with a mark that the rest is still being fetched: taken as it was,
         // the game was copied without those files, or had no Pirates!.exe.
         for (long end = SystemClock.elapsedRealtime() + LISTING;;) {
@@ -85,7 +86,7 @@ final class DocumentTree implements DiscSource {
         List<Child> entries = new ArrayList<>();
         Set<String> names = new HashSet<>();
         int idAt = cursor.getColumnIndex(Document.COLUMN_DOCUMENT_ID), nameAt = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME),
-            mimeAt = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE), sizeAt = cursor.getColumnIndex(Document.COLUMN_SIZE);
+            mimeAt = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE), sizeAt = cursor.getColumnIndex(Document.COLUMN_SIZE), timeAt = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED);
         if (idAt < 0 || nameAt < 0 || mimeAt < 0) throw new IOException(context.getString(R.string.folder_unreadable));
         while (cursor.moveToNext()) {
             String id = cursor.getString(idAt), name = cursor.getString(nameAt), mime = cursor.getString(mimeAt);
@@ -95,7 +96,8 @@ final class DocumentTree implements DiscSource {
                 throw new IOException("The chosen folder contains an invalid file or directory entry.");
             // (This device's storage doesn't tell capitals apart.)
             if (!names.add(name.toLowerCase(Locale.ROOT))) throw new IOException("The chosen folder contains duplicate entries named " + name + ".");
-            entries.add(new Child(id, name, Document.MIME_TYPE_DIR.equals(mime), sizeAt < 0 || cursor.isNull(sizeAt) ? -1 : cursor.getLong(sizeAt)));
+            entries.add(new Child(id, name, Document.MIME_TYPE_DIR.equals(mime), sizeAt < 0 || cursor.isNull(sizeAt) ? -1 : cursor.getLong(sizeAt),
+                timeAt < 0 || cursor.isNull(timeAt) ? 0 : cursor.getLong(timeAt)));
         }
         return entries;
     }
@@ -130,7 +132,7 @@ final class DocumentTree implements DiscSource {
     private void list(String folder, String prefix, List<Entry> into, Set<String> above) throws IOException {
         if (!above.add(folder)) throw new IOException("The chosen folder contains a directory loop.");
         for (Child entry : children(folder)) {
-            into.add(new Entry(prefix + entry.name, entry.folder ? 0 : entry.size, entry.folder, entry.id));
+            into.add(new Entry(prefix + entry.name, entry.folder ? 0 : entry.size, entry.folder ? 0 : entry.time, entry.folder, entry.id));
             if (entry.folder) list(entry.id, prefix + entry.name + "/", into, above);
         }
         above.remove(folder);

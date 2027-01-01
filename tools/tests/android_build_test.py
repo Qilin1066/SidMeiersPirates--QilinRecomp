@@ -76,6 +76,8 @@ ANDROID = {
                                          " public StorageVolume getStorageVolume(java.io.File f) { return null; }"
                                          " public StorageVolume getPrimaryStorageVolume() { return new StorageVolume(); } }",
     "android/app/ActivityManager": "public class ActivityManager { public static class MemoryInfo { public long totalMem, availMem = 8L << 30, threshold; public boolean lowMemory; }"
+                                   " public static class RunningAppProcessInfo { public String processName; }"
+                                   " public java.util.List<RunningAppProcessInfo> getRunningAppProcesses() { return null; }"
                                    " public void getMemoryInfo(MemoryInfo m) {} }",
     "android/content/pm/ApplicationInfo": "public class ApplicationInfo { public String nativeLibraryDir, sourceDir; }",
     "android/content/res/AssetManager": "public class AssetManager { public java.io.File in; public java.io.InputStream open(String n)"
@@ -120,6 +122,7 @@ OWN = {
                         " static java.io.File gameFolder(android.content.Context c) { return DeviceBuild.importedImage(c, original(c)); }"
                         " static java.io.File discFolder(android.content.Context c) { return gameFolder(c); } }",
     "Job": "final class Job { interface Progress { void show(String text, int percent); void stage(String title, String doneText, String failedTitle); } }",
+    "TouchEditor": "final class TouchEditor { static java.io.File file(android.content.Context c) { return new java.io.File(c.getFilesDir(), \"touch-layout.txt\"); } }",
     "DocumentTree": "final class DocumentTree { static final String BOOT = \"Pirates!.exe\"; }",
     "R": "final class R { static final class string { static int " + ", ".join(f"{name} = {n}" for n, name in enumerate(sorted(set(
         re.findall(r"R\.string\.(\w+)", "".join(file.read_text(encoding="utf-8") for file in APP.glob("*.java"))))))) + "; } static final class plurals { static final int minutes_left = 1; } }",
@@ -142,8 +145,44 @@ public final class BuildTest {
                 case "copy": DeviceBuild.importImage(c, original, null, false, "disc.importing", staged ->
                     DiscImport.copy(c, new FileTree(new File(args[0], "chosen")), staged, false,
                         new Job.Progress() { public void show(String t, int p) {} public void stage(String a, String b, String c) {} })); break;
+                // The same by the app's own screen, whose drive is pulled out at the fourth file; and the next one.
+                case "pulled": case "again": {
+                    boolean pulled = args[i].equals("pulled");
+                    FileTree tree = new FileTree(new File(args[0], "chosen"));
+                    StringBuilder opened = new StringBuilder();
+                    DiscSource source = new DiscSource() {
+                        int count;
+                        public java.util.List<Entry> entries() throws IOException { return tree.entries(); }
+                        public InputStream open(Entry file) throws IOException {
+                            if (pulled && ++count == 4) throw new FileNotFoundException("gone");
+                            opened.append(' ').append(file.path);
+                            return tree.open(file);
+                        }
+                    };
+                    try {
+                        DeviceBuild.importImage(c, original, null, false, "disc.importing", staged -> DiscImport.copy(c, source, staged, true,
+                            new Job.Progress() { public void show(String t, int p) {} public void stage(String a, String b, String s) {} }));
+                    } finally { System.out.println("opened" + opened + "; goes on " + DeviceBuild.copyUnfinished(c)); }
+                    break;
+                }
                 case "build": DeviceBuild.build(c, new Job.Progress() { public void show(String t, int p) {} public void stage(String a, String b, String c) {} }); break;
                 case "look": break;
+                // The .zip or the save "given"; what the saves are then.
+                case "restore": case "save": case "undo": {
+                    try (InputStream in = new FileInputStream(new File(args[0], "given"))) {
+                        int came = args[i].equals("restore") ? Saves.restore(c, in) : args[i].equals("save") ? Saves.takeInOne(c, "Anne.pirates_savegame", in) : -2;
+                        if (came == -2) Saves.undoRestore(c);
+                        System.out.println("came " + came);
+                    } finally {
+                        Path data = Saves.dataFolder(c).toPath(), saves = data.resolve("documents/My Games/Pirates");
+                        try (java.util.stream.Stream<Path> all = Files.walk(saves)) {
+                            for (Path file : (Iterable<Path>) all.filter(Files::isRegularFile).sorted(java.util.Comparator.comparing(Path::toString))::iterator)
+                                System.out.print("[" + saves.relativize(file).toString().replace('\\\\', '/') + "=" + new String(Files.readAllBytes(file)).trim() + "]");
+                        }
+                        System.out.println(Files.exists(data.resolve("restoring")) ? " left behind" : "");
+                    }
+                    break;
+                }
                 default: throw new IllegalArgumentException(args[i]);
                 }
             } catch (IOException e) { said = " failed: " + e.getMessage(); }
@@ -236,6 +275,54 @@ def main() -> int:
         (phone.home / "chosen/BinkW32.DLL").unlink()
         said, calls = phone.start("copy", QILIN_TEST_LIBRARY="BinkW32.DLL")
         check("copy: ready true failed" in said, f"a folder without its library is refused: {said} {calls}")
+
+        # A copy whose drive was pulled out goes on with what is missing; with other files, it begins again.
+        for name, changed, opens in (("pulled", False, 2), ("changed", True, 5)):
+            phone = Phone(name)
+            for file in ("Pirates!.exe", "binkw32.dll", "a", "b", "c"):
+                (phone.home / "chosen").mkdir(exist_ok=True)
+                (phone.home / "chosen" / file).write_text(file)
+            said, calls = phone.start("pulled")
+            check("goes on true" in said and "failed" in said, f"a drive pulled out: {said}")
+            if changed:
+                (phone.home / "chosen/b").write_text("another")
+            said, calls = phone.start("again")
+            first = re.search("opened(.*);", said).group(1).split()
+            check("failed" not in said and "goes on false" in said and len(first) == opens, f"{name}: {opens} files are read: {said}")
+            game = phone.home / "files/disc"
+            check(sorted(file.read_text() for file in game.parent.rglob("*") if file.name in "abc") ==
+                  sorted(["a", "another" if changed else "b", "c"]), f"{name}: the copy is whole")
+
+        # A computer's saves are put beside those here; a backup replaces them, and that can be undone.
+        phone = Phone("saves")
+        names = re.search(r"qilin_game = (\d+)", OWN["R"]).group(1)
+        saves = phone.home / f"files/qilin/text {names}/documents/My Games/Pirates"
+        saves.mkdir(parents=True)
+        (saves / "Jack.pirates_savegame").write_text("mine")
+        (saves / "champ.ion").write_text("fame")
+        def given(files):
+            with zipfile.ZipFile(phone.home / "given", "w") as kit:
+                for name, text in files.items():
+                    kit.writestr(name, text)
+        here = "[Jack (2).pirates_savegame=theirs][Jack.pirates_savegame=mine][champ.ion=fame]"
+        given({"PC/Pirates/Jack.pirates_savegame": "theirs", "PC/Pirates/champ.ion": "other", "PC/readme.txt": "no"})
+        said, _ = phone.start("restore")
+        check("came 1" in said and here in said, f"a computer's saves: {said}")
+        said, _ = phone.start("restore")
+        check("came 0" in said and here in said, f"the same ones again: {said}")
+        given({"backup.txt": "files 1", "documents/My Games/Pirates/Old.pirates_savegame": "old"})
+        said, _ = phone.start("restore")
+        check("came -1" in said and "[Old.pirates_savegame=old]\n" in said, f"a backup: {said}")
+        said, _ = phone.start("undo")
+        check(here in said and "left behind" not in said, f"a restore undone: {said}")
+        said, _ = phone.start("undo")
+        check("[Old.pirates_savegame=old]\n" in said, f"and undone again: {said}")
+        given({"backup.txt": "files 2", "documents/My Games/Pirates/Old.pirates_savegame": "half"})
+        said, _ = phone.start("restore")
+        check("failed" in said and "[Old.pirates_savegame=old]\n" in said, f"a backup cut short changes nothing: {said}")
+        (phone.home / "given").write_text("a" * 600)
+        said, _ = phone.start("save")
+        check("came 1" in said and "[Anne.pirates_savegame=aaa" in said, f"one save by itself: {said}")
 
         # The battery ended just after the build: the library is there, but not all of it.
         phone = whole

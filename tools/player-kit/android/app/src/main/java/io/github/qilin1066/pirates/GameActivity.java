@@ -45,6 +45,7 @@ public final class GameActivity extends SDLActivity {
     private TouchEditor editor;
     private TextView starting;
     private NameEdit name;
+    private Gallery gallery;
     private int frameRate;  // the most frames a second the game shows; 0: as many as the screen does
     private int audioMode = AudioManager.MODE_NORMAL;
     private boolean listening;
@@ -137,6 +138,7 @@ public final class GameActivity extends SDLActivity {
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });
+        gallery = Gallery.watch(this);
         listening = true;
         try {
             Files.write(Report.playing(this).toPath(), new byte[0]);
@@ -296,6 +298,7 @@ public final class GameActivity extends SDLActivity {
 
     @Override protected void onDestroy() {
         if (touch != null) touch.close();
+        if (gallery != null) gallery.stopWatching();
         if (listening) {
             unregisterReceiver(unplugged);
             getSystemService(AudioManager.class).removeOnModeChangedListener(calls);

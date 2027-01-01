@@ -25,7 +25,7 @@ final class FileTree implements DiscSource {
         List<Entry> entries = new ArrayList<>();
         for (Path file : all) {
             boolean folder = Files.isDirectory(file);
-            entries.add(new Entry(top.relativize(file).toString(), folder ? 0 : Files.size(file), folder, file));
+            entries.add(new Entry(top.relativize(file).toString(), folder ? 0 : Files.size(file), folder ? 0 : Files.getLastModifiedTime(file).toMillis(), folder, file));
         }
         return entries;
     }

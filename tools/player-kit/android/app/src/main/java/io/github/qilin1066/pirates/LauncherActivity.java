@@ -6,23 +6,29 @@ import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Insets;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -41,6 +47,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
+import java.time.LocalDate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,7 +58,7 @@ import org.libsdl.app.TouchPad;
 // The app's first screen: takes the player's own installed game, builds the game from it on the device
 // and starts it. The work itself is Job's, which goes on without this screen.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT_FOLDER = 1, EXPORT_LOG = 2, BACK_UP = 3, RESTORE = 4;
+    private static final int IMPORT_FOLDER = 1, EXPORT_LOG = 2, BACK_UP = 3, RESTORE = 4, IMPORT_ZIP = 5, AUTO_BACK_UP = 6;
     private static final String PLAY = "io.github.qilin1066.PLAY";
     private static final String STAGING = "disc.importing";
     private static final String RELEASES = "https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/releases";
@@ -62,7 +70,7 @@ public final class LauncherActivity extends Activity {
     private final Runnable watcher = this::update;
     private TextView status, detail;
     private ProgressBar bar;
-    private Button play, folder, place, touch, arrange, backUp, restore, space, log;
+    private Button play, folder, zip, notes, place, touch, arrange, backUp, restore, auto, undo, space, log, anew, usual;
     private View column;
     private AlertDialog problem;
     // The question about a file the player has chosen, asked again when the screen is made again.
@@ -109,16 +117,20 @@ public final class LauncherActivity extends Activity {
 
     // Where the player wants the disc kept, if not in the usual place: another storage's folder of
     // the app's. Null too while that storage isn't there.
-    private File chosenPlace() {
-        String chosen = choices().getString("place", "");
-        for (File folder : places()) if (folder.getPath().equals(chosen)) return folder;
+    private File chosenPlace() { return chosenPlace(this); }
+
+    private static File chosenPlace(Context context) {
+        String chosen = choices(context).getString("place", "");
+        for (File folder : places(context)) if (folder.getPath().equals(chosen)) return folder;
         return null;
     }
 
     // The app's folder on each storage there is, the usual one first.
-    private List<File> places() {
+    private List<File> places() { return places(this); }
+
+    private static List<File> places(Context context) {
         List<File> places = new ArrayList<>();
-        for (File folder : getExternalFilesDirs(null))
+        for (File folder : context.getExternalFilesDirs(null))
             if (folder != null && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(folder))) places.add(folder);
         return places;
     }
@@ -132,7 +144,9 @@ public final class LauncherActivity extends Activity {
         return new File(Saves.dataFolder(context), context.getString(R.string.qilin_game) + ".log");
     }
 
-    private SharedPreferences choices() { return getSharedPreferences("launcher", MODE_PRIVATE); }
+    private SharedPreferences choices() { return choices(this); }
+
+    private static SharedPreferences choices(Context context) { return context.getSharedPreferences("launcher", MODE_PRIVATE); }
 
     // ---- The screen
 
@@ -196,7 +210,11 @@ public final class LauncherActivity extends Activity {
         bar.setMax(100);
         view.addView(bar);
         play = button(view, R.string.play, this::playOrBuild);
+        notes = button(view, R.string.notes_on, () -> startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())));
         folder = button(view, R.string.choose_folder, () -> choose(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_FOLDER));
+        zip = button(view, R.string.choose_zip, () -> choose(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*"), IMPORT_ZIP));
         place = button(view, R.string.place, this::choosePlace);
         touch = button(view, R.string.touch, this::chooseTouch);
         arrange = button(view, R.string.arrange, () -> startActivity(new Intent(this, TouchLayoutActivity.class)));
@@ -206,19 +224,29 @@ public final class LauncherActivity extends Activity {
         }
         heading(view, R.string.saves);
         backUp = button(view, R.string.back_up, () -> {
-            if (closedForSaves()) choose(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
-                .addCategory(Intent.CATEGORY_OPENABLE)
-                .putExtra(Intent.EXTRA_TITLE, getString(R.string.qilin_game) + "-saves.zip"), BACK_UP);
+            if (closedForSaves()) keepOrSend(R.string.back_up, "application/zip", "-saves-" + LocalDate.now() + ".zip", BACK_UP);
         });
         restore = button(view, R.string.restore, () -> {
             if (closedForSaves()) choose(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("*/*"), RESTORE);
         });
+        undo = button(view, R.string.undo_restore, () -> {
+            if (closedForSaves()) new AlertDialog.Builder(this).setTitle(R.string.undo_restore).setMessage(R.string.undo_restore_sure)
+                .setPositiveButton(R.string.undo_restore, (dialog, which) -> {
+                    Context app = getApplicationContext();
+                    work(R.string.restoring, R.string.restored, R.string.undo_restore, progress -> Saves.undoRestore(app));
+                }).setNegativeButton(android.R.string.cancel, null).show();
+        });
+        auto = button(view, R.string.auto_back_up, this::chooseAutoBackUp);
         heading(view, R.string.more);
         button(view, R.string.help, () -> message(getString(R.string.help), getString(R.string.help_text)));
-        log = button(view, R.string.save_log, () -> choose(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .putExtra(Intent.EXTRA_TITLE, getString(R.string.qilin_game) + "-log.txt"), EXPORT_LOG));
+        log = button(view, R.string.save_log, () -> keepOrSend(R.string.save_log, "text/plain", "-log.txt", EXPORT_LOG));
+        usual = button(view, R.string.usual_settings, this::usualSettings);
+        anew = button(view, R.string.build_anew, () -> new AlertDialog.Builder(this).setTitle(R.string.build_anew).setMessage(R.string.build_anew_sure)
+            .setPositiveButton(R.string.build_anew, (dialog, which) -> {
+                if (Saves.gameRuns(this)) message(getString(R.string.app_name), getString(R.string.close_game));
+                else if (build(this, true)) askForNotes();
+            }).setNegativeButton(android.R.string.cancel, null).show());
         space = button(view, R.string.free_space, this::freeSpace);
         button(view, R.string.new_version, () -> open(new Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES))));
 
@@ -243,9 +271,16 @@ public final class LauncherActivity extends Activity {
         if (!tidied && Job.current() == null) {
             tidied = true;
             Context app = getApplicationContext();
-            new Thread(() -> DeviceBuild.tidy(app, importDestination(app), STAGING), "tidy").start();
-            // (A build cut short says so itself: UNFINISHED.)
-            if (Job.COPY.equals(Job.takeCutShort(app))) PROBLEMS.add(new String[] { getString(R.string.copy_failed), getString(R.string.copy_cut_short) });
+            new Thread(() -> {
+                DeviceBuild.tidy(app, importDestination(app), STAGING);
+                try {
+                    DeviceBuild.clearTree(sent(app).toPath());  // (what was given to another app the last time)
+                } catch (IOException e) {
+                    android.util.Log.w("QilinLauncher", "Cannot tidy up", e);
+                }
+            }, "tidy").start();
+            // (A build cut short says so itself: UNFINISHED; so does a copy that can go on.)
+            if (Job.COPY.equals(Job.takeCutShort(app)) && !canGoOn(app)) PROBLEMS.add(new String[] { getString(R.string.copy_failed), getString(R.string.copy_cut_short) });
         }
         // There for the Files app before the game's first start: texture packs can be put in first.
         if (Saves.dataFolder(this).mkdirs())
@@ -270,6 +305,9 @@ public final class LauncherActivity extends Activity {
         showProblem();
         String ended = Job.current() == null ? Report.unexpectedEnd(this, choices()) : null;
         if (ended != null) problem(getString(R.string.game_ended), ended);
+        AutoBackup.look(this, () -> {
+            if (front != null) front.update();
+        });
     }
 
     @Override protected void onStop() {
@@ -305,8 +343,13 @@ public final class LauncherActivity extends Activity {
 
     // What the app was opened for, beside its own screen.
     private void asked(Intent intent) {
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;  // (asked and answered before)
         if (PLAY.equals(intent.getAction())) {
             if (Job.current() == null && play.isEnabled() && DeviceBuild.ready(this)) playOrBuild();
+        } else if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) given(intent.getData(), true);
+        else if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            Uri sent = intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
+            if (sent != null) given(sent, true);
         }
     }
 
@@ -335,11 +378,11 @@ public final class LauncherActivity extends Activity {
         switch (about) {
         case RESTORE:
             box.setTitle(R.string.restore).setMessage(R.string.restore_sure)
-                .setPositiveButton(R.string.restore, (dialog, which) -> work(R.string.restoring, R.string.restored, R.string.restore, progress -> {
-                    try (Outside outside = new Outside(); InputStream input = outside.input(() -> input(app, uri))) {
-                        Saves.restore(app, input);
-                    }
-                }));
+                .setPositiveButton(R.string.restore, (dialog, which) -> restore(uri));
+            break;
+        case IMPORT_ZIP:
+            box.setTitle(R.string.choose_zip).setMessage(R.string.zip_sure)
+                .setPositiveButton(R.string.copy, (dialog, which) -> copyGame(uri, true));
             break;
         default:
             return;
@@ -348,6 +391,132 @@ public final class LauncherActivity extends Activity {
         askedOf = uri;
         // (An answer may ask the next question before this one is gone.)
         question = box.setOnDismissListener(dialog -> { if (dialog == question) question = null; }).show();
+    }
+
+    private void restore(Uri uri) {
+        Context app = getApplicationContext();
+        work(R.string.restoring, R.string.restored, R.string.restore, progress -> {
+            try (Outside outside = new Outside(); InputStream input = outside.input(() -> input(app, uri))) {
+                int came = Saves.restore(app, input);
+                if (came >= 0) progress.stage(app.getString(R.string.restoring), savesCame(app, came), app.getString(R.string.restore));
+            }
+        });
+    }
+
+    private static String savesCame(Context context, int count) {
+        return count == 0 ? context.getString(R.string.saves_same) : context.getResources().getQuantityString(R.plurals.saves_came, count, count);
+    }
+
+    private static String nameOf(Context context, Uri uri) {
+        if ("file".equals(uri.getScheme())) return uri.getLastPathSegment();
+        try (Cursor about = context.getContentResolver().query(uri, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (about != null && about.moveToFirst() && about.getString(0) != null) return about.getString(0);
+        } catch (RuntimeException e) {
+            android.util.Log.w("QilinLauncher", "A file without a name", e);
+        }
+        return "";
+    }
+
+    // A file of the player's that is a backup, a computer's saves or the game: looked into (away from the screen's own
+    // thread, as another app may take its time over it), and what would replace something is asked first. `game`: the
+    // game is taken too; for a backup it isn't what was asked for.
+    private void given(Uri uri, boolean game) {
+        if (Job.current() != null) return;
+        if (!closedForSaves()) return;
+        Context app = getApplicationContext();
+        Thread look = new Thread(() -> {
+            String name = nameOf(app, uri);
+            boolean save = name.toLowerCase(Locale.ROOT).endsWith(ZipTree.SAVE) && Saves.ownName(name) != null;
+            ZipTree.Kind kind = ZipTree.Kind.BACKUP;  // (what can't be looked into is taken for one, and refused then)
+            if (!save) try (ZipTree zip = zip(app, uri)) {
+                kind = zip.kind();
+            } catch (IOException | RuntimeException e) {
+                android.util.Log.w("QilinLauncher", "Cannot look into " + name, e);
+            }
+            ZipTree.Kind found = kind;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || Job.current() != null) return;
+                if (save) work(R.string.restoring, R.string.saves_same, R.string.restore, progress -> {
+                    try (Outside outside = new Outside(); InputStream input = outside.input(() -> input(app, uri))) {
+                        progress.stage(app.getString(R.string.restoring), savesCame(app, Saves.takeInOne(app, name, input)), app.getString(R.string.restore));
+                    }
+                });
+                else if (found == ZipTree.Kind.SAVES) restore(uri);
+                else if (found == ZipTree.Kind.GAME && game) ask(IMPORT_ZIP, uri);
+                else if (found == ZipTree.Kind.BACKUP) ask(RESTORE, uri);
+                else message(getString(R.string.app_name), getString(R.string.not_a_backup));
+            });
+        }, "look");
+        look.setDaemon(true);
+        look.start();
+    }
+
+    // A backup or the log: into a file, or straight to another app (a mail, a chat, the other phone).
+    private void keepOrSend(int title, String type, String end, int request) {
+        String name = getString(R.string.qilin_game) + end;
+        new AlertDialog.Builder(this).setTitle(title)
+            .setItems(new String[] { getString(R.string.as_a_file), getString(R.string.to_an_app) }, (dialog, which) -> {
+                if (which == 0) choose(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType(type).addCategory(Intent.CATEGORY_OPENABLE)
+                    .putExtra(Intent.EXTRA_TITLE, name), request);
+                else send(title, type, name, request);
+            }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    // In the data folder, whose files GameFiles can give to others.
+    private static File sent(Context context) { return new File(Saves.dataFolder(context), "sent"); }
+
+    private void send(int title, String type, String name, int request) {
+        Context app = getApplicationContext();
+        work(R.string.saving, 0, title, progress -> {
+            File file = new File(sent(app), name);
+            java.nio.file.Files.createDirectories(file.getParentFile().toPath());
+            try (OutputStream output = new FileOutputStream(file)) {
+                if (request == BACK_UP) Saves.backUp(app, output);
+                else Report.write(app, output);
+            }
+            Uri uri = DocumentsContract.buildDocumentUri(app.getPackageName() + ".files", "sent/" + name);
+            Intent to = new Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM, uri).putExtra(Intent.EXTRA_SUBJECT, name)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            to.setClipData(ClipData.newRawUri(name, uri));
+            app.getMainExecutor().execute(() -> {
+                if (front != null) front.startActivity(Intent.createChooser(to, null));
+            });
+        });
+    }
+
+    private void chooseAutoBackUp() {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        if (AutoBackup.folder(this) == null) {
+            new AlertDialog.Builder(this).setTitle(R.string.auto_title).setMessage(R.string.auto_how)
+                .setPositiveButton(R.string.auto_folder, (dialog, which) -> chooseAutoFolder(picker))
+                .setNegativeButton(android.R.string.cancel, null).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle(R.string.auto_title)
+            .setItems(new String[] { getString(R.string.auto_folder), getString(R.string.auto_stop) }, (dialog, which) -> {
+                if (which == 0) chooseAutoFolder(picker);
+                else AutoBackup.choose(this, null);
+                update();
+            }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void chooseAutoFolder(Intent picker) {
+        try {
+            startActivityForResult(picker, AUTO_BACK_UP);
+        } catch (ActivityNotFoundException e) {  // (a television's)
+            message(getString(R.string.auto_title), getString(R.string.auto_refused));
+        }
+    }
+
+    // A setting the device can't manage may keep the game from starting, and its own menu with it.
+    private void usualSettings() {
+        if (!closedForSaves()) return;
+        new AlertDialog.Builder(this).setTitle(R.string.usual_settings).setMessage(R.string.usual_settings_sure)
+            .setPositiveButton(R.string.usual_places, (dialog, which) -> {
+                File file = new File(Saves.dataFolder(this), getString(R.string.qilin_game) + ".ini");
+                if (!file.renameTo(new File(file.getPath() + ".before"))) message(getString(R.string.usual_settings), getString(R.string.cannot_write));
+                update();
+            }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
     private boolean hasTouch() { return getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN); }
@@ -359,16 +528,20 @@ public final class LauncherActivity extends Activity {
         // device put the work to sleep.
         if (working && !JobService.running()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        for (Button button : new Button[] { folder, place, touch, arrange, log, space }) button.setEnabled(!working);
+        for (Button button : new Button[] { folder, zip, place, touch, arrange, auto, log, space }) button.setEnabled(!working);
         bar.setVisibility(working ? View.VISIBLE : View.GONE);
+        boolean told = !working || getSystemService(NotificationManager.class).areNotificationsEnabled();
+        notes.setVisibility(told ? View.GONE : View.VISIBLE);
         if (working) {
             backUp.setEnabled(false);
             restore.setEnabled(false);
+            undo.setVisibility(View.GONE);
+            usual.setVisibility(View.GONE);
+            anew.setVisibility(View.GONE);
             int percent = Job.percent();
             bar.setIndeterminate(percent < 0);
             if (percent >= 0) bar.setProgress(percent);
             say(status, job.title);
-            boolean told = getSystemService(NotificationManager.class).areNotificationsEnabled();
             say(detail, Job.stopping() ? getString(R.string.stopping) : told ? Job.text() : Job.text() + "\n\n" + getString(R.string.notes_off));
             play.setText(R.string.stop);
             play.setEnabled(!Job.stopping());
@@ -386,8 +559,13 @@ public final class LauncherActivity extends Activity {
         case UPDATED: said = R.string.updated; more = R.string.updated_more; break;
         default: break;
         }
+        boolean half = state == DeviceBuild.State.NO_DISC && DeviceBuild.copyUnfinished(this);
+        if (half) {
+            said = R.string.copy_unfinished;
+            more = R.string.copy_unfinished_more;
+        }
         String about = getString(more);
-        if (state == DeviceBuild.State.NO_DISC) {
+        if (state == DeviceBuild.State.NO_DISC && !half) {
             // Said before anything is chosen. The installed game is 1.3 GB, and copies of it with mods larger.
             long building = DeviceBuild.roomToBuild(this), copying = building + (2L << 30);
             File to = chosenPlace();
@@ -405,8 +583,8 @@ public final class LauncherActivity extends Activity {
         say(detail, supported ? about : vulkan.isEmpty() ? getString(R.string.no_vulkan_none)
                                                                    : getString(R.string.no_vulkan_more, vulkan));
         play.setText(state == DeviceBuild.State.READY ? R.string.play
-            : state == DeviceBuild.State.UNFINISHED ? R.string.build_on : R.string.build);
-        play.setEnabled(supported && state != DeviceBuild.State.NO_DISC && state != DeviceBuild.State.CARD_OUT);
+            : half ? R.string.copy_on : state == DeviceBuild.State.UNFINISHED ? R.string.build_on : R.string.build);
+        play.setEnabled(supported && (half || state != DeviceBuild.State.NO_DISC) && state != DeviceBuild.State.CARD_OUT);
         folder.setText(state == DeviceBuild.State.NO_DISC ? R.string.choose_folder : R.string.change_folder);
         touch.setText(getString(R.string.touch_now, getResources().getStringArray(R.array.touch_choices)[touchChoice()]));
         List<File> places = places();
@@ -415,6 +593,12 @@ public final class LauncherActivity extends Activity {
         if (places.size() > 1) place.setText(getString(R.string.place, placeName(kept != null ? kept : places.get(0))));
         backUp.setEnabled(Saves.any(this));
         restore.setEnabled(true);
+        undo.setVisibility(Saves.anyBefore(this) ? View.VISIBLE : View.GONE);
+        usual.setVisibility(new File(Saves.dataFolder(this), getString(R.string.qilin_game) + ".ini").isFile() ? View.VISIBLE : View.GONE);
+        anew.setVisibility(state == DeviceBuild.State.READY ? View.VISIBLE : View.GONE);
+        Uri backups = AutoBackup.folder(this);
+        auto.setText(getString(R.string.auto_back_up, backups == null ? getString(R.string.auto_off)
+            : AutoBackup.failed(this) ? getString(R.string.auto_failed) : AutoBackup.name(backups)));
         if (inFront()) {
             String[] failure = Job.takeFailure(this);
             if (failure != null) problem(failure[0], failure[1]);
@@ -447,8 +631,10 @@ public final class LauncherActivity extends Activity {
     private void showProblem() {
         if (problem != null || PROBLEMS.isEmpty() || isFinishing()) return;
         String[] said = PROBLEMS.peek();
-        problem = new AlertDialog.Builder(this).setTitle(said[0]).setMessage(said[1])
-            .setPositiveButton(android.R.string.ok, null)
+        AlertDialog.Builder box = new AlertDialog.Builder(this).setTitle(said[0]).setMessage(said[1]);
+        if (DeviceBuild.freeBytes(this, getFilesDir()) < 2L << 30)  // (Android's own list of what can go)
+            box.setNegativeButton(R.string.free_space, (d, which) -> open(new Intent(StorageManager.ACTION_MANAGE_STORAGE)));
+        problem = box.setPositiveButton(android.R.string.ok, null)
             .setNeutralButton(R.string.save_log, (d, which) -> log.performClick())
             .setOnDismissListener(d -> {
                 problem = null;
@@ -507,7 +693,7 @@ public final class LauncherActivity extends Activity {
             File[] files = place.listFiles();
             if (files != null) for (File file : files) {
                 String lower = file.getName().toLowerCase(Locale.ROOT);
-                if (request == RESTORE ? lower.endsWith(".zip")
+                if (request == RESTORE || request == IMPORT_ZIP ? lower.endsWith(".zip")
                     : !lower.equals("disc") && DocumentTree.holdsGame(file)) found.add(file);
             }
         }
@@ -573,6 +759,11 @@ public final class LauncherActivity extends Activity {
             if (!Job.justBegun()) Job.stop(null);
             return;
         }
+        if (DeviceBuild.state(this) == DeviceBuild.State.NO_DISC) {  // a copy that was stopped
+            if (!canGoOn(this)) folder.performClick();
+            else if (goOn(this)) askForNotes();
+            return;
+        }
         if (DeviceBuild.ready(this)) {
             if (Saves.gameRuns(this)) {
                 backToGame(80);
@@ -618,7 +809,7 @@ public final class LauncherActivity extends Activity {
     }
 
     // The battery's percentage where it may not last for a build, else 0.
-    private static int lowCharge(Context context) {
+    static int lowCharge(Context context) {
         BatteryManager battery = context.getSystemService(BatteryManager.class);
         int charge = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
         return charge > 0 && charge < 25 && !battery.isCharging() ? charge : 0;
@@ -630,10 +821,13 @@ public final class LauncherActivity extends Activity {
     }
 
     // Without a screen too: JobService takes up a build Android had ended the app in.
-    static boolean build(Context context) {
+    static boolean build(Context context) { return build(context, false); }
+
+    private static boolean build(Context context, boolean anew) {
         Context app = context.getApplicationContext();
         return Job.start(app, app.getString(R.string.building), app.getString(R.string.build_done), app.getString(R.string.build_failed),
             progress -> {
+                if (anew) DeviceBuild.forgetBuild(app);
                 Job.doing(app, Job.BUILD);
                 DeviceBuild.build(app, progress);
             });
@@ -663,18 +857,23 @@ public final class LauncherActivity extends Activity {
         Context app = getApplicationContext();
         space.setEnabled(false);
         new Thread(() -> {
-            long spare = 0, disc = 0;
+            long spare = 0, disc = 0, half = 0;
             try {
                 spare = DeviceBuild.spareBytes(app);
                 disc = DeviceBuild.treeBytes(gameFolder(app).toPath());
+                half = DeviceBuild.halfCopyBytes(app);
             } catch (IOException ignored) {}  // what was counted so far
-            long spareMb = DiscImport.megabytes(spare), discMb = DiscImport.megabytes(disc);
+            long spareMb = DiscImport.megabytes(spare), discMb = DiscImport.megabytes(disc), halfMb = DiscImport.megabytes(half);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 update();
                 new AlertDialog.Builder(this).setTitle(R.string.free_space)
-                    .setItems(new String[] { getString(R.string.space_compiler, spareMb), getString(R.string.space_disc, discMb) },
-                        (dialog, which) -> sureToFree(which == 1))
+                    .setItems(halfMb > 0 ? new String[] { getString(R.string.space_compiler, spareMb), getString(R.string.space_disc, discMb), getString(R.string.space_half, halfMb) }
+                                         : new String[] { getString(R.string.space_compiler, spareMb), getString(R.string.space_disc, discMb) },
+                        (dialog, which) -> {
+                            if (which < 2) sureToFree(which == 1);
+                            else work(R.string.deleting, 0, R.string.free_space, progress -> DeviceBuild.removeHalfCopy(app));
+                        })
                     .setNegativeButton(android.R.string.cancel, null).show();
             });
         }, "space").start();
@@ -724,16 +923,17 @@ public final class LauncherActivity extends Activity {
         Context app = getApplicationContext();
         switch (request) {
         case IMPORT_FOLDER:
-            // Kept for as long as the copy runs: the picker's own permission ends with this screen.
-            boolean kept = !own && keepAccess(app, uri);
-            if (!importDisc((target, progress) -> {
-                try (Outside outside = new Outside()) {
-                    DiscSource disc = outside.source(() -> own ? new FileTree(new File(uri.getPath())) : new DocumentTree(app, uri));
-                    DiscImport.copy(app, disc, target, true, progress);
-                } finally {
-                    if (kept) dropAccess(app, uri);
-                }
-            }) && kept) dropAccess(app, uri);
+            copyGame(uri, false);
+            break;
+        case IMPORT_ZIP:
+            copyGame(uri, true);
+            break;
+        case AUTO_BACK_UP:
+            if (!AutoBackup.choose(this, uri)) message(getString(R.string.auto_title), getString(R.string.auto_refused));
+            AutoBackup.look(this, () -> {
+                if (front != null) front.update();
+            });
+            update();
             break;
         case EXPORT_LOG:
             work(R.string.saving, 0, R.string.save_log, progress -> {
@@ -764,7 +964,7 @@ public final class LauncherActivity extends Activity {
             });
             break;
         case RESTORE:
-            ask(RESTORE, uri);
+            given(uri, false);
             break;
         default:
             break;
@@ -777,10 +977,6 @@ public final class LauncherActivity extends Activity {
         }
     }
 
-    private interface DiscCopy {
-        void copy(File target, Job.Progress progress) throws IOException, InterruptedException;
-    }
-
     private static boolean keepAccess(Context app, Uri uri) {
         try {
             app.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -790,25 +986,81 @@ public final class LauncherActivity extends Activity {
         }
     }
 
-    private static void dropAccess(Context app, Uri uri) {
-        try {
-            app.getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (SecurityException e) {
-            // Gone already.
-        }
+    private static boolean accessKept(Context app, Uri uri) {
+        for (UriPermission each : app.getContentResolver().getPersistedUriPermissions()) if (each.getUri().equals(uri)) return true;
+        return false;
     }
 
-    // False when nothing was begun.
-    private boolean importDisc(DiscCopy copy) {
+    // What was kept for a copy, but for `uri` (null: all of it). The automatic backups' folder is theirs.
+    private static void dropAccess(Context app, Uri uri) {
+        Uri backups = AutoBackup.folder(app);
+        for (UriPermission each : app.getContentResolver().getPersistedUriPermissions())
+            if (!each.getUri().equals(uri) && !each.getUri().equals(backups)) try {
+                app.getContentResolver().releasePersistableUriPermission(each.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException e) {
+                // Gone already.
+            }
+    }
+
+    // The copy that was stopped or cut short can go on without the player choosing its folder again.
+    static boolean canGoOn(Context context) {
+        String from = choices(context).getString("copy-from", null);
+        return from != null && DeviceBuild.copyUnfinished(context) && (from.startsWith("file:") || accessKept(context, Uri.parse(from)));
+    }
+
+    static boolean goOn(Context context) {
+        SharedPreferences choices = choices(context);
+        return copyFrom(context, Uri.parse(choices.getString("copy-from", "")), choices.getBoolean("copy-zip", false));
+    }
+
+    private void copyGame(Uri uri, boolean zip) {
         if (Saves.gameRuns(this)) {  // it reads the disc's files as it plays
             message(getString(R.string.app_name), getString(R.string.close_game));
-            return false;
+            return;
         }
-        Context app = getApplicationContext();
-        File place = chosenPlace();
-        work(R.string.copying, R.string.copied, R.string.copy_failed, progress -> {
+        choices().edit().remove("gone-on").apply();
+        if (copyFrom(this, uri, zip)) askForNotes();
+    }
+
+    private static ZipTree zip(Context app, Uri uri) throws IOException {
+        ZipTree.Words words = new ZipTree.Words() {
+            @Override public String none() { return app.getString(R.string.zip_none); }
+            @Override public String several() { return app.getString(R.string.zip_several); }
+            @Override public String unreadable() { return app.getString(R.string.zip_unreadable); }
+            @Override public String locked() { return app.getString(R.string.zip_locked); }
+            @Override public String damaged(String file) { return app.getString(R.string.zip_damaged, file); }
+        };
+        if ("file".equals(uri.getScheme())) return new ZipTree(FileChannel.open(new File(uri.getPath()).toPath()), words);
+        ParcelFileDescriptor file = null;
+        try {
+            file = app.getContentResolver().openFileDescriptor(uri, "r");
+        } catch (IOException | RuntimeException e) {
+            throw new Trouble.Told(app.getString(R.string.file_unopened), e);
+        }
+        // (An online storage may give what comes as it is fetched, which can't be read from its end.)
+        if (file == null || file.getStatSize() < 0) throw new Trouble.Told(app.getString(R.string.file_unopened), null);
+        return new ZipTree(new ParcelFileDescriptor.AutoCloseInputStream(file).getChannel(), words);
+    }
+
+    // Without a screen too: JobService goes on with a copy Android had ended the app in. False when nothing was begun.
+    private static boolean copyFrom(Context context, Uri uri, boolean zip) {
+        Context app = context.getApplicationContext();
+        boolean own = "file".equals(uri.getScheme());
+        if (Job.current() != null) return false;
+        // Kept until the copy is whole: the picker's own permission ends with this screen.
+        boolean kept = own || accessKept(app, uri) || keepAccess(app, uri);
+        dropAccess(app, uri);
+        choices(app).edit().putString("copy-from", kept ? uri.toString() : null).putBoolean("copy-zip", zip).apply();
+        File place = chosenPlace(app);
+        return Job.start(app, app.getString(R.string.copying), app.getString(R.string.copied), app.getString(R.string.copy_failed), progress -> {
             Job.doing(app, Job.COPY);
-            DeviceBuild.importImage(app, importDestination(app), place, false, STAGING, target -> copy.copy(target, progress));
+            DeviceBuild.importImage(app, importDestination(app), place, false, STAGING, target -> {
+                try (Outside outside = new Outside()) {
+                    DiscSource disc = outside.source(() -> own && !zip ? new FileTree(new File(uri.getPath())) : zip ? outside.keep(zip(app, uri)) : new DocumentTree(app, uri));
+                    DiscImport.copy(app, disc, target, true, progress);
+                }
+            });
+            dropAccess(app, null);
             Job.doing(app, null);
             // Straight on: the player may have left it to itself.
             if (!supported(app) || lowCharge(app) > 0) return;
@@ -817,7 +1069,6 @@ public final class LauncherActivity extends Activity {
             Job.doing(app, Job.BUILD);
             DeviceBuild.build(app, progress);
         });
-        return true;
     }
 
     // "wt": a shorter file written over a longer one leaves none of the old one's end.

@@ -57,9 +57,9 @@ Building and installing
 5. Copy the player's game folder (the one holding @BOOT@ and the
    folders Assets and miles, about 1.3 GB) into the app's Documents folder
    (devicectl device copy to, the app's data container):
-   Documents/<the folder's name>/. One such folder only: with none, or more
-   than one, the game says so and waits ("Check again"). The player can
-   also copy it with the Files app: On My iPad, @TITLE@.
+   Documents/<the folder's name>/. With none the game says so and waits
+   ("Check again"); with more than one it asks which, and keeps to it. The
+   player can also copy it with the Files app: On My iPad, @TITLE@.
 
 On the iPad
 -----------

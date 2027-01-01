@@ -35,6 +35,7 @@
 #include "audio_out.hpp"
 #include "cursor_timer.hpp"
 #include "earlier_saves.hpp"
+#include "ios_texts.hpp"
 #include "saves.hpp"
 #include "file_store.hpp"
 #include "file_worker.hpp"
@@ -350,6 +351,18 @@ int main() {
         CHECK(read_file(folder / "Tortuga.pirates_savegame", bytes) && bytes == "tortuga" && read_file(folder / "Config.ini", bytes) && bytes == "[User Settings]");
         CHECK(read_file(original / "Tortuga.pirates_savegame", bytes) && bytes == "tortuga" && saves::import_new(original, data, &why) == 0);
         CHECK(!saves::import_new(root / "nowhere", data, &why));
+        // (And in a Wine prefix: the game's own, and Proton's under the home folder.)
+        const fs::path installed = root / "bottle/drive_c/GOG Games/Pirates", home = root / "home";
+        fs::create_directories(installed);
+        put(root / "bottle/drive_c/users/anne/Documents/My Games/Sid Meier's Pirates!/A.pirates_savegame", "a", 9);
+        put(home / ".steam/steam/steamapps/compatdata/123/pfx/drive_c/users/steamuser/Documents/x.txt", "x", 9);
+        const auto wine = saves::wine_documents(home, installed);
+        CHECK(wine.size() == 2 && saves::original_folders(wine[0], installed).size() == 1 && saves::original_folders(wine[1], installed).empty());
+        // The iPad's messages: each in each language, with its gap.
+        for (const auto& text : ios::kIosTexts)
+            for (const std::string_view each : text)
+                CHECK(!each.empty() && (each.find("%s") == std::string_view::npos) == (text[0].find("%s") == std::string_view::npos));
+        CHECK(ios::ios_text(ios::Text::NotStarted, "de", "70").find("Code 70") != std::string::npos && ios::ios_text(ios::Text::Quit, "xx") == "Quit");
         CHECK(saves::take_notes().empty());
         const std::string line = "Anne Bonny|(Apprentice)|near Nevis|11 January, 1660";
         const std::string start = std::string("\x33\0\0\0", 4) + line + std::string(64, '\1');

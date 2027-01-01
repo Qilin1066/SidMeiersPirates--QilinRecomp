@@ -9,12 +9,18 @@
     <string name="stopping">Wird angehalten…</string>
     <string name="choose_folder">Spielordner wählen</string>
     <string name="change_folder">Anderen Spielordner verwenden</string>
+    <string name="choose_zip">Eine .zip des Spiels wählen</string>
+    <string name="zip_sure">Das Spiel in dieser .zip wird in die App kopiert (etwa 1,3 GB) und dann gebaut.</string>
+    <string name="copy">Kopieren</string>
     <string name="no_disc">Wähle zuerst deinen Spielordner</string>
     <string name="no_disc_more">Der Ordner, in dem Sid Meier\'s Pirates! für Windows (die GOG-Ausgabe) installiert ist, von deinem PC auf dieses Gerät oder einen USB-Stick kopiert. Er wird in die App kopiert (etwa 1,3 GB).</string>
     <string name="not_built">Bereit zum Bauen</string>
     <string name="not_built_more">Das geschieht einmal und dauert eine Weile. Es läuft auch bei ausgeschaltetem Bildschirm oder hinter anderen Apps weiter.</string>
     <string name="unfinished">Der Bau ist noch nicht fertig</string>
     <string name="unfinished_more">Er geht dort weiter, wo er aufgehört hat: Bereits Kompiliertes bleibt erhalten.</string>
+    <string name="copy_unfinished">Die Kopie ist noch nicht fertig</string>
+    <string name="copy_unfinished_more">Sie geht dort weiter, wo sie aufgehört hat: Bereits Kopiertes bleibt erhalten.</string>
+    <string name="copy_on">Weiterkopieren</string>
     <string name="updated">Baue das Spiel neu</string>
     <string name="updated_more">Die App oder die Spielkopie ist neuer als das hier gebaute Spiel. Nur Geändertes wird kompiliert; deine Spielstände bleiben.</string>
     <string name="ready">Bereit zum Spielen</string>
@@ -47,6 +53,16 @@
     <string name="folder_loading">Die App, in der dieser Ordner liegt, lädt die Liste seiner Dateien noch. Prüfe die Verbindung oder kopiere den Ordner erst in den Gerätespeicher.</string>
     <string name="no_disc_in_folder">Hier gibt es keine Pirates!.exe. Wähle den Ordner, in dem das Spiel installiert ist: Er enthält Pirates!.exe und die Ordner Assets und miles.</string>
     <string name="several_discs">In diesem Ordner liegt mehr als eine Kopie des Spiels. Wähle die gewünschte.</string>
+    <string name="zip_none">In dieser .zip ist keine Pirates!.exe. Packe den Ordner, in dem das Spiel installiert ist, mit allem darin.</string>
+    <string name="zip_several">In dieser .zip liegt mehr als eine Kopie des Spiels. Packe nur die gewünschte.</string>
+    <string name="zip_unreadable">Das ist keine .zip-Datei, oder ihr Ende fehlt. Kopiere oder lade sie noch einmal.</string>
+    <string name="zip_locked">Diese .zip hat ein Passwort oder ist auf ungewöhnliche Art gepackt. Packe den Spielordner noch einmal ohne beides.</string>
+    <string name="zip_damaged">%1$s ist in dieser .zip beschädigt. Kopiere oder lade die .zip noch einmal.</string>
+    <string name="release_steam">Das ist die Steam-Ausgabe. Ihr Programm ist verschlüsselt und kann nicht gebaut werden. Die App braucht die GOG-Ausgabe.</string>
+    <string name="release_disc">Das ist eine Ausgabe auf CD oder DVD. Ihr Programm ist verschlüsselt und kann nicht gebaut werden. Die App braucht die GOG-Ausgabe.</string>
+    <string name="release_other">Das ist eine andere Ausgabe des Spiels, oder sein Programm wurde verändert. Die App braucht die GOG-Ausgabe, so wie sie installiert wird.</string>
+    <string name="release_part_missing">Der Spielordner ist nicht vollständig: %1$s fehlt. Kopiere den ganzen Ordner noch einmal von deinem PC.</string>
+    <string name="release_part_other">%1$s ist nicht die Datei, die zu diesem Spiel gehört. Installiere das Spiel auf deinem PC neu und kopiere dann seinen Ordner.</string>
     <string name="file_cut_short">%1$s konnte nur teilweise gelesen werden. Versuche es noch einmal oder kopiere das Spiel neu von deinem PC.</string>
     <string name="file_unreadable">Android kann %1$s nicht lesen. Liegt die Datei auf einer Karte, einem Laufwerk oder online, prüfe, ob die Verbindung noch besteht. Wähle dann deine Spielkopie noch einmal.</string>
     <string name="file_unopened">Android kann diese Datei nicht öffnen. Wähle sie noch einmal; liegt sie online, lade sie erst auf das Gerät herunter.</string>
@@ -61,6 +77,19 @@
     <string name="restore_sure">Die Spielstände und Einstellungen hier werden durch die der Sicherung ersetzt. Die ersetzten bleiben bis zum nächsten Mal im Ordner before-restore des Spiels in der Dateien-App.</string>
     <string name="restoring">Sicherung wird wiederhergestellt</string>
     <string name="restored">Die Sicherung ist wiederhergestellt.</string>
+    <string name="undo_restore">Letzte Wiederherstellung rückgängig machen</string>
+    <string name="undo_restore_sure">Die Spielstände und Einstellungen von vor der letzten Wiederherstellung kommen zurück. Die jetzigen werden dafür aufgehoben: Mit noch einmal Rückgängigmachen sind sie wieder da.</string>
+    <string name="saves_same">Es kamen keine neuen Spielstände dazu: Die in dieser Datei sind schon hier.</string>
+    <string name="as_a_file">Als Datei speichern</string>
+    <string name="to_an_app">An eine andere App senden</string>
+    <string name="auto_back_up">Automatische Sicherungen: %1$s</string>
+    <string name="auto_off">aus</string>
+    <string name="auto_failed">die letzte ist fehlgeschlagen</string>
+    <string name="auto_title">Automatische Sicherungen</string>
+    <string name="auto_how">Wenn du diese App nach dem Spielen öffnest, werden deine Spielstände und Einstellungen in einen Ordner deiner Wahl gesichert. Dort bleiben sie auch, wenn die App deinstalliert wird. Es gibt zwei Sicherungen, die abwechselnd erneuert werden.</string>
+    <string name="auto_folder">Ordner wählen</string>
+    <string name="auto_stop">Automatische Sicherungen ausschalten</string>
+    <string name="auto_refused">Dort können keine Sicherungen abgelegt werden. Wähle einen anderen Ordner.</string>
     <string name="saving">Datei wird gespeichert</string>
     <string name="saved">Die Sicherung ist gespeichert.</string>
     <string name="not_a_backup">Diese Datei ist keine Sicherung der Spielstände dieses Spiels oder sie ist beschädigt. Es wurde nichts geändert.</string>
@@ -69,10 +98,15 @@
     <string name="help">Hilfe zur Einrichtung</string>
     <string name="help_text">1. Kopiere den Ordner, in dem Sid Meier\'s Pirates! auf deinem PC installiert ist (die GOG-Ausgabe), auf dieses Gerät oder einen USB-Stick.\n2. Wähle ihn hier aus. Die App prüft, ob es die richtige Ausgabe ist, und kopiert ihn; dann kannst du deinen Ordner vom Gerät löschen.\n3. Danach wird das Spiel von selbst gebaut (bei schwachem Akku tippe auf „Spiel bauen“, wenn du so weit bist). Beim ersten Mal dauert es eine Weile. Du kannst solange andere Apps nutzen; die Benachrichtigung zeigt den Fortschritt.\n4. Tippe auf „Spielen“.\n\nController, Tastaturen und Mäuse funktionieren, sobald sie verbunden sind. Ohne sie erscheint die Steuerung auf dem Bildschirm: Das Auge blendet sie aus, „Menü“ öffnet die Einstellungen. Alles, was das Spiel speichert, liegt in der Dateien-App unter dem Namen des Spiels.</string>
     <string name="save_log">Fehlerprotokoll speichern</string>
+    <string name="usual_settings">Spieleinstellungen zurücksetzen</string>
+    <string name="usual_settings_sure">Grafik, Ton und Steuerung sind wieder wie am Anfang. Das hilft, wenn das Spiel wegen einer Einstellung nicht mehr startet. Deine Spielstände bleiben.</string>
+    <string name="build_anew">Spiel ganz neu bauen</string>
+    <string name="build_anew_sure">Für ein Spiel, das nicht startet oder nicht richtig läuft. Alles wird neu kompiliert und dauert so lange wie beim ersten Mal. Deine Spielstände bleiben.</string>
     <string name="cannot_write">Android kann dort nicht schreiben. Wähle einen anderen Ort.</string>
     <string name="free_space">Speicherplatz freigeben</string>
     <string name="space_compiler">Dateien des Baus (%1$d MB)</string>
     <string name="space_disc">Die Spieldateien in der App (%1$d MB)</string>
+    <string name="space_half">Eine nicht fertige Kopie des Spiels (%1$d MB)</string>
     <string name="space_compiler_sure">Das Spiel bleibt spielbar. Nach dem nächsten Update der App wird es wieder ganz gebaut, was länger dauert.</string>
     <string name="space_unbuilt_sure">Der nächste Bau beginnt wieder ganz von vorn, was länger dauert. Deine Spielstände bleiben.</string>
     <string name="space_disc_sure">Das Spiel ist erst wieder spielbar, wenn du deine Spielkopie erneut wählst. Deine Spielstände bleiben.</string>
@@ -98,6 +132,7 @@
     <string name="opacity">Deckkraft: %1$d %%</string>
     <string name="control_shown">Dieses Element anzeigen</string>
     <string name="sticks_float">Sticks beginnen dort, wo der Daumen aufsetzt</string>
+    <string name="touch_mirrored">Links und rechts tauschen</string>
     <string name="touch_buzz">Bei Berührung vibrieren</string>
     <string name="usual_places">Zurücksetzen</string>
     <string name="undo_reset">Zurücksetzen aufheben</string>
@@ -121,12 +156,17 @@
     <string name="copy_cut_short">Android hat die App beendet, bevor die Spielkopie ganz kopiert war. Wähle deine Spielkopie noch einmal: Lass ihre Karte oder ihr Laufwerk angeschlossen, und lass die App im Vordergrund, falls es wieder passiert.</string>
     <string name="build_cut_short">Android hat die App beim Bauen des Spiels beendet. Öffne die App, um weiterzumachen: Bereits Kompiliertes bleibt erhalten.</string>
     <string name="notes_off">Benachrichtigungen sind für diese App aus: Komm hierher zurück, um den Fortschritt zu sehen.</string>
+    <string name="notes_on">Benachrichtigungen einschalten</string>
     <string name="game_disc_gone">Der Speicher mit der Spielkopie des Spiels wurde während des Spiels entfernt oder war nicht mehr da. Verbinde ihn wieder, bevor du weiterspielst.</string>
     <string-array name="touch_choices">
         <item>automatisch</item>
         <item>immer</item>
         <item>nie</item>
     </string-array>
+    <plurals name="saves_came">
+        <item quantity="one">%d Spielstand kam dazu. Die bisherigen bleiben.</item>
+        <item quantity="other">%d Spielstände kamen dazu. Die bisherigen bleiben.</item>
+    </plurals>
     <plurals name="minutes_left">
         <item quantity="one">noch etwa %d Minute</item>
         <item quantity="other">noch etwa %d Minuten</item>

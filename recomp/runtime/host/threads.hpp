@@ -16,6 +16,9 @@ void helper_thread();
 // and iPadOS on the performance cores), as thread_priority.hpp has it. On
 // Windows the whole process is (run_above_background).
 void game_thread();
+// Feral's GameMode, where a Linux has it: the processor at full speed and the rest the player set there, while the
+// game runs. Nothing where there is none.
+void ask_for_game_mode();
 // Windows 11 stops honouring the millisecond timer (SDL asks for it) in a
 // process whose windows are all covered or minimised: the guest's waits of
 // a few milliseconds then took up to 15.6. Asked not to.
