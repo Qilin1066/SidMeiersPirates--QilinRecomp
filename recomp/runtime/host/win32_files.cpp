@@ -20,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -31,6 +32,7 @@
 #include <unistd.h>
 #endif
 
+#include "clock.hpp"
 #include "file_time.hpp"
 #include "load_cost.hpp"
 #include "path.hpp"
@@ -39,7 +41,9 @@
 #include "platform/file_worker.hpp"
 #include "platform/saves.hpp"
 #include "sched.hpp"
+#include "short_memory.hpp"
 #include "strf.hpp"
+#include "threads.hpp"
 #include "winhost.hpp"
 
 namespace qilin::host::win {
@@ -109,6 +113,8 @@ std::map<fs::path, std::shared_ptr<const Listing>>& listings() {
     return all;
 }
 
+// A save kept in memory has been written since (write_kept_saves): the lists of the folders are older than the files.
+std::atomic<bool> g_kept_written{false};
 // Folders with a save that is still being put in its place on the files' thread (OpenFile::close). Whoever looks into
 // one waits for that, so the game never meets the save from before. (The list is the game's threads' alone.)
 std::atomic<int> g_saving{0};
@@ -119,15 +125,30 @@ void finish_saving(const fs::path& folder) {
     if (!g_saving) g_saving_folders.clear();
 }
 
+// A name the game can read and write: letters its code page doesn't have (a save called in Greek or Polish, made with
+// another program) are "_", with "~2" and on where that name is there already. The file keeps its own.
+std::string game_name(const fs::path& file, const Listing& there) {
+    std::string name = ansi_of_utf8(utf8_path(file.filename()));
+    if (name.find('?') == std::string::npos) return name;
+    std::ranges::replace(name, '?', '_');
+    const size_t dot = std::min(name.rfind('.'), name.size());
+    std::string free = name;
+    for (int n = 2; there.contains(lower(free)); ++n) free = name.substr(0, dot) + "~" + std::to_string(n) + name.substr(dot);
+    return free;
+}
+
 std::shared_ptr<const Listing> listing(const fs::path& folder) {
     finish_saving(folder);
+    if (g_kept_written.exchange(false)) listings().clear();
     std::shared_ptr<const Listing>& kept = listings()[folder];
     if (kept) return kept;
     const load_cost::Timed timed(load_cost::Part::list);
     auto made = std::make_shared<Listing>();
     std::error_code error;
     for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-        Entry e{ansi_of_utf8(utf8_path(it->path().filename())), it->path()};
+        // (What a Mac puts beside each file on a drive of another system: no file of the game's or the player's.)
+        if (utf8_path(it->path().filename()).starts_with("._")) continue;
+        Entry e{game_name(it->path(), *made), it->path()};
         std::error_code ignored;
         e.directory = it->is_directory(ignored);
         // (On Windows these came with the name, where asking by path opens each file.)
@@ -312,11 +333,73 @@ bool sync_host(std::FILE* f) { return platform::sync_descriptor(fileno(f)); }
 bool set_length(std::FILE* f, uint64_t size) { return ftruncate(fileno(f), off_t(size)) == 0; }
 #endif
 
-void save_failed(const fs::path& path, const fs::path& save) {
+void keep_in_memory(const fs::path& save, std::shared_ptr<const std::string> bytes);
+// `bytes`: the whole save, null where it isn't known.
+void save_failed(const fs::path& path, const fs::path& save, const std::shared_ptr<const std::string>& bytes) {
     std::error_code ignored;
     fs::remove(path, ignored);
+    if (bytes) return keep_in_memory(save, bytes);
     platform::saves::tell("The save " + utf8_path(save.stem()) +
                           " couldn't be written (a full disk?): it is as it was before.");
+}
+
+// ------------------------------------------------------------ saves the disk has no room for
+// A save that can't be written is kept in memory and tried again every few seconds, on the files' thread, until there
+// is room; the last time as the game ends. The game has been told that it is written.
+struct KeptSave {
+    fs::path save;
+    std::shared_ptr<const std::string> bytes;
+};
+std::mutex g_kept_mutex;
+bool g_kept_tried = false;  // a thread asks for the next try
+std::vector<KeptSave>& kept_saves() {
+    static auto& all = *new std::vector<KeptSave>;  // (read as the process ends)
+    return all;
+}
+void forget_kept(const fs::path& save) {
+    const std::lock_guard lock(g_kept_mutex);
+    std::erase_if(kept_saves(), [&](const KeptSave& k) { return k.save == save; });
+}
+void write_kept_saves() {
+    std::vector<KeptSave> now;
+    {
+        const std::unique_lock lock(g_kept_mutex, std::try_to_lock);  // (at a stop the thread that had it may be gone)
+        if (!lock) return;
+        now = kept_saves();
+    }
+    for (const KeptSave& k : now) {
+        if (!platform::atomic_write(platform::saves::being_written(k.save), *k.bytes)) continue;
+        (void)platform::saves::put_in_place(config().user, k.save);
+        g_kept_written = true;
+        const std::lock_guard lock(g_kept_mutex);
+        std::erase_if(kept_saves(), [&](const KeptSave& other) { return other.bytes == k.bytes; });
+        platform::saves::tell("The save " + utf8_path(k.save.stem()) + " is written now.");
+    }
+}
+void keep_in_memory(const fs::path& save, std::shared_ptr<const std::string> bytes) {
+    platform::saves::tell("The save " + utf8_path(save.stem()) +
+                          " couldn't be written (a full disk?). It is kept and tried again: make room before you close the game.");
+    const std::lock_guard lock(g_kept_mutex);
+    std::erase_if(kept_saves(), [&](const KeptSave& k) { return k.save == save; });
+    kept_saves().push_back({save, std::move(bytes)});
+    if (g_kept_tried) return;
+    try {
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(3));
+                {
+                    const std::lock_guard look(g_kept_mutex);
+                    if (kept_saves().empty()) {
+                        g_kept_tried = false;
+                        return;
+                    }
+                }
+                platform::file_writes().post([] { return write_kept_saves(), std::string(); });
+            }
+        }).detach();
+        g_kept_tried = true;
+    } catch (const std::system_error&) {  // (no thread to be had: tried as the game ends)
+    }
 }
 
 // A virus scanner reads a file that was written while its writer closes it: 50 to 400 ms for each of the two .ini files
@@ -343,23 +426,28 @@ void finish_closing(const fs::path& path) {
 
 // A save that is whole, as far as the system was given it without an error (a full disk shows there): made durable and
 // put in its place on the files' thread. The drive takes up to half a second for that, and the game stood still.
-void save_later(std::FILE* f, const fs::path& path, const fs::path& save) {
+void save_later(std::FILE* f, const fs::path& path, const fs::path& save, std::shared_ptr<const std::string> bytes) {
     if (!g_saving) g_saving_folders.clear();
     g_saving_folders.push_back(save.parent_path());
     ++g_saving;
-    platform::file_writes().post([f, path, save]() -> std::string {
+    platform::file_writes().post([f, path, save, bytes = std::move(bytes)]() -> std::string {
         // On the drive before it takes the old one's place: a power cut leaves the one or the other.
         const bool synced = sync_host(f), closed = std::fclose(f) == 0;
         if (synced && closed) {
             (void)platform::saves::put_in_place(config().user, save);
+            forget_kept(save);  // (an older one)
         } else {
-            save_failed(path, save);
+            save_failed(path, save, bytes);
         }
         --g_saving;
         return {};
     });
 }
 
+std::atomic<int64_t> g_read_at{0};  // when the game last read from the disk, ms
+int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 // Reads go through a buffer of its own: the game's archives are read some bytes at a time, tens of thousands of times,
 // with a seek before many of them, and the C library forgets its buffer at each.
 class OpenFile {
@@ -380,13 +468,14 @@ public:
     bool close() {
         if (!f) return !failed;
         if (std::ferror(f)) failed = true;  // (an earlier write that didn't reach the disk)
+        const auto bytes = keeps() ? std::make_shared<const std::string>(std::move(whole_)) : nullptr;
         if (!save.empty() && std::fflush(f) != 0) failed = true;
         std::FILE* const open = std::exchange(f, nullptr);
         if (!save.empty()) {
             changed(save.parent_path());
-            if (!failed) return save_later(open, path, save), true;
+            if (!failed) return save_later(open, path, save, bytes), true;
             std::fclose(open);
-            return save_failed(path, save), false;
+            return save_failed(path, save, bytes), bytes != nullptr;
         }
         const bool later = can_write && !failed && !delete_on_close && !platform::saves::is_save(utf8_path(path.filename()));
         if (!(later ? close_later(open, path) : std::fclose(open) == 0)) failed = true;
@@ -401,6 +490,11 @@ public:
         *done = 0;
         if (writing_) std::fflush(f), writing_ = false;
         bytes = uint32_t(std::min<uint64_t>(bytes, position < size ? size - position : 0));
+        if (failed && keeps()) {
+            std::memcpy(to, whole_.data() + position, bytes);
+            position += bytes, *done = bytes;
+            return true;
+        }
         while (bytes) {
             if (position >= buffer_at_ && position < buffer_at_ + buffer_.size()) {
                 const size_t from = size_t(position - buffer_at_), n = std::min<size_t>(bytes, buffer_.size() - from);
@@ -409,27 +503,33 @@ public:
                 continue;
             }
             const load_cost::Timed timed(load_cost::Part::read);
-            if (!seek_host(f, position)) return false;
+            bool good = true;
             if (bytes >= kBuffer) {
-                const size_t n = std::fread(to, 1, bytes, f);
+                const size_t n = from_host(to, bytes, &good);
                 position += n, *done += uint32_t(n);
-                return n == bytes || !std::ferror(f);
+                return good;
             }
             buffer_.resize(size_t(std::min<uint64_t>(kBuffer, size - position)));
             buffer_at_ = position;
-            buffer_.resize(std::fread(buffer_.data(), 1, buffer_.size(), f));
-            if (buffer_.empty()) return !std::ferror(f);
+            buffer_.resize(from_host(buffer_.data(), buffer_.size(), &good));
+            if (buffer_.empty()) return good;
         }
         return true;
     }
     bool write(const uint8_t* from, uint32_t bytes, uint32_t* done) {
         buffer_.clear();
         *done = 0;
+        if (keeps()) {  // (in memory as well, for a disk without room for it)
+            if (position + bytes > kLargestKept) whole_known_ = false, whole_ = {};
+            else whole_.resize(std::max(whole_.size(), size_t(position + bytes))), std::memcpy(whole_.data() + position, from, bytes);
+        }
+        if (failed && keeps()) return in_memory(bytes, done);
         if (position != host_at_ || !writing_) {
-            if (!seek_host(f, position)) return failed = true, false;
+            if (!seek_host(f, position)) return failed = true, keeps() && in_memory(bytes, done);
             writing_ = true;
         }
         const size_t n = platform::write_bytes(f, from, bytes);
+        if (n != bytes && keeps()) return failed = true, in_memory(bytes, done);
         position += n;
         host_at_ = position;
         size = std::max(size, position);
@@ -441,13 +541,62 @@ public:
         buffer_.clear();
         std::fflush(f);
         writing_ = false;
-        if (!set_length(f, position)) return false;
+        if (keeps()) {
+            if (position > kLargestKept) whole_known_ = false, whole_ = {};
+            else whole_.resize(size_t(position));
+        }
+        if (!set_length(f, position)) {
+            failed = failed || keeps();
+            if (!keeps()) return false;
+        }
         size = position;
         return true;
     }
 
+    bool flush() { return std::fflush(f) == 0 || (keeps() && (failed = true)); }
+
 private:
     static constexpr size_t kBuffer = 32768;
+    static constexpr uint64_t kLargestKept = 64 << 20;  // (a save is a little over a megabyte)
+    std::string whole_;          // of a save being written, all of it
+    bool whole_known_ = true;
+    bool keeps() const { return whole_known_ && !save.empty(); }
+    bool in_memory(uint32_t bytes, uint32_t* done) {
+        position += bytes, size = std::max(size, position), *done = bytes;
+        return true;
+    }
+    // What the host's file has at `position`. A drive that is away for a moment (a network's, a loose plug, one that
+    // wakes up) is waited for, ten seconds at most; the file is opened again each time: its old handle is dead.
+    size_t from_host(uint8_t* to, size_t n, bool* good) {
+        static std::atomic<bool> gone{false};  // waited for in vain: not again for each of the next reads
+        for (int tries = 0;; ++tries) {
+            std::clearerr(f);
+            size_t got = 0;
+            const bool found = seek_host(f, position);
+            g_read_at = now_ms();
+            if (found) got = std::fread(to, 1, n, f);
+            if (found && (got == n || !std::ferror(f))) {
+                gone = false;
+                if (tries) tell_of_drive();
+                return got;
+            }
+            if (can_write || gone || tries == 40) {
+                gone = gone || !can_write;
+                *good = false;
+                return got;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (std::FILE* const again = open_file(path, "rb")) {
+                std::setvbuf(again, nullptr, _IONBF, 0);
+                std::fclose(std::exchange(f, again));
+            }
+        }
+    }
+    static void tell_of_drive() {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            platform::saves::tell("The drive with the game's files didn't answer for a moment. Is it loose, or failing?");
+    }
     std::vector<uint8_t> buffer_;
     uint64_t buffer_at_ = 0, host_at_ = ~0ull;
     bool writing_ = false;
@@ -523,6 +672,33 @@ void read_neighbours(const Entry& opened) {
     }
     ahead.post(std::move(files));
 }
+// What the disk is free for, once the game has opened the first of its archives (read_while_idle). Not on phones, whose
+// storage is fast and whose battery isn't to be spent on it, nor where the memory couldn't hold it.
+void read_archives(const Entry& opened) {
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    (void)opened;
+#else
+    static bool begun = false;
+    if (begun || clock::is_virtual() || opened.size < (uint64_t(8) << 20)) return;
+    begun = true;
+    if (computer_memory() < (uint64_t(7) << 30)) return;
+    std::vector<fs::path> files;
+    for (const auto& [name, e] : *listing(opened.path.parent_path()))
+        if (!e.directory && name.ends_with(".fpk")) files.push_back(e.path);
+    if (files.empty()) return;
+    try {
+        std::thread([files = std::move(files), sounds = opened.path.parent_path() / "Sounds"]() mutable {
+            name_thread("archives ahead");
+            background_thread();
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(sounds, ec), end; !ec && it != end; it.increment(ec))
+                if (it->path().parent_path().filename() == "music") files.push_back(it->path());
+            read_while_idle(files, [] { return std::chrono::milliseconds(now_ms() - g_read_at); });
+        }).detach();
+    } catch (const std::system_error&) {  // (no thread to be had: read as the game asks)
+    }
+#endif
+}
 bool in_folder(const fs::path& path, const fs::path& folder) {
     return std::mismatch(folder.begin(), folder.end(), path.begin(), path.end()).first == folder.end();
 }
@@ -554,7 +730,7 @@ uint32_t remove_path(const Parts& p) {
     const Place at = place(p);
     for (const auto& [h, f] : g_files)
         if (f->path == found->path || f->save == found->path) return kErrorSharingViolation;
-    if (is_save(p)) keep_save(found->path);
+    if (is_save(p)) keep_save(found->path), forget_kept(found->path);
     if (const auto own = walk(at.own_root, p.names, at.from)) {
         std::error_code error;
         fs::remove(own->path, error);
@@ -642,7 +818,7 @@ void find_first(rt::Context& c) {
         if (!from || !from->directory) return;
         const auto list = listing(from->path);  // (held: one cut short isn't kept)
         for (const auto& [key, e] : *list) {
-            if (!wanted(pattern, key) || e.name.find('?') != std::string::npos) continue;
+            if (!wanted(pattern, key)) continue;
             if (game && is_removed(at.key.empty() ? key : at.key + "\\" + key)) continue;
             std::string order = e.name;
             for (char& ch : order) ch = char(upper_ansi(uint8_t(ch)));
@@ -800,7 +976,7 @@ void set_end_of_file(rt::Context& c) {
 void flush_file_buffers(rt::Context& c) {
     OpenFile* f = open_file_of(arg(c, 0));
     if (!f) return fail(c, kErrorInvalidHandle, 4);
-    ret(c, std::fflush(f->f) == 0, 4);
+    ret(c, f->flush(), 4);
 }
 void get_file_size(rt::Context& c) {
     const OpenFile* f = open_file_of(arg(c, 0));
@@ -1095,8 +1271,15 @@ uint32_t open_guest_file(std::string_view guest, bool read, bool write, Disposit
         const load_cost::Timed timed(load_cost::Part::open);
         f->path = found->path;
         f->of_game = in_folder(f->path, config().game) && !in_folder(f->path, config().user);
-        if (f->of_game) read_neighbours(*found);
-        f->f = open_waiting(f->path, "rb", wait);
+        if (f->of_game) read_neighbours(*found), read_archives(*found);
+        f->f = open_waiting(f->path, "rb", true);
+        // (A drive that is away for a moment: from_host's reason.)
+        std::error_code away;
+        static bool given_up = false;
+        for (int tries = 0; !f->f && !wait && !given_up && !fs::exists(f->path, away); ++tries) {
+            if (tries == 20) given_up = true;
+            f->f = open_waiting(f->path, "rb", true);
+        }
         if (!f->f && save)
             platform::saves::tell("The save " + utf8_path(f->path.stem()) +
                                   " can't be read: another program holds it.");
@@ -1126,7 +1309,7 @@ bool write_open_file(uint32_t handle, const void* from, uint32_t bytes, uint32_t
 }
 bool flush_open_file(uint32_t handle) {
     OpenFile* f = open_file_of(handle);
-    return f && (!f->can_write || std::fflush(f->f) == 0);
+    return f && (!f->can_write || f->flush());
 }
 int64_t seek_open_file(uint32_t handle, int64_t by, int whence) {
     OpenFile* f = open_file_of(handle);
@@ -1158,11 +1341,17 @@ bool close_open_file(uint32_t handle, bool* written) {
     return true;
 }
 bool close_file_handle(uint32_t handle) { return close_open_file(handle) || g_mappings.erase(handle) > 0; }
+std::string save_without_room() {
+    write_kept_saves();
+    const std::lock_guard lock(g_kept_mutex);
+    return kept_saves().empty() ? std::string() : utf8_path(kept_saves().front().save.stem());
+}
 void finish_files() {
     // No map is changed: this also runs at a stop, whatever the game was in the middle of. A save it hadn't closed
     // stays beside its place and goes at the next start.
     for (const auto& [h, f] : g_files)
         if (f->can_write) std::fflush(f->f);
+    write_kept_saves();
 }
 
 void register_files() {

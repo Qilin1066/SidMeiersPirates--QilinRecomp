@@ -121,6 +121,8 @@ std::string documents_path();                         // the guest's documents f
 std::string temp_path();                              // with its closing backslash
 bool close_file_handle(uint32_t handle);              // files, mappings; false: not one of these
 void finish_files();
+// Tries once more to write the saves the disk had no room for: the name of one that still has none, or "".
+std::string save_without_room();
 
 void finish_registry();
 

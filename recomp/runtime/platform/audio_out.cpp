@@ -406,6 +406,13 @@ int AudioOut::queued_frames() const {
     return bytes < 0 ? -1 : bytes / int(channels_ * sizeof(float));
 }
 
+uint32_t AudioOut::heard_after() const {
+    const int queued = queued_frames();
+    if (queued < 0 || !rate_) return 0;
+    const PlayingDevice::Format dev = card_.get();
+    return uint32_t(uint64_t(queued) * 1000 / rate_ + (dev.known() ? uint64_t(dev.frames) * 1000 / uint64_t(dev.rate) : 0));
+}
+
 void AudioOut::prepare_catch_up(uint64_t frames) {
     discard_ = 0;
     coming_ = frames;

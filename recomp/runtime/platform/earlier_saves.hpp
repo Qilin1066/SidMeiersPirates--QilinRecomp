@@ -1,5 +1,5 @@
 // The game's saves as they were earlier, from the history the runtime keeps of each (save-history/<the save's place
-// under documents>/1.bin to 5.bin, saves.hpp: its contents before each of its last five changes, dated with the
+// under documents>/1.bin to 8.bin, saves.hpp: its contents before up to eight of its changes, dated with the
 // moment of the change). The settings menu lists the moments; the one the player picks is put back as the game next
 // starts.
 //

@@ -102,6 +102,19 @@ void test_saves(const fs::path& at) {
     CHECK(run_saves_command({What::List, ""}, at / "nowhere", {}) != 0 && !fs::exists(at / "nowhere"));
     put(save, "first");
     CHECK(claim_data_folder(data, false));
+    {
+        const fs::path dropped = data.parent_path() / (data.filename().string() + "-dropped") / "Nevis.pirates_savegame";
+        std::error_code ec;
+        fs::create_directories(dropped.parent_path(), ec);
+        CHECK(platform::atomic_write(dropped, "no save") && take_in_dropped(data, dropped).contains("it isn't a saved game"));
+        CHECK(platform::atomic_write(dropped, std::string("\x0F\0\0\0Anne|(x)|a|1660", 19) + std::string(1'000'000, '\1')));
+        CHECK(take_in_dropped(data, dropped).starts_with("1 save was taken") && take_in_dropped(data, dropped).contains("already"));
+        const fs::path second = data / "documents" / "My Games" / "Pirates" / "Nevis (2).pirates_savegame";
+        CHECK(platform::atomic_write(dropped, std::string("\x0F\0\0\0Anne|(x)|a|1661", 19) + std::string(1'000'000, '\1')));
+        CHECK(take_in_dropped(data, dropped).starts_with("1 save was taken") && fs::remove(second, ec));
+        CHECK(fs::remove(data / "documents" / "My Games" / "Pirates" / "Nevis.pirates_savegame", ec));
+        fs::remove_all(dropped.parent_path(), ec);
+    }
     look_after_saves(data, false);
     platform::file_writes().wait();
     CHECK(saves::backups(saves::backup_folder(data)).size() == 1);

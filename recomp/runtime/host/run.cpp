@@ -8,6 +8,8 @@
 #include <SDL3/SDL_main.h>  // (the app calls main as SDL_main)
 #endif
 
+#include <SDL3/SDL_messagebox.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -178,7 +180,25 @@ void finish_sound() {
                 length, s.seconds, double(s.peak), static_cast<unsigned long long>(s.clipped));
 }
 
+bool g_asks = false;  // somebody is there to answer
+// A save the disk has no room for is lost with the program: as long as the player wants to, it is tried again.
+void ask_for_room() {
+    for (;;) {
+        (void)platform::file_writes().wait(std::chrono::seconds(10));
+        const std::string save = host::win::save_without_room();
+        if (save.empty() || !g_asks) return;
+        const std::string title(game::kTitle),
+            text = "There is still no room for the save " + save + ". Make room on the disk and try again: without it this save is lost.";
+        const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Give it up"},
+                                                    {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Try again"}};
+        const SDL_MessageBoxData box = {SDL_MESSAGEBOX_WARNING, nullptr, title.c_str(), text.c_str(), 2, buttons, nullptr};
+        int pressed = 0;
+        if (!host::questions::ask(box, &pressed) || pressed != 1) return;
+    }
+}
+
 [[noreturn]] void leave(uint32_t code) {
+    ask_for_room();
     host::begin_leaving(int(code), true);
     host::stop_shell();
     host::leaving_at("the sound");
@@ -270,6 +290,7 @@ int start(const Options& o) {
         g_sound_recorded = true;
     }
     if (seen) host::watch_session_end();
+    g_asks = seen;
 #if defined(QILIN_D3D9)
     auto& video = host::win::d3d9_options();
     video.configure = host::configure_presenter;

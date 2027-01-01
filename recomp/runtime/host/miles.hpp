@@ -13,6 +13,13 @@ void set_sound_output(void (*open)(), void (*close)());
 void use_sound_device(const char* device);
 void change_sound_device(const char* device);  // another from now on, also while the game plays
 
+// How long after the mix its sound is heard, in milliseconds: a film's pictures wait for as long, and by the player's
+// own word for longer (a wireless headset or a television says nothing of its delay).
+void set_sound_delay(uint32_t (*milliseconds)());
+void set_film_delay(uint32_t milliseconds);
+// A piece of music that comes again goes on where it was broken off, not from its beginning.
+void set_music_goes_on(bool on);
+
 // An IDirectSound over the mixer: what Bink plays a film's sound through.
 uint32_t direct_sound_object(rt::Context& c);
 

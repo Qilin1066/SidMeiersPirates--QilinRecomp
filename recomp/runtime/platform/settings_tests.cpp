@@ -234,13 +234,13 @@ int main() {
         }
         {  // The mute, the night mode and the buttons on the screen put elsewhere: off, and kept.
             const Settings usual = default_settings();
-            CHECK(!usual.muted && usual.mute_key.empty() && usual.mute_button.empty() && !usual.night_mode && usual.touch_moved == TouchMoves{} && !usual.phone_rumble && !usual.touch_feel);
+            CHECK(!usual.muted && usual.mute_key.empty() && usual.mute_button.empty() && !usual.night_mode && !usual.soft_music && !usual.music_goes_on && usual.touch_moved == TouchMoves{} && !usual.phone_rumble && !usual.touch_feel);
             Settings own = usual;
-            own.muted = own.night_mode = own.phone_rumble = own.touch_feel = true, own.mute_key = ";", own.mute_button = "paddle1";
+            own.muted = own.night_mode = own.soft_music = own.music_goes_on = own.phone_rumble = own.touch_feel = true, own.mute_key = ";", own.mute_button = "paddle1";
             own.touch_moved[size_t(TouchPart::Face)] = {-12, 40}, own.touch_moved[size_t(TouchPart::Pad)] = {0, -7};
             std::vector<std::string> said;
             const Settings read = parse_settings(settings_text(own), said);
-            CHECK(said.empty() && read.muted && read.night_mode && read.phone_rumble && read.touch_feel && read.mute_key == ";" && read.mute_button == "paddle1");
+            CHECK(said.empty() && read.muted && read.night_mode && read.soft_music && read.music_goes_on && read.phone_rumble && read.touch_feel && read.mute_key == ";" && read.mute_button == "paddle1");
             CHECK(read.touch_moved == own.touch_moved);
             for (const char* bad : {"face", "face 1", "face 1 2 3", "nose 1 2", "face 3000 0", "face a b"}) {
                 said.clear();
@@ -262,12 +262,13 @@ int main() {
             Settings own = default_settings();
             own.brightness = 60, own.contrast = 70, own.gamma = 180, own.saturation = 0, own.colour_aid = Settings::ColourAid::Tritanopia;
             own.frame_rate = Settings::FrameRate::Limit, own.frame_rate_limit = 90, own.match_refresh = true, own.menu_size = 150, own.menu_language = 3;
-            own.mono = true, own.balance = -40, own.sound_latency = 35;
+            own.mono = true, own.balance = -40, own.sound_latency = 35, own.headphones = true, own.film_delay = 240;
             std::vector<std::string> notes;
             const Settings read = parse_settings(settings_text(own), notes);
             CHECK(notes.empty() && read.brightness == 60 && read.contrast == 70 && read.gamma == 180 && read.saturation == 0);
             CHECK(read.colour_aid == Settings::ColourAid::Tritanopia && read.frame_rate == Settings::FrameRate::Limit && read.frame_rate_limit == 90);
             CHECK(read.match_refresh && read.menu_size == 150 && read.menu_language == 3 && read.mono && read.balance == -40 && read.sound_latency == 35);
+            CHECK(read.headphones && read.film_delay == 240);
             // Compared with the console's picture: its colours, but the aid a player needs stays.
             set_original_display(own, true);
             CHECK(own.brightness == 100 && own.saturation == 100 && own.colour_aid == Settings::ColourAid::Tritanopia);
@@ -312,7 +313,7 @@ int main() {
         std::vector<std::string> warnings;
         const Settings d = default_settings();
         const Settings s = parse_settings("[display]\nvsync = maybe\nanisotropy = 99\nnonsense\nsharpness = 50\n"
-                                          "[sound]\nvolume = 101\nbalance = 400\n[game]\nlanguage = 9\n[nowhere]\nkey = 1\n",
+                                          "[sound]\nvolume = 201\nbalance = 400\n[game]\nlanguage = 9\n[nowhere]\nkey = 1\n",
                                           warnings);
         CHECK(warnings.size() == 7);
         CHECK(s.vsync == d.vsync && s.anisotropy == d.anisotropy && s.volume == d.volume && s.balance == d.balance && s.language == d.language);
@@ -465,12 +466,12 @@ int main() {
     // a setting before any section.
     {
         std::vector<std::string> warnings;
-        (void)parse_settings("volume = 3\n[sound]\nvolume = 150\nbalance = 400\n[display]\nvsink = on\nvsync = maybe\n[audio]\nvolume = 5\n",
+        (void)parse_settings("volume = 3\n[sound]\nvolume = 250\nbalance = 400\n[display]\nvsink = on\nvsync = maybe\n[audio]\nvolume = 5\n",
                              warnings);
         CHECK(warnings.size() == 6);
         if (warnings.size() == 6) {
             CHECK(has(warnings[0], "line 1: ") && has(warnings[0], "before any [section]"));
-            CHECK(has(warnings[1], "line 3: ") && has(warnings[1], "0-100 expected"));
+            CHECK(has(warnings[1], "line 3: ") && has(warnings[1], "0-200 expected"));
             CHECK(has(warnings[2], "-100 to 100 expected"));
             CHECK(has(warnings[3], "\"vsink\" isn't a setting in [display]"));
             CHECK(has(warnings[4], "on or off expected"));

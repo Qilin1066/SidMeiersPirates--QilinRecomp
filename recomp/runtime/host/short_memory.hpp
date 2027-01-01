@@ -5,6 +5,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <system_error>
 #include <thread>
 
@@ -22,6 +23,9 @@ bool wait_for_memory();
 // Whether an allocation was refused since the last call; and the reserve taken
 // again, once there is room (the game's thread, at each Swap).
 bool take_short();
+
+// The computer's memory in bytes; 0: not known.
+uint64_t computer_memory();
 
 // While one is on a thread, what it allocates may as well fail at once: a
 // copy or a file read ahead. (Who asks catches it.)

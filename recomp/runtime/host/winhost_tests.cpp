@@ -2,6 +2,7 @@
 // `winhost_tests` runs the checks; `winhost_tests --cases FILE` writes what crt_cases.hpp's calls give.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -12,6 +13,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
 #include <io.h>
@@ -26,7 +28,9 @@
 #include "game_events.hpp"
 #include "guest_unwind.hpp"
 #include "../audio/mp3.hpp"
+#include "miles.hpp"
 #include "miles_mixer.hpp"
+#include "../audio/limiter.hpp"
 #include "mp3_test_data.inc"
 #include "path.hpp"
 #include "read_ahead.hpp"
@@ -297,6 +301,15 @@ void test_read_ahead() {
     ahead.post(files);
     ahead.wait();
     CHECK(ahead.files_read() == 2);
+    // The large ones: to the end on a slow disk, no further than the first 24 MB on a fast one.
+    if (std::FILE* const f = open_file(files[0], "wb")) {
+        const std::vector<char> piece(size_t(25) << 20, 'x');
+        CHECK(std::fwrite(piece.data(), 1, piece.size(), f) == piece.size());
+        std::fclose(f);
+    }
+    const auto idle = [] { return std::chrono::milliseconds(1000); };
+    CHECK(read_while_idle(files, idle, 1e15) == (uint64_t(25) << 20) + 1);
+    CHECK(read_while_idle(files, idle, 1) == uint64_t(24) << 20);
     std::error_code error;
     std::filesystem::remove_all(folder, error);  // nothing holds them open
     CHECK(!error);
@@ -406,6 +419,26 @@ void napping_thread(rt::Context& c) {
     }
     ret(c, 0, 4);
 }
+// The notes that let a change under the menu be heard, while all else stands still.
+void test_try_out() {
+    static std::atomic<uint32_t> given, left, right;
+    win::mixer::start_output([](const float* frames, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (std::fabs(frames[2 * i]) > 0.05f) ++left;
+            if (std::fabs(frames[2 * i + 1]) > 0.05f) ++right;
+        }
+        given += count;
+    });
+    win::mixer::pause(true);
+    const uint32_t before = given;
+    win::mixer::try_out();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const uint32_t played = given - before;
+    CHECK(played >= win::mixer::kRate * 4 / 5 && played < win::mixer::kRate && left > 1000 && right > 1000);
+    win::mixer::pause(false);
+    win::mixer::stop_output();
+}
+
 void test_naps() {
     // (Where the game has its queue: there is no game here.)
     CHECK(vm().reserve(0x8E0000, 0x10000, 4, false) && vm().commit(0x8E0000, 0x10000, 4));
@@ -945,6 +978,21 @@ void test_miles_laws() {
     ail("_AIL_stream_ms_position@12", {song, out, out + 4});
     CHECK(ld32(g_c, out + 4) >= 195 && ld32(g_c, out + 4) <= 205);
     ail("_AIL_close_stream@4", {song});
+
+    // A long piece that comes again goes on where it was left, if the player wants that.
+    for (const bool on : {true, false}) {
+        win::set_music_goes_on(on);
+        uint32_t last = 0;
+        for (int again = 0; again < 2; ++again) {
+            const uint32_t piece = ail("_AIL_open_stream@12", {driver, text("Assets\\long.wav"), 0});
+            ail("_AIL_start_stream@4", {piece});
+            k32("Sleep", {3000});
+            ail("_AIL_stream_ms_position@12", {piece, out, out + 4});
+            last = ld32(g_c, out + 4);
+            ail("_AIL_close_stream@4", {piece});
+        }
+        CHECK(on ? last > 5900 && last < 6100 : last > 2900 && last < 3100);
+    }
 }
 
 void test_direct_sound() {
@@ -1045,13 +1093,16 @@ void test_mixer() {
     mixer::mix_for_test(mixed.data(), 4096);
     bool whole = true;
     for (size_t i = 0; i < 4096; ++i)
-        whole = whole && mixed[2 * i] == (i < 4000 ? float(ramp[i % 2000]) / 32768.0f : 0.0f);
+        whole = whole && (i < 4000 ? mixed[2 * i] == float(ramp[i % 2000]) / 32768.0f : mixed[2 * i] < mixed[2 * i - 2]);
     CHECK(whole);
+    // (Its end is a loud one: let go of over 128 frames, into the next block.)
+    mixer::mix_for_test(mixed.data(), 256);
+    CHECK(mixed[0] > 0.02f && mixed[2 * 31] == 0 && mixed[2 * 200] == 0);
 
     // Broken off, it fades over a block, and comes in again the same way.
     const auto steepest = [&](size_t frames) {
         float most = 0;
-        for (size_t i = 1; i < frames; ++i) most = std::max(most, std::abs(mixed[2 * i] - mixed[2 * i - 2]));
+        for (size_t i = 60; i < frames; ++i) most = std::max(most, std::abs(mixed[2 * i] - mixed[2 * i - 2]));  // (past its start)
         return most;
     };
     mixer::set_sound(v, sound), mixer::set_rate(v, 48000), mixer::set_loops(v, 0), mixer::start(v);
@@ -1067,6 +1118,96 @@ void test_mixer() {
     mixer::end(v), mixer::take_ended();
     mixer::mix_for_test(mixed.data(), 256);
 
+    // Music with the soft ends on takes a second and a half to go, whatever becomes of its voice; gone on with, it is
+    // there once.
+    const std::vector<int16_t> flat(48000 * 4, 16384);
+    const auto held = mixer::read_wav(wav_file(flat), &why);
+    const auto play = [&](mixer::Voice which) {
+        mixer::set_sound(which, held), mixer::set_rate(which, 48000), mixer::set_gains(which, 1, 1), mixer::set_loops(which, 0);
+        mixer::set_music(which, true), mixer::start(which);
+        mixer::mix_for_test(mixed.data(), 512);
+    };
+    const mixer::Voice brief = mixer::add_voice();
+    mixer::set_soft_ends(true);
+    play(brief), mixer::stop(brief), mixer::remove_voice(brief);
+    std::vector<float> away(2 * 76800);
+    mixer::mix_for_test(away.data(), 76800);
+    CHECK(away[0] > 0.49f && away[2 * 36000] > 0.1f && away[2 * 36000] < 0.15f && away[2 * 72500] == 0);
+    for (size_t i = 1; i < 76800; ++i) whole = whole && away[2 * i] <= away[2 * i - 2] + 1e-5f;
+    CHECK(whole);
+    play(v), mixer::stop(v), mixer::mix_for_test(mixed.data(), 512), mixer::resume(v), mixer::mix_for_test(mixed.data(), 1024);
+    CHECK(mixed[2 * 900] == 0.5f);
+    mixer::set_soft_ends(false);
+    mixer::end(v), mixer::take_ended();
+    mixer::mix_for_test(mixed.data(), 256);
+
+    // A film's ring: what was written is heard once, and not again when the program is held up.
+    std::vector<int16_t> ring(1024, 8192);
+    mixer::set_ring(v, reinterpret_cast<const uint8_t*>(ring.data()), 2048, 1, 16);
+    mixer::set_rate(v, 48000), mixer::set_gains(v, 1, 1), mixer::set_loops(v, 0);
+    mixer::ring_written(v, 0, 1024);
+    mixer::resume(v);
+    mixer::mix_for_test(mixed.data(), 512);
+    CHECK(mixed[2 * 400] == 0.25f);
+    mixer::ring_written(v, 0, 256);  // (of the next round)
+    mixer::mix_for_test(mixed.data(), 1536);
+    CHECK(mixed[2 * 700] == 0.25f && mixed[2 * 800] == 0 && mixed[2 * 1500] == 0);
+    mixer::ring_written(v, 0, 1024);
+    mixer::mix_for_test(mixed.data(), 256);
+    CHECK(mixed[2 * 200] == 0.25f);
+    mixer::end(v), mixer::take_ended();
+    mixer::mix_for_test(mixed.data(), 256);
+
+    // A 22 kHz sound of 9 kHz comes out as loud as it is, with next to nothing of its mirror image at 13.05 kHz.
+    std::vector<int16_t> high(8000);
+    for (size_t i = 0; i < high.size(); ++i) high[i] = int16_t(std::lround(16384 * std::sin(2 * 3.14159265358979 * 9000 / 22050 * double(i))));
+    mixer::set_sound(v, mixer::read_wav(wav_file(high), &why));
+    mixer::set_rate(v, 22050), mixer::set_loops(v, 1), mixer::start(v);
+    mixer::mix_for_test(mixed.data(), 5888);
+    const auto level_at = [&](double hz) {
+        double re = 0, im = 0;
+        for (size_t i = 0; i < 4800; ++i) {
+            const double a = 2 * 3.14159265358979 * hz * double(i) / 48000;
+            re += mixed[2 * (i + 1000)] * std::cos(a), im += mixed[2 * (i + 1000)] * std::sin(a);
+        }
+        return std::sqrt(re * re + im * im) / 2400;
+    };
+    CHECK(level_at(9000) > 0.44 && level_at(9000) < 0.56 && level_at(13050) < 0.001);
+    mixer::end(v), mixer::take_ended();
+    mixer::mix_for_test(mixed.data(), 256);
+
+    // Loud moments go down as a whole, before they come; the rest is as it was, 63 frames later.
+    audio::Limiter limiter;
+    std::vector<float> loud(2 * 4800);
+    for (size_t i = 0; i < 4800; ++i) loud[2 * i] = i < 2000 ? 0.5f : i < 2100 ? 2.0f : 0.25f, loud[2 * i + 1] = loud[2 * i] / 2;
+    limiter.process(loud.data(), 4800);
+    bool within = true, steady = true;
+    for (size_t i = 0; i < 4800; ++i) {
+        within = within && std::abs(loud[2 * i]) <= 1.0f && loud[2 * i + 1] == loud[2 * i] / 2;
+        if (i > 63 && i < 1999) steady = steady && loud[2 * i] == 0.5f;
+    }
+    CHECK(within && steady && loud[2 * 2100] > 0.95f);
+
+    // What sound editors write today: 24 bits, and "extensible" floats; and a stereo sound for a place in the world.
+    const auto wide = [](uint32_t tag, uint32_t bits, uint32_t sub, std::initializer_list<uint8_t> data) {
+        std::vector<uint8_t> f = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 40, 0, 0, 0};
+        const auto word = [&f](uint32_t w) { f.push_back(uint8_t(w)), f.push_back(uint8_t(w >> 8)); };
+        word(tag), word(2), word(48000), word(0), word(0), word(0), word(bits / 4), word(bits), word(22), word(bits), word(3), word(0), word(sub);
+        f.resize(20 + 40);
+        for (const char ch : {'d', 'a', 't', 'a'}) f.push_back(uint8_t(ch));
+        word(uint32_t(data.size())), word(0);
+        f.insert(f.end(), data);
+        return f;
+    };
+    const auto deep = mixer::read_wav(wide(1, 24, 0, {0, 0, 0x40, 0, 0, 0xC0}), &why);
+    CHECK(deep && deep->frames == 1 && deep->bits == 16 && deep->bytes == (std::vector<uint8_t>{0, 0x40, 0, 0xC0}));
+    const auto floats = mixer::read_wav(wide(0xFFFE, 32, 3, {0, 0, 0, 0x3F, 0, 0, 0, 0}), &why);
+    CHECK(floats && floats->frames == 1 && floats->bytes == (std::vector<uint8_t>{0, 0x40, 0, 0}));
+    if (floats) {
+        const auto one = mixer::as_mono_pcm(floats);
+        CHECK(one->channels == 1 && one->frames == 1 && one->bytes == (std::vector<uint8_t>{0, 0x20}));
+    }
+
     // IMA ADPCM, worked out by hand: the steps 7, 16, 34, 73 and 157 and what they come to.
     std::vector<uint8_t> blocks = {'R', 'I', 'F', 'F', 72, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 20, 0, 0, 0,
                                    17,  0,   1,   0,   0x22, 0x56, 0, 0, 0x22, 0x2B, 0, 0, 8, 0, 4, 0, 2, 0, 9, 0,
@@ -1080,6 +1221,155 @@ void test_mixer() {
     for (int i = 0; i < 6; ++i) CHECK(samples[2 * i] == kFirst[i] && samples[2 * i + 1] == kFirst[i]);
     CHECK(samples[2 * 9] == 100 && samples[2 * 10] == 111);
     mixer::remove_voice(v);
+}
+
+// A FLAC file FFmpeg made, in blocks of 576: what went into it comes out, to the bit. And a sound mixed as loud as another.
+constexpr uint8_t kFlacFile[] = {
+    102, 76, 97, 67, 128, 0, 0, 34, 2, 64, 2, 64, 0, 2, 133, 0, 4, 37, 7, 208, 2, 240, 0, 0,
+    5, 220, 103, 43, 168, 189, 31, 178, 10, 110, 204, 248, 93, 168, 46, 99, 163, 16, 255, 248, 40, 152, 0, 209,
+    71, 130, 238, 3, 74, 131, 167, 4, 3, 243, 18, 162, 227, 8, 18, 119, 249, 204, 84, 105, 166, 154, 113, 199,
+    28, 121, 231, 158, 120, 131, 96, 193, 131, 22, 44, 88, 177, 100, 200, 0, 107, 31, 144, 98, 195, 135, 22, 41,
+    238, 255, 255, 250, 82, 148, 173, 107, 90, 218, 214, 154, 0, 110, 19, 83, 175, 90, 181, 106, 229, 203, 151, 47,
+    94, 189, 122, 246, 6, 193, 131, 6, 44, 88, 177, 98, 201, 144, 0, 134, 36, 109, 147, 14, 28, 88, 167, 187,
+    255, 255, 233, 74, 82, 181, 173, 107, 107, 90, 104, 1, 24, 175, 235, 21, 171, 86, 174, 92, 185, 114, 245, 235,
+    215, 175, 96, 84, 8, 16, 34, 68, 137, 18, 36, 137, 0, 0, 14, 195, 78, 237, 142, 57, 101, 61, 223, 255,
+    255, 74, 82, 149, 173, 107, 91, 90, 211, 64, 23, 152, 244, 100, 181, 106, 213, 203, 151, 46, 92, 189, 122, 245,
+    236, 10, 129, 2, 4, 72, 145, 34, 68, 145, 32, 0, 3, 51, 233, 241, 142, 57, 101, 61, 221, 255, 255, 74,
+    82, 149, 173, 107, 91, 90, 182, 128, 0, 54, 91, 162, 142, 186, 235, 207, 60, 243, 207, 190, 251, 228, 10, 129,
+    2, 4, 72, 145, 34, 68, 145, 32, 0, 5, 106, 172, 214, 56, 229, 148, 247, 119, 255, 253, 41, 74, 86, 181,
+    173, 109, 106, 218, 0, 1, 117, 16, 44, 235, 174, 188, 243, 207, 60, 251, 239, 190, 64, 168, 16, 32, 64, 137,
+    18, 36, 73, 18, 0, 0, 142, 191, 185, 142, 57, 101, 61, 221, 255, 255, 74, 82, 148, 173, 107, 91, 90, 182,
+    128, 0, 153, 230, 44, 58, 235, 175, 60, 243, 207, 62, 251, 239, 144, 42, 4, 8, 16, 34, 68, 137, 18, 68,
+    128, 0, 236, 133, 151, 113, 199, 44, 167, 187, 191, 255, 233, 74, 82, 149, 173, 107, 107, 86, 208, 0, 124, 50,
+    74, 211, 174, 186, 243, 207, 60, 243, 239, 190, 249, 2, 160, 64, 129, 2, 36, 72, 145, 36, 72, 0, 25, 141,
+    73, 63, 142, 57, 101, 61, 221, 255, 255, 74, 82, 148, 173, 107, 91, 90, 182, 128, 6, 192, 153, 203, 142, 186,
+    235, 207, 60, 243, 207, 190, 251, 228, 10, 129, 2, 4, 8, 145, 34, 68, 145, 32, 0, 172, 21, 156, 35, 142,
+    57, 101, 61, 221, 255, 255, 74, 82, 148, 173, 107, 91, 90, 182, 128, 11, 128, 240, 173, 231, 93, 117, 231, 158,
+    121, 231, 223, 125, 242, 5, 64, 129, 2, 4, 72, 145, 34, 72, 144, 0, 140, 15, 197, 137, 227, 142, 89, 79,
+    119, 127, 255, 210, 148, 165, 43, 90, 214, 214, 173, 160, 4, 192, 25, 31, 144, 117, 215, 94, 121, 231, 158, 125,
+    247, 223, 32, 84, 8, 16, 32, 68, 137, 18, 36, 137, 0, 59, 0, 212, 124, 174, 56, 229, 149, 31, 232, 147,
+    214, 239, 185, 111, 137, 252, 196, 136, 249, 1, 5, 3, 125, 139, 21, 33, 75, 107, 200, 40, 195, 79, 16, 40,
+    96, 211, 110, 229, 211, 199, 175, 200, 72, 137, 9, 128, 4, 17, 251, 254, 44, 87, 174, 88, 51, 10, 114, 145,
+    149, 59, 235, 121, 38, 158, 44, 120, 75, 101, 0, 41, 31, 215, 35, 68, 141, 42, 117, 10, 149, 173, 94, 193,
+    147, 70, 166, 221, 195, 167, 143, 95, 144, 145, 18, 18, 128, 22, 68, 205, 119, 49, 94, 185, 96, 204, 41, 204,
+    70, 84, 239, 173, 164, 154, 120, 177, 225, 45, 148, 1, 168, 150, 145, 50, 36, 105, 83, 168, 84, 173, 106, 246,
+    12, 154, 53, 54, 238, 29, 60, 122, 252, 132, 136, 144, 148, 1, 196, 177, 102, 182, 43, 215, 44, 25, 133, 57,
+    136, 202, 157, 245, 180, 147, 79, 22, 60, 37, 82, 128, 0, 18, 28, 182, 202, 73, 170, 179, 13, 54, 235, 228,
+    9, 19, 42, 109, 220, 58, 120, 245, 249, 1, 17, 33, 40, 2, 75, 52, 90, 24, 175, 92, 176, 103, 20, 230,
+    35, 42, 111, 214, 210, 77, 60, 88, 208, 149, 74, 0, 1, 226, 84, 92, 69, 53, 86, 97, 166, 221, 120, 129,
+    34, 101, 77, 187, 135, 78, 222, 191, 32, 34, 36, 37, 0, 195, 202, 100, 172, 88, 46, 88, 51, 138, 115, 17,
+    213, 55, 235, 105, 37, 158, 44, 104, 74, 165, 0, 1, 165, 152, 125, 20, 213, 89, 134, 155, 117, 226, 4, 137,
+    149, 54, 238, 29, 59, 122, 252, 128, 136, 144, 148, 7, 152, 24, 34, 98, 193, 114, 193, 156, 83, 152, 142, 169,
+    191, 91, 73, 44, 241, 99, 66, 85, 40, 0, 22, 62, 141, 36, 83, 85, 102, 25, 109, 215, 136, 18, 38, 84,
+    219, 56, 116, 237, 235, 242, 2, 34, 50, 80, 20, 121, 242, 131, 139, 5, 203, 6, 113, 68, 49, 29, 83, 126,
+    150, 146, 89, 226, 198, 132, 170, 48, 0, 72, 50, 213, 84, 83, 81, 102, 25, 109, 215, 136, 17, 38, 84, 219,
+    56, 116, 237, 235, 226, 2, 34, 50, 80, 52, 178, 163, 71, 197, 130, 229, 163, 56, 162, 24, 142, 168, 191, 75,
+    73, 44, 241, 35, 66, 85, 24, 0, 240, 18, 41, 97, 20, 212, 89, 134, 91, 113, 226, 4, 73, 149, 54, 206,
+    29, 59, 122, 248, 128, 136, 140, 148, 8, 37, 117, 137, 185, 48, 92, 180, 103, 20, 67, 21, 213, 23, 233, 105,
+    37, 158, 36, 104, 74, 163, 0, 52, 3, 135, 173, 162, 154, 139, 48, 203, 110, 60, 64, 137, 50, 166, 217, 195,
+    151, 111, 95, 16, 17, 17, 146, 130, 216, 150, 217, 79, 38, 11, 150, 140, 226, 136, 98, 186, 162, 253, 45, 121,
+    103, 137, 26, 18, 168, 192, 22, 0, 84, 94, 242, 41, 168, 178, 236, 182, 227, 196, 8, 147, 40, 109, 156, 57,
+    118, 245, 241, 1, 9, 25, 40, 115, 31, 95, 172, 228, 193, 114, 208, 108, 36, 255, 248, 40, 152, 1, 214, 71,
+    137, 166, 9, 73, 136, 237, 8, 144, 243, 16, 191, 107, 223, 5, 61, 255, 252, 83, 90, 214, 214, 181, 175, 123,
+    222, 73, 36, 181, 48, 176, 4, 140, 248, 48, 98, 197, 139, 22, 76, 153, 50, 102, 205, 155, 66, 168, 80, 161,
+    82, 165, 74, 150, 44, 88, 2, 176, 0, 140, 146, 89, 231, 158, 115, 74, 82, 149, 173, 109, 107, 90, 247, 189,
+    228, 146, 75, 83, 28, 0, 233, 183, 6, 12, 88, 177, 98, 201, 147, 38, 76, 217, 179, 104, 85, 10, 20, 42,
+    84, 169, 82, 197, 139, 0, 140, 0, 23, 150, 75, 60, 243, 206, 105, 74, 82, 181, 173, 173, 107, 94, 247, 188,
+    146, 73, 106, 34, 64, 12, 29, 112, 96, 197, 139, 22, 44, 153, 50, 100, 205, 155, 54, 102, 209, 163, 70, 173,
+    90, 181, 108, 217, 176, 182, 2, 218, 148, 88, 241, 227, 199, 52, 165, 41, 90, 214, 182, 181, 175, 123, 222, 73,
+    36, 181, 19, 0, 4, 207, 120, 48, 96, 197, 139, 22, 76, 153, 50, 102, 205, 155, 51, 104, 209, 163, 86, 173,
+    90, 182, 108, 216, 230, 1, 29, 98, 44, 88, 241, 227, 154, 82, 148, 173, 107, 91, 90, 215, 189, 239, 36, 146,
+    90, 139, 192, 7, 100, 28, 24, 48, 98, 197, 139, 38, 76, 153, 51, 102, 205, 153, 180, 104, 209, 171, 86, 173,
+    91, 54, 108, 75, 0, 230, 193, 22, 44, 120, 241, 205, 41, 74, 86, 181, 173, 173, 107, 222, 247, 146, 73, 45,
+    69, 64, 1, 137, 39, 6, 12, 24, 177, 98, 201, 147, 38, 76, 217, 179, 102, 109, 26, 52, 106, 213, 171, 86,
+    205, 155, 49, 128, 47, 179, 69, 139, 30, 60, 115, 74, 82, 149, 173, 107, 107, 90, 247, 189, 228, 146, 75, 81,
+    208, 0, 78, 79, 193, 131, 6, 44, 88, 178, 100, 201, 147, 54, 108, 217, 155, 70, 141, 26, 181, 106, 213, 179,
+    102, 200, 128, 4, 150, 200, 177, 99, 199, 142, 105, 74, 82, 181, 173, 109, 107, 94, 247, 188, 146, 73, 106, 48,
+    0, 15, 74, 184, 48, 96, 197, 139, 22, 76, 153, 50, 102, 205, 155, 51, 104, 209, 163, 70, 173, 90, 182, 108,
+    217, 176, 0, 234, 229, 22, 44, 120, 241, 205, 41, 74, 86, 181, 173, 173, 107, 222, 247, 146, 73, 45, 70, 152,
+    1, 241, 14, 230, 12, 24, 177, 98, 201, 147, 38, 76, 217, 179, 102, 109, 26, 52, 104, 213, 171, 86, 205, 155,
+    54, 0, 19, 82, 32, 69, 143, 30, 57, 165, 41, 74, 214, 181, 181, 173, 107, 222, 242, 73, 37, 168, 211, 0,
+    42, 87, 173, 131, 6, 44, 88, 177, 100, 201, 147, 54, 108, 217, 149, 66, 133, 10, 21, 42, 84, 177, 98, 197,
+    128, 0, 2, 95, 38, 150, 121, 231, 63, 74, 82, 181, 173, 109, 107, 90, 247, 188, 146, 73, 92, 115, 0, 0,
+    22, 105, 130, 4, 8, 145, 34, 68, 145, 34, 68, 201, 147, 38, 71, 135, 148, 13, 182, 24, 136, 43, 79, 49,
+    5, 198, 200, 80, 109, 95, 203, 197, 76, 82, 81, 174, 122, 138, 172, 186, 68, 153, 117, 86, 3, 192, 1, 178,
+    93, 164, 162, 204, 52, 219, 175, 145, 38, 84, 185, 147, 118, 245, 241, 1, 17, 33, 49, 65, 81, 96, 246, 11,
+    234, 149, 52, 100, 193, 113, 24, 81, 14, 98, 210, 141, 115, 212, 85, 101, 215, 201, 151, 85, 96, 104, 0, 8,
+    21, 241, 37, 22, 97, 150, 221, 124, 137, 50, 165, 204, 155, 183, 143, 136, 8, 137, 9, 138, 10, 139, 5, 80,
+    36, 173, 82, 209, 147, 5, 196, 97, 68, 57, 171, 74, 53, 207, 81, 85, 150, 223, 38, 93, 85, 130, 192, 0,
+    42, 99, 212, 148, 89, 118, 91, 117, 242, 36, 202, 151, 50, 110, 158, 62, 32, 34, 36, 38, 40, 42, 43, 54,
+    129, 205, 138, 134, 140, 152, 46, 35, 10, 33, 237, 90, 81, 174, 122, 138, 171, 182, 249, 50, 234, 172, 36, 0,
+    1, 163, 159, 36, 162, 171, 178, 219, 175, 145, 38, 84, 185, 131, 116, 241, 241, 1, 17, 33, 49, 65, 73, 89,
+    20, 5, 214, 137, 218, 50, 96, 184, 140, 40, 151, 181, 105, 70, 185, 234, 41, 174, 219, 228, 203, 170, 179, 192,
+    0, 15, 159, 253, 36, 213, 93, 150, 221, 124, 137, 50, 165, 140, 27, 167, 143, 136, 8, 137, 9, 137, 202, 74,
+    215, 64, 35, 183, 76, 209, 147, 5, 196, 97, 100, 189, 171, 74, 53, 207, 126, 154, 237, 190, 76, 186, 171, 104,
+    0, 0, 80, 74, 130, 41, 170, 187, 45, 186, 249, 18, 101, 11, 24, 55, 79, 31, 16, 17, 18, 18, 147, 148,
+    149, 165, 0, 113, 118, 149, 163, 38, 11, 136, 210, 201, 123, 86, 148, 107, 157, 253, 53, 219, 124, 153, 117, 87,
+    96, 0, 0, 200, 181, 20, 83, 85, 118, 91, 117, 242, 36, 138, 22, 48, 110, 158, 62, 32, 34, 35, 37, 39,
+    41, 43, 114, 0, 91, 124, 145, 163, 38, 11, 200, 210, 201, 123, 86, 148, 107, 125, 253, 53, 219, 124, 153, 118,
+    215, 100, 0, 184, 167, 146, 20, 105, 83, 169, 86, 181, 123, 6, 77, 27, 56, 55, 79, 31, 16, 16, 145, 146,
+    147, 148, 149, 150, 128, 8, 164, 40, 218, 50, 98, 188, 141, 44, 151, 181, 105, 70, 119, 223, 211, 93, 183, 201,
+    151, 109, 59, 64, 11, 200, 56, 162, 70, 149, 58, 149, 107, 87, 48, 100, 209, 179, 131, 116, 241, 243, 242, 18,
+    50, 82, 114, 146, 178, 208, 2, 234, 196, 236, 217, 177, 94, 70, 150, 75, 218, 180, 161, 59, 239, 233, 174, 219,
+    228, 202, 170, 149, 160, 0, 3, 109, 250, 154, 106, 174, 203, 110, 60, 64, 145, 66, 198, 13, 211, 199, 175, 200,
+    72, 201, 73, 202, 74, 203, 64, 29, 119, 84, 201, 155, 21, 228, 105, 100, 189, 171, 82, 19, 190, 254, 154, 237,
+    190, 68, 170, 169, 90, 0, 0, 93, 150, 147, 77, 85, 217, 105, 199, 136, 18, 40, 88, 192, 122, 233, 255, 248,
+    120, 152, 2, 1, 91, 16, 71, 137, 6, 9, 98, 137, 191, 10, 27, 243, 20, 30, 219, 251, 29, 13, 244, 240,
+    5, 68, 137, 18, 36, 137, 18, 0, 0, 19, 128, 177, 46, 113, 65, 4, 16, 195, 12, 49, 199, 28, 114, 203,
+    44, 243, 207, 61, 52, 211, 72, 0, 1, 96, 51, 96, 195, 142, 58, 235, 175, 60, 243, 207, 190, 251, 228, 8,
+    16, 34, 68, 137, 18, 68, 137, 0, 0, 63, 6, 19, 243, 20, 16, 65, 12, 48, 195, 28, 113, 199, 44, 178,
+    207, 60, 243, 211, 77, 52, 128, 0, 36, 27, 228, 219, 142, 58, 235, 175, 60, 243, 207, 190, 251, 228, 8, 16,
+    32, 68, 137, 18, 68, 137, 0, 0, 110, 52, 219, 248, 160, 130, 8, 97, 134, 24, 227, 142, 57, 101, 150, 121,
+    231, 158, 154, 105, 164, 0, 7, 142, 233, 125, 199, 29, 117, 215, 158, 121, 231, 223, 125, 242, 4, 8, 16, 34,
+    68, 137, 34, 68, 128, 0, 94, 217, 146, 120, 160, 130, 8, 97, 134, 24, 227, 142, 57, 101, 150, 89, 231, 158,
+    154, 105, 164, 0, 13, 34, 78, 73, 199, 29, 117, 215, 94, 121, 231, 223, 125, 242, 4, 8, 16, 34, 68, 137,
+    34, 68, 128, 0, 158, 83, 5, 177, 65, 4, 16, 67, 12, 49, 199, 28, 114, 203, 44, 179, 207, 61, 52, 211,
+    72, 0, 44, 124, 74, 89, 199, 29, 117, 215, 94, 121, 231, 223, 125, 242, 4, 8, 16, 34, 68, 137, 34, 68,
+    128, 3, 242, 17, 115, 88, 160, 130, 8, 33, 134, 24, 227, 142, 57, 101, 150, 89, 231, 158, 154, 105, 164, 0,
+    36, 29, 8, 76, 184, 227, 174, 186, 235, 207, 60, 251, 239, 190, 64, 129, 2, 4, 72, 145, 36, 72, 144, 0,
+    220, 126, 21, 59, 138, 8, 32, 130, 24, 97, 141, 30, 25, 80, 56, 104, 124, 97, 15, 252, 196, 209, 23, 173,
+    6, 249, 124, 178, 1, 89, 54, 112, 241, 241, 17, 32, 0, 2, 80, 46, 75, 55, 157, 113, 166, 87, 89, 68,
+    209, 65, 12, 179, 215, 110, 57, 239, 207, 127, 161, 0, 0, 100, 24, 186, 250, 74, 42, 179, 12, 182, 227, 207,
+    145, 36, 76, 169, 99, 6, 77, 156, 60, 124, 64, 72, 0, 3, 208, 218, 184, 126, 235, 141, 50, 186, 202, 38,
+    146, 8, 101, 158, 187, 113, 207, 94, 123, 253, 8, 0, 5, 70, 232, 19, 73, 69, 86, 97, 150, 220, 121, 242,
+    36, 137, 149, 44, 96, 201, 179, 135, 143, 136, 9, 0, 0, 212, 251, 10, 126, 235, 141, 50, 186, 202, 38, 146,
+    8, 101, 158, 187, 113, 207, 94, 123, 253, 8, 0, 8, 191, 145, 116, 147, 85, 102, 25, 109, 199, 159, 32, 72,
+    153, 82, 198, 12, 155, 56, 116, 248, 128, 144, 0, 22, 166, 85, 143, 221, 113, 166, 87, 89, 84, 210, 65, 12,
+    179, 215, 109, 249, 235, 207, 127, 161, 0, 7, 92, 106, 218, 73, 170, 179, 12, 182, 227, 175, 144, 36, 76, 169,
+    99, 6, 77, 28, 58, 124, 64, 72, 0, 18, 230, 73, 207, 221, 113, 166, 88, 89, 84, 210, 65, 12, 179, 211,
+    109, 249, 235, 207, 127, 161, 0, 13, 12, 23, 190, 146, 106, 172, 195, 45, 184, 235, 228, 9, 19, 42, 88, 193,
+    147, 71, 14, 159, 16, 18, 0, 30, 149, 136, 16, 253, 215, 26, 101, 133, 149, 77, 36, 16, 203, 61, 54, 223,
+    158, 188, 247, 250, 16, 1, 96, 84, 86, 77, 36, 213, 89, 134, 90, 113, 215, 200, 18, 38, 84, 177, 115, 38,
+    142, 29, 62, 32, 36, 0, 106, 17, 142, 148, 253, 215, 27, 101, 133, 149, 76, 192, 42,
+};
+void test_flac() {
+    namespace mixer = win::mixer;
+    std::string why;
+    const auto sound = mixer::read_sound(kFlacFile, &why);
+    CHECK(sound && sound->flac && sound->channels == 2 && sound->rate == 32000 && sound->frames == 1500);
+    if (!sound) return;
+    std::vector<int16_t> all(3000);
+    mixer::decode(*sound, 0, 1500, all.data());
+    bool same = true;
+    for (int n = 0; n < 1500; ++n) {
+        const int t = n * 37 % 2000, v = (t < 1000 ? t : 2000 - t) * 20;
+        same = same && all[size_t(2 * n)] == v && all[size_t(2 * n + 1)] == v / 2 - 3000;
+    }
+    CHECK(same);
+    std::vector<uint8_t> bad(std::begin(kFlacFile), std::end(kFlacFile));
+    for (size_t i = 60; i < bad.size(); i += 41) bad[i] = uint8_t(bad[i] * 7 + i);
+    bad.resize(bad.size() - 30);
+    if (const auto s = mixer::read_sound(bad, &why); s && s->frames) mixer::decode(*s, 0, s->frames, all.data());
+
+    auto quiet = std::make_shared<mixer::Sound>(), loud = std::make_shared<mixer::Sound>();
+    for (int n = 0; n < 4000; ++n) {
+        const int v = n & 32 ? 1000 : -1000;
+        for (const int w : {v, v >> 8}) quiet->bytes.push_back(uint8_t(w));
+        for (const int w : {4 * v, (4 * v) >> 8}) loud->bytes.push_back(uint8_t(w));
+    }
+    quiet->frames = loud->frames = 4000;
+    mixer::as_loud_as(loud, *quiet);
+    CHECK(loud->level > 0.249f && loud->level < 0.251f && quiet->level == 1);
 }
 
 // MP3 files against what FFmpeg makes of them; and one decoded from the middle against the whole.
@@ -1235,9 +1525,13 @@ void test_saves() {
     std::FILE* const held = open_file(written, "r+b");
     CHECK(held && _locking(_fileno(held), _LK_NBLCK, 100) == 0);
     crt("fwrite", {text("the third one"), 1, 13, third});
-    CHECK(int32_t(crt("fclose", {third})) == -1);
+    // (It stays in memory: the game hears of no failure, and it is written once it can be.)
+    CHECK(int32_t(crt("fclose", {third})) == 0);
+    platform::file_writes().wait();
     if (held) std::fclose(held);
-    CHECK(std::filesystem::file_size(save) == 10);
+    CHECK(std::filesystem::file_size(save) == 10 && platform::saves::take_notes().size() == 1);
+    win::finish();
+    CHECK(std::filesystem::file_size(save) == 13);
 #endif
     platform::saves::take_notes();
     // One that is damaged isn't there to read, but is to write over.
@@ -1250,19 +1544,40 @@ void test_saves() {
         std::ofstream out(save, std::ios::binary);
         out << std::string("\x0F\0\0\0Anne|(x)|a|1660", 19) << std::string(1'000'000, '\1');
     }
-    // The disk full part way through the next: refused by its name, the one there whole, and the player told.
+    // The disk full part way through the next: the one there whole, the player told, and the new one written once there
+    // is room.
     const auto whole = std::filesystem::file_size(save);
     platform::leave_room(1000);
     const uint32_t cut = open(0x40000000u, 2), block = room(4096), done = room(4);
     CHECK(cut != 0xFFFFFFFFu);
     CHECK(k32("WriteFile", {cut, block, 600, done, 0}) == 1 && ld32(g_c, done) == 600);
-    CHECK(k32("WriteFile", {cut, block, 4096, done, 0}) == 0 && k32("GetLastError", {}) == 112);
+    CHECK(k32("WriteFile", {cut, block, 4096, done, 0}) == 1 && ld32(g_c, done) == 4096);
     k32("CloseHandle", {cut});
-    platform::leave_room({});
+    win::finish();
     CHECK(std::filesystem::file_size(save) == whole && platform::saves::take_notes().size() == 1);
+    std::string earlier;
+    CHECK(platform::read_file(save, earlier));
+    platform::leave_room({});
+    win::finish();
+    CHECK(std::filesystem::file_size(save) == 4696 && platform::saves::take_notes().size() == 1);
+    CHECK(platform::atomic_write(save, earlier));
     size_t beside = 0;
     for (const auto& e : std::filesystem::directory_iterator(folder)) beside += e.is_regular_file();
     CHECK(beside == 1);
+    // Names the game's letters don't have, and a Mac's file beside a save.
+    for (const char8_t* name : {u8"\u0391\u03B2.pirates_savegame", u8"\u0393\u03B4.pirates_savegame", u8"._one.pirates_savegame"})
+        CHECK(platform::atomic_write(folder / std::filesystem::path(name), earlier));
+    const uint32_t data = room(320);
+    const uint32_t search = k32("FindFirstFileA", {text("C:\\My Documents\\My Games\\Pirates\\Game\\*.pirates_savegame"), data});
+    std::vector<std::string> names;
+    do names.emplace_back(reinterpret_cast<const char*>(g_c.mem) + data + 44);
+    while (k32("FindNextFileA", {search, data}));
+    k32("FindClose", {search});
+    std::ranges::sort(names);
+    CHECK(names == (std::vector<std::string>{"__.pirates_savegame", "__~2.pirates_savegame", "one.pirates_savegame"}));
+    const uint32_t greek = k32("CreateFileA", {text("C:\\My Documents\\My Games\\Pirates\\Game\\__.pirates_savegame"), 0x80000000u, 1, 0, 3, 0x80, 0});
+    CHECK(greek != 0xFFFFFFFFu);
+    k32("CloseHandle", {greek});
     const uint32_t good = open(0x80000000u, 3);
     CHECK(good != 0xFFFFFFFFu);
     k32("CloseHandle", {good});
@@ -1357,6 +1672,10 @@ int main(int argc, char** argv) {
         std::fwrite(tone.data(), 1, tone.size(), f);
         std::fclose(f);
     }
+    if (std::FILE* f = open_file(g_folder / "game" / "Assets" / "long.wav", "wb")) {
+        const std::vector<uint8_t> file = wav_file(std::vector<int16_t>(48000 * 12, 1000));
+        std::fwrite(file.data(), 1, file.size(), f), std::fclose(f);
+    }
     if (std::FILE* f = open_file(g_folder / "game" / "Assets" / "song.mp3", "wb"))
         std::fwrite(kMonoFile, 1, sizeof kMonoFile, f), std::fclose(f);
     if (std::FILE* f = open_file(g_folder / "game" / "Assets" / "hello.txt", "wb"))
@@ -1375,6 +1694,7 @@ int main(int argc, char** argv) {
         std::fclose(f);
     } else if (naps) {
         test_naps();
+        test_try_out();
     } else {
         test_pages();
         test_mapped_files();
@@ -1398,6 +1718,7 @@ int main(int argc, char** argv) {
         test_system();
         test_mixer();
         test_mp3();
+    test_flac();
         test_recording();
         test_player_settings();
     }

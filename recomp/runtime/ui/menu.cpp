@@ -1986,8 +1986,9 @@ void Menu::game_page() {
     if (!touch_device_) resets(&platform::Settings::pause_asleep);
     ImGui::SeparatorText("Sound and language");
     int volume = int(s_.volume);
-    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = uint32_t(volume), changed();
+    if (ImGui::SliderInt("Volume", &volume, 0, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = uint32_t(volume), changed();
     resets(&platform::Settings::volume);
+    if (volume > 100) dim("(above 100: louder than the game, for quiet speakers)");
     mute_settings();
 #if !defined(QILIN_MENU_HANDHELD)
     if (ImGui::Checkbox("Mute when another window has the focus", &s_.mute_unfocused)) changed();
@@ -1996,8 +1997,14 @@ void Menu::game_page() {
     if (!note_.empty()) warn(note_);
     if (ImGui::Checkbox("Night mode (quiet sounds louder, loud ones quieter)", &s_.night_mode)) changed();
     resets(&platform::Settings::night_mode);
+    if (ImGui::Checkbox("Music fades out when the scene changes", &s_.soft_music)) changed();
+    resets(&platform::Settings::soft_music);
+    if (ImGui::Checkbox("Music goes on where it was left", &s_.music_goes_on)) changed();
+    resets(&platform::Settings::music_goes_on);
     if (ImGui::Checkbox("Mono (both sides the same)", &s_.mono)) changed();
     resets(&platform::Settings::mono);
+    if (!s_.mono && ImGui::Checkbox("For headphones (a little of each side in the other ear)", &s_.headphones)) changed();
+    if (!s_.mono) resets(&platform::Settings::headphones);
     int balance = s_.balance;
     if (ImGui::SliderInt("Balance", &balance, -100, 100, balance < 0 ? "%d (left)" : balance > 0 ? "%d (right)" : "%d", ImGuiSliderFlags_AlwaysClamp))
         s_.balance = balance, changed();
@@ -2010,6 +2017,9 @@ void Menu::game_page() {
 #else
     dim("(less is closer to the picture; too little for the computer makes gaps)");
 #endif
+    int films = int(s_.film_delay);
+    if (ImGui::SliderInt("Films wait for the sound", &films, 0, 500, "%d ms", ImGuiSliderFlags_AlwaysClamp)) s_.film_delay = uint32_t(films), changed();
+    dim("(for a wireless headset or a television whose sound comes late)");
     // The playback device: the system's default (followed when it changes:
     // a controller with a headset socket, a streaming app or a monitor can
     // take the default over while the game runs), or one by name.

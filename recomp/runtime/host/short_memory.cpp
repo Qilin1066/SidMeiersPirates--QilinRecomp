@@ -5,6 +5,18 @@
 #include <cstdlib>
 #include <new>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace qilin::host {
 namespace {
 
@@ -70,6 +82,17 @@ bool take_short() {
         }
     }
     return g_short.load(std::memory_order_relaxed) && g_short.exchange(false);
+}
+
+uint64_t computer_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? uint64_t(m.ullTotalPhys) : 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? uint64_t(pages) * uint64_t(size) : 0;
+#endif
 }
 
 MayFail::MayFail() : was_(t_may_fail) { t_may_fail = true; }

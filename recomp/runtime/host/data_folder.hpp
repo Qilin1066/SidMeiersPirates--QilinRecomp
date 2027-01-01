@@ -19,6 +19,10 @@ bool claim_data_folder(const std::filesystem::path& data, bool box);
 // Saving will soon fail for want of room on the data folder's disk: a line for the menu's banner; "": there is enough.
 std::string little_space(const std::filesystem::path& data);
 
+// A file or folder the player dropped on the window: its saves (one by itself, a .zip with some, a folder) put beside the
+// ones there are, which stay as they are (another save of a name there is "<name> (2)"). What to tell the player.
+std::string take_in_dropped(const std::filesystem::path& data, const std::filesystem::path& from);
+
 // With the folder claimed and before the game runs: an earlier save asked for in the settings menu put back, and the
 // saves copied into save-backups if they have changed.
 void look_after_saves(const std::filesystem::path& data, bool box);

@@ -107,6 +107,8 @@ public:
     // For the sound log: frames queued for the device (-1 if unknown), and
     // the playback-rate trim.
     int queued_frames() const;
+    // How long what is pushed now takes to be heard, as far as the device says (ms); 0 without one.
+    uint32_t heard_after() const;
     float trim() const { return ratio_; }
     // Frames given to the device's queue so far, and frames dropped because
     // output was unavailable, its queue was full, or a catch-up was stale.

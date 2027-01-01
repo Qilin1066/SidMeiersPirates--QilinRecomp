@@ -2,10 +2,12 @@
 // a voice of the mixer's. The device and its primary buffer take what they are given and change nothing: the mix is
 // always 48 kHz stereo.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
 
+#include "clock.hpp"
 #include "miles.hpp"
 #include "miles_mixer.hpp"
 #include "strf.hpp"
@@ -117,7 +119,14 @@ void buffer_lock(rt::Context& c) {
     if (arg(c, 6)) st32(c, arg(c, 6), second);
     ret(c, 0, 32);
 }
-void buffer_unlock(rt::Context& c) { ret(c, 0, 20); }
+// Unlock(first, bytes, second, bytes): what has been written.
+void buffer_unlock(rt::Context& c) {
+    const Buffer& b = buffer(c);
+    for (const int part : {1, 3})
+        if (const uint32_t at = arg(c, part), bytes = arg(c, part + 1); at >= b.data && at - b.data < b.bytes && bytes)
+            mixer::ring_written(b.voice, (at - b.data) / b.frame_bytes(), std::min(bytes, b.bytes) / b.frame_bytes());
+    ret(c, 0, 20);
+}
 void buffer_play(rt::Context& c) {
     Buffer& b = buffer(c);
     b.looping = (arg(c, 3) & 1) != 0;
@@ -240,6 +249,29 @@ void done(rt::Context& c) {
     ret(c, 0, 4 * Arguments);
 }
 
+// Bink shows a picture by the clock, which it starts with the sound: but that is heard only once it has come through
+// what is queued for the device, 60 ms and more, and the lips were ahead of the voices. So its clock starts as much
+// later. (BinkWait(film): whether the next picture must wait.)
+uint32_t (*g_sound_delay)() = nullptr;
+std::atomic<uint32_t> g_film_delay{0};
+void film_wait(rt::Context& c) {
+    constexpr uint32_t kBegan = 0x280, kTracks = 0x300;  // in the film: its clock's start, 0 before; how many sounds
+    constexpr uint32_t kShown = 30, kMost = 600;         // what a picture takes to the screen; what the film can spare
+    const uint32_t film = arg(c, 0);
+    const uint32_t wait = call_guest(c, import_address("binkw32.dll", "_BinkWait@4"), {film});
+    static uint32_t of = 0, began = 0;
+    if (!clock::is_virtual() && film) {
+        const uint32_t now = ld32(c, film + kBegan);
+        if (now && ld32(c, film + kTracks) && (film != of || now != began)) {
+            const uint32_t late = (g_sound_delay ? g_sound_delay() : 0) + g_film_delay;
+            began = now + (late > kShown ? std::min(late - kShown, kMost) : 0);
+            st32(c, film + kBegan, began);
+        }
+        of = film;
+    }
+    ret(c, wait, 4);
+}
+
 void direct_sound_create(rt::Context& c) {
     if (!direct_sound_object(c)) stop(c, "no room for DirectSound");
     mixer::catch_up();
@@ -248,6 +280,9 @@ void direct_sound_create(rt::Context& c) {
 }
 
 }  // namespace
+
+void set_sound_delay(uint32_t (*milliseconds)()) { g_sound_delay = milliseconds; }
+void set_film_delay(uint32_t milliseconds) { g_film_delay = milliseconds; }
 
 uint32_t direct_sound_object(rt::Context& c) {
     static constexpr NativeMethod methods[] = {
@@ -276,6 +311,7 @@ void register_direct_sound();
 void register_direct_sound() {
     static constexpr Import imports[] = {{"DirectSoundCreate", direct_sound_create}};
     register_imports("dsound.dll", imports);
+    register_wrap("binkw32.dll", "_BinkWait@4", film_wait);
 }
 
 }  // namespace qilin::host::win

@@ -11,6 +11,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,7 @@
 #include "platform/game_input.hpp"
 #include "platform/input.hpp"
 #include "platform/file_store.hpp"
+#include "platform/file_worker.hpp"
 #include "platform/saves.hpp"
 #include "platform/phone.hpp"
 #include "platform/picture_rate.hpp"
@@ -135,6 +137,10 @@ void sound_settings(const platform::Settings& s) {
     win::mixer::set_volume(silent ? 0.0f : float(s.volume) / 100.0f);
     win::mixer::set_sides(s.mono, float(s.balance) / 100.0f);
     win::mixer::set_night_mode(s.night_mode);
+    win::mixer::set_headphones(s.headphones);
+    win::set_film_delay(s.film_delay);
+    win::mixer::set_soft_ends(s.soft_music);
+    win::set_music_goes_on(s.music_goes_on);
 }
 
 // A phone's screen follows the rate of the pictures shown, and is let go while the app isn't in front.
@@ -166,6 +172,10 @@ void apply_settings() {
     if (g->options.sound) {
         static std::string device = s.sound_device;
         if (std::exchange(device, s.sound_device) != s.sound_device) win::change_sound_device(s.sound_device.c_str());
+        // A change under the menu is heard at once: the game stands still there.
+        const auto heard = std::tuple(s.volume, s.balance, s.mono, s.headphones, s.muted);
+        static auto before = heard;
+        if (std::exchange(before, heard) != heard && g->in_menu && !s.muted) win::mixer::try_out();
     }
     if (!g->presenter) return;
     if (!g->window) return ui::apply_settings(s, g->hooks, *g->presenter, 0, 0, 60);
@@ -569,6 +579,8 @@ bool on_event(const SDL_Event& e) {
         win::post_active(g->focused);
         sound_settings(g->settings);
     }
+    if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && has_player())
+        platform::file_writes().post([data = g->options.data, from = native_path(e.drop.data)] { return take_in_dropped(data, from); });
     const bool taken = g->menu && g->menu->handle(e);
     // (Controllers are heard without the focus.)
     const bool pads = e.type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && e.type <= SDL_EVENT_GAMEPAD_TOUCHPAD_UP;
@@ -961,6 +973,7 @@ bool start_shell(const ShellOptions& options, std::string* why) {
             win::set_desktop_size(g->desktop);
         }
     }
+    platform::AudioOut::set_cushion(g->settings.sound_latency);  // (before the device opens)
     if (options.sound) win::use_sound_device(g->settings.sound_device.c_str());
     win::set_window_hooks(hooks);
     apply_settings();

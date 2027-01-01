@@ -379,8 +379,10 @@ void default_game(Settings& s) {
     s.muted = d.muted;
     s.mute_key = d.mute_key, s.mute_button = d.mute_button;
     s.night_mode = d.night_mode;
+    s.soft_music = d.soft_music, s.music_goes_on = d.music_goes_on;
     s.mute_unfocused = d.mute_unfocused;
     s.mono = d.mono;
+    s.headphones = d.headphones, s.film_delay = d.film_delay;
     s.balance = d.balance;
     s.sound_latency = d.sound_latency;
     s.sound_device = d.sound_device;
@@ -657,7 +659,7 @@ std::string settings_text(const Settings& s) {
         o << "pad_" << control_name(Control(c)) << " = " << pad_input_name(s.pad[c]) << "\n";
     kept("controls");
     o << "\n[sound]\n"
-         "# 0-100.\n"
+         "# 0-200; above 100: louder than the game.\n"
          "volume = " << s.volume << "\n"
          "# on: no sound at all; the volume stays as it is.\n"
          "muted = " << on(s.muted) << "\n"
@@ -668,10 +670,19 @@ std::string settings_text(const Settings& s) {
          "mute_button = " << s.mute_button << "\n"
          "# on: quiet sounds louder and loud ones quieter, for the evening.\n"
          "night_mode = " << on(s.night_mode) << "\n"
+         "# on: when the scene changes, its music fades out; the game breaks it off.\n"
+         "soft_music = " << on(s.soft_music) << "\n"
+         "# on: music that comes again goes on where it was left; in the game it begins anew.\n"
+         "music_goes_on = " << on(s.music_goes_on) << "\n"
          "# Silent while another window has the focus: on or off.\n"
          "mute_unfocused = " << on(s.mute_unfocused) << "\n"
          "# on: both sides play the same (for one ear, or a single speaker).\n"
          "mono = " << on(s.mono) << "\n"
+         "# on, for headphones: a little of each side is heard on the other too, as from speakers.\n"
+         "headphones = " << on(s.headphones) << "\n"
+         "# How long a film's pictures wait for its sound, 0-500 milliseconds: for a wireless\n"
+         "# headset or a television whose sound comes late.\n"
+         "film_delay = " << s.film_delay << "\n"
          "# -100 (the left side alone) to 100 (the right side alone).\n"
          "balance = " << s.balance << "\n"
          "# How much sound is kept queued ahead of the device, 20-200 milliseconds:\n"
@@ -976,13 +987,17 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 }
             }
         } else if (section == "sound") {
-            if (key == "volume") ok = number(0, 100, &s.volume);
+            if (key == "volume") ok = number(0, 200, &s.volume);
             else if (key == "mute_unfocused") ok = flag(&s.mute_unfocused);
             else if (key == "mono") ok = flag(&s.mono);
+            else if (key == "headphones") ok = flag(&s.headphones);
+            else if (key == "film_delay") ok = number(0, 500, &s.film_delay);
             else if (key == "muted") ok = flag(&s.muted);
             else if (key == "mute_key") ok = read_string(v, s.mute_key), expect = "a key's name, any quotes closed";
             else if (key == "mute_button") s.mute_button = lv, ok = true;
             else if (key == "night_mode") ok = flag(&s.night_mode);
+            else if (key == "soft_music") ok = flag(&s.soft_music);
+            else if (key == "music_goes_on") ok = flag(&s.music_goes_on);
             else if (key == "balance") ok = read_int(v, -100, 100, &s.balance), expect = "-100 to 100";
             else if (key == "latency") ok = number(20, 200, &s.sound_latency);
             else if (key == "channels") {  // (of files from before: the game's sound is stereo, and nothing followed it)

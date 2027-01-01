@@ -72,6 +72,9 @@ uint32_t import_address(std::string_view module, std::string_view name);
 // The same for a loader's table: one that nobody provides gets an address
 // that stops the game, named, when it is called.
 uint32_t import_slot(std::string_view module, std::string_view name);
+// A lifted module's export that a native stands before, for the tables of the modules that take it: the native finds
+// the export itself with import_address. Before the program is loaded; not used under virtual time.
+void register_wrap(const char* module, const char* name, HleFn fn);
 // Whether any function of that module is registered or it is a lifted one.
 bool module_known(std::string_view module);
 

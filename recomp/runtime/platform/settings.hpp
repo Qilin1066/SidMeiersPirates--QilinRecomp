@@ -195,12 +195,16 @@ struct Settings {
     bool phone_rumble = false;   // Android: the phone's own motor plays the rumble while no controller is connected
     bool touch_feel = false;     // a short tick of it under each button pressed on the screen (not the Android app's: TouchLayout.java)
     // [sound]
-    uint32_t volume = 100;             // 0-100
+    uint32_t volume = 100;             // 0-200
     bool muted = false;                // no sound, the volume kept
     std::string mute_key, mute_button; // what turns it off and on in play: a key by SDL's name, a button by mute_button.hpp's; empty: none
     bool night_mode = false;           // quiet sounds louder and loud ones quieter (audio/night_mode.hpp)
     bool mute_unfocused = false;       // silent while another window has the focus
     bool mono = false;                 // both sides play the same: for one ear, or one speaker
+    bool headphones = false;           // a little of each side for the other ear too (audio/headphones.hpp)
+    bool soft_music = false;           // music that is broken off fades out instead
+    bool music_goes_on = false;        // a piece that comes again goes on where it was left
+    uint32_t film_delay = 0;           // ms a film's pictures wait for its sound beyond what is known, 0-500
     int32_t balance = 0;               // -100 (the left alone) to 100 (the right alone)
     uint32_t sound_latency = 60;       // the sound kept queued ahead of the device, 20-200 ms (more where the device needs it)
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes

@@ -15,6 +15,7 @@
 #include <vector>
 
 namespace qilin::audio {
+struct FlacFile;
 struct Mp3File;
 }
 
@@ -24,20 +25,28 @@ inline constexpr uint32_t kRate = 48000;
 
 // A sound's data. Shared by the voices that play it.
 struct Sound {
-    std::vector<uint8_t> bytes;  // its data chunk: PCM samples or ADPCM blocks; an MP3 file whole
+    std::vector<uint8_t> bytes;  // its data chunk: PCM samples or ADPCM blocks; an MP3 or FLAC file whole
     uint32_t channels = 1, rate = 22050, bits = 16;
     bool adpcm = false;
     uint32_t block = 0, block_frames = 0;  // ADPCM: bytes in a block, frames it gives (MP3: those of its frames)
     std::shared_ptr<const audio::Mp3File> mp3;  // null for others
+    std::shared_ptr<const audio::FlacFile> flac;  // the same
+    bool plain() const { return !adpcm && !mp3 && !flac; }  // samples as they are
     uint32_t frames = 0;
     uint32_t bytes_per_second = 0;  // of the data as it is in the file
+    float level = 1;                // how much louder it is mixed than it is (as_loud_as)
 };
 // A WAV file read into a sound. Null with the reason.
 std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string* why);
-// Any file the game can play: a WAV file, or an MP3 one.
+// Any file the game can play: a WAV, MP3 or FLAC file.
 std::shared_ptr<const Sound> read_sound(std::span<const uint8_t> file, std::string* why);
+// `own`, just read, to be mixed as loud as `other` is on the whole: a player's music is mastered far louder than the game's.
+void as_loud_as(const std::shared_ptr<const Sound>& own, const Sound& other);
 // Frames from `first` on, of which there must be `count`, as left and right by turns.
 void decode(const Sound& sound, uint32_t first, uint32_t count, int16_t* out);
+
+// The same sound in one channel of 16-bit samples, which is all a place in the world can be given.
+std::shared_ptr<const Sound> as_mono_pcm(const std::shared_ptr<const Sound>& from);
 
 enum class State : uint8_t { done, playing, stopped };
 
@@ -48,6 +57,9 @@ void set_sound(Voice v, std::shared_ptr<const Sound> sound);  // from its start,
 std::shared_ptr<const Sound> sound_of(Voice v);
 // A DirectSound buffer: `bytes` of memory the game writes while it is played round and round.
 void set_ring(Voice v, const uint8_t* memory, uint32_t bytes, uint32_t channels, uint32_t bits);
+// So many frames of it from `from` on have been written. From the first such word on, what was written before the last
+// round isn't heard again.
+void ring_written(Voice v, uint32_t from, uint32_t count);
 void start(Voice v);   // from the beginning
 void stop(Voice v);    // where it is, if it plays
 void resume(Voice v);  // from where it is
@@ -71,6 +83,13 @@ void pause(bool paused);            // the menu: everything stands still
 void set_volume(float volume);      // the player's own, 1: as the game has it
 void set_sides(bool mono, float balance);  // -1 left .. 1 right
 void set_night_mode(bool on);
+// A voice of music, broken off, fades for a second or so while this is on; the voice itself is over at once all the same.
+void set_soft_ends(bool on);
+void set_music(Voice v, bool music);  // (until its next sound)
+void set_headphones(bool on);
+// While paused, under the settings menu: two soft notes, the left side's and then the right's, by the settings above, to
+// hear what they do. One under way goes on.
+void try_out();  // a little of each side for the other ear (audio/headphones.hpp)
 // What the output is told besides, on the mixing thread or under its lock.
 struct OutputHooks {
     void (*thread_began)() = nullptr;

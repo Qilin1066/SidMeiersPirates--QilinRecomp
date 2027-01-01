@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -131,7 +132,7 @@ struct Object {
     int32_t maximum = 0;     // a semaphore's
     uint32_t awaited = 0;    // how many threads' waits name it (Thread::objects)
     Thread* owner = nullptr;
-    Thread* thread = nullptr;  // a thread object's (kept for ever: numbers and pointers stay good)
+    Thread* thread = nullptr;  // a thread object's (there as long as the object is)
 };
 using ObjectRef = std::shared_ptr<Object>;
 const char* name_of(Kind k) {
@@ -150,6 +151,7 @@ struct Thread {
     int suspend = 0;
     std::condition_variable cv;
     bool hosted = false;       // a host thread runs it, or is to
+    bool left = false;         // over, and its host thread is out of it
     Thread* guest = nullptr;   // the thread it waits for, to be run on its own host thread (can_host)
     uint32_t argument = 0;     // its entry's
     // A wait: the objects, any or all, until when; what it ends with.
@@ -172,7 +174,9 @@ struct State {
     std::mutex mu;
     FineCondition clock_cv;
     Clock::time_point clock_until = Clock::time_point::min();  // what the clock thread waits for (min while it doesn't)
-    std::vector<std::unique_ptr<Thread>> threads;
+    std::vector<std::unique_ptr<Thread>> threads;  // the first one's is the game's first
+    std::vector<Thread*> over;                     // of these, the ones that ended (forget_threads)
+    std::set<uint32_t> entries;                    // where threads began: the log names each once
     Thread* current = nullptr;  // holding the processor
     Thread* prompt = nullptr;   // a frame's wait just over (pace_until): next at its priority
     std::deque<Thread*> ready[32];
@@ -295,6 +299,7 @@ void wait_for_turn(Thread* me, Lock& lk) {
         run_thread(guest);
         t_self = me;
         lk.lock();
+        guest->left = true;
     }
     set_current(me->context);
     profiler::on_processor();
@@ -580,6 +585,7 @@ void finish(Thread* me, uint32_t code) {
     }
     Lock lk(s().mu);
     me->terminated = true;
+    s().over.push_back(me);
     me->exit_code = me->killed ? me->exit_code : code;
     me->apcs.clear();
     clear_objects(me);
@@ -632,6 +638,7 @@ void host_thread(Thread* t) {
     for (;;) {
         run_thread(t);
         Lock lk(s().mu);
+        t->left = true;
         t_self = nullptr;
         if (s().parked == kParked) return;
         ++s().parked;
@@ -705,6 +712,17 @@ uint32_t create_semaphore(int32_t count, int32_t maximum) {
     return new_handle(std::make_shared<Object>(Object{.kind = Kind::Semaphore, .state = count, .maximum = maximum}));
 }
 
+// Threads that are over and that no handle names any more. (The game makes one for each file: thousands in a long
+// session, each with two kilobytes, and every new one looked through them all.)
+static void forget_threads() {
+    std::erase_if(s().over, [](Thread* t) {
+        if (!t->left || t->object.use_count() != 1) return false;
+        if (s().prompt == t) s().prompt = nullptr;
+        std::erase_if(s().threads, [t](const auto& each) { return each.get() == t; });
+        return true;
+    });
+}
+
 uint32_t create_thread(rt::Context& c, uint32_t entry, uint32_t argument, uint32_t stack_bytes, bool suspended, uint32_t* id) {
     auto made = std::make_unique<Thread>();
     Thread* t = made.get();
@@ -723,7 +741,8 @@ uint32_t create_thread(rt::Context& c, uint32_t entry, uint32_t argument, uint32
         t->stack = init_thread_block(t->own, stack_bytes ? stack_bytes : 0x100000u, t->id);
         t->stack_top = ld32(t->own, t->own.fs_base + 4);
         handle = new_handle(t->object);
-        first = std::ranges::none_of(s().threads, [entry](const auto& other) { return other->entry == entry; });
+        forget_threads();
+        first = s().entries.insert(entry).second;
         s().threads.push_back(std::move(made));
     }
     {

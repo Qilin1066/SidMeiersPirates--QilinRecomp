@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <mutex>
+#include <span>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -22,7 +23,8 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::string_view kPrefix = "pirates-saves-", kZip = ".zip";
-constexpr int kHistory = 5;
+constexpr int kHistory = 8;  // (earlier_saves.cpp's kKept)
+constexpr std::string_view kChampions = "champ.ion";  // the Hall of Champions, beside the saves
 constexpr uint64_t kMost = uint64_t(256) << 20;  // all the saves together: far past what a player has
 
 char lower(char ch) { return ch >= 'A' && ch <= 'Z' ? char(ch - 'A' + 'a') : ch; }
@@ -85,7 +87,7 @@ bool is_utf8(std::string_view text) {
     return true;
 }
 // A path in an archive as the game's own, or "" for anything else: "<save>.pirates_savegame" without the folders
-// above it, or "Custom/..." (the player's flags and faces); not a name that would leave the folder, or that a host
+// above it, the Hall of Champions in the same way, or "Custom/..." (the player's flags and faces); not a name that would leave the folder, or that a host
 // reads as something else than one name (a drive, a stream, a device).
 std::string own_name(std::string_view name) {
     if (!is_utf8(name)) return {};  // (a path made of it throws)
@@ -96,7 +98,7 @@ std::string own_name(std::string_view name) {
         at = end + 1;
     }
     size_t first = parts.size();
-    if (is_save(parts.back())) {
+    if (is_save(parts.back()) || lower(parts.back()) == kChampions) {
         first = parts.size() - 1;
     } else {
         for (size_t k = 0; k + 1 < parts.size() && first == parts.size(); ++k)
@@ -155,6 +157,207 @@ uint32_t get16(std::string_view in, size_t at) {
 }
 uint32_t get32(std::string_view in, size_t at) { return get16(in, at) | get16(in, at + 2) << 16; }
 
+// Lengths and distances as the format counts them: each code's first, and how many bits follow it.
+constexpr std::array<uint16_t, 29> kLength{3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+                                           31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+constexpr std::array<uint8_t, 29> kLengthBits{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+constexpr std::array<uint16_t, 30> kDistance{1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,   65,    97,    129,
+                                             193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+// Deflated data (RFC 1951), as other programs pack a .zip: `size` bytes of it into `out`. By the code's lengths, a bit
+// at a time: a save takes some hundredths of a second.
+class Inflate {
+public:
+    Inflate(std::string_view in, std::string& out, size_t size) : in_(in), out_(out), size_(size) {}
+    bool run() {
+        out_.clear();
+        out_.reserve(size_);
+        for (bool last = false; !last;) {
+            last = bits(1) != 0;
+            const uint32_t kind = bits(2);
+            if (!(kind == 0 ? stored() : kind == 1 ? fixed() : kind == 2 && own())) return false;
+        }
+        return good_ && out_.size() == size_;
+    }
+
+private:
+    struct Codes {
+        std::array<uint16_t, 16> count{};
+        std::array<uint16_t, 288> symbol{};
+        // False: more codes than there are of these lengths.
+        bool make(std::span<const uint8_t> lengths) {
+            count = {};
+            for (const uint8_t l : lengths) ++count[l];
+            count[0] = 0;
+            int left = 1;
+            std::array<uint16_t, 16> at{};
+            for (size_t l = 1; l < 16; ++l) {
+                left = 2 * left - count[l];
+                if (left < 0) return false;
+                if (l < 15) at[l + 1] = uint16_t(at[l] + count[l]);
+            }
+            for (size_t k = 0; k < lengths.size(); ++k)
+                if (lengths[k]) symbol[at[lengths[k]]++] = uint16_t(k);
+            return true;
+        }
+    };
+    uint32_t bits(uint32_t n) {
+        while (held_ < n) {
+            if (at_ == in_.size()) good_ = false;
+            hold_ |= (at_ < in_.size() ? uint32_t(uint8_t(in_[at_++])) : 0u) << held_;
+            held_ += 8;
+        }
+        const uint32_t v = hold_ & ((1u << n) - 1);
+        hold_ >>= n, held_ -= n;
+        return v;
+    }
+    uint32_t next(const Codes& codes) {
+        // How many codes of this length stand before the one read so far, and how many shorter ones there are.
+        uint32_t before = 0, shorter = 0;
+        for (size_t l = 1; l < codes.count.size(); ++l) {
+            before = 2 * before + bits(1);
+            const uint32_t here = codes.count[l];
+            if (before < here) return codes.symbol[shorter + before];
+            before -= here, shorter += here;
+        }
+        good_ = false;
+        return 0;
+    }
+    bool stored() {
+        hold_ = 0, held_ = 0;
+        if (in_.size() - at_ < 4) return false;
+        const uint32_t n = get16(in_, at_);
+        if ((n ^ get16(in_, at_ + 2)) != 0xFFFF || in_.size() - at_ - 4 < n || size_ - out_.size() < n) return false;
+        out_ += in_.substr(at_ + 4, n);
+        at_ += 4 + size_t(n);
+        return true;
+    }
+    bool fixed() {
+        std::array<uint8_t, 288> lengths;
+        for (size_t k = 0; k < lengths.size(); ++k) lengths[k] = k < 144 ? 8 : k < 256 ? 9 : k < 280 ? 7 : 8;
+        std::array<uint8_t, 30> far;
+        far.fill(5);
+        return literals_.make(lengths) && distances_.make(far) && codes();
+    }
+    bool own() {
+        const size_t literals = bits(5) + 257, distances = bits(5) + 1, of_lengths = bits(4) + 4;
+        if (literals > 286 || distances > 30) return false;
+        static constexpr std::array<uint8_t, 19> kOrder{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+        std::array<uint8_t, 320> lengths{};
+        for (size_t k = 0; k < of_lengths; ++k) lengths[kOrder[k]] = uint8_t(bits(3));
+        Codes packed;
+        if (!packed.make(std::span(lengths).first(19))) return false;
+        lengths = {};
+        for (size_t k = 0; k < literals + distances;) {
+            const uint32_t what = next(packed);
+            if (!good_) return false;
+            if (what < 16) {
+                lengths[k++] = uint8_t(what);
+                continue;
+            }
+            if (what == 16 && !k) return false;
+            const uint8_t length = what == 16 ? lengths[k - 1] : uint8_t(0);
+            const size_t times = what == 16 ? 3 + bits(2) : what == 17 ? 3 + bits(3) : 11 + bits(7);
+            if (k + times > literals + distances) return false;
+            for (size_t n = 0; n < times; ++n) lengths[k++] = length;
+        }
+        return literals_.make(std::span(lengths).first(literals)) && distances_.make(std::span(lengths).subspan(literals, distances)) && codes();
+    }
+    bool codes() {
+        for (;;) {
+            uint32_t what = next(literals_);
+            if (!good_) return false;
+            if (what == 256) return true;
+            if (what < 256) {
+                if (out_.size() == size_) return false;
+                out_ += char(what);
+                continue;
+            }
+            if ((what -= 257) >= kLength.size()) return false;
+            const size_t n = kLength[what] + bits(kLengthBits[what]);
+            const uint32_t far = next(distances_);
+            if (!good_ || far >= kDistance.size()) return false;
+            const size_t back = kDistance[far] + bits(far < 4 ? 0 : far / 2 - 1);
+            if (!good_ || back > out_.size() || size_ - out_.size() < n) return false;
+            for (size_t k = 0; k < n; ++k) out_ += out_[out_.size() - back];
+        }
+    }
+
+    std::string_view in_;
+    std::string& out_;
+    size_t size_, at_ = 0;
+    uint32_t hold_ = 0, held_ = 0;
+    bool good_ = true;
+    Codes literals_, distances_;
+};
+bool inflate(std::string_view in, std::string& out, size_t size) { return Inflate(in, out, size).run(); }
+
+// The same way in, with the codes the format gives: a save takes up a tenth of its megabyte.
+class Deflate {
+public:
+    static std::string of(std::string_view in) {
+        Deflate d;
+        d.put(1, 1), d.put(1, 2);  // the last block, with the fixed codes
+        std::vector<uint32_t> newest(size_t(1) << kHashBits), before(kWindow);  // a place in `in`, plus one
+        const auto enter = [&](size_t at) {
+            uint32_t& first = newest[hash(in, at)];
+            before[at % kWindow] = first, first = uint32_t(at + 1);
+        };
+        for (size_t at = 0; at < in.size();) {
+            size_t length = 0, back = 0;
+            if (in.size() - at >= 4) {
+                const size_t most = std::min<size_t>(258, in.size() - at);
+                uint32_t there = newest[hash(in, at)];
+                for (int tries = 0; tries < 16 && there && at - (there - 1) < kWindow && length < most; ++tries) {
+                    const size_t from = there - 1;
+                    size_t n = 0;
+                    while (n < most && in[from + n] == in[at + n]) ++n;
+                    if (n > length) length = n, back = at - from;
+                    const uint32_t next = before[from % kWindow];
+                    if (next >= there) break;
+                    there = next;
+                }
+            }
+            if (length < 4) length = 1, d.literal(uint8_t(in[at]));
+            else d.copy(uint32_t(length), uint32_t(back));
+            for (const size_t end = at + length; at < end; ++at)
+                if (in.size() - at >= 4) enter(at);
+        }
+        d.code(0, 7);  // the end
+        if (d.held_) d.out_ += char(d.hold_ & 0xFF);
+        return std::move(d.out_);
+    }
+
+private:
+    static constexpr unsigned kHashBits = 15;
+    static constexpr size_t kWindow = 32768;
+    static size_t hash(std::string_view in, size_t at) { return get32(in, at) * 2654435761u >> (32 - kHashBits); }
+    void put(uint32_t value, uint32_t n) {
+        hold_ |= uint64_t(value) << held_, held_ += n;
+        for (; held_ >= 8; held_ -= 8, hold_ >>= 8) out_ += char(hold_ & 0xFF);
+    }
+    void code(uint32_t value, uint32_t n) {  // (a code's first bit is its highest)
+        uint32_t turned = 0;
+        for (uint32_t k = 0; k < n; ++k) turned |= (value >> k & 1) << (n - 1 - k);
+        put(turned, n);
+    }
+    void literal(uint32_t v) { v < 144 ? code(0x30 + v, 8) : code(0x190 + v - 144, 9); }
+    // The last of `table`'s starts at or below `v`, and v past it in so many bits.
+    template <size_t N>
+    static size_t which(const std::array<uint16_t, N>& table, uint32_t v) {
+        return size_t(std::ranges::upper_bound(table, v) - table.begin()) - 1;
+    }
+    void copy(uint32_t length, uint32_t back) {
+        const size_t l = which(kLength, length), b = which(kDistance, back);
+        l < 23 ? code(uint32_t(l) + 1, 7) : code(0xC0 + uint32_t(l) - 23, 8);
+        put(length - kLength[l], kLengthBits[l]);
+        code(uint32_t(b), 5);
+        put(back - kDistance[b], b < 4 ? 0 : uint32_t(b) / 2 - 1);
+    }
+    std::string out_;
+    uint64_t hold_ = 0;
+    uint32_t held_ = 0;
+};
+
 uint32_t dos_time(int64_t time) {
     const std::tm t = local(time);
     if (time <= 0 || t.tm_year < 80 || t.tm_year > 207) return 0x00210000;  // 1980-01-01
@@ -186,6 +389,8 @@ fs::path long_form(const fs::path& folder) {
 bool unfinished(std::string_view name) {
     return name.starts_with(".qilin.tmp.write.");
 }  // file_store.cpp's temporaries
+// What a Mac puts beside each file, in a .zip and on a drive of another system: named as the file is, and none of it.
+bool of_mac(std::string_view name) { return name.starts_with("._"); }
 }  // namespace
 
 bool is_save(std::string_view name) {
@@ -260,7 +465,7 @@ bool collect(const fs::path& given, std::vector<File>& files, std::string* error
     };
     const auto take = [&](const fs::directory_entry& e) {
         std::error_code entry;
-        if (!e.is_regular_file(entry) || unfinished(utf8_path(e.path().filename()))) return true;
+        if (!e.is_regular_file(entry) || unfinished(utf8_path(e.path().filename())) || of_mac(utf8_path(e.path().filename()))) return true;
         File f;
         f.name = own_name(utf8_path(e.path().lexically_relative(folder)));
         if (f.name.empty()) return true;
@@ -298,18 +503,21 @@ std::string pack(const std::vector<File>& files) {
     for (const File& f : files) {
         const uint32_t at = uint32_t(out.size()), crc = crc32(f.bytes), when = dos_time(f.time),
                        size = uint32_t(f.bytes.size());
+        const std::string small = Deflate::of(f.bytes);
+        const bool packed = small.size() < f.bytes.size();
+        const std::string& held = packed ? small : f.bytes;
         std::string common;
-        put16(common, 0x0800);  // the name is UTF-8
-        put16(common, 0);       // stored
+        put16(common, 0x0800);          // the name is UTF-8
+        put16(common, packed ? 8 : 0);  // deflated, or stored
         put32(common, when);
         put32(common, crc);
-        put32(common, size);
+        put32(common, uint32_t(held.size()));
         put32(common, size);
         put16(common, uint32_t(f.name.size()));
         put16(common, 0);
         out += "PK\3\4";
         put16(out, 20);
-        out += common + f.name + f.bytes;
+        out += common + f.name + held;
         directory += "PK\1\2";
         put16(directory, 20);
         put16(directory, 20);
@@ -353,15 +561,16 @@ std::optional<std::vector<File>> unpack(std::string_view in, std::string* error)
         f.name = own_name(in.substr(at + 46, name_size));
         at += size_t(46) + name_size + extra + comment;
         if (f.name.empty()) continue;  // a folder's entry, or not the game's
-        if (method != 0)
-            return fail(
-                "the .zip file is compressed (another program packed it): unpack it, and give the folder instead");
+        if (const size_t slash = f.name.rfind('/'); of_mac(std::string_view(f.name).substr(slash == std::string::npos ? 0 : slash + 1))) continue;
+        if (get16(in, at - comment - extra - name_size - 46 + 8) & 1) return fail("the .zip file has a password");
+        if (method != 0 && method != 8) return fail("the .zip file is packed in a way that can't be read here: unpack it, and give the folder instead");
         if (local_at > in.size() || in.size() - local_at < 30 || in.substr(local_at, 4) != "PK\3\4")
             return fail("the .zip file is damaged");
         const size_t body = size_t(local_at) + 30 + get16(in, local_at + 26) + get16(in, local_at + 28);
-        if (packed != size || body > in.size() || in.size() - body < size || (total += size) > kMost)
+        if (body > in.size() || in.size() - body < packed || (total += size) > kMost || (method == 0 && packed != size))
             return fail("the .zip file is damaged");
-        f.bytes = in.substr(body, size);
+        if (method == 0) f.bytes = in.substr(body, size);
+        else if (!inflate(in.substr(body, packed), f.bytes, size)) return fail("the .zip file is damaged");
         if (crc32(f.bytes) != crc) return fail("the .zip file is damaged: a file's checksum is wrong");
         f.time = from_dos_time(when);
         files.push_back(std::move(f));
@@ -435,6 +644,7 @@ bool restore(const fs::path& given_folder, const std::vector<File>& files, std::
         std::reverse(made.begin() + std::ptrdiff_t(before), made.end());
         fs::create_directories(b.path.parent_path(), ec);
         if (fs::exists(b.path, ec)) {
+            if (lower(f.name) == kChampions && fs::file_size(b.path, ec) >= f.bytes.size() && !ec) continue;  // (who earned a place since keeps it)
             std::string bytes;
             if (!read_file(b.path, bytes)) {
                 say(error, f.name + " can't be read, so it isn't replaced");
@@ -463,6 +673,25 @@ fs::path history_of(const fs::path& data, const fs::path& save) {
     if (below.empty() || *below.begin() == ".." || *below.begin() == ".") return {};
     return long_form(data) / "save-history" / below;
 }
+// Which of the copies the next one takes the room of: a free number, one of over two months ago, else the one whose
+// neighbours are closest together for their age. So whoever saves ten times in an hour still has a state of yesterday.
+static int to_drop(const fs::path& history) {
+    std::array<int64_t, kHistory + 1> age{};
+    const int64_t today = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    for (int n = 1; n <= kHistory; ++n) {
+        const int64_t at = unix_time(history / (std::to_string(n) + ".bin"));
+        if (!at) return n;
+        age[size_t(n)] = std::max(age[size_t(n - 1)], today - at);  // (a clock set back: no younger than the one before)
+    }
+    if (age[kHistory] > 60 * 86400) return kHistory;
+    int which = 2;
+    double least = 2;
+    for (int n = 2; n < kHistory; ++n) {
+        const double older = double(age[size_t(n + 1)]), gap = older - double(age[size_t(n - 1)]);
+        if (const double part = gap / (older + 60); part < least) least = part, which = n;
+    }
+    return which;
+}
 bool keep_history(const fs::path& data, const fs::path& save) {
     std::error_code ec;
     if (!fs::exists(save, ec)) return true;
@@ -472,8 +701,9 @@ bool keep_history(const fs::path& data, const fs::path& save) {
     fs::create_directories(history, ec);
     const fs::path next = history / "next.bin";
     if (ec || !atomic_copy(save, next)) return false;
-    fs::remove(history / (std::to_string(kHistory) + ".bin"), ec);
-    for (int n = kHistory - 1; n >= 1; --n)
+    const int gone = to_drop(history);
+    fs::remove(history / (std::to_string(gone) + ".bin"), ec);
+    for (int n = gone - 1; n >= 1; --n)
         fs::rename(history / (std::to_string(n) + ".bin"), history / (std::to_string(n + 1) + ".bin"), ec);
     fs::rename(next, history / "1.bin", ec);
     return !ec;
@@ -506,6 +736,56 @@ bool put_in_place(const fs::path& data, const fs::path& save) {
     tell("The save " + utf8_path(save.stem()) + " is held by another program" +
          (ec ? ", and the new one couldn't be kept." : ": the new one is " + utf8_path(beside.stem()) + "."));
     return false;
+}
+void mend(const fs::path& data) {
+    const fs::path folder = long_form(game_folder(data));
+    const auto start_of = [](const fs::path& file, uint64_t* size) {
+        std::string start(512, '\0');
+        std::error_code ec;
+        *size = fs::file_size(file, ec);
+        std::FILE* const f = ec ? nullptr : open_file(file, "rb");
+        start.resize(f ? std::fread(start.data(), 1, start.size(), f) : 0);
+        if (f) std::fclose(f);
+        return std::pair(f != nullptr, start);
+    };
+    std::vector<fs::path> broken;
+    std::error_code ec;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = utf8_path(it->path().filename());
+        uint64_t size = 0;
+        if (!is_save(name) || of_mac(name)) continue;
+        // (One another program holds can't be read: that is no damage.)
+        if (const auto [read, start] = start_of(it->path(), &size); read && !damage(start, size).empty()) broken.push_back(it->path());
+    }
+    for (const fs::path& save : broken) {
+        File good;
+        const fs::path history = history_of(data, game_folder(data) / save.filename());
+        for (int n = 1; n <= kHistory && good.bytes.empty() && !history.empty(); ++n) {
+            const fs::path copy = history / (std::to_string(n) + ".bin");
+            uint64_t size = 0;
+            if (const auto [read, start] = start_of(copy, &size); !read || !damage(start, size).empty() || !read_file(copy, good.bytes)) good.bytes.clear();
+            else good.time = unix_time(copy);
+        }
+        const std::string name = utf8_path(save.filename());
+        for (const Backup& b : good.bytes.empty() ? backups(backup_folder(data)) : std::vector<Backup>()) {
+            std::string packed;
+            if (!read_file(long_form(b.file), packed)) continue;
+            auto files = unpack(packed, nullptr);
+            if (!files) continue;
+            const auto it = std::ranges::find(*files, name, &File::name);
+            if (it == files->end() || !damage(std::string_view(it->bytes).substr(0, 512), it->bytes.size()).empty()) continue;
+            good = std::move(*it);
+            break;
+        }
+        if (good.bytes.empty()) continue;  // (the game's list leaves it out, and says so)
+        std::string was;
+        if (!read_file(save, was) || (!was.empty() && keep_aside(save, ".damaged", was).empty()) || !atomic_write(save, good.bytes)) continue;
+        set_unix_time(save, good.time);
+        const std::tm at = local(good.time);
+        char when[32] = "";
+        (void)std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", &at);
+        tell("The save " + utf8_path(save.stem()) + " was damaged: it is as it was on " + when + ".");
+    }
 }
 size_t remove_unfinished(const fs::path& data) {
     std::vector<fs::path> found;
@@ -541,6 +821,25 @@ std::vector<std::string> take_notes() {
     return std::exchange(notes(), {});
 }
 
+// ---- What the game keeps beside the saves.
+void look_after_game_files(const fs::path& data) {
+    const fs::path folder = long_form(game_folder(data)), copies = long_form(data) / "kept-files";
+    for (const std::string_view name : {std::string_view("Config.ini"), std::string_view("KeyMap.ini"), kChampions}) {
+        const fs::path file = place(folder, name), copy = copies / native_path(name);
+        std::string bytes, kept;
+        std::error_code ec;
+        if (!fs::exists(file, ec) || !read_file_waiting(file, bytes)) continue;
+        (void)read_file(copy, kept);
+        const bool text = name.ends_with(".ini");
+        if (!(text ? bytes.empty() || bytes.contains('\0') : bytes.size() < kept.size())) {
+            fs::create_directories(copies, ec);
+            if (bytes != kept) (void)atomic_write(copy, bytes);
+        } else if (!kept.empty() && atomic_write(file, kept)) {
+            tell(std::string(name) + " was damaged, by a crash or a power cut: it is as it was at the start before.");
+        }
+    }
+}
+
 // ---- The original game's saves.
 std::vector<fs::path> original_folders(const fs::path& documents, const fs::path& game) {
     std::vector<fs::path> out;
@@ -564,6 +863,22 @@ std::optional<size_t> import_new(const fs::path& from, const fs::path& data, std
     });
     if (!restore(to, *files, error)) return std::nullopt;
     return list(*files).size();
+}
+
+std::optional<size_t> import_beside(std::vector<File> files, const fs::path& data, std::string* error) {
+    const fs::path to = game_folder(data);
+    std::error_code ec;
+    std::erase_if(files, [&](File& f) {
+        const auto taken = [&] { return fs::exists(place(long_form(to), f.name), ec); };
+        if (!taken()) return false;
+        std::string there;
+        if (!is_save(f.name) || (read_file(place(long_form(to), f.name), there) && there == f.bytes)) return true;
+        const std::string stem = f.name.substr(0, f.name.size() - kSaveEnding.size());
+        for (int n = 2; n < 100 && taken(); ++n) f.name = stem + " (" + std::to_string(n) + ")" + std::string(kSaveEnding);
+        return taken();
+    });
+    if (!restore(to, files, error)) return std::nullopt;
+    return list(files).size();
 }
 
 // Whether back_up made that name itself. "... before the boss.zip" or "... - Copy.zip" is the player's: listed, never deleted.

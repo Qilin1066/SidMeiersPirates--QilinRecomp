@@ -226,11 +226,21 @@ int main() {
         std::string bytes;
         CHECK(saves::put_in_place(data, save) && read_file(save, bytes) && bytes == "newer");
         CHECK(read_file(history / "1.bin", bytes) && bytes == "oldest" && !fs::exists(saves::being_written(save)));
-        for (int n = 0; n < 4; ++n) {
+        for (int n = 0; n < 8; ++n) {
             put(saves::being_written(save), "again", 0);
             CHECK(saves::put_in_place(data, save));
         }
-        CHECK(fs::exists(history / "5.bin") && !fs::exists(history / "6.bin"));
+        CHECK(fs::exists(history / "8.bin") && !fs::exists(history / "9.bin"));
+        // Many more within the hour: yesterday's and last week's stay.
+        for (const auto& [n, hours, words] : {std::tuple(6, 2, "today"), std::tuple(7, 30, "yesterday"), std::tuple(8, 200, "last week")})
+            put(history / (std::to_string(n) + ".bin"), words, 0),
+                fs::last_write_time(history / (std::to_string(n) + ".bin"), fs::file_time_type::clock::now() - std::chrono::hours(hours));
+        for (int n = 0; n < 12; ++n) {
+            put(saves::being_written(save), "again", 0);
+            CHECK(saves::put_in_place(data, save));
+        }
+        for (const auto& [n, words] : {std::pair(6, "today"), std::pair(7, "yesterday"), std::pair(8, "last week")})
+            CHECK(read_file(history / (std::to_string(n) + ".bin"), bytes) && bytes == words);
         put(saves::being_written(save), "ha", 0);
         CHECK(saves::remove_unfinished(data) == 1 && !fs::exists(saves::being_written(save)) && fs::exists(save));
 
@@ -253,6 +263,71 @@ int main() {
                                                        {"Custom/\xED\xA0\x80", "y", 0},
                                                         {"Bogot\xC3\xA1.pirates_savegame", "z", 0}}), &why);
         CHECK(foreign && foreign->size() == 1 && foreign->front().bytes == "z");
+
+        // One another program packed (Python's zipfile here: deflated, with a Mac's files beside them).
+        static constexpr std::string_view kPacked =
+            "504b03041400000008008318225c94e77c51370200008b040000200000004d792073617665732f4e61737361752e706972617465735f736176656761"
+            "6d651d93c715c43008445b324184de287effecc14fb64913d07776797b56e7efa22ef72a6fececfbce9c339328194b0a39fe38672f3cc9a79abc4cce"
+            "c97bbef7baaec82bcee6bbf93fc497bc25dffbd6cfded26dce974eed7468aaf3ea8b2b2abafae6f96d100784fbb901d018f691fa3184b3f91efe2ff1"
+            "00670adfd03120f291c2fc20e5c56d0f9c98180deea1855d41b8c95df38396090c747309e577cdb9a2ff311dc06994352d13609adee789640620a675"
+            "0184904999efa1c8a042dcd407375201c5c082cf401d5cce6b82bb60397402ba23758e5f2d3a19b3a988c78081064d038625880f750745e31ccd92b9"
+            "3530716834719cab46713908ce0cc5177c8c806d36f550443f87d17b74f7e0d3100fd84cdc20152a4f2262fe4857b603b716779ce715bf394d7a53d6"
+            "83020c43e666b0bc43d662d6d22030a9f0795bfa4808bd7fbc3310e716dfc3a5199829a579e3ad04a1b2616154a4a000cf81fbc0b40f5158aa5a8642"
+            "9c051e44709a3e11066e6040a7ca611a12252831bab3122e73f059a621529363cfa0064d80c762a0549280ac91c4fab8313817a5cf24c4a6e1bd61cf"
+            "635d16155226b7386bc3f08c9b50d86a68fe56fbc254906059326d4112acd0704102928345be22cd858160ffbd901eb25b9a685b6529ac786af40d8c"
+            "551c665a74fa37301ce60d1b67fcc85f2ee7a4cc2cb6583b89f468fdd872a193cec85f88e6b8d4c00bcae6e9eac14ecb882d902a5d39c92ed4101c50"
+            "25574bbb488601a6e5efff1ee3165ded93536806e0d15eb239702caa7e504b03041400000008008318225c65eb131705000000030000002b0000005f"
+            "5f4d41434f53582f4d792073617665732f2e5f4e61737361752e706972617465735f7361766567616d65cb4d4c0600504b0304140000000800831822"
+            "5cd568d6cf05000000100000001f0000004d792073617665732f41727562612e706972617465735f7361766567616d654b4c440500504b0102140014"
+            "00000008008318225c94e77c51370200008b0400002000000000000000000000008001000000004d792073617665732f4e61737361752e7069726174"
+            "65735f7361766567616d65504b010214001400000008008318225c65eb131705000000030000002b00000000000000000000008001750200005f5f4d"
+            "41434f53582f4d792073617665732f2e5f4e61737361752e706972617465735f7361766567616d65504b010214001400000008008318225cd568d6cf"
+            "05000000100000001f00000000000000000000008001c30200004d792073617665732f41727562612e706972617465735f7361766567616d65504b05"
+            "060000000003000300f4000000050300000000";
+        const auto digit = [](char ch) { return ch <= '9' ? ch - '0' : ch - 'a' + 10; };
+        std::string packed, numbers;
+        for (size_t k = 0; k < kPacked.size(); k += 2) packed += char(digit(kPacked[k]) << 4 | digit(kPacked[k + 1]));
+        for (int k = 0; k < 300; ++k) numbers += std::to_string(k * k % 997) + "|";
+        const auto theirs = saves::unpack(packed, &why);
+        CHECK(theirs && theirs->size() == 2 && (*theirs)[0].bytes == std::string(16, 'a') && (*theirs)[1].name == "Nassau.pirates_savegame" && (*theirs)[1].bytes == numbers);
+        for (size_t k = 64; k < 400; k += 7) {  // (any damage is found, and none of it reads or writes beside the data)
+            std::string bad = packed;
+            bad[k] = char(bad[k] ^ 0x55);
+            CHECK(!saves::unpack(bad, &why));
+        }
+
+        // What the archive packs comes back: runs, text, noise, and copies from as far back as the format goes.
+        std::string mixed(100'000, '\0');
+        uint32_t noise = 1;
+        for (size_t k = 0; k < 50'000; ++k) mixed += char((noise = noise * 1664525 + 1013904223) >> 24);
+        mixed += mixed.substr(mixed.size() - 32'767, 3000) + numbers + mixed.substr(99'990, 500) + numbers;
+        const std::string both = saves::pack({{"a.pirates_savegame", mixed, 0}, {"b.pirates_savegame", "", 0}, {"champ.ion", std::string(600, '\3'), 0}});
+        const auto again = saves::unpack(both, &why);
+        CHECK(again && again->size() == 3 && (*again)[0].bytes == mixed && (*again)[1].bytes.empty() && (*again)[2].bytes == std::string(600, '\3'));
+        CHECK(both.size() < 70'000);
+
+        // The game's own files: a sound one is copied, an emptied one put back, a hall with more in it left alone.
+        put(folder / "KeyMap.ini", "W = 3", 5), put(folder / "champ.ion", "champions", 5);
+        saves::look_after_game_files(data);
+        put(folder / "KeyMap.ini", std::string(5, '\0'), 5), put(folder / "champ.ion", "cha", 5), put(folder / "Config.ini", "[User Settings] 2", 5);
+        saves::look_after_game_files(data);
+        CHECK(read_file(folder / "KeyMap.ini", bytes) && bytes == "W = 3" && read_file(folder / "champ.ion", bytes) && bytes == "champions");
+        CHECK(read_file(folder / "Config.ini", bytes) && bytes == "[User Settings] 2" && saves::take_notes().size() == 2);
+        put(folder / "Config.ini", "[User Settings]", 5);
+        CHECK(saves::restore(folder, {{"champ.ion", "older", 0}}, &why) && read_file(folder / "champ.ion", bytes) && bytes == "champions");
+        fs::remove(folder / "champ.ion");
+
+        // A save a power cut left without its world: the newest sound one of its history takes its place.
+        {
+            const fs::path hurt = folder / "Hurt.pirates_savegame", its_history = saves::history_of(data, hurt);
+            const std::string whole = std::string("\x0F\0\0\0Anne|(x)|a|1660", 19) + std::string(1'000'000, '\1');
+            put(hurt, std::string(2000, '\0'), 5), put(its_history / "1.bin", "nothing", 5), put(its_history / "2.bin", whole, 5);
+            saves::mend(data);
+            const auto notes = saves::take_notes();
+            CHECK(read_file(hurt, bytes) && bytes == whole && !notes.empty() && notes.front().starts_with("The save Hurt was damaged"));
+            CHECK(fs::exists(folder / "Hurt.pirates_savegame.damaged"));
+            for (const auto& e : std::vector<fs::path>{hurt, folder / "Hurt.pirates_savegame.damaged"}) fs::remove(e);
+        }
 
         // The backups: one a change, the newest first, the oldest gone.
         const fs::path kept = saves::backup_folder(data);

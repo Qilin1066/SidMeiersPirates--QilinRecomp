@@ -117,8 +117,23 @@ std::string little_space(const fs::path& data) {
     return "Only " + std::to_string(space.available / kMega) + " MB are free on the disk your saves are on: free some, or saving may fail.";
 }
 
+std::string take_in_dropped(const fs::path& data, const fs::path& from) {
+    const std::string name = utf8_path(from.filename());
+    std::string why;
+    auto files = saves::open(from, &why);
+    if (files && files->size() == 1) why = saves::damage(std::string_view(files->front().bytes).substr(0, 512), files->front().bytes.size());
+    if (!files || (files->size() == 1 && !why.empty())) return "No saves were taken from " + name + ": " + why + ".";
+    const auto count = saves::import_beside(*std::move(files), data, &why);
+    if (!count) return "No saves were taken from " + name + ": " + why + ".";
+    if (!*count) return "No saves were taken from " + name + ": the game has them already.";
+    return *count == 1 ? "1 save was taken from " + name + ": the game's list has it."
+                       : std::to_string(*count) + " saves were taken from " + name + ": the game's list has them.";
+}
+
 void look_after_saves(const fs::path& data, bool box) {
     (void)platform::put_earlier_back(data);
+    saves::look_after_game_files(data);
+    saves::mend(data);
     std::vector<saves::File> files;
     std::string why;
     if (!saves::collect(saves::game_folder(data), files, &why))

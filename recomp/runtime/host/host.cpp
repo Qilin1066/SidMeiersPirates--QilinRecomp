@@ -50,6 +50,12 @@ struct Registry {
     size_t count = 1;  // 0 is no native
     std::unordered_map<std::string, uint32_t> imports;  // "kernel32!CreateFileA", "oleaut32!#8": the address
     std::unordered_map<std::string, Variable> variables;
+    struct Wrap {
+        const char* name = nullptr;
+        HleFn fn = nullptr;
+        uint32_t address = 0;  // once a module has asked for it
+    };
+    std::unordered_map<std::string, Wrap> wraps;  // before a lifted module's export
     std::unordered_map<std::string, uint32_t> callbacks;  // by name, function and tag
     std::unordered_map<uint32_t, Native> hle;  // at addresses in the program
 };
@@ -128,6 +134,12 @@ void register_import(const char* module, const char* name, HleFn fn) {
 void register_import(const char* module, uint32_t ordinal, HleFn fn) {
     register_import(module, strf("#%u", unsigned(ordinal)).c_str(), fn);
 }
+void register_wrap(const char* module, const char* name, HleFn fn) {
+    Registry& r = reg();
+    const std::lock_guard lock(r.mu);
+    Registry::Wrap& w = r.wraps[import_key(module, name)];
+    w.name = name, w.fn = fn;
+}
 void register_import_data(const char* module, const char* name, uint32_t bytes, DataInit init) {
     Registry& r = reg();
     const std::lock_guard lock(r.mu);
@@ -160,9 +172,16 @@ uint32_t import_address(std::string_view module, std::string_view name) {
 }
 
 uint32_t import_slot(std::string_view module, std::string_view name) {
-    if (const uint32_t at = import_address(module, name)) return at;
+    const uint32_t there = import_address(module, name);
     Registry& r = reg();
     const std::lock_guard lock(r.mu);
+    // (Under virtual time nothing stands between the modules: a run's memory is the same with and without.)
+    if (const auto wrap = r.wraps.find(import_key(module, name)); there && wrap != r.wraps.end() && !clock::is_virtual()) {
+        Registry::Wrap& w = wrap->second;
+        if (!w.address) w.address = add_native(r, module_key(module), w.name, w.fn);
+        return w.address;
+    }
+    if (there) return there;
     uint32_t& at = r.imports[import_key(module, name)];
     if (!at) at = add_native(r, module_key(module), std::string(name), missing_import);
     return at;

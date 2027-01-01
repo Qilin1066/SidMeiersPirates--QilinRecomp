@@ -9,12 +9,17 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
+#include "../audio/headphones.hpp"
+#include "../audio/limiter.hpp"
+#include "../audio/flac.hpp"
 #include "../audio/mp3.hpp"
 #include "../audio/night_mode.hpp"
-#include "../audio/resample.hpp"
+#include "../audio/sinc.hpp"
 #include "clock.hpp"
 #include "miles_record.hpp"
 #include "strf.hpp"
@@ -23,6 +28,7 @@ namespace qilin::host::win::mixer {
 namespace {
 
 constexpr uint32_t kBlock = 256;  // frames mixed at a time
+constexpr uint32_t kLetGo = 128, kRise = 48;  // those a sound fades out over at its end, or comes in over
 constexpr int kStepTable[89] = {
     7,    8,    9,    10,   11,   12,   13,   14,   16,   17,   19,   21,   23,   25,    28,    31,    34,    37,
     41,   45,   50,   55,   60,   66,   73,   80,   88,   97,   107,  118,  130,  143,   157,   173,   190,   209,
@@ -79,6 +85,11 @@ struct Playing {
     uint64_t at = 0;  // the frame's number and, below 32 bits, its part
     uint32_t loops = 1;
     bool looped = false;  // what comes before the first frame is the last ones
+    // A ring: how often it has gone round, and the frame, counted over all rounds, up to which the program has written.
+    // Past it lies what was heard before: a program held up for longer than the ring lasts is silent, not stuck.
+    uint64_t rounds = 0, written = std::numeric_limits<uint64_t>::max();
+    bool music = false;
+    uint32_t rise = 0;  // frames still to come in over: a sound that begins in the middle of a wave
     float gain[2] = {1, 1}, now[2] = {1, 1};  // asked for, and as mixed: on its way there over a block
     // The ADPCM blocks worked out last.
     std::array<std::vector<int16_t>, 2> block;
@@ -100,7 +111,7 @@ struct Playing {
     void frame(uint32_t n, int16_t* out) {
         if (ring) return pcm_frame(ring, ring_channels, ring_bits, n, out);
         const Sound& s = *sound;
-        if (!s.adpcm && !s.mp3) return pcm_frame(s.bytes.data(), s.channels, s.bits, n, out);
+        if (s.plain()) return pcm_frame(s.bytes.data(), s.channels, s.bits, n, out);
         if (s.mp3) n += s.mp3->skip;
         const uint32_t number = n / s.block_frames;
         uint32_t k = block_number[0] == number ? 0 : 1;
@@ -111,6 +122,8 @@ struct Playing {
             block_number[k] = number;
             if (s.mp3) {
                 decode_mp3(number, block[k].data());
+            } else if (s.flac) {
+                audio::decode_flac(*s.flac, s.bytes, number, block[k].data());
             } else {
                 const size_t from = size_t(number) * s.block;
                 decode_block(s.bytes.data() + from, uint32_t(std::min<size_t>(s.block, s.bytes.size() - from)),
@@ -122,6 +135,7 @@ struct Playing {
     // Frame n of the sound as it is heard: round and round while it loops, silence outside it.
     void heard(int64_t n, float* out) {
         out[0] = out[1] = 0;
+        const int64_t asked = std::max<int64_t>(n, 0);
         if (n < 0) {
             if (!looped) return;
             n += frames;
@@ -131,10 +145,12 @@ struct Playing {
             n %= int64_t(frames);
         }
         if (n < 0) return;
+        if (ring && rounds * frames + uint64_t(asked) >= written) return;
         int16_t s[2];
         frame(uint32_t(n), s);
-        out[0] = float(s[0]) * (1.0f / 32768.0f);
-        out[1] = float(s[1]) * (1.0f / 32768.0f);
+        const float whole = sound ? sound->level / 32768.0f : 1.0f / 32768.0f;
+        out[0] = float(s[0]) * whole;
+        out[1] = float(s[1]) * whole;
     }
 };
 
@@ -145,12 +161,23 @@ Voice g_next = 0;
 
 Output g_output = nullptr;
 std::atomic<float> g_volume{1}, g_balance{0};
-std::atomic<bool> g_mono{false}, g_night{false};
+std::atomic<bool> g_mono{false}, g_night{false}, g_headphones{false}, g_soft_ends{false};
 audio::NightMode g_night_mode;
+audio::Limiter g_limiter;
+audio::Headphones g_headphones_on;
 std::vector<float> g_history;
 // What sounds that were cut off still have to give: a fade over the next block, so that no cut is a click.
 float g_tail[2 * kBlock];
 bool g_has_tail = false;
+// Music that was broken off, and is on its way out.
+struct Leaving {
+    Voice id = 0;
+    Playing v;
+    float from[2] = {0, 0};
+    uint32_t left = 0;  // blocks
+};
+constexpr uint32_t kLeaves = 48000 * 3 / 2 / kBlock;
+std::vector<Leaving> g_leaving;
 float g_sides[2] = {1, 1};  // the player's volume and balance as mixed, on its way over a block
 float g_other = 0;  // and how much each side has of the other's (mono)
 OutputHooks g_hooks;
@@ -180,9 +207,22 @@ bool go_round(Voice id, Playing& v, uint64_t end) {
         }
         if (v.loops) --v.loops;
         v.looped = true;
+        ++v.rounds;
         v.at -= end;
     }
     return true;
+}
+
+// A sound came to its end away from silence, after `done` frames of this block: its last value, fading, for no click.
+void let_go(const float last[2], float* out, uint32_t done, uint32_t frames) {
+    for (uint32_t i = 0; i < kLetGo; ++i) {
+        const float by = float(kLetGo - 1 - i) / float(kLetGo);
+        const uint32_t at = done + i;
+        float* const to = at < frames ? out + 2 * size_t(at) : at - frames < kBlock ? g_tail + 2 * size_t(at - frames) : nullptr;
+        if (!to) break;
+        if (at >= frames) g_has_tail = true;
+        to[0] += last[0] * by, to[1] += last[1] * by;
+    }
 }
 
 void mix_voice(Voice id, Playing& v, float* out, uint32_t frames) {
@@ -198,9 +238,12 @@ void mix_voice(Voice id, Playing& v, float* out, uint32_t frames) {
     }
     const float change[2] = {(v.gain[0] - v.now[0]) / float(kBlock), (v.gain[1] - v.now[1]) / float(kBlock)};
 
-    // The source's frames this block reaches, three before the first and four after the last.
-    const int64_t first = int64_t(v.at >> 32) - 3;
-    const size_t reach = size_t(((v.at + step * frames) >> 32) - (v.at >> 32)) + 9;
+    // The source's frames this block reaches, and those around them that the sinc takes.
+    const audio::Sinc& sinc = audio::Sinc::get();
+    const double pace = double(step) / 4294967296.0;
+    const int half = same ? 1 : audio::Sinc::reach(pace);
+    const int64_t first = int64_t(v.at >> 32) - (half - 1);
+    const size_t reach = size_t(((v.at + step * frames) >> 32) - (v.at >> 32)) + 2 * size_t(half) + 1;
     g_history.resize(reach * 2);
     for (size_t i = 0; i < reach; ++i) v.heard(first + int64_t(i), &g_history[2 * i]);
 
@@ -209,18 +252,24 @@ void mix_voice(Voice id, Playing& v, float* out, uint32_t frames) {
         float s[2];
         const size_t base = size_t(from_start >> 32);
         if (same) {
-            s[0] = g_history[2 * (base + 3)], s[1] = g_history[2 * (base + 3) + 1];
+            s[0] = g_history[2 * base], s[1] = g_history[2 * base + 1];
         } else {
-            float weights[8];
-            audio::lagrange8_fast(double(from_start >> 16 & 0xFFFF) / 65536.0, weights);
-            audio::interpolate8(&g_history[2 * base], weights, s);
+            sinc.at(&g_history[2 * base], double(from_start & 0xFFFFFFFFu) / 4294967296.0, pace, s);
+        }
+        if (v.rise) {
+            const float by = 1.0f - float(v.rise--) / float(kRise + 1);
+            s[0] *= by, s[1] *= by;
         }
         v.now[0] += change[0], v.now[1] += change[1];
-        out[2 * i] += s[0] * v.now[0];
-        out[2 * i + 1] += s[1] * v.now[1];
+        const float heard[2] = {s[0] * v.now[0], s[1] * v.now[1]};
+        out[2 * i] += heard[0];
+        out[2 * i + 1] += heard[1];
         from_start += step;
         v.at += step;
-        if (v.at >= end && !go_round(id, v, end)) return;
+        if (v.at >= end && !go_round(id, v, end)) {
+            if (id) let_go(heard, out, i + 1, frames);
+            return;
+        }
     }
     if (frames == kBlock) v.now[0] = v.gain[0], v.now[1] = v.gain[1];
 }
@@ -231,6 +280,8 @@ void cut(Voice id, Playing& v) {
     const uint64_t at = v.at;
     const uint32_t loops = v.loops;
     const bool looped = v.looped;
+    const uint64_t rounds = v.rounds;
+    const uint32_t rise = v.rise;
     const float gain[2] = {v.gain[0], v.gain[1]}, now[2] = {v.now[0], v.now[1]};
     float faded[2 * kBlock] = {};
     v.gain[0] = v.gain[1] = 0;
@@ -238,8 +289,30 @@ void cut(Voice id, Playing& v) {
     for (uint32_t i = 0; i < 2 * kBlock; ++i) g_tail[i] += faded[i];
     g_has_tail = true;
     if (g_record && g_record->voices()) g_record->log(g_mixed, strf("tail %u", id));
-    v.at = at, v.loops = loops, v.looped = looped, v.state = State::playing;
+    v.at = at, v.loops = loops, v.looped = looped, v.rounds = rounds, v.rise = rise;
+    v.state = State::playing;
     v.gain[0] = gain[0], v.gain[1] = gain[1], v.now[0] = now[0], v.now[1] = now[1];
+}
+
+// The same for music, when it may take its time.
+void break_off(Voice id, Playing& v) {
+    if (!g_soft_ends || !v.music || v.state != State::playing || (v.now[0] == 0 && v.now[1] == 0)) return cut(id, v);
+    std::erase_if(g_leaving, [&](const Leaving& l) { return l.id == id; });
+    if (g_leaving.size() >= 4) return cut(id, v);
+    Leaving& l = g_leaving.emplace_back();
+    l.id = id, l.left = kLeaves;
+    l.v.sound = v.sound, l.v.frames = v.frames, l.v.state = State::playing, l.v.rate = v.rate;
+    l.v.at = v.at, l.v.loops = v.loops, l.v.looped = v.looped, l.v.rise = v.rise;
+    for (int side = 0; side < 2; ++side) l.from[side] = l.v.now[side] = v.now[side];
+}
+void mix_leaving(float* out, uint32_t frames) {
+    for (Leaving& l : g_leaving) {
+        --l.left;
+        const float part = float(l.left) / float(kLeaves);
+        for (int side = 0; side < 2; ++side) l.v.gain[side] = l.from[side] * part * part;
+        mix_voice(0, l.v, out, frames);
+    }
+    std::erase_if(g_leaving, [](const Leaving& l) { return !l.left || l.v.state != State::playing; });
 }
 
 void mix_block(float* out, uint32_t frames) {
@@ -249,6 +322,7 @@ void mix_block(float* out, uint32_t frames) {
         if (g_record && g_record->voices()) g_record->voice(g_mixed, 0, g_tail, frames);
         std::memset(g_tail, 0, sizeof g_tail);
     }
+    if (!g_leaving.empty()) mix_leaving(out, frames);
     if (g_record && g_record->voices()) {
         for (auto& [id, v] : g_voices) {
             if (v.state != State::playing) continue;
@@ -268,6 +342,7 @@ void finish_block(float* out, uint32_t frames) {
         g_statistics.clipped += size > 1.0f;
     }
     g_night_mode.process(out, frames, 2, g_night);
+    g_headphones_on.process(out, frames, g_headphones && !g_mono);
     const float volume = g_volume, balance = g_balance;
     const float to[2] = {volume * std::min(1.0f, 1.0f - balance), volume * std::min(1.0f, 1.0f + balance)};
     const float change[2] = {(to[0] - g_sides[0]) / float(frames), (to[1] - g_sides[1]) / float(frames)};
@@ -278,9 +353,10 @@ void finish_block(float* out, uint32_t frames) {
         const float l = out[2 * i] * (1 - g_other) + out[2 * i + 1] * g_other;
         const float r = out[2 * i + 1] * (1 - g_other) + out[2 * i] * g_other;
         g_sides[0] += change[0], g_sides[1] += change[1];
-        out[2 * i] = std::clamp(l * g_sides[0], -1.0f, 1.0f);
-        out[2 * i + 1] = std::clamp(r * g_sides[1], -1.0f, 1.0f);
+        out[2 * i] = l * g_sides[0], out[2 * i + 1] = r * g_sides[1];
     }
+    g_limiter.process(out, frames);
+    for (uint32_t i = 0; i < 2 * frames; ++i) out[i] = std::clamp(out[i], -1.0f, 1.0f);
     g_sides[0] = to[0], g_sides[1] = to[1], g_other = other;
 }
 
@@ -302,6 +378,31 @@ void give_block(bool fade_out) {
     g_statistics.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     if (g_output) g_output(block, kBlock);
     g_mixed += kBlock;
+}
+
+// The two notes try_out plays, while the game's own sound stands still (so this clock is apart from the mix's).
+constexpr uint32_t kNote = kRate * 2 / 5;
+uint32_t g_try_left = 0, g_try_given = 0;
+bool g_try_again = false;  // asked for once more meanwhile
+std::chrono::steady_clock::time_point g_try_began;
+void give_try() {
+    using namespace std::chrono;
+    const uint64_t due = uint64_t(duration_cast<microseconds>(steady_clock::now() - g_try_began).count()) * kRate / 1000000;
+    while (g_try_left && g_try_given <= due) {
+        float block[2 * kBlock] = {};
+        for (uint32_t i = 0; i < kBlock; ++i, ++g_try_given, --g_try_left) {
+            const uint32_t at = 2 * kNote - g_try_left;
+            const bool right = at >= kNote;
+            const double t = double(at % kNote) / kRate, pitch = right ? 659.26 : 523.25;
+            const double in = std::min(1.0, t / 0.005), out = std::min(1.0, double(kNote - at % kNote) / (0.02 * kRate));
+            const double wave = std::sin(6.283185307 * pitch * t) + 0.3 * std::sin(12.566370614 * pitch * t);
+            block[2 * i + (right ? 1 : 0)] = float(0.22 * wave * in * out * std::exp(-6.0 * t));
+            if (g_try_left == 1) break;
+        }
+        if (g_try_left == 1) g_try_left = std::exchange(g_try_again, false) ? 2 * kNote : 0;
+        finish_block(block, kBlock);
+        if (g_output) g_output(block, kBlock);
+    }
 }
 
 void mix_to_now() {
@@ -345,7 +446,10 @@ void run() {
     std::unique_lock lock(g_mutex);
     while (!g_ending) {
         mix_to_now();
-        g_wake.wait_for(lock, std::chrono::milliseconds(3));
+        // (Nothing to do while the game is paused: the processor may rest.)
+        if (g_paused && g_try_left) give_try();
+        if (g_paused && !g_try_left) g_wake.wait(lock, [] { return g_ending || !g_paused || g_try_left; });
+        else g_wake.wait_for(lock, std::chrono::milliseconds(3));
     }
 }
 
@@ -355,12 +459,29 @@ uint32_t u32_at(std::span<const uint8_t> b, size_t at) { return u16_at(b, at) | 
 void log(const char* what, Voice v, const std::string& more = {}) {
     if (g_record) g_record->log(g_mixed, strf("%s %u", what, v) + more);
 }
+// Samples of 24 and 32 bits, and floats, as 16: what sound editors of today write, in a player's own sounds.
+void as_16_bits(Sound& s, bool floats) {
+    const size_t wide = s.bits / 8, count = s.bytes.size() / wide;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* const at = &s.bytes[i * wide];
+        int32_t value = int32_t(uint32_t(at[wide - 1]) << 24 | uint32_t(at[wide - 2]) << 16 | uint32_t(at[wide - 3]) << 8);
+        if (floats) {
+            float f = 0;
+            std::memcpy(&f, at, 4);
+            value = f == f ? int32_t(std::clamp(double(f), -1.0, 0.99999) * 2147483648.0) : 0;
+        }
+        value = int32_t(std::min<int64_t>(int64_t(value) + 0x8000, 0x7FFFFFFF)) >> 16;
+        s.bytes[2 * i] = uint8_t(value), s.bytes[2 * i + 1] = uint8_t(value >> 8);
+    }
+    s.bytes.resize(2 * count);
+    s.bits = 16, s.block = 2 * s.channels, s.bytes_per_second = s.rate * s.block;
+}
 // The sound itself by its bytes, so that the file it came from can be found.
 std::string told_of(const Sound& s) {
     uint64_t hash = 14695981039346656037u;
     for (const uint8_t b : s.bytes) hash = (hash ^ b) * 1099511628211u;
     return strf(" %016llx frames %u rate %u channels %u %s", static_cast<unsigned long long>(hash), s.frames, s.rate,
-                s.channels, s.mp3 ? "mp3" : s.adpcm ? "adpcm" : "pcm");
+                s.channels, s.mp3 ? "mp3" : s.flac ? "flac" : s.adpcm ? "adpcm" : "pcm");
 }
 
 }  // namespace
@@ -377,9 +498,21 @@ std::shared_ptr<const Sound> read_mp3(std::span<const uint8_t> file, std::string
     s->mp3 = std::move(mp3);
     return s;
 }
+static std::shared_ptr<const Sound> read_flac(std::span<const uint8_t> file, std::string* why) {
+    auto s = std::make_shared<Sound>();
+    auto flac = std::make_shared<audio::FlacFile>();
+    if (!audio::read_flac(file, flac.get(), why)) return nullptr;
+    s->bytes.assign(file.begin(), file.end());
+    s->channels = flac->channels, s->rate = flac->rate;
+    s->block_frames = flac->block, s->frames = flac->samples;
+    s->bytes_per_second = s->rate * s->channels * 2;
+    s->flac = std::move(flac);
+    return s;
+}
 std::shared_ptr<const Sound> read_sound(std::span<const uint8_t> file, std::string* why) {
     const bool riff = file.size() >= 4 && std::memcmp(file.data(), "RIFF", 4) == 0;
-    return riff ? read_wav(file, why) : read_mp3(file, why);
+    const bool flac = file.size() >= 4 && std::memcmp(file.data(), "fLaC", 4) == 0;
+    return riff ? read_wav(file, why) : flac ? read_flac(file, why) : read_mp3(file, why);
 }
 std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string* why) {
     const auto no = [&](std::string reason) {
@@ -389,12 +522,14 @@ std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string
     if (file.size() < 12 || std::memcmp(file.data(), "RIFF", 4) != 0 || std::memcmp(file.data() + 8, "WAVE", 4) != 0)
         return no("not a WAV file");
     auto s = std::make_shared<Sound>();
-    bool format = false, data = false, mp3 = false;
+    bool format = false, data = false, mp3 = false, floats = false;
     for (size_t at = 12; at + 8 <= file.size() && !data;) {
         const size_t size = u32_at(file, at + 4), from = at + 8, room = file.size() - from;
         if (std::memcmp(file.data() + at, "fmt ", 4) == 0) {
             if (size < 16 || room < 16) return no("a WAV file without its format");
-            const uint32_t tag = u16_at(file, from);
+            uint32_t tag = u16_at(file, from);
+            // (Many editors write "extensible": the format itself stands further on.)
+            if (tag == 0xFFFE && size >= 40 && room >= 40) tag = u16_at(file, from + 24);
             s->channels = u16_at(file, from + 2);
             s->rate = u32_at(file, from + 4);
             s->bytes_per_second = u32_at(file, from + 8);
@@ -402,7 +537,8 @@ std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string
             s->bits = u16_at(file, from + 14);
             s->adpcm = tag == 17;
             mp3 = tag == 85;
-            if (tag != 1 && tag != 17 && !mp3) return no(strf("a WAV file in the format %u", tag));
+            floats = tag == 3;
+            if (tag != 1 && tag != 17 && !mp3 && !floats) return no(strf("a WAV file in the format %u", tag));
             if (s->channels < 1 || s->channels > 2 || !s->rate)
                 return no(strf("a WAV file of %u channels", s->channels));
             if (s->adpcm) {
@@ -411,7 +547,7 @@ std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string
                 s->block_frames = (s->block - header) * 2 / s->channels + 1;
                 if (size >= 20 && room >= 20)
                     s->block_frames = std::min(s->block_frames, std::max(1u, u16_at(file, from + 18)));
-            } else if (!mp3 && s->bits != 8 && s->bits != 16) {
+            } else if (!mp3 && (floats ? s->bits != 32 : s->bits != 8 && s->bits != 16 && s->bits != 24 && s->bits != 32)) {
                 return no(strf("a WAV file of %u bits", s->bits));
             }
             format = true;
@@ -426,6 +562,7 @@ std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string
     }
     if (!data) return no("a WAV file without data");
     if (mp3) return read_mp3(s->bytes, why);
+    if (!s->adpcm && s->bits > 16) as_16_bits(*s, floats);
     const uint32_t bytes = uint32_t(s->bytes.size());
     if (s->adpcm) {
         const uint32_t header = 4 * s->channels, left = bytes % s->block;
@@ -436,6 +573,42 @@ std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string
         s->frames = bytes / (s->channels * s->bits / 8);
     }
     return s;
+}
+
+std::shared_ptr<const Sound> as_mono_pcm(const std::shared_ptr<const Sound>& from) {
+    if (from->channels == 1 && from->plain()) return from;
+    std::vector<int16_t> both(2 * size_t(from->frames));
+    decode(*from, 0, from->frames, both.data());
+    auto s = std::make_shared<Sound>();
+    s->rate = from->rate, s->frames = from->frames;
+    s->block = 2, s->bytes_per_second = 2 * s->rate;
+    s->bytes.resize(2 * size_t(s->frames));
+    for (size_t i = 0; i < s->frames; ++i) {
+        const int one = (both[2 * i] + both[2 * i + 1]) / 2;
+        s->bytes[2 * i] = uint8_t(one), s->bytes[2 * i + 1] = uint8_t(one >> 8);
+    }
+    return s;
+}
+
+// By pieces from all over it: a whole song takes too long while the game waits.
+static double power_of(const Sound& s) {
+    constexpr uint32_t kPieces = 48, kFrames = 1152;
+    std::array<int16_t, 2 * size_t(kFrames)> piece;
+    double sum = 0;
+    uint64_t count = 0;
+    for (uint32_t k = 0; k < kPieces && s.frames; ++k) {
+        const auto first = uint32_t(uint64_t(s.frames) * k / kPieces);
+        const uint32_t n = std::min(kFrames, s.frames - first);
+        decode(s, first, n, piece.data());
+        for (uint32_t i = 0; i < 2 * n; ++i) sum += double(piece[i]) * piece[i];
+        count += 2 * size_t(n);
+    }
+    return count ? sum / double(count) : 0;
+}
+void as_loud_as(const std::shared_ptr<const Sound>& own, const Sound& other) {
+    const double has = power_of(*own), wanted = power_of(other);
+    if (has < 100 || wanted < 100) return;  // (as good as silent)
+    std::const_pointer_cast<Sound>(own)->level = float(std::clamp(std::sqrt(wanted / has), 0.1, 2.0));
 }
 
 void decode(const Sound& sound, uint32_t first, uint32_t count, int16_t* out) {
@@ -451,7 +624,7 @@ Voice add_voice() {
 }
 void remove_voice(Voice id) {
     const Held held;
-    if (Playing* v = find(id)) cut(id, *v), log("remove", id);
+    if (Playing* v = find(id)) break_off(id, *v), log("remove", id);
     g_voices.erase(id);
     std::erase(g_ended, id);
 }
@@ -461,6 +634,7 @@ void set_sound(Voice id, std::shared_ptr<const Sound> sound) {
     if (!v) return;
     cut(id, *v);
     v->mp3.reset();
+    v->music = false;
     v->sound = std::move(sound);
     if (v->sound && g_record) log("sound", id, told_of(*v->sound));
     v->ring = nullptr;
@@ -481,12 +655,23 @@ void set_ring(Voice id, const uint8_t* memory, uint32_t bytes, uint32_t channels
     if (!v) return;
     v->sound.reset();
     v->ring = memory;
+    v->rounds = 0, v->written = std::numeric_limits<uint64_t>::max();
     v->ring_channels = channels;
     v->ring_bits = bits;
     v->frames = bytes / (channels * bits / 8);
     v->at = 0;
     v->state = State::done;
     if (g_record) log("ring", id, strf(" frames %u channels %u bits %u", v->frames, channels, bits));
+}
+void ring_written(Voice id, uint32_t from, uint32_t count) {
+    const Held held;
+    Playing* v = find(id);
+    if (!v || !v->ring || !v->frames || !count) return;
+    const uint64_t at = v->at >> 32, now = v->rounds * v->frames + at;
+    uint64_t to = v->rounds * v->frames + uint64_t(from) + count;
+    if (to <= now) to += v->frames;
+    // (A part written again that lies before the end of what is there changes nothing about that.)
+    if (v->written <= now || v->written > now + v->frames || to > v->written) v->written = to;
 }
 void start(Voice id) {
     const Held held;
@@ -498,12 +683,15 @@ void start(Voice id) {
     v->looped = false;
     v->state = State::playing;
     v->now[0] = v->gain[0], v->now[1] = v->gain[1];
+    float first[2];
+    v->heard(0, first);
+    v->rise = std::max(std::fabs(first[0]), std::fabs(first[1])) > 0.01f ? kRise : 0;
     std::erase(g_ended, id);
 }
 void stop(Voice id) {
     const Held held;
     if (Playing* v = find(id); v && v->state == State::playing) {
-        cut(id, *v);
+        break_off(id, *v);
         v->state = State::stopped;
         log("stop", id);
     }
@@ -512,6 +700,9 @@ void resume(Voice id) {
     const Held held;
     if (Playing* v = find(id); v && v->state != State::playing && v->frames) {
         v->state = State::playing;
+        for (Leaving& l : g_leaving)  // (on its way out still: no longer)
+            if (l.id == id) cut(0, l.v), l.left = 0;
+        std::erase_if(g_leaving, [](const Leaving& l) { return !l.left; });
         if (v->at) v->now[0] = v->now[1] = 0;  // in from silence: it starts in the middle of a wave
         log("resume", id);
     }
@@ -519,7 +710,7 @@ void resume(Voice id) {
 void end(Voice id) {
     const Held held;
     if (Playing* v = find(id)) {
-        cut(id, *v);
+        break_off(id, *v);
         v->state = State::done;
         log("end", id);
     }
@@ -574,6 +765,7 @@ void set_position(Voice id, uint32_t frame) {
     cut(id, *v);
     v->at = uint64_t(std::min(frame, v->frames)) << 32;
     v->looped = false;
+    if (v->written != std::numeric_limits<uint64_t>::max()) v->written = v->rounds * v->frames + v->frames;
     if (v->state == State::playing) v->now[0] = v->now[1] = 0;
     if (g_record) log("position", id, strf(" %u", frame));
 }
@@ -610,6 +802,7 @@ void stop_output() {
         if (g_running && !g_paused && (g_output || g_record)) give_block(true);
         if (g_record) g_record->log(g_mixed, "closed");
         g_has_tail = false;
+        g_leaving.clear();
         std::memset(g_tail, 0, sizeof g_tail);
         g_fade_in = true;
         g_running = false;
@@ -633,8 +826,10 @@ void pause(bool paused) {
         g_begin += clock::now() - since;
         if (g_output && g_hooks.woke) g_hooks.woke();
     }
+    g_try_left = 0, g_try_again = false;
     if (g_record) g_record->log(g_mixed, paused ? "pause" : "go on");
     g_paused = paused;
+    g_wake.notify_all();
 }
 void set_volume(float volume) { g_volume = std::clamp(volume, 0.0f, 4.0f); }
 void set_sides(bool mono, float balance) {
@@ -642,6 +837,24 @@ void set_sides(bool mono, float balance) {
     g_balance = std::clamp(balance, -1.0f, 1.0f);
 }
 void set_night_mode(bool on) { g_night = on; }
+void set_soft_ends(bool on) { g_soft_ends = on; }
+void set_music(Voice id, bool music) {
+    const Held held;
+    if (Playing* v = find(id)) v->music = music;
+}
+void set_headphones(bool on) { g_headphones = on; }
+void try_out() {
+    const std::lock_guard lock(g_mutex);
+    if (!g_running || !g_paused || !g_output || g_record) return;
+    if (g_try_left) {
+        g_try_again = true;
+        return;
+    }
+    if (g_hooks.woke) g_hooks.woke();
+    g_try_left = 2 * kNote, g_try_given = 0;
+    g_try_began = std::chrono::steady_clock::now();
+    g_wake.notify_all();
+}
 void set_output_hooks(const OutputHooks& hooks) {
     const std::lock_guard lock(g_mutex);
     g_hooks = hooks;

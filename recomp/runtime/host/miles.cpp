@@ -10,6 +10,7 @@
 #include "miles.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -49,11 +50,15 @@ struct Sample {
     float volume = 1, pan = 0.5f;
     int32_t rate = 11025;
     uint32_t callback = 0;
+    std::string music;  // a stream of music: its file
     // 3D
     Vector position, velocity, face{0, 0, 1}, up{0, 1, 0};
     float most = 200, least = 1;
 };
 std::map<uint32_t, Sample> g_samples;  // by handle: an address in guest memory of its own
+// Where pieces of music were broken off, by their files, when they are to go on from there.
+std::map<std::string, uint32_t> g_music_left;
+std::atomic<bool> g_music_goes_on{false};
 constexpr uint32_t kHandles = 64;      // of samples, 3D samples and streams together
 
 uint32_t g_driver = 0, g_listener = 0, g_error_at = 0;
@@ -287,10 +292,10 @@ bool set_file(rt::Context& c, Sample& s, uint32_t at, uint32_t size) {
         size = std::min(size, there);
     }
     std::string why;
-    const auto sound = mixer::read_sound({range(c, at, size), size}, &why);
+    auto sound = mixer::read_sound({range(c, at, size), size}, &why);
     if (!sound) return fail_with("the game played " + why);
-    if (s.kind == Kind::sample_3d && (sound->channels != 1 || sound->adpcm || sound->mp3))
-        return fail_with("the 3D provider plays only uncompressed mono sounds");
+    // (The library's provider refused anything but uncompressed mono: a player's own sound in stereo was silence.)
+    if (s.kind == Kind::sample_3d) sound = mixer::as_mono_pcm(sound);
     mixer::set_sound(s.voice, sound);
     set_rate(s, int32_t(sound->rate));
     return true;
@@ -307,7 +312,15 @@ void set_3d_sample_file(rt::Context& c) {
 void start_sample(rt::Context& c) {
     if (Sample* s = find(arg(c, 0))) {
         place(*s);
-        mixer::start(s->voice);
+        const auto left = g_music_goes_on && !s->music.empty() ? g_music_left.find(s->music) : g_music_left.end();
+        if (left == g_music_left.end()) {
+            mixer::start(s->voice);
+        } else {
+            mixer::end(s->voice);
+            mixer::set_position(s->voice, left->second);
+            g_music_left.erase(left);
+            mixer::resume(s->voice);
+        }
     }
     ret(c, c.eax, 4);
 }
@@ -428,20 +441,43 @@ void set_ms_position(rt::Context& c) {
 
 // ------------------------------------------------------------ streams
 // The sounds of the streams open now, so that one file opened many times is read once.
+// A player's own MP3 or FLAC file in a "custom" folder, in the place of the game's WAV file of that name: the game itself tries the
+// name as an MP3 only where there is no WAV at all. 0: there is none. (A WAV from such a folder is the player's word.)
+uint32_t own_music(const std::string& wav) {
+    const size_t slash = wav.rfind('\\');
+    if (slash == std::string::npos || wav.size() < slash + 6 || !same_name(wav.substr(wav.size() - 4), ".wav")) return 0;
+    const std::string folder = wav.substr(0, slash), file = wav.substr(slash + 1, wav.size() - slash - 5);
+    if (const size_t up = folder.rfind('\\'); up != std::string::npos && same_name(folder.substr(up + 1), "custom")) return 0;
+    const std::string games = documents_path() + "\\My Games\\";
+    for (const std::string& own : {full_path("custom\\"), games + "Pirates\\Custom\\", games + "Sid Meier's Pirates!\\Custom\\"}) {
+        uint32_t error = 0;
+        for (const char* const ending : {".mp3", ".flac"})
+            if (const uint32_t at = open_guest_file(own + file + ending, true, false, Disposition::open_existing, &error)) return at;
+    }
+    return 0;
+}
 std::shared_ptr<const mixer::Sound> read_stream_file(const std::string& name, std::string* why) {
     static std::map<std::string, std::weak_ptr<const mixer::Sound>> open;
     const std::string key = full_path(name);
     if (auto sound = open[key].lock()) return sound;
     open.erase(key);
     uint32_t error = 0;
-    const uint32_t file = open_guest_file(name, true, false, Disposition::open_existing, &error);
-    if (!file) return *why = "there is no such file", nullptr;
-    std::vector<uint8_t> bytes(size_t(std::max<int64_t>(open_file_size(file), 0)));
-    uint32_t done = 0;
-    read_open_file(file, bytes.data(), uint32_t(bytes.size()), &done);
-    close_open_file(file);
-    bytes.resize(done);
-    auto sound = mixer::read_sound(bytes, why);
+    const uint32_t own = own_music(key), file = open_guest_file(name, true, false, Disposition::open_existing, &error);
+    if (!file && !own) return *why = "there is no such file", nullptr;
+    const auto read = [&](uint32_t from) {
+        std::vector<uint8_t> bytes(size_t(std::max<int64_t>(open_file_size(from), 0)));
+        uint32_t done = 0;
+        read_open_file(from, bytes.data(), uint32_t(bytes.size()), &done);
+        close_open_file(from);
+        bytes.resize(done);
+        return mixer::read_sound(bytes, why);
+    };
+    auto sound = file ? read(file) : nullptr;
+    if (own)
+        if (auto theirs = read(own)) {
+            if (sound) mixer::as_loud_as(theirs, *sound);
+            sound = std::move(theirs);
+        }
     if (sound) open[key] = sound;
     return sound;
 }
@@ -460,11 +496,20 @@ void open_stream(rt::Context& c) {
     Sample& s = g_samples[h];
     mixer::set_sound(s.voice, sound);
     set_rate(s, int32_t(sound->rate));
+    if (sound->frames / std::max(1u, sound->rate) >= 8) {  // (shorter: somebody speaks)
+        s.music = full_path(name);
+        mixer::set_music(s.voice, true);
+    }
     ret(c, h, 12);
 }
 void close_stream(rt::Context& c) {
     const uint32_t h = arg(c, 0);
     if (Sample* s = find(h); s && s->kind == Kind::stream) {
+        if (!s->music.empty() && g_music_goes_on)
+            if (const auto sound = mixer::sound_of(s->voice); sound && mixer::state(s->voice) != mixer::State::done) {
+                const uint32_t at = mixer::position(s->voice), second = sound->rate;
+                if (at > 2 * second && at + 5 * second < sound->frames) g_music_left[s->music] = at;
+            }
         mixer::remove_voice(s->voice);
         g_samples.erase(h);
         heap_free(h);
@@ -556,6 +601,7 @@ void set_sound_output(void (*open)(), void (*close)()) {
     g_close_output = close;
 }
 
+void set_music_goes_on(bool on) { g_music_goes_on = on; }
 void register_miles() {
     static constexpr Import imports[] = {
         {"_AIL_startup@0", answer<1, 0>},

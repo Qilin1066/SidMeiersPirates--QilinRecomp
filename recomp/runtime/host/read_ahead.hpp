@@ -7,7 +7,11 @@
 // file as it is then.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
@@ -92,5 +96,41 @@ private:
     size_t read_ = 0;
     std::thread thread_;
 };
+
+// The game's large archives and its music, read once from beginning to end while the disk has nothing else to do. A scene
+// reads them some kilobytes here and there, which a hard disk or a memory card takes seconds over, where the system's
+// cache takes none. A fast disk gains nothing: the first megabytes tell, and it ends there. `busy`: how long ago the game
+// last read from the disk. How many bytes it read.
+template <class Busy>
+uint64_t read_while_idle(const std::vector<std::filesystem::path>& files, Busy busy, double fast = 600e6) {
+    using Clock = std::chrono::steady_clock;
+    constexpr size_t kPiece = size_t(1) << 20;
+    constexpr uint64_t kTry = 24 * kPiece;
+    std::vector<char> bytes(kPiece);
+    uint64_t done = 0;
+    bool judged = false;
+    Clock::duration taken{};
+    for (const std::filesystem::path& file : files) {
+        std::FILE* const f = open_file(file, "rb");
+        if (!f) continue;
+        std::setvbuf(f, nullptr, _IONBF, 0);
+        for (;;) {
+            while (busy() < std::chrono::milliseconds(300)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const auto began = Clock::now();
+            const size_t n = std::fread(bytes.data(), 1, kPiece, f);
+            taken += Clock::now() - began, done += n;
+            if (!judged && done >= kTry) {
+                judged = true;
+                if (double(done) > fast * std::chrono::duration<double>(taken).count()) {
+                    std::fclose(f);
+                    return done;
+                }
+            }
+            if (n < kPiece) break;
+        }
+        std::fclose(f);
+    }
+    return done;
+}
 
 }  // namespace qilin::host

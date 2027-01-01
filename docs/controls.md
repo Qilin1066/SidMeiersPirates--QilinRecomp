@@ -36,7 +36,7 @@ A touchpad's and a fine wheel's small steps are put together to whole notches: t
 
 At sea the game saves with Shift+S (a capital S) and loads that save with Shift+L: its `KeyMap.ini` tells capitals from small letters.
 
-A save that can't be written, on a full disk for one, leaves the one before as it was, and a message says so; the same goes for the settings and for a picture taken with F12. What a save holds isn't checked by the game: one that is whole but has wrong bytes in it loads with whatever they say, as in the original. The backups are there for that.
+A save that can't be written, on a full disk for one, leaves the one before as it was; the new one is kept in memory and tried again every three seconds and as the game closes, and a message says so. Settings and a picture taken with F12 that can't be written leave what was there. A save, a `.zip` with saves or a folder dropped on the window is taken in, where no save has the name yet. What a save holds isn't checked by the game: one that is whole but has wrong bytes in it loads with whatever they say, as in the original. The backups are there for that.
 
 The number pad works whether Num Lock is on or off. The game turns Num Lock off for itself and reads the pad as arrows; here only its own copy of that state changes, never the player's keyboard.
 

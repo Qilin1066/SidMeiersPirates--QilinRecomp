@@ -18,7 +18,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kAskedFile = "restore-save.txt";
-constexpr int kKept = 5;            // the history's copies of a file
+constexpr int kKept = 8;            // the history's copies of a file
 constexpr int64_t kOneSaving = 30;  // seconds: changes this close together are one saving of the game's
 
 fs::path history_root(const fs::path& data) { return data / "save-history"; }
