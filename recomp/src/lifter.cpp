@@ -538,7 +538,9 @@ private:
     std::vector<bool> cmp_keep_, cmp_test_;  // per fcom: a test reads its operands; per test: it does
     void plan_compares(const std::set<uint32_t>& labels, const std::vector<bool>& falls);
     static std::optional<std::pair<const char*, const char*>> compare_test(const Insn& i);
+    bool loop_is(size_t k, std::span<const uint8_t> bytes) const;
     void emit_pair_search(size_t k);
+    void emit_list_search(size_t k);
     std::vector<std::string> sp_wb_;  // per call or exit: esp's value where it stores (wb)
     std::string esp_value(int32_t more = 0) const {
         const uint32_t d = uint32_t(sp_ + more);
@@ -2846,6 +2848,16 @@ void FnEmitter::plan_compares(const std::set<uint32_t>& labels, const std::vecto
     }
 }
 
+bool FnEmitter::loop_is(size_t k, std::span<const uint8_t> bytes) const {
+    size_t at = 0;
+    for (size_t j = k; at < bytes.size(); ++j) {
+        if (j >= ins_.size() || (j > k && ins_[j]->addr != ins_[j - 1]->end())) return false;
+        for (const uint8_t b : dec_.bytes(*ins_[j]))
+            if (at >= bytes.size() || b != bytes[at++]) return false;
+    }
+    return true;
+}
+
 // Before the loop at k, if it is the search of a list for a pair of 16-bit
 // numbers either way round, known by its bytes: rt::skip_pairs, which passes
 // over what isn't it many at a time. (A list of a shadow's edges, searched for
@@ -2855,15 +2867,22 @@ void FnEmitter::emit_pair_search(size_t k) {
         0x66, 0x8B, 0x31, 0x66, 0x3B, 0xF3, 0x75, 0x06, 0x66, 0x39, 0x69, 0x02, 0x74, 0x35,  // si = [ecx]; (si, [ecx+2]) == (bx, bp)?
         0x66, 0x3B, 0xF5, 0x75, 0x06, 0x66, 0x39, 0x59, 0x02, 0x74, 0x2A,                    // or (bp, bx)?
         0x8B, 0x70, 0x0C, 0x42, 0x83, 0xC1, 0x04, 0x3B, 0xD6, 0x72, 0xDC};                   // ++edx < [eax+0xC]: round, ecx += 4
-    size_t at = 0;
-    for (size_t j = k; at < sizeof kLoop; ++j) {
-        if (j >= ins_.size() || (j > k && ins_[j]->addr != ins_[j - 1]->end())) return;
-        for (const uint8_t b : dec_.bytes(*ins_[j]))
-            if (at >= sizeof kLoop || b != kLoop[at++]) return;
-    }
+    if (!loop_is(k, kLoop)) return;
     for (const int g : {EAX, EBX, EBP}) use(g);
     for (const int g : {ECX, EDX, ESI}) mark(g);
     line(std::format("rt::skip_pairs(m, ecx, edx, esi, rt::ld32(m, eax, 0xCu, 0x{:X}u), ebx, ebp);", ins_[k]->addr));
+}
+
+// The same for the walk to where a place belongs in the list of a search for the
+// cheapest way, in the order of their costs: rt::skip_cheaper. (As a ship looked
+// for its way over the map, the picture stood still for a third of a second.)
+void FnEmitter::emit_list_search(size_t k) {
+    static constexpr uint8_t kLoop[] = {0x3B, 0x5A, 0x08, 0x7E, 0x25,                       // ebx <= [edx+8]: here
+                                        0x8B, 0xF2, 0x8B, 0x52, 0x24, 0x85, 0xD2, 0x75, 0xF2};  // esi = edx, edx = [edx+0x24]: round
+    if (!loop_is(k, kLoop)) return;
+    for (const int g : {EAX, ECX, EBX}) use(g);
+    mark(EDX);
+    line("rt::skip_cheaper(m, edx, ecx, eax, ebx);");
 }
 
 // What esp's local is behind by at each instruction: the first way found to it says.
@@ -3491,7 +3510,7 @@ std::string FnEmitter::run() {
         if (k > 0 && falls[k - 1] && ins_[k - 1]->end() == i.addr)
         {
             if (const std::string by = sp_turn(k); !by.empty()) line(by.substr(0, by.size() - 1));
-            if (labels.contains(i.addr)) emit_pair_search(k);
+            if (labels.contains(i.addr)) emit_pair_search(k), emit_list_search(k);
         }
         sp_ = sp_in_[k];
         if (labels.contains(i.addr)) {

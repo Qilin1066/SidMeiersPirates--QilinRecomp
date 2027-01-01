@@ -1200,6 +1200,56 @@ int main(int argc, char** argv) {
             CHECK(pairs_to_skip(reinterpret_cast<const uint8_t*>(list.data()), 50, 1, 101) == 48);
             CHECK(pairs_to_skip(reinterpret_cast<const uint8_t*>(list.data()), 7, 9, 9) == 0);
         }
+        {
+            // The list of a search for the cheapest way: each place ends up where the walk from the first puts it,
+            // as places are taken, get cheaper and are used again by the next search, in two lists by turns.
+            constexpr uint32_t kPlaces = 400, kSize = 40;
+            std::vector<uint8_t> bytes((kPlaces * 2 + 1) * kSize);
+            const Mem m{bytes.data(), uint32_t(bytes.size())};
+            const auto get = [&](uint32_t place, uint32_t at) { return ld32(m, place, at, 0); };
+            const auto set = [&](uint32_t place, uint32_t at, uint32_t v) { st32(m, place, at, v, 0); };
+            SearchStarts starts;
+            std::array<uint32_t, 2> first{};
+            uint32_t random = 1, wrong = 0, walked = 0, plain = 0, others = 0;
+            const auto next = [&](uint32_t below) { return (random = random * 1664525u + 1013904223u) / 65536u % below; };
+            const auto walk = [&](uint32_t from, uint32_t cost, uint32_t& rounds) {
+                uint32_t before = 0;
+                for (uint32_t at = from; at && int32_t(cost) > int32_t(get(at, 8)); at = get(at, 0x24)) before = at, ++rounds;
+                return before;
+            };
+            for (uint32_t search = 0; search < 60; ++search) {
+                const bool counted = search % 2 == 0 && search % 3 != 2;
+                const uint32_t range = search % 3 == 0 ? 40 : search % 3 == 1 ? 5000 : 3000000;
+                for (uint32_t l = 0; l < 2; ++l) {
+                    first[l] = 0;
+                    for (uint32_t k = 0; k < kPlaces; ++k) set((1 + l * kPlaces + k) * kSize, 0x1C, UINT32_MAX);
+                }
+                for (uint32_t step = 0; step < 1500; ++step) {
+                    const uint32_t l = search % 2 ? step / 100 % 2 : 0, place = (1 + l * kPlaces + next(kPlaces)) * kSize;
+                    if (first[l] && next(4) == 0) {
+                        set(first[l], 0x1C, 1);
+                        first[l] = get(first[l], 0x24);
+                    } else if (get(place, 0x1C) == 0) {
+                        set(place, 8, get(place, 8) - next(range / 8 + 2));
+                    } else if (get(place, 0x1C) == UINT32_MAX) {
+                        const uint32_t cost = next(range) * (range > 65536 ? 50 : 1) + step / 8;
+                        set(place, 8, cost), set(place, 0x1C, 0);
+                        uint32_t before = 0;
+                        if (first[l]) {
+                            before = walk(first[l], cost, counted ? plain : others);
+                            const uint32_t from = starts.start(m, 7 + l, first[l], place, cost);
+                            const uint32_t found = walk(from, cost, counted ? walked : others);
+                            wrong += found != before;
+                        }
+                        set(place, 0x24, before ? get(before, 0x24) : first[l]);
+                        (before ? set(before, 0x24, place) : void(first[l] = place));
+                    }
+                }
+            }
+            CHECK(wrong == 0);
+            // (Of one list at a time, its costs all small enough to be noted.)
+            CHECK(plain > 100000 && walked < plain / 10);
+        }
         CHECK(fist32(0x037F, 2.5) == 2u && fist32(0x0F7F, 2.5) == 2u && fist32(0x077F, -2.5) == uint32_t(-3) &&
               fist32(0x0B7F, 2.1) == 3u);
         CHECK(fist32(0x037F, 3e9) == 0x80000000u);

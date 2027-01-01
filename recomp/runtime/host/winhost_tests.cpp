@@ -422,6 +422,7 @@ void test_naps() {
     end_naps(0x516DCE, 0x4E76A6, 10);
     end_naps(0x517CD2, 0x4E79FB, 1000);
     end_naps(0x497E19, 0x4A2508, 40);
+    end_naps(0x497E19, 0x4A22C5, 5);
     // The queue isn't empty: as long as the game's own sleep, and no longer.
     st32(g_c, 0x8E8EC4, ld32(g_c, 0x8E8EC8) + 1);
     const uint32_t before = k32("GetTickCount", {});

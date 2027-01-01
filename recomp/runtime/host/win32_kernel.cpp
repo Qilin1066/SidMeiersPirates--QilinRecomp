@@ -241,6 +241,11 @@ bool land_wait(rt::Context& c) {
 // The same for the queue: on as soon as it is empty, and never later than the game's own sleep.
 bool queue_wait(rt::Context& c) {
     const uint32_t ms = arg(c, 0);
+    if (ld32(c, c.esp) == game::at::kMusicWait) {  // (it ends by the time of day or the music, not by its rounds)
+        g_queue_nap.end();
+        sched::sleep(c, 1);
+        return true;
+    }
     const auto waiting = [&c] { return ld32(c, game::at::kQueueIn) != ld32(c, game::at::kQueueOut); };
     if (ms != 40 && (ms != 1 || !waiting())) return false;
     const auto end = clock::now() + std::chrono::milliseconds(ms);

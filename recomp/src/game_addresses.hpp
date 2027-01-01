@@ -47,6 +47,9 @@ inline constexpr uint32_t kPieceWaits[] = {0x4E76A6, 0x4E72A2, 0x4E7428};
 // 26 places that sleep 40 ms, and no other, wait for it: 24 until it is empty, two (0x4A4C0E, 0x4A8901) for it to get
 // on after many were put in. Some sleep 1 ms for it.
 inline constexpr uint32_t kQueueIn = 0x8E8EC4, kQueueOut = 0x8E8EC8;
+// Behind the Sleep of the loop that waits up to 5 s for music asked of the queue (0x4A21C0), 5 ms at a time: the
+// thread has it ready some rounds after the queue is empty.
+inline constexpr uint32_t kMusicWait = 0x4A22C5;
 // Behind the naps of the thread that makes the land (100 ms after a round in 0x516C70, 30 ms between two pieces in
 // 0x517B80) and of the queue's (30 ms after a round).
 inline constexpr uint32_t kLandNaps[] = {0x516DCE, 0x517CD2}, kQueueNap = 0x497E19;

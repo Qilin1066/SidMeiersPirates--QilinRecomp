@@ -106,8 +106,10 @@ test on the game's functions).
 A branch on floats is `fcom`, `fnstsw ax`, `test ah, n` and a jump. The lifted code compares the two operands for the
 jump (`plan_compares`) and makes the status word beside it without a branch.
 
-One loop is helped by hand: the search of a list for a pair of 16-bit numbers (a shadow's edges, `0x50DED8`) passes over
-eight entries at a time first (`rt::skip_pairs`), except in virtual time, where each round counts.
+Two loops are helped by hand, except in virtual time, where each round counts. The search of a list for a pair of 16-bit
+numbers (a shadow's edges, `0x50DED8`) passes over eight entries at a time first (`rt::skip_pairs`). The walk to where a
+place belongs in the list of a search for the cheapest way (a ship's over the map, `0x503215`) begins at a place known to
+lie before it (`rt::skip_cheaper`); the game's own loop goes on from there, so that the list is the same.
 
 ## Exceptions and `setjmp`
 
