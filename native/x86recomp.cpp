@@ -446,6 +446,8 @@ void emit_project(std::ostream& output, const fs::path& tool, const fs::path& sd
               "target_link_libraries(recompiled PRIVATE\n"
               "    \"${X86RECOMP_SDK}/runtime.lib\" \"${X86RECOMP_SDK}/lift-runtime.lib\"\n"
               "    \"${X86RECOMP_SDK}/pe32.lib\" \"${X86RECOMP_SDK}/vulkan-host.lib\"\n"
+              "    \"${X86RECOMP_SDK}/d3d9-guest.lib\" \"${X86RECOMP_SDK}/d3d9-programs.lib\"\n"
+              "    \"${X86RECOMP_SDK}/d3d9-state.lib\" \"${X86RECOMP_SDK}/spirv.lib\"\n"
               "    ole32 uuid dxguid winmm user32)\n";
     output << R"cmake(
 # A packaged SDK can be used on its own. Refresh in-tree SDKs after a runtime header edit.

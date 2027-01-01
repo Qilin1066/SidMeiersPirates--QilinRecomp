@@ -82,6 +82,9 @@ add_library(qilin_gfx STATIC ${PIRATES_ROOT}/recomp/runtime/gfx/presenter.cpp ${
     ${PIRATES_ROOT}/recomp/runtime/gfx/fsr3/fsr3_upscale.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/fsr3/fsr3_fg.cpp ${PIRATES_ROOT}/recomp/runtime/gfx/png.cpp)
 target_include_directories(qilin_gfx PUBLIC ${PIRATES_ROOT}/recomp/runtime/gfx PRIVATE ${PIRATES_ROOT}/recomp/runtime)
 target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store qilin_spirv PRIVATE qilin_warnings)
+if(ANDROID)
+    target_link_libraries(qilin_gfx PRIVATE SDL3::SDL3)  # (platform/phone.hpp, which talks to the app's Java)
+endif()
 # A test card in place of the game's renderer (the menu's preview and the tests).
 add_library(qilin_test_card STATIC ${PIRATES_ROOT}/recomp/runtime/gfx/test_card.cpp)
 target_link_libraries(qilin_test_card PUBLIC qilin_gfx PRIVATE qilin_warnings)

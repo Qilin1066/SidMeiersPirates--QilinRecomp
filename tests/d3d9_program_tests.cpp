@@ -718,6 +718,7 @@ void fill(std::span<Vertex> vertices, std::size_t location, Vector4 value) {
 class Scene {
 public:
     explicit Scene(Gpu& gpu) : gpu_(gpu) {}
+    void filter_on_a_processor(bool on) { gpu_.filter_on_a_processor(on); }
     Vector4 center(const Device& device, std::span<const Vertex> vertices, std::span<const TextureData> textures = {}) {
         return pixel(draw(device, vertices, textures), 8, 8);
     }
@@ -1400,6 +1401,7 @@ std::vector<TextureData> random_textures(Random& random) {
 }
 
 void gpu_random_states(Scene& scene, std::uint32_t count) {
+    scene.filter_on_a_processor(true);
     Random random(20261231);
     const std::array images{std::make_shared<TestImage>(ImageKind::flat), std::make_shared<TestImage>(ImageKind::cube),
                             std::make_shared<TestImage>(ImageKind::volume)};
@@ -1421,6 +1423,7 @@ void gpu_random_states(Scene& scene, std::uint32_t count) {
         }
     }
     scene.report("Random fixed-function states");
+    scene.filter_on_a_processor(false);
 }
 
 // Each instruction by itself with random and zero operands.

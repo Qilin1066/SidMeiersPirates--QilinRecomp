@@ -1059,7 +1059,7 @@ void plain_vulkan(Fixture&) {
     std::array<std::byte, stride * 4> colors{};
     const auto corners = quad(-1, 1, 1, -1, green);
     for (std::size_t i = 0; i < 4; ++i) {
-        std::memcpy(bytes.data() + i * stride, &corners[i], sizeof(Vertex));
+        std::memcpy(bytes.data() + i * stride, &corners[i], stride);  // (its v isn't read)
         std::memcpy(colors.data() + i * stride, &corners[i].color, 4);
     }
     constexpr std::array apart{VertexElement{0, 0, 3, 0}, VertexElement{1, 0, 4, 5}};

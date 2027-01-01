@@ -25,4 +25,8 @@ target_link_libraries(PiratesD3d9Programs PUBLIC PiratesD3d9State qilin_spirv)
 target_link_libraries(PiratesD3d9Guest PUBLIC PiratesD3d9Programs)
 pirates_d3d9_library(PiratesD3d9Vulkan d3d9_vulkan_renderer.cpp)
 target_compile_definitions(PiratesD3d9Vulkan PUBLIC VULKAN_HPP_NO_CONSTRUCTORS)
+if(APPLE)
+    # Its names of values want std::format, which macOS has from 13.3: an error's message gives the number instead.
+    target_compile_definitions(PiratesD3d9Vulkan PUBLIC VULKAN_HPP_NO_TO_STRING)
+endif()
 target_link_libraries(PiratesD3d9Vulkan PUBLIC Vulkan::Headers)

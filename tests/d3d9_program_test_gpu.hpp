@@ -46,6 +46,9 @@ public:
         pool_ = device_.createCommandPool({.queueFamilyIndex = family_});
         sampler_ = device_.createSampler({.addressModeU = vk::SamplerAddressMode::eRepeat,
                                           .addressModeV = vk::SamplerAddressMode::eRepeat});
+        filtering_ = device_.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
+                                            .addressModeU = vk::SamplerAddressMode::eRepeat,
+                                            .addressModeV = vk::SamplerAddressMode::eRepeat});
         std::vector<vk::DescriptorSetLayoutBinding> bindings;
         constexpr auto stages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
         for (std::uint32_t index = 0; index < 18; ++index) {
@@ -58,6 +61,11 @@ public:
     }
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
+    // Mesa's llvmpipe gives two programs coordinates that differ in the last bit, and one exactly between two texels (a
+    // cube face's middle) then takes either: on a processor, a comparison of random ones filters, which has no such edge.
+    void filter_on_a_processor(bool on) {
+        filtered_ = on && physical_.getProperties().deviceType == vk::PhysicalDeviceType::eCpu;
+    }
     [[nodiscard]] bool validated() const noexcept { return validation_.enabled(); }
     void require_clean() const { validation_.require_clean(); }
 
@@ -115,7 +123,7 @@ public:
                 vk::BufferImageCopy{.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, layers},
                                     .imageExtent = {4, 4, depth}});
             transition(command, image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal);
-            const vk::DescriptorImageInfo info{*sampler_, *images.back().view, vk::ImageLayout::eShaderReadOnlyOptimal};
+            const vk::DescriptorImageInfo info{filtered_ ? *filtering_ : *sampler_, *images.back().view, vk::ImageLayout::eShaderReadOnlyOptimal};
             device_.updateDescriptorSets(
                 vk::WriteDescriptorSet{.dstSet = *sets[0],
                                        .dstBinding = 2 + index,
@@ -270,6 +278,8 @@ private:
     vk::raii::Queue queue_{nullptr};
     vk::raii::CommandPool pool_{nullptr};
     vk::raii::Sampler sampler_{nullptr};
+    vk::raii::Sampler filtering_{nullptr};
+    bool filtered_{};
     vk::raii::DescriptorSetLayout set_layout_{nullptr};
     vk::raii::PipelineLayout layout_{nullptr};
 };

@@ -716,9 +716,18 @@ if(WIN32)
                     "$<TARGET_FILE:PiratesPe32>" "${recomp_sdk}/pe32.lib"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "$<TARGET_FILE:PiratesVulkanHost>" "${recomp_sdk}/vulkan-host.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:PiratesD3d9Guest>" "${recomp_sdk}/d3d9-guest.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:PiratesD3d9Programs>" "${recomp_sdk}/d3d9-programs.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:PiratesD3d9State>" "${recomp_sdk}/d3d9-state.lib"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:qilin_spirv>" "${recomp_sdk}/spirv.lib"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${recomp_config}" "${recomp_sdk}/config.txt"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${recomp_origin}" "${recomp_sdk}/origin.cmake"
-                DEPENDS PiratesRecompiledHost PiratesX86LiftRuntime PiratesPe32 PiratesVulkanHost
+                DEPENDS PiratesRecompiledHost PiratesX86LiftRuntime PiratesPe32 PiratesVulkanHost PiratesD3d9Guest
+                    PiratesD3d9Programs PiratesD3d9State qilin_spirv
                 VERBATIM)
             add_dependencies(x86recomp PiratesX86RecompSdk)
         endif()
