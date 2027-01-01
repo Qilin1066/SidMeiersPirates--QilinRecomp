@@ -40,7 +40,6 @@ bool g_hurried = false;
 std::filesystem::path g_folder;
 
 Part g_part = Part::None;
-const uint8_t* g_memory = nullptr;  // the game's, once it shows pictures
 bool g_asked = false;  // since the last picture
 uint32_t g_percent = 100;
 
@@ -500,7 +499,6 @@ void saving(rt::Context& c) {
 }
 
 void picture(rt::Context& c) {
-    g_memory = c.mem;
     const bool passing = scenes::passing();  // (a view that led to this step is over)
     if (std::exchange(g_asked, false)) return;
     // No step since the last picture: another page is up, or the part is over.
