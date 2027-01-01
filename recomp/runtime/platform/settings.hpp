@@ -108,6 +108,15 @@ struct Settings {
     // Under: a little below the display's, for one whose refresh follows the game's pictures (G-Sync, FreeSync): at its
     // whole rate every picture waits for the display after all, a picture's more delay.
     static constexpr double rate_under(double refresh) { return refresh - refresh * refresh / 3600; }
+    // The rate for a computer too slow for the screen's: a whole part of it, 60 or the next above, so that each picture stands
+    // as long as the others. (60 on a screen of 143 stand for two and for three of its turns.) A phone's screen follows.
+    static constexpr double eased_rate([[maybe_unused]] double refresh) {
+#if defined(__ANDROID__)
+        return 60;
+#else
+        return refresh < 119 ? 60 : refresh / double(int((refresh + 1) / 60));
+#endif
+    }
     // The rate while a phone saves its battery (power_saving.hpp): no more than 60 pictures a second.
     static constexpr FrameRate saving_rate(FrameRate chosen, uint32_t limit) {
         return chosen == FrameRate::Original || (chosen == FrameRate::Limit && limit <= 60) ? chosen : FrameRate::Sixty;

@@ -159,7 +159,7 @@ add_test(NAME qilin_thread_priority_off_test COMMAND qilin_thread_priority_test 
 set_tests_properties(qilin_thread_priority_off_test PROPERTIES ENVIRONMENT "QILIN_PRIORITY=normal")
 
 # ---- What the settings menu does to the game's picture (host/game_picture.hpp) ----
-add_library(qilin_game_picture STATIC ${qilin_host_dir}/aspect.cpp ${qilin_host_dir}/game_picture.cpp ${qilin_host_dir}/game_textures.cpp ${qilin_host_dir}/between.cpp
+add_library(qilin_game_picture STATIC ${qilin_host_dir}/aspect.cpp ${qilin_host_dir}/wide_map.cpp ${qilin_host_dir}/game_picture.cpp ${qilin_host_dir}/game_textures.cpp ${qilin_host_dir}/between.cpp
     ${qilin_host_dir}/draw_copy.cpp ${qilin_host_dir}/object_motion.cpp
     ${qilin_host_dir}/state_log.cpp
     ${qilin_host_dir}/texture_levels.cpp ${qilin_host_dir}/texture_packs.cpp ${qilin_host_dir}/png_read.cpp)

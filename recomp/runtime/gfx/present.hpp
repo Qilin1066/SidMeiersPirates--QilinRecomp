@@ -277,6 +277,15 @@ public:
     // set_overlay draws over it too (laid out for the window's size).
     // `turns`: as a phone's screen is given it, turned clockwise by so many quarters (turned.hpp).
     virtual Image read_presented(uint32_t width, uint32_t height, bool with_overlay = false, int turns = 0) = 0;
+    // The same for a film, without a wait for the card: a picture asked for (false: not now, too many are under way) is
+    // taken some presents later, in turn, each with the `at` it was asked with; empty: none is ready. Always fitted, and
+    // enlarged without FSR 1, whose images are the window's.
+    struct Followed {
+        Image image;
+        double at = 0;
+    };
+    virtual bool ask_presented(uint32_t, uint32_t, double) { return false; }
+    virtual Followed take_presented() { return {}; }
     // The display's gamma ramp (D3D's SetGammaRamp): red, green and blue
     // tables every frame shown goes through on its way to the window.
     virtual void set_gamma_ramp(const uint8_t ramp[3][256]) = 0;

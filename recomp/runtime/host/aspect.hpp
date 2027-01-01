@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "clock.hpp"
@@ -51,6 +52,10 @@ public:
     float along() const { return 1 / std::min(widen_, 1.0f); }
     // The loop of a battle on land asked for the time: the pointer at the picture's rim moves its view.
     void land_battle() { scrolls_ = 2; }
+    // So does the map's, where it is wider than the 2D's plane (wide_map.hpp).
+    void scrolling_page() { scrolls_ = 2; }
+    // The pointer's place on that, if the game asks for the one it was given.
+    std::optional<std::pair<int32_t, int32_t>> pointer_on_map(int32_t x, int32_t y) const;
     // Sailing, or a battle at sea or on land, did: the cameras may see `more` of it, 1 as the game has it.
     void open_scene() { opens_ = 2; }
     void set_open_view(float more) { open_view_ = more; }
@@ -112,6 +117,7 @@ private:
     bool moved_ = false;    // this message's place was changed: the game's copies are set to the exact one
     bool pointer_ = false;  // and it moves the pointer
     int32_t plane_x_ = 0, plane_y_ = 0;
+    int32_t shown_x_ = 0, shown_y_ = 0;  // what the game was told instead
     int rim_x_ = 0, rim_y_ = 0;  // ... and it is at the picture's own rim
     uint32_t shift_x_ = 0, shift_y_ = 0;  // how far the last one was moved, for the wheel
     uint32_t clicks_x_ = 0, clicks_y_ = 0;

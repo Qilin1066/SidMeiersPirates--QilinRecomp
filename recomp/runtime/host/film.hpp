@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "avi.hpp"
@@ -49,7 +50,9 @@ public:
     uint32_t lines() const { return options_.lines; }
 
     bool due(Clock::time_point now);  // a picture for the film is wanted now; counts the time
-    void picture(gfx::Image image);
+    void picture(gfx::Image image, double at);  // as it was at that time
+    double time() const { return time_; }       // the film's, of the picture shown last
+    std::pair<uint32_t, uint32_t> size();       // of the film being recorded, which it keeps; 0: none is
     void sound(const float* frames, uint32_t count);
     void stands_still();
 

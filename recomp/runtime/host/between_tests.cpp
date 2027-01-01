@@ -1,4 +1,6 @@
 // Pictures between two steps, without the game: what reaches the renderer for the draws that were kept.
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -11,6 +13,7 @@
 #include <vector>
 
 #include "between.hpp"
+#include "body_way.hpp"
 #include "mixing.hpp"
 #include "turning.hpp"
 #include "between_clock.hpp"
@@ -41,6 +44,7 @@ struct Picture final : d3d9::Image {
 };
 struct Seen {
     std::vector<float> constants, places;
+    uint32_t across = 0, down = 0;  // how its second texture goes on past its edges
 };
 struct Renderer final : d3d9::Renderer {
     bool supports_image(const d3d9::ImageDesc&) const override { return true; }
@@ -56,7 +60,7 @@ struct Renderer final : d3d9::Renderer {
             return v;
         };
         if (fails && !--fails) throw std::bad_alloc();
-        draws.push_back({floats(call.vertex_constants), floats(call.streams[0].bytes)});
+        draws.push_back({floats(call.vertex_constants), floats(call.streams[0].bytes), call.samplers[1].address_u, call.samplers[1].address_v});
         return 0;
     }
     void forget_buffer(uint64_t) noexcept override {}
@@ -84,7 +88,7 @@ struct Game {
     std::array<d3d9::VertexElement, 1> elements{{{0, 0, 2, 0, 0}}};
     d3d9::Matrix view = at(0, 0, 10);
     uint64_t revision = 0;
-    bool by_shader = false, particles = false, steady = false;
+    bool by_shader = false, particles = false, steady = false, elsewhere = false;
     float time = 0;
 
     Game() {
@@ -106,7 +110,7 @@ struct Game {
     void draw(uint32_t object, const d3d9::Matrix& world, Kind kind = Kind::Scene) {
         Between::Facts facts;
         facts.view = kind == Kind::Plane ? kOne : view, facts.projection = kind == Kind::Plane ? kOne : kLens;
-        facts.world = world, facts.kind = kind, facts.picture = true, facts.object = object;
+        facts.world = world, facts.kind = kind, facts.picture = !elsewhere, facts.object = object;
         const auto clip = scene_motion::clip_matrix(facts.view, facts.projection);
         std::array<float, 16> constants{};
         for (size_t c = 0; c < 4; ++c)
@@ -195,6 +199,32 @@ void shader_matrices() {
     g.draw(1, at(0, 0, 0)), g.draw(2, at(40, 0, 0));
     (void)g.between.end_step();
     CHECK(g.between.counts().jumped == 1);
+}
+
+// The photo mode's camera looks past what the water mirrors: that goes on the other way round there, while a pattern
+// painted by the game begins anew, as ever; and with the game's own camera nothing is changed.
+void photo_water() {
+    constexpr uint32_t kWrap = 1, kMirror = 2;
+    for (const bool mirrors : {true, false})
+        for (const bool photo : {true, false}) {
+            Game g;
+            g.by_shader = true;
+            const auto sea = g.picture.create_image({.width = 512, .height = 512, .format = 22, .render_target = true});
+            const auto pixel = std::make_shared<d3d9::Program>(*g.call.pixel_program);
+            pixel->sampler_mask = 2;
+            if (photo) g.between.set_photo(qilin::ui::PhotoSight{.turn = 30});
+            const auto picture = std::exchange(g.call.targets.color[0].image, sea);
+            g.elsewhere = true;
+            if (mirrors) g.draw(5, at(0, 0, 0));
+            g.elsewhere = false, g.call.targets.color[0].image = picture;
+            g.call.pixel_program = pixel, g.call.textures[1] = sea;
+            g.call.samplers[1].address_u = g.call.samplers[1].address_v = kWrap;
+            g.draw(1, at(0, 0, 0));
+            (void)g.between.end_step();
+            g.show(1);
+            const uint32_t expected = mirrors && photo ? kMirror : kWrap;
+            CHECK(!g.inner.draws.empty() && g.inner.draws.back().across == expected && g.inner.draws.back().down == expected);
+        }
 }
 
 // Turned by so many degrees about an axis, three times as large, and somewhere.
@@ -304,6 +334,55 @@ void plane() {
     (void)g.between.end_step();
     g.show(0.5f);
     CHECK(near(g.inner.draws[0].places[0], 3));
+
+    // A sheet made where one of another layer stood isn't half way between the two: it lay behind what it covers.
+    Game layers;
+    layers.draw(1, at(0, -0.01f, 0), Kind::Plane);
+    (void)layers.between.end_step();
+    layers.draw(1, at(0, -0.45f, 0), Kind::Plane);
+    (void)layers.between.end_step();
+    layers.show(0.5f);
+    const float y = layers.inner.draws[0].constants[7];
+    layers.show(1);
+    CHECK(near(y, layers.inner.draws[0].constants[7]));
+}
+
+// A part modelled far from its matrix's place, turned at once by 150 degrees about its own middle: it stays there.
+void far_from_its_place() {
+    Game g;
+    g.steady = true;
+    g.vertices = {100, 0, 0, 101, 0, 0, 102, 0, 0};
+    const auto turned = [](float degrees) {
+        const float a = degrees * 3.14159265f / 180, c = std::cos(a), s = std::sin(a);
+        d3d9::Matrix m = kOne;
+        m[0] = c, m[1] = s, m[4] = -s, m[5] = c, m[12] = -101 * c, m[13] = -101 * s;
+        return m;
+    };
+    for (const float degrees : {60.0f, 150.0f}) {
+        g.draw(1, turned(0)), (void)g.between.end_step();
+        g.draw(1, turned(degrees)), (void)g.between.end_step();
+        g.show(0.5f);
+        const auto& m = g.inner.draws[0].constants;
+        CHECK(std::abs(m[0] * 101 + m[3]) < 1e-3f && std::abs(m[4] * 101 + m[7]) < 1e-3f);
+    }
+}
+
+// A weapon held still for a while, then swung: what the step before drew is written over, so nothing is mixed for once.
+void written_over() {
+    Game g;
+    g.vertices = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    g.steady = true;
+    for (size_t k = 0; k < 12; ++k) g.draw(1, at(5, 0, 0)), (void)g.between.end_step();
+    g.steady = false;
+    for (float& v : g.vertices) v *= 20;
+    auto small = kOne;
+    small[0] = small[5] = small[10] = 0.05f, small[12] = 5;
+    g.draw(1, small);
+    (void)g.between.end_step();
+    g.show(0.5f);
+    const auto half = g.inner.draws[0];
+    g.show(1);
+    CHECK(near(half.places[3], 20) && near(half.constants[0], g.inner.draws[0].constants[0]) && near(half.constants[3], g.inner.draws[0].constants[3]));
 }
 
 void cuts_and_reads() {
@@ -512,6 +591,55 @@ void beside() {
 
 }  // namespace
 
+// A body whose matrix swings round while its corners go the other way: what is seen of it only turns a little.
+void bodies() {
+    std::mt19937 random(7);
+    std::uniform_real_distribution<float> any(-1, 1);
+    const auto placed = [](const body_way::Turn& turn, const body_way::Point& place) {
+        turning::Mat m{};
+        for (size_t r = 0; r < 3; ++r)
+            for (size_t k = 0; k < 3; ++k) m[r * 4 + k] = turn[k][r];
+        return m[12] = place[0], m[13] = place[1], m[14] = place[2], m[15] = 1, m;
+    };
+    const auto both = [](const turning::Mat& a, const turning::Mat& b) {
+        turning::Mat m{};
+        for (size_t r = 0; r < 4; ++r)
+            for (size_t k = 0; k < 4; ++k)
+                for (size_t i = 0; i < 4; ++i) m[r * 4 + k] += a[r * 4 + i] * b[i * 4 + k];
+        return m;
+    };
+    const auto at = [](const turning::Mat& m, const body_way::Floats& p) { return body_way::Fit::carried(m, p, 1); };
+    std::array<body_way::Floats, 40> body;
+    for (auto& p : body) p = {any(random) * 3, any(random) * 0.2f, any(random) * 0.2f};
+    const turning::Mat here = placed(body_way::turn({0, 0, 1}, 0), {40, 5, 0}), there = placed(body_way::turn({0, 0.6, 0.8}, 1), {41, 5, 0});
+    // The frames they hang in: nowhere near, and two radians apart.
+    const turning::Mat frame_before = placed(body_way::turn({1, 0, 0}, 0.3), {-90, 30, 0}), frame = placed(body_way::turn({0, 1, 0}, 2.3), {0, 0, 70});
+    turning::Mat out_before{}, out{}, carry{};
+    CHECK(body_way::invert(frame_before, out_before) && body_way::invert(frame, out));
+    carry = both(frame_before, out);
+    std::array<body_way::Floats, 40> was, is;
+    const auto floats = [](const body_way::Point& p) { return body_way::Floats{float(p[0]), float(p[1]), float(p[2])}; };
+    for (size_t k = 0; k < body.size(); ++k) was[k] = floats(at(both(here, out_before), body[k])), is[k] = floats(at(both(there, out), body[k]));
+    const auto fit = body_way::fit(body.size(), carry, [&](size_t k) { return was[k]; }, [&](size_t k) { return is[k]; });
+    CHECK(fit && std::abs(fit->angle - 1) < 1e-3);
+    if (!fit) return;
+    for (const double part : {-0.2, 0.0, 0.25, 0.5, 1.0}) {
+        const auto way = fit->at(part);
+        const auto middle = at(frame, floats(way.now));
+        const turning::Mat wanted = placed(body_way::turn({0, 0.6, 0.8}, part), {0, 0, 0});
+        body_way::Point centre{};
+        for (const auto& p : body)
+            for (size_t i = 0; i < 3; ++i) centre[i] += double(p[i]) / double(body.size());
+        for (size_t k = 0; k < body.size(); ++k) {
+            const auto seen = at(frame, floats(way.place(was[k], is[k])));
+            const auto off = at(wanted, {float(double(body[k][0]) - centre[0]), float(double(body[k][1]) - centre[1]), float(double(body[k][2]) - centre[2])});
+            CHECK(std::hypot(seen[0] - middle[0] - off[0], seen[1] - middle[1] - off[1], seen[2] - middle[2] - off[2]) < 1e-3);
+        }
+    }
+    std::ranges::reverse(is);  // (another body's corners)
+    CHECK(!body_way::fit(body.size(), carry, [&](size_t k) { return was[k]; }, [&](size_t k) { return body_way::Floats{is[k][1] * 9, is[k][0], 0}; }));
+}
+
 int main() {
     d3d9::one_thread::checked = true;
     beside();
@@ -520,7 +648,11 @@ int main() {
     steps();
     images_in_turn();
     shader_matrices();
+    photo_water();
     turns();
+    bodies();
+    written_over();
+    far_from_its_place();
     quads();
     plane();
     cuts_and_reads();

@@ -273,7 +273,9 @@ inline constexpr uint32_t kFleet = 0x8142F8, kFleetSize = 0x45C, kFleetCount = 8
 inline constexpr uint32_t kFleetX = 0xC, kFleetY = 0x10, kFleetSails = 0x20, kFleetHull = 0x22, kFleetCrew = 0x26, kFleetUpgrades = 0x2C;
 inline constexpr uint32_t kShipCount = 256, kFleetRole = 2, kEscort = 6, kFleetGold = 0x30;  // the ships of others come after the fleet's
 inline constexpr uint32_t kFleetGuards = 0x62;  // (a word) the number of its escort; an escort's: minus that of the ship it guards
-inline constexpr uint32_t kShipX = 0x814304, kShipY = 0x814308, kMapUnit = 1000000;  // the flagship's place, in a town's measure
+inline constexpr uint32_t kShipX = 0x814304, kShipY = 0x814308, kMapUnit = 1000000;  // the flagship's place, in a town's measure; y goes north
+// What each place of the map is, a byte: 0 sea, above it land. All from the south up for the first from the west, then the next.
+inline constexpr uint32_t kGround = 0x7B10A0, kGroundAcross = 462, kGroundUp = 293;
 inline constexpr uint32_t kShipKinds = 0x723B08, kShipKindSize = 0x44, kShipKindCount = 27;
 inline constexpr uint32_t kKindNeeds = 0, kKindCrew = 0xC, kKindGuns = 0x10, kKindHold = 0x14;
 inline constexpr uint32_t kStanding = 0x869A78, kRank = 0x869A88, kAccords = 0x85A168;  // accords: 8 numbers for each nation
@@ -310,6 +312,19 @@ inline constexpr uint32_t kQuestion = 0x430190, kQuestionEnd = 0x4311D0, kQuesti
 inline constexpr uint32_t kAskedFrom = 0xEC4, kQuestionMarked = 0x14, kQuestionChoices = 0x5C, kQuestionBarred = 0xED4, kAskedInPort = 0x410CC7, kPortAsks = 0x411923;
 inline constexpr uint32_t kTavern = 0x406F60, kTavernEnd = 0x40A600, kTavernLeft = 0x411DA3, kTavernLeftByNight = 0x405C73, kShipwright = 0x4D6600, kShipwrightEnd = 0x4D8060;
 inline constexpr uint32_t kMap = 0x4461C0, kMapEnd = 0x449330, kMapName = 0x447866, kMapNameSlanted = 0x4478A2, kMapNameFar = 0x447BED, kMapSign = 0x4489CD;
+// That page's picture: 1024 by 646 pixels of a drawing 2048, 4096 or 6144 wide, from a place in its 1024 by 646 units, on
+// 640 by 440 of the 2D (0x4458D0: zoom, x, y, left, top, width, height, colour). The loop keeps the place in its frame.
+inline constexpr uint32_t kMapPicture = 0x4458D0, kMapPictureFrom = 0x446F5A, kMapFrame = 0x24, kMapFrameY = 0x18, kMapFrameX = 0x1C, kMapFrameButtons = 0x120;
+inline constexpr uint32_t kMapTexture = 0x8DC920, kMapDrawn = 0x72554C;  // and the zoom, x and y it was filled for
+inline constexpr uint32_t kMapRelease = 0x449320;
+inline constexpr uint32_t kMapPlace = 0x444A90, kMapPlaceOfTown = 0x4471F0;  // where a place of the world is on it; the loop's first call after its zones
+inline constexpr uint32_t kMapUnderButtons = 0x444770;  // whether a place (edi, esi) is under its buttons or its lower edge
+inline constexpr uint32_t kSpriteAt = 0x4BBA60, kMapEdgeFrom = 0x448362, kMapPlainEdgeFrom = 0x4484B2;  // the torn edge: with its corner for the buttons, and without
+inline constexpr uint32_t kSpriteNode = 0x1C, kNodeChildren = 0xB8, kShapeProperties = 0xA4;  // what a sprite draws; a list: next, before, property
+inline constexpr uint32_t kTexturing = 0x6C13F4, kTexturingMaps = 0x2C;  // that kind of them, and its textures
+inline constexpr uint32_t kPictureAt = 0x4AF080;  // texture, four of its pixels, four of the 2D, colour, flags
+// What can be clicked: how many zones, and their sides. (esi, edx) is in which: 0x42C6F0.
+inline constexpr uint32_t kZoneAt = 0x42C6F0, kZones = 0x86C330, kZoneLeft = 0x86C010, kZoneRight = 0x86BCF0;
 inline constexpr uint32_t kCourseColour = 0xC00000, kLoadTitle = 0x4B629A, kSaveTitle = 0x4B718A;
 
 // ---- The engine's objects, by their tables of functions

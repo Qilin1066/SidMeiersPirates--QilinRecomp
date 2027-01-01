@@ -39,7 +39,26 @@ void Menu::play_key_row(const char* label, int capture) {
             part();
         }
     }
+    warn_twice(capture);
     ImGui::PopID();
+}
+
+// Of two things with one key only the first ever happens, and nothing said so.
+void Menu::warn_twice(int capture) {
+    static constexpr std::pair<int, const char*> kKeys[] = {
+        {kMuteCapture, "Mute with a key:"}, {kHurryCapture, "Three times as fast while held:"}, {kPauseCapture, "Pause with a key:"},
+        {kTradeCapture, "Buy or sell all of the good under the pointer:"}, {kLouderCapture, "Louder with a key:"}, {kQuieterCapture, "Quieter with a key:"},
+        {kAgainCapture, "Read the last text again:"}, {kWhereCapture, "Say where the ship is:"}, {kFindCapture, "Show where the pointer is:"},
+        {kPhotoCapture, "Stand still for a photo"}, {kFilmCapture, "The key that saves them"}, {kRecordCapture, "The key that begins and ends one"}};
+    const auto key_of = [&](int which) -> const std::string& { return which == kMuteCapture ? s_.mute_key : *play_key(which); };
+    const std::string& mine = key_of(capture);
+    if (mine.empty()) return;
+    for (const auto& [which, label] : kKeys) {
+        if (which == capture || SDL_strcasecmp(key_of(which).c_str(), mine.c_str()) != 0) continue;
+        std::string other = qilin::text::say(label);
+        while (!other.empty() && (other.back() == ':' || other.back() == ' ')) other.pop_back();
+        warn("The same key as: " + other + ". Only one of the two acts.");
+    }
 }
 
 void Menu::speed_slider(const char* label, uint32_t* percent) {
@@ -404,13 +423,15 @@ bool Menu::trade_pressed(const SDL_Event& e) {
 // A few lines in the middle where the game has nothing of its own: at sea at the top, at the merchant's at the foot.
 void Menu::draw_status(const char* name, const std::string& text, float height, bool large, float across) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 8 + across * (vp->WorkSize.x - 16), vp->WorkPos.y + 8 + height * (vp->WorkSize.y - 16)), ImGuiCond_Always, ImVec2(across, height));
+    place_sign(name, ImVec2(vp->WorkPos.x + 8 + across * (vp->WorkSize.x - 16), vp->WorkPos.y + 8 + height * (vp->WorkSize.y - 16)), ImVec2(across, height));
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::Begin(name, nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     sign_font(large ? 2.5f : 1.0f);
+    ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 8, vp->WorkSize.x - 48));  // (a long one of large letters left the window)
     ImGui::TextUnformatted(text.c_str());
+    ImGui::PopTextWrapPos();
     ::ImGui::PopFont();
     ImGui::End();
 }

@@ -25,6 +25,7 @@
 #include "name_keys.hpp"
 #include "refused_text.hpp"
 #include "screenshot_name.hpp"
+#include "sign_places.hpp"
 #include "touch_controls.hpp"
 
 namespace {
@@ -843,11 +844,41 @@ void careers() {
     CHECK(begins_anew(all[0], 0) == false && game_date(c, 13 * kGameMonth).year == 1661 && game_date(c, 13 * kGameMonth).month == 1);
     StoryWords words;
     words.title = "A & B";
-    const std::string page = story_page(all[0], {}, words);
+    const std::string page = story_page(all[0], {}, {}, words);
     CHECK(page.find("A &amp; B") != page.npos && page.find("<Havana>") == page.npos && html_link("a b\xC3\xB6.png") == "a%20b%C3%B6.png");
+    CHECK(page.find("class=\"land\"") == page.npos);
+    // The coast: an island three places wide and two high, and one more place north of it. North is at the top.
+    std::vector<int8_t> cells(10 * 6);
+    for (const auto& [x, y] : {std::pair(2, 1), std::pair(3, 1), std::pair(4, 1), std::pair(2, 2), std::pair(3, 2), std::pair(4, 2), std::pair(3, 3)}) cells[size_t(x * 6 + y)] = 9;
+    const Land land = land_of(cells, 10, 6);
+    CHECK((land.pieces == std::vector<Land::Piece>{{2, 1, 3, 2}, {3, 3, 1, 1}}));
+    CHECK(land_of(std::vector<int8_t>(60), 10, 6).pieces.empty() && land_of(std::vector<int8_t>(60, 1), 10, 6).pieces.empty() && land_of(cells, 9, 6).pieces.empty());
+    Chart chart;
+    chart.take(0, 0), chart.take(100, 50), chart.finish();
+    CHECK(chart.down(50) < chart.down(0) && chart.across(0) < chart.across(100) && chart.down(50) > 0);
+    const Chart::Box box = chart.box({2, 1, 3, 2}), off = chart.box({500, 1, 3, 2});
+    CHECK(box.right - box.left == 3 && box.bottom - box.top == 2 && box.bottom == chart.down(0.5f) && off.empty());
+}
+
+// The signs over the game: where they belong, and past those that are there.
+void sign_places() {
+    qilin::ui::SignPlaces places;
+    places.begin(0, 480);
+    CHECK(places.add({8, 8, 100, 20}, false) == 0);           // the counter
+    CHECK(places.add({200, 8, 100, 20}, false) == 0);         // beside it
+    CHECK(places.add({8, 8, 60, 20}, false) == 24);           // the clock in the same corner: under it
+    CHECK(places.add({50, 20, 200, 30}, false) == 32 + 4);    // under both the clock and the counter
+    CHECK(places.add({8, 452, 60, 20}, true) == 0 && places.add({12, 440, 300, 28}, true) == -(440 - (452 - 28 - 4)));  // a notice over the clock
+    CHECK(places.add({400, 100, 0, 0}, false) == 0);          // not known yet: nothing in the way of others
+    CHECK(places.add({400, 100, 50, 50}, false) == 0);
+    CHECK(places.add({400, 90, 50, 400}, false) == 0);        // no room at all: it stays
+    places.begin(0, 480);
+    CHECK(places.add({8, 8, 100, 20}, false) == 0);
+    CHECK(places.add({8, 10, 100, 20}, true) == 22);          // none upwards: downwards
 }
 
 int main() {
+    sign_places();
     touch_layouts();
     touch_moved_parts();
     what_holds_back();

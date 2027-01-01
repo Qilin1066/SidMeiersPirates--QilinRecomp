@@ -688,7 +688,8 @@ void Menu::close() {
     if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = peek_ = paused_ = welcome_ = false;
     leave_photo();
-    album_.reset(), careers_read_ = false;
+    album_.reset(), land_.reset(), careers_read_ = false;
+    if (platform::file_writes().idle()) album_known_.reset();  // (read again: the player may have written in it)
     pause_why_.clear();
     about_note_.clear(), saves_note_.clear(), sets_note_.clear();
     keep_save_note(), save_open_.clear();
@@ -1061,22 +1062,24 @@ void Menu::tick() {
 #endif
     if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == platform::TouchControls::Show::All);
     if (name_keys) draw_name_keys(ImGui::GetBackgroundDrawList());
-    if (signs) draw_signs(ImGui::GetBackgroundDrawList());
+    places_.begin(ImGui::GetMainViewport()->WorkPos.y, ImGui::GetMainViewport()->WorkSize.y);
     if (pointer) draw_pointer(ImGui::GetForegroundDrawList());
     if (counter) draw_frame_times();
+    if (clock) draw_clock();
+    if (signs) draw_signs(ImGui::GetBackgroundDrawList());
     if (!status.empty()) {
         // (A battle has its own signs along the top: there at the left, and at sea below the ship's name.)
         const platform::Scene scene = game_ ? game_->scene() : platform::Scene::Any;
         const bool at_sea = scene == platform::Scene::Battle, beside = what_to_press.empty() && (at_sea || scene == platform::Scene::Land);
         draw_status("##status", status, beside && at_sea ? 0.45f : 0, !what_to_press.empty(), beside ? 0.0f : 0.5f);
     }
-    if (clock) draw_clock();
     if (!trade.empty()) draw_status("##trade", trade, 1);
     if (!help.empty() && !hint) draw_help(help);
     if (hint || paused_) draw_hint();
     else if (open_ && !peek_ && arranging_) draw_arranging();
     else if (open_ && !peek_ && photo_) draw_photo();
     else if (open_ && !peek_) draw_menu();
+    if (signs) draw_heard(ImGui::GetBackgroundDrawList());
     ImGui::Render();
     // The frame's draw lists, copied: the overlay draws them at the present,
     // on the render thread (gfx::make_threaded), while this thread goes on to
@@ -1186,8 +1189,8 @@ void Menu::draw_frame_times() {
     using Corner = platform::Settings::Corner;
     const bool right = s_.overlay_corner == Corner::TopRight || s_.overlay_corner == Corner::BottomRight;
     const bool foot = s_.overlay_corner == Corner::BottomLeft || s_.overlay_corner == Corner::BottomRight;
-    ImGui::SetNextWindowPos(ImVec2(right ? vp->WorkPos.x + vp->WorkSize.x - 8.0f : vp->WorkPos.x + 8.0f, foot ? vp->WorkPos.y + vp->WorkSize.y - 8.0f : vp->WorkPos.y + 8.0f),
-                            ImGuiCond_Always, ImVec2(right ? 1.0f : 0.0f, foot ? 1.0f : 0.0f));
+    place_sign("##frame times", ImVec2(right ? vp->WorkPos.x + vp->WorkSize.x - 8.0f : vp->WorkPos.x + 8.0f, foot ? vp->WorkPos.y + vp->WorkSize.y - 8.0f : vp->WorkPos.y + 8.0f),
+               ImVec2(right ? 1.0f : 0.0f, foot ? 1.0f : 0.0f));
     ImGui::SetNextWindowBgAlpha(s_.menu_contrast ? 1.0f : 0.55f);
     ImGui::Begin("##frame times", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -1213,7 +1216,7 @@ void Menu::draw_hint() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     // (At the top where the frame times have its corner.)
     const bool top = s_.performance_overlay && s_.overlay_corner == platform::Settings::Corner::BottomLeft;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 12, top ? vp->WorkPos.y + 12 : vp->WorkPos.y + vp->WorkSize.y - 12), ImGuiCond_Always, ImVec2(0, top ? 0.0f : 1.0f));
+    place_sign("##hint", ImVec2(vp->WorkPos.x + 12, top ? vp->WorkPos.y + 12 : vp->WorkPos.y + vp->WorkSize.y - 12), ImVec2(0, top ? 0.0f : 1.0f));
     ImGui::SetNextWindowBgAlpha(s_.menu_contrast ? 1.0f : 0.6f);
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -1714,8 +1717,8 @@ void Menu::display_page() {
         else if (window_.saves_power()) dim(thirty ? "(30 at most while this device saves its battery)" : "(60 at most while this device saves its battery)");
         else if (spared) dim(thirty ? "(30 at most while the computer runs on its battery)" : "(60 at most while the computer runs on its battery)");
         else if (window_.hot()) dim("(60 at most until this device has cooled down)");
-        else if (hooks_.eased_processor) dim("(60 at most: the processor is too slow for more; choose another to keep it)");
-        else if (hooks_.eased_rate) dim("(60 at most: the graphics card is too slow for more; choose another to keep it)");
+        else if (hooks_.eased_processor) dim(("(" + std::to_string(int(hooks_.eased_to + 0.5f)) + " at most: the processor is too slow for more; choose another to keep it)").c_str());
+        else if (hooks_.eased_rate) dim(("(" + std::to_string(int(hooks_.eased_to + 0.5f)) + " at most: the graphics card is too slow for more; choose another to keep it)").c_str());
         if (hooks_.frame_rate && s_.frame_rate == platform::Settings::FrameRate::Limit) {
             int limit = int(s_.frame_rate_limit);
             if (ImGui::SliderInt("Frames a second", &limit, int(platform::Settings::kLeastFrameRate), int(platform::Settings::kMostFrameRate), "%d",

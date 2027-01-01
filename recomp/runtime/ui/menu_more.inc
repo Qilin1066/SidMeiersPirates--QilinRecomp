@@ -41,6 +41,7 @@ void Menu::mute_settings() {
             if (ImGui::Button("No key")) s_.mute_key.clear(), changed();
         }
     }
+    warn_twice(kMuteCapture);
     ImGui::PopID();
 #endif
     const MuteButton* const now = mute_button(std::string_view(s_.mute_button));

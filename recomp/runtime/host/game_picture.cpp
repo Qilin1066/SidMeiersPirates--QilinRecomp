@@ -365,7 +365,7 @@ void GamePicture::before_draw(const d3d9::DrawCall& call, const d3d9::DrawFacts&
         if (view) plan.view = view_of(*view);
         plan.spills = moved;
         // (What is as wide as the plane or wider has nothing there to show.)
-        if (box && moved && (box->left < 0 || box->right > 1) && box->width() < 0.9f) plan.slide = 0.5f - 0.5f * (box->left + box->right);
+        if (box && moved && (box->left < 0 || box->right > 1) && (box->width() < 0.9f || game.layout().over_map())) plan.slide = 0.5f - 0.5f * (box->left + box->right);
         if (box && game.widen() < 1 && moved && (box->top < 0 || box->bottom > 1) && box->height() < 0.9f) plan.drop = 0.5f - 0.5f * (box->top + box->bottom);
         if (box) plan.fills_x = spans(box->left, box->right), plan.fills_y = spans(box->top, box->bottom);
         plan.edged = (plan.fills_x || plan.fills_y) && shown_once(call);

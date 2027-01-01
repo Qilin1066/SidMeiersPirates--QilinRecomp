@@ -22,12 +22,21 @@ void hear(const float* frames, uint32_t count) { film().sound(frames, count); }
 clock::Clock::time_point g_photo_at{};  // no sooner
 int g_photo_steps = 0;
 
-// A picture of the film's size: the game's, without the menu and the bars beside it.
+// A picture of the film's size: the game's, without the menu and the bars beside it. Taken a few pictures after it was
+// asked for: nobody waits for the card.
 void show(gfx::Presenter& p) {
     Film& f = film();
-    if (!f.due(clock::now())) return;
-    const uint32_t lines = f.lines(), across = uint32_t(std::lround(float(lines) * p.picture().aspect)) & ~1u;
-    f.picture(p.read_presented(across, lines));
+    const bool due = f.due(clock::now());
+    while (true) {
+        gfx::Presenter::Followed done = p.take_presented();
+        if (done.image.rgba.empty()) break;
+        f.picture(std::move(done.image), done.at);
+    }
+    if (!due) return;
+    // (A film under way keeps its size, whatever the window's shape becomes.)
+    auto [across, lines] = f.size();
+    if (!across) lines = f.lines(), across = uint32_t(std::lround(float(lines) * p.picture().aspect)) & ~1u;
+    (void)p.ask_presented(across, lines, f.time());
 }
 
 }  // namespace

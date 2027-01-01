@@ -116,22 +116,6 @@ void Menu::draw_signs(ImDrawList* to) {
     const ImGuiViewport* const vp = ImGui::GetMainViewport();
     sign_font(1);
     const float line = ::ImGui::GetFontSize(), left = vp->WorkPos.x, top = vp->WorkPos.y, width = vp->WorkSize.x, height = vp->WorkSize.y;
-    const auto boxed = [&](const std::string& words, float x, float y, float part) {  // `part` of it left of x
-        const ImVec2 size = ::ImGui::CalcTextSize(words.c_str());
-        const ImVec2 at(x - size.x * part, y);
-        to->AddRectFilled(ImVec2(at.x - line * 0.4f, at.y - line * 0.15f), ImVec2(at.x + size.x + line * 0.4f, at.y + size.y + line * 0.15f), kDark, line * 0.25f);
-        to->AddText(at, kPale, words.c_str());
-    };
-    // What is heard: each side's from below the middle downwards, with an arrow towards it.
-    std::array<float, 3> next{0.55f, 0.72f, 0.55f};
-    for (const GameHooks::Heard& each : signs_.heard) {
-        const size_t side = size_t(std::clamp(each.side, -1, 1) + 1);
-        std::string words = qilin::text::say(each.words);
-        if (each.count > 1) words += " x" + std::to_string(each.count);
-        words = side == 0 ? "< " + words : side == 2 ? words + " >" : words;
-        boxed(words, left + width * (side == 0 ? 0.02f : side == 2 ? 0.98f : 0.5f), top + height * next[side], float(side) / 2);
-        next[side] += 1.5f * line / height;
-    }
     if (signs_.beat) {  // the measure: a large ring for the beat of the step, smaller ones for the others
         const auto& b = *signs_.beat;
         const float apart = 3.2f * line;
@@ -141,11 +125,15 @@ void Menu::draw_signs(ImDrawList* to) {
             to->AddCircleFilled(at, radius, k == b.now ? kGold : kDark);
             to->AddCircle(at, radius, kPale, 0, line * 0.12f);
         }
+        const float wide = float(b.beats) * apart;
+        (void)places_.add({left + width / 2 - wide / 2, top + height * 0.9f - 1.4f * line, wide, 2.8f * line}, true);
     }
     if (signs_.compass) {
         const auto& c = *signs_.compass;
         const float radius = 3.6f * line;
-        const ImVec2 middle(left + width - radius - 2 * line, top + height * 0.38f);
+        ImVec2 middle(left + width - radius - 2 * line, top + height * 0.38f);
+        const float whole = radius * 1.35f;
+        middle.y += places_.add({middle.x - whole, middle.y - whole, 2 * whole, 2 * whole}, false);
         const auto place = [&](float turned, float far) { return ImVec2(middle.x + std::sin(turned) * radius * far, middle.y - std::cos(turned) * radius * far); };
         to->AddCircleFilled(middle, radius * 1.35f, kDark);
         to->AddCircle(middle, radius, kPale, 0, line * 0.12f);
@@ -168,4 +156,34 @@ void Menu::draw_signs(ImDrawList* to) {
         to->AddCircle(at, radius, kGold, 0, line * 0.25f);
     }
     ::ImGui::PopFont();
+}
+
+// What is heard: each side's from below the middle downwards, with an arrow towards it; where another sign is, past that.
+void Menu::draw_heard(ImDrawList* to) {
+    if (signs_.heard.empty()) return;
+    const ImGuiViewport* const vp = ImGui::GetMainViewport();
+    sign_font(1);
+    const float line = ::ImGui::GetFontSize(), left = vp->WorkPos.x, top = vp->WorkPos.y, width = vp->WorkSize.x, height = vp->WorkSize.y;
+    std::array<float, 3> next{0.55f, 0.72f, 0.55f};
+    for (const GameHooks::Heard& each : signs_.heard) {
+        const size_t side = size_t(std::clamp(each.side, -1, 1) + 1);
+        std::string words = qilin::text::say(each.words);
+        if (each.count > 1) words += " x" + std::to_string(each.count);
+        words = side == 0 ? "< " + words : side == 2 ? words + " >" : words;
+        const ImVec2 size = ::ImGui::CalcTextSize(words.c_str());
+        ImVec2 at(left + width * (side == 0 ? 0.02f : side == 2 ? 0.98f : 0.5f) - size.x * float(side) / 2, top + height * next[side]);
+        next[side] += 1.5f * line / height;
+        at.y += places_.add({at.x - line * 0.4f, at.y - line * 0.15f, size.x + line * 0.8f, size.y + line * 0.3f}, false);
+        to->AddRectFilled(ImVec2(at.x - line * 0.4f, at.y - line * 0.15f), ImVec2(at.x + size.x + line * 0.4f, at.y + size.y + line * 0.15f), kDark, line * 0.25f);
+        to->AddText(at, kPale, words.c_str());
+    }
+    ::ImGui::PopFont();
+}
+
+void Menu::place_sign(const char* name, const ImVec2& to, const ImVec2& part) {
+    // (As large as it was in the last picture: Dear ImGui shows nothing of a new one before it knows.)
+    const ImGuiWindow* const known = ::ImGui::FindWindowByName(name);
+    const ImVec2 size = known ? known->SizeFull : ImVec2(0, 0);
+    const float moved = places_.add({to.x - size.x * part.x, to.y - size.y * part.y, size.x, size.y}, part.y > 0.5f);
+    ImGui::SetNextWindowPos(ImVec2(to.x, to.y + moved), ImGuiCond_Always, part);
 }

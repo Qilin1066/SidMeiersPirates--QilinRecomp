@@ -219,6 +219,39 @@ void layout() {
 }
 
 // Upright pictures, names between whole units, the HUD's size, what a phone covers, and films without their bars.
+// The game's map: what it draws past the plane's sides, the lower edge with its corner at the picture's right, its buttons.
+void map_page() {
+    const Box page{0, 0, 1, 1}, map{0, 0, 1, 440.0f / 480}, icon{0.5f, 0.88f, 0.57f, 0.97f}, button{0.82f, 0.69f, 0.91f, 0.81f};
+    for (const float widen : {4.0f / 3, 1.75f, 2.5f}) {
+        HudLayout l;
+        HudOptions o;
+        o.widen = widen;
+        l.set(o);
+        const float side = l.map_side(), w = 1 / widen, middle = 0.5f - 0.5f * w;
+        CHECK(near(side, 0.5f * (std::min(widen, 2.0f) - 1)) && l.map_buttons() == side);
+        for (int frame = 0; frame < 2; ++frame) {
+            CHECK(l.on_map_page() == (frame > 0) && l.has_map_buttons() == (frame > 0));
+            (void)l.place(page, Piece::Part), (void)l.place(map, Piece::Part);
+            CHECK(!l.over_map() && l.sides());
+            (void)l.place(Box{-side, 0, 0.016f, map.bottom}, Piece::Part), (void)l.place(Box{0.984f, 0, 1 + side, map.bottom}, Piece::Part);
+            CHECK(l.over_map() && near(l.place(button, Piece::Part)->x, middle));  // (a name on it)
+            CHECK(l.place(Box{1.05f, 0.5f, 1.1f, 0.55f}, Piece::Part).has_value());
+            CHECK(near(l.place(Box{side + 0.0625f, 1.0f / 3, 1 + side, 1}, Piece::Part)->x, middle));
+            CHECK(near(l.place(button, Piece::Part)->x, middle + side * w) && near(l.place(icon, Piece::Part)->x, middle));
+            CHECK(l.sides() == (widen > 2) && near(l.kept().width, std::min(widen, 2.0f) * w));
+            l.next_frame();
+        }
+        CHECK(near(l.to_plane(0, 0.5f).first, -0.5f * (widen - 1)));
+        // Another page after it.
+        (void)l.place(page, Piece::Part);
+        CHECK(near(l.place(button, Piece::Part)->x, middle) && l.sides());
+        l.next_frame();
+        CHECK(!l.on_map_page());
+    }
+    HudLayout l;
+    CHECK(l.map_side() == 0);
+}
+
 void shapes() {
     const Box top{0.02f, 0.03f, 0.2f, 0.1f}, bottom{0.8f, 0.9f, 0.98f, 0.97f}, side{0.9f, 0.45f, 0.98f, 0.55f}, centre{0.4f, 0.45f, 0.6f, 0.55f};
     HudLayout l;
@@ -892,6 +925,7 @@ int main() {
     fights();
     journal();
     layout();
+    map_page();
     shapes();
     motion();
     pixels();

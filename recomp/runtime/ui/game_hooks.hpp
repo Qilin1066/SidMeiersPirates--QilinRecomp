@@ -23,6 +23,7 @@
 #include "captains_book.hpp"
 #include "careers.hpp"
 #include "gfx.hpp"
+#include "land.hpp"
 #include "port_desk.hpp"
 #include "photo_sight.hpp"
 #include "settings.hpp"
@@ -53,6 +54,7 @@ struct GameHooks {
     std::function<void(float rate)> frame_rate;
     std::string computer;  // "Windows 11, <processor>, 16 threads, 32768 MB of memory", for a report
     bool eased_processor = false;                 // and the rate for a slow processor (processor_ease.hpp)
+    float eased_to = 60;                          // the rate then
     bool spared_size = false;                     // the resolution lowered for the battery or the heat
     bool eased_rate = false, eased_size = false;  // lowered for a slow graphics card (card_ease.hpp): the menu says so
     // The samplers' anisotropy, 1 (the game's own) to 16.
@@ -89,6 +91,7 @@ struct GameHooks {
     // Something great was done just now, in the game's words; empty: nothing. And what is kept of the career under way.
     std::function<std::string()> moment;
     std::function<const Career*()> career;
+    std::function<Land()> land;  // of the game's map; empty without a career
     // PNG files in the textures' place, and the textures drawn saved; and the folder read again.
     std::function<void(bool use, bool save)> textures;
     std::function<void()> reload_textures;

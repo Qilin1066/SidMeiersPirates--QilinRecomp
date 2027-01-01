@@ -72,7 +72,22 @@ public:
                  (turn[1][0] - turn[0][1]) / (2 * sine)};
     }
 
+    // What it turns has its middle here, by its own measure: that goes straight on, however it turns. (A hand or a hat
+    // modelled far from where its matrix has its place swung out by far on the way.)
+    void about(const std::array<double, 3>& middle) { middle_ = middle; }
+
     Mat at(double part) const {
+        Mat r = turned(part);
+        for (size_t k = 0; k < 3; ++k) {
+            double off = 0;
+            for (size_t i = 0; i < 3; ++i) off += middle_[i] * (a_[i * 4 + k] + (b_[i * 4 + k] - a_[i * 4 + k]) * part - r[i * 4 + k]);
+            r[12 + k] += off;
+        }
+        return r;
+    }
+
+private:
+    Mat turned(double part) const {
         Mat r;
         pirates::d3d9::four::mix(a_.data(), b_.data(), part, r.data());
         std::array<double, 3> size;
@@ -105,10 +120,9 @@ public:
         return r;
     }
 
-private:
     enum class Kind { Mean, Stands, Turns };  // the mean of both, brought back to its size; b; a turn
     Mat a_, b_;
-    std::array<double, 3> was_{}, is_{}, axis_{};
+    std::array<double, 3> was_{}, is_{}, axis_{}, middle_{};
     double angle_ = 0;
     Kind kind_ = Kind::Mean;
 };

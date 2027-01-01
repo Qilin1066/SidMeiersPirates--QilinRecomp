@@ -63,6 +63,7 @@ using namespace qilin;
 #include "game_texts.hpp"
 #include "original_faults.hpp"
 #include "pictures.hpp"
+#include "wide_map.hpp"
 #endif
 
 namespace qilin::host {
@@ -96,6 +97,10 @@ bool instead(rt::Context& c, uint32_t function) {
     case game::at::kArchiveRead: return win::read_archive(c);
     case game::at::kTurnPiece: return turn_piece(c);
     case game::at::kSphereAround: return sphere_around(c);
+#if defined(QILIN_D3D9)
+    case game::at::kMapPicture:
+    case game::at::kMapUnderButtons: return wide_map::instead(c, function);
+#endif
     default: return false;
     }
 }
@@ -110,6 +115,7 @@ void before_entry(Context& c, uint32_t function) {
     if (function == game::at::kText) host::settle_one(c), host::comfort::text(c), text_drawn = true;
     host::faults::before(c, function);
     host::game_view().before(c, function);
+    host::wide_map::before(c, function);
     host::say_game_text(c, function);
     if (text_drawn) host::aloud::drawn(c);
     if (function == game::at::kShowText) host::comfort::said(c);
@@ -295,7 +301,7 @@ int start(const Options& o) {
     if (seen) ui::choose_language(platform::menu_language_of(data));  // (for what is said before there is a menu)
     const auto program = find_executable(native_path(o.game));
     if (!program) {
-        host::tell_player(program.error(), seen);
+        host::tell_player("The game's files weren't found. Were they moved, or is their drive not connected? What was reported: " + program.error(), seen);
         return 2;
     }
     if (!gen::kBuildName[0]) std::fprintf(stderr, "qilin_run: the game was lifted with --any-build: nothing about it is known to be right\n");
@@ -426,6 +432,7 @@ int start(const Options& o) {
     host::game_hooks().sea_log = host::comfort::sea_log;
     host::game_hooks().talk_log = host::comfort::talk_log;
     host::game_hooks().book = host::comfort::captains_book;
+    host::game_hooks().land = host::comfort::land;
     host::game_hooks().course = host::comfort::set_course;
     host::game_hooks().remind = host::comfort::remind;
     host::game_hooks().reminders = host::comfort::reminders;

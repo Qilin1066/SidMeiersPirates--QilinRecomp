@@ -161,8 +161,8 @@ void Menu::draw_clock() {
     const bool both = s_.performance_overlay && int(s_.overlay_corner) == corner;
     const bool right = ((corner & 1) != 0) != both, foot = corner > 1;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(right ? vp->WorkPos.x + vp->WorkSize.x - 8 : vp->WorkPos.x + 8, foot ? vp->WorkPos.y + vp->WorkSize.y - 8 : vp->WorkPos.y + 8),
-                            ImGuiCond_Always, ImVec2(right ? 1.0f : 0.0f, foot ? 1.0f : 0.0f));
+    place_sign("##clock", ImVec2(right ? vp->WorkPos.x + vp->WorkSize.x - 8 : vp->WorkPos.x + 8, foot ? vp->WorkPos.y + vp->WorkSize.y - 8 : vp->WorkPos.y + 8),
+               ImVec2(right ? 1.0f : 0.0f, foot ? 1.0f : 0.0f));
     ImGui::SetNextWindowBgAlpha(0.35f);
     ImGui::Begin("##clock", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |

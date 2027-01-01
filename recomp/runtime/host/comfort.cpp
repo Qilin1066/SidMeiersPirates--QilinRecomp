@@ -591,6 +591,11 @@ bool sleeping(rt::Context& c) { return scenes::slept(c, g_play); }
 bool steps_crowd(float rate) { return 1000.0f / float(step_ms(at::kStepWaits[0].step)) > rate * 1.1f; }
 const std::string& hint() { return scenes::hint(); }
 
+ui::Land land() {
+    const rt::Context* const c = current_context();
+    return c && !g_choosing ? book::land(*c) : ui::Land{};
+}
+
 const ui::CaptainsBook& captains_book() {
     static ui::CaptainsBook known;
     rt::Context* const c = current_context();

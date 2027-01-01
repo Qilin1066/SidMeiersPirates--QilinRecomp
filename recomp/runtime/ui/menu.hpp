@@ -37,6 +37,7 @@
 #include "save_shelf.hpp"
 #include "saves.hpp"
 #include "settings.hpp"
+#include "sign_places.hpp"
 #include "speech.hpp"
 #include "touch_controls.hpp"
 
@@ -48,6 +49,7 @@
 
 union SDL_Event;
 struct ImDrawList;
+struct ImVec2;
 struct ImFont;
 
 namespace qilin::platform {
@@ -225,6 +227,7 @@ private:
     // menu_pictures.inc:
     std::map<std::string, std::string> album_words() const;
     void keep_album_words(const std::map<std::string, std::string>& words);
+    mutable std::optional<std::map<std::string, std::string>> album_known_;  // its file's, as it will be once written
     PictureWords picture_words() const;
     std::string picture_name(const std::filesystem::path& folder, const char* ending);
     std::string keep_picture(gfx::Image picture, std::string_view words);
@@ -251,6 +254,7 @@ private:
     void write_story(const CaptainsBook& book);
     std::vector<Career> careers_;
     bool careers_read_ = false, voyage_year_ = false;
+    std::optional<Land> land_;
     int compared_ = 0;
     // menu_play.inc:
     static constexpr int kOwnCapture = 2000, kExtraCapture = 3000;  // ... for an action of the player's own keys (scene_actions.hpp), and for a paddle
@@ -259,6 +263,7 @@ private:
     static constexpr int kPhotoCapture = 1009, kFilmCapture = 1010, kRecordCapture = 1011;
     std::string* play_key(int capture);
     void play_key_row(const char* label, int capture);
+    void warn_twice(int capture);  // the key is another of the player's keys too
     void speed_slider(const char* label, uint32_t* percent);
     void more_slider(const char* label, uint32_t* percent);  // never slower
     void level_list(const char* label, int32_t* level);
@@ -270,6 +275,10 @@ private:
     void sign_font(float times);
     bool signs_wanted();
     void draw_signs(ImDrawList* to);
+    void draw_heard(ImDrawList* to);
+    // The next window, a sign over the game, at `to` (`part` of it left of and above that), clear of those before it.
+    void place_sign(const char* name, const ImVec2& to, const ImVec2& part);
+    SignPlaces places_;
     struct Signs {
         std::optional<GameHooks::Beat> beat;
         std::optional<GameHooks::Compass> compass;
@@ -350,6 +359,7 @@ private:
     void book_nations(const CaptainsBook& book);
     void book_fleet(const CaptainsBook& book);
     void book_quests(const CaptainsBook& book);
+    const Land& land();  // read once for each time the menu is open
     void book_career(const CaptainsBook& book);
     static std::string book_text(const CaptainsBook& book);
     bool named_so(const CaptainsBook::Port& port) const;  // the letters looked for are in its name

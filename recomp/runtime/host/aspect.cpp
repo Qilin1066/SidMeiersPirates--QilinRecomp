@@ -146,7 +146,13 @@ void GameView::input(rt::Context& c) {
         return v >= 0 && v < 1 ? uint32_t(v * float(size)) : kBeside;
     };
     keep(c, at::kWindowInput, c.esp + 4, 1);
-    const uint32_t to_x = pixel(x, width), to_y = pixel(y, height);
+    // (The map's buttons are drawn further right than the game has them, and its own hit tests look for them there.)
+    float hit_x = x;
+    if (layout_.has_map_buttons() && layout_.map_buttons() > 0) {
+        if (HudLayout::kMapButtons.holds(x - layout_.map_buttons(), y)) hit_x = x - layout_.map_buttons();
+        else if (HudLayout::kMapButtons.holds(x, y)) hit_x = -1;
+    }
+    const uint32_t to_x = pixel(hit_x, width), to_y = pixel(y, height);
     st32(c, c.esp + 4, to_x | to_y << 16);
     shift_x_ = to_x - (place & 0xFFFF), shift_y_ = to_y - (place >> 16);
     clicks_x_ = ld32(c, at::kClickX), clicks_y_ = ld32(c, at::kClickY);
@@ -167,8 +173,14 @@ void GameView::input_done(rt::Context& c) {
         const int32_t last = int32_t(size) - 1;
         return !scrolls_ ? at : rim < 0 ? 0 : rim > 0 ? last : std::clamp(at, kScrollRim, last - kScrollRim);
     };
-    st32(c, at::kPointerX, uint32_t(shown(plane_x_, rim_x_, at::kLayoutWidth)));
-    st32(c, at::kPointerY, uint32_t(shown(plane_y_, rim_y_, at::kLayoutHeight)));
+    shown_x_ = shown(plane_x_, rim_x_, at::kLayoutWidth), shown_y_ = shown(plane_y_, rim_y_, at::kLayoutHeight);
+    st32(c, at::kPointerX, uint32_t(shown_x_));
+    st32(c, at::kPointerY, uint32_t(shown_y_));
+}
+
+std::optional<std::pair<int32_t, int32_t>> GameView::pointer_on_map(int32_t x, int32_t y) const {
+    if (!layout_.on_map_page() || x != shown_x_ || y != shown_y_) return std::nullopt;
+    return std::pair(plane_x_, plane_y_);
 }
 
 // Where something of the world is in the picture: on a wider one the game gets the place in its 2D's plane, which ends

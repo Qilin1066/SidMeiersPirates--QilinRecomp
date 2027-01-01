@@ -165,7 +165,7 @@ inline FileWorker& file_writes() {
     return *worker;
 }
 
-// The slot the settings file's saves share (newest wins), the window's place's, and the graphics programs'.
-inline constexpr int kSettingsFileSlot = 1, kWindowPlaceSlot = 2, kProgramsFileSlot = 3;
+// The slot the settings file's saves share (newest wins), the window's place's, the graphics programs' and the album's words'.
+inline constexpr int kSettingsFileSlot = 1, kWindowPlaceSlot = 2, kProgramsFileSlot = 3, kAlbumFileSlot = 4;
 
 }  // namespace qilin::platform

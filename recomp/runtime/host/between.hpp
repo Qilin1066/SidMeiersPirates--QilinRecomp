@@ -36,6 +36,7 @@
 
 #include "aside.hpp"
 #include "aspect.hpp"
+#include "body_way.hpp"
 #include "d3d9_picture_renderer.hpp"
 #include "d3d9_programs.hpp"
 #include "draw_copy.hpp"
@@ -136,13 +137,19 @@ private:
         Still,   // the same numbers in both steps
         Moves,   // numbers between
     };
-    enum class Vertices : uint8_t { Own, Between, Quads };
+    enum class Vertices : uint8_t {
+        Own,
+        Between,  // each corner between its two places
+        Quads,    // particles
+        Body,     // the same in the world, whose matrix the game changes too: a body bent by its bones
+    };
     struct Op {
         bool is_clear = false;
         Facts facts;
         pirates::d3d9::DrawCall call;
         uint32_t low = 0, count = 0;  // the vertices it reads, from where its streams begin (copied)
-        bool copied = false;
+        bool copied = false, lost_before = false;  // (the second: what the step before drew is written over)
+        uint64_t source = 0;                      // the buffer its corners were copied from
         uint32_t streams = 0, textures = 0;  // those of the call that are set, a bit each
         int32_t partner = -1;
         Mix mix = Mix::Alone;
@@ -153,6 +160,7 @@ private:
         // the constants, in order, and the object itself, if that has a way of its own.
         bool ways_found = false;
         turning::Way *ways = nullptr, *own_way = nullptr;
+        const body_way::Fit* fit = nullptr;  // a body's, in the store
         // A clear's.
         pirates::d3d9::PictureView part_view;
         std::vector<pirates::d3d9::Rect> rects;
@@ -203,11 +211,16 @@ private:
     void finish_textures();
     void forget_steps();
     int32_t camera_of(Step& step, const Facts& facts, const pirates::d3d9::DrawCall& call);
+    static std::array<double, 3> middle_of(const Op& op);
+    void even(Op& op, Step& now, Op& before, Step& old);
     void pair();
-    void compare(Op& op, const Op& old, const Camera* camera);
+    void compare(Op& op, const Op& old, const Camera* camera, Step& step);
     static uint64_t key_of(const Op& op);
     void learn_clip(const Op& op, const Op& old, const Camera& camera);
     Vertices compare_vertices(const Op& op, const Op& old);
+    enum class Body : uint8_t { None, Moves, Stands };
+    Body compare_body(Op& op, const Op& old, const Camera* camera, Step& step);
+    void mix_body(const Op& op, const Op& old, float at);
     void find_ways(Op& op, const Op& old, const Camera* camera, Step& step);
     void mix_constants(Op& op, const Op* old, const Camera* camera, Step& step, float at);
     void mix_vertices(const Op& op, const Op& old, float at);
@@ -269,6 +282,7 @@ private:
     };
     std::optional<ui::PhotoSight> photo_;
     std::vector<PhotoCamera> photo_cameras_;
+    std::vector<const pirates::d3d9::Image*> photo_views_;  // what of the world was drawn for the water to mirror; only compared
     Seen photo_seen_;
     // What start_replay began. Buffers that go meanwhile are told to the renderer after it.
     bool begun_ = false, spoilt_ = false;

@@ -136,7 +136,8 @@ struct Album {
 
 // What is known of the pictures, album.txt beside them: a line each, its file and the words, with a tab between them.
 std::map<std::string, std::string> Menu::album_words() const {
-    std::map<std::string, std::string> words;
+    if (album_known_) return *album_known_;
+    std::map<std::string, std::string>& words = album_known_.emplace();
     std::string text;
     if (!platform::read_file(folder_ / "screenshots" / "album.txt", text)) return words;
     for (size_t from = 0; from < text.size();) {
@@ -149,7 +150,12 @@ std::map<std::string, std::string> Menu::album_words() const {
 void Menu::keep_album_words(const std::map<std::string, std::string>& words) {
     std::string text;
     for (const auto& [file, line] : words) text += file + "\t" + line + "\n";
-    if (!platform::atomic_write(folder_ / "screenshots" / "album.txt", text)) qilin::log_error("qilin_run: the album's words couldn't be written\n");
+    album_known_ = words;
+    // (On the files' own thread: the game stood still at each picture until the disk had it.)
+    platform::file_writes().post([path = folder_ / "screenshots" / "album.txt", text = std::move(text)]() -> std::string {
+        if (!platform::atomic_write(path, text)) qilin::log_error("qilin_run: the album's words couldn't be written\n");
+        return {};
+    }, platform::kAlbumFileSlot);
 }
 
 PictureWords Menu::picture_words() const {

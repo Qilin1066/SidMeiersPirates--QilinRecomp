@@ -68,22 +68,28 @@ bool Film::due(Clock::time_point now) {
     return waiting_.size() < kMostWaiting;
 }
 
-void Film::picture(gfx::Image image) {
+std::pair<uint32_t, uint32_t> Film::size() {
+    const std::lock_guard lock(mutex_);
+    return recording_ && file_ ? std::pair(width_, height_) : std::pair(0u, 0u);
+}
+
+void Film::picture(gfx::Image image, double at) {
     if (!on_ || image.rgba.empty()) return;
     const std::lock_guard lock(mutex_);
     if (image.width != width_ || image.height != height_) {
-        if (recording_ && file_) return;  // (the window has another shape: what is asked for next has the film's)
+        if (recording_ && file_) return;  // (asked for before the film began; those since have its size)
         kept_.clear(), heard_.clear(), kept_bytes_ = 0;
         width_ = image.width, height_ = image.height;
     }
     auto each = std::make_shared<Picture>();
-    each->at = time_, each->image = std::move(image);
+    each->at = at, each->image = std::move(image);
     waiting_.push_back(each);
     if (options_.last) kept_.push_back(each);
     if (recording_ && !ending_) {
         if (!file_) {
-            file_ = std::make_unique<gfx::Avi>(), began_ = time_, rate_ = options_.rate;
-            to_sound_.clear();
+            file_ = std::make_unique<gfx::Avi>(), began_ = at, rate_ = options_.rate;
+            // (The picture was asked for a moment ago: the sound begins where it does.)
+            if (const size_t since = size_t(std::max(time_ - at, 0.0) * kSoundRate) * 2; to_sound_.size() > since) to_sound_.erase(to_sound_.begin(), to_sound_.end() - std::ptrdiff_t(since));
             if (!file_->open(path_, width_, height_, rate_, options_.sound ? kSoundRate : 0)) {
                 file_.reset(), recording_ = false;
                 say(path_, false);

@@ -222,6 +222,13 @@ void deeds(rt::Context& c, CaptainsBook& book) {
 std::string place_name(const rt::Context& c, uint32_t place) { return place < at::kTownCount ? name(c, at::kTownNames, place) : std::string(); }
 std::string captain(const rt::Context& c) { return name(c, at::kCaptainEntry, 0); }
 
+ui::Land land(const rt::Context& c) {
+    if (!sched::on_main_thread() || !career(c)) return {};
+    std::vector<int8_t> cells(at::kGroundAcross * at::kGroundUp);
+    for (uint32_t k = 0; k < cells.size(); ++k) cells[k] = int8_t(ld8(c, at::kGround + k));
+    return ui::land_of(cells, int32_t(at::kGroundAcross), int32_t(at::kGroundUp));
+}
+
 CaptainsBook::Way way_to(const rt::Context& c, uint32_t place) {
     const int32_t unit = int32_t(at::kMapUnit);
     return way_between(whole(c, at::kShipX) / unit, whole(c, at::kShipY) / unit, whole(c, town(place) + at::kTownX), whole(c, town(place) + at::kTownY));

@@ -47,6 +47,12 @@ const std::vector<Career>& Menu::careers() {
     return careers_;
 }
 
+const Land& Menu::land() {
+    if (!land_ && hooks_.land) land_ = hooks_.land();
+    static const Land kNone;
+    return land_ ? *land_ : kNone;
+}
+
 void Menu::book_voyage(const CaptainsBook& book) {
     const Career* const career = hooks_.career ? hooks_.career() : nullptr;
     if (!career) return dim("Nothing is written down of this career yet.");
@@ -55,7 +61,10 @@ void Menu::book_voyage(const CaptainsBook& book) {
     const Sheet s = sheet(std::min(chart.height() * by, 0.9f * ::ImGui::GetWindowHeight()));
     const float scale = std::min(by, s.size.y / std::max(chart.height(), 1.0f));
     const ImVec2 corner(s.from.x + (s.size.x - chart.width() * scale) / 2, s.from.y);
-    const auto at = [&](int32_t x, int32_t y) { return ImVec2(corner.x + (float(x) - chart.left) * scale, corner.y + (float(y) - chart.top) * scale); };
+    const auto at = [&](int32_t x, int32_t y) { return ImVec2(corner.x + chart.across(float(x)) * scale, corner.y + chart.down(float(y)) * scale); };
+    for (const Land::Piece& p : land().pieces)
+        if (const Chart::Box b = chart.box(p); !b.empty())
+            s.to->AddRectFilled(ImVec2(corner.x + b.left * scale, corner.y + b.top * scale), ImVec2(corner.x + b.right * scale, corner.y + b.bottom * scale), IM_COL32(112, 104, 78, 255));
     const ImVec2 mouse = ::ImGui::GetMousePos();
     const auto near_mouse = [&](const ImVec2& p) { return ::ImGui::IsItemHovered() && std::abs(mouse.x - p.x) < 7 && std::abs(mouse.y - p.y) < 7; };
     // (The way just sailed stands out from that of years ago.)
@@ -223,7 +232,7 @@ void Menu::write_story(const CaptainsBook& book) {
     std::filesystem::create_directories(folder_ / "stories", ec);
     const std::string name = career->file + ".html";
     const std::filesystem::path file = folder_ / "stories" / native_path(name);
-    if (!platform::atomic_write(file, story_page(*career, book.ports, w))) return banner("The story couldn't be written.");
+    if (!platform::atomic_write(file, story_page(*career, book.ports, land(), w))) return banner("The story couldn't be written.");
     banner("The story: stories/" + name + " in the data folder.");
     open_file_outside(file);
 }

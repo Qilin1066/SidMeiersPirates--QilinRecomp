@@ -9,6 +9,7 @@
 
 #include "../ui/captains_book.hpp"
 #include "../ui/careers.hpp"
+#include "../ui/land.hpp"
 #include "host.hpp"
 
 namespace qilin::host::book {
@@ -20,6 +21,8 @@ ui::CaptainsBook read(rt::Context& c, bool all);
 std::vector<ui::Career::Event> great_events(rt::Context& c, const std::vector<ui::Career::Event>& known);
 uint32_t kinds_taken(const rt::Context& c);
 bool career(const rt::Context& c);  // one is under way, and the numbers looked at are what they should be
+
+ui::Land land(const rt::Context& c);  // of its map
 
 ui::CaptainsBook::Way way_to(const rt::Context& c, uint32_t place);
 std::string place_name(const rt::Context& c, uint32_t place);  // empty: none

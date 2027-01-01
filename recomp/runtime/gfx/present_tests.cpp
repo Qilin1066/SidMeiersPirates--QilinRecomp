@@ -1,15 +1,20 @@
 // The present layer without a window: the test card through each of the
 // picture's options and read back. 77: no Vulkan device here (skipped).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "avi.hpp"
 #include "file_store.hpp"
+#include "host/film.hpp"
 #include "jpeg.hpp"
 #include "log.hpp"
 #include "present.hpp"
@@ -88,8 +93,39 @@ void jpeg_and_film() {
     std::filesystem::remove(path, ec);
 }
 
+// A film under way keeps its size, as the window's shape changes; each picture stands at the time it was asked for.
+std::string g_told;
+void film_keeps_its_size() {
+    using Film = qilin::host::Film;
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "qilin_present_tests-film.avi";
+    Film film(+[](std::string what) { g_told = std::move(what); });
+    film.set({.rate = 30, .lines = 48, .sound = false});
+    check(film.begin(path) && film.size().first == 0, "a film begins, of no size yet");
+    const auto picture = [](uint32_t w, uint32_t h) {
+        gfx::Image im;
+        im.width = w, im.height = h, im.rgba.assign(size_t(w) * h * 4, 128);
+        return im;
+    };
+    Film::Clock::time_point now{std::chrono::seconds(5)};
+    for (int k = 0; k < 10; ++k, now += std::chrono::milliseconds(34)) {
+        check(film.due(now), "a picture is wanted each thirtieth");
+        const auto [w, h] = film.size();
+        check(k == 0 ? w == 0 : w == 64 && h == 48, "the film's size is known from its first picture on");
+        film.picture(k == 4 ? picture(80, 48) : picture(64, 48), film.time());  // (one asked for before it began)
+    }
+    film.end();
+    film.finish();
+    std::string bytes;
+    check(qilin::platform::read_file(path, bytes) && bytes.find("avih") != std::string::npos, "the film is written");
+    const auto le32 = [&](size_t at) { return uint32_t(uint8_t(bytes[at])) | uint32_t(uint8_t(bytes[at + 1])) << 8 | uint32_t(uint8_t(bytes[at + 2])) << 16 | uint32_t(uint8_t(bytes[at + 3])) << 24; };
+    if (const size_t header = bytes.find("avih"); header != std::string::npos) check(le32(header + 8 + 32) == 64 && le32(header + 8 + 16) >= 10, "with its size, and the missed one made up for");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 int main(int argc, char** argv) {
     jpeg_and_film();
+    film_keeps_its_size();
     const std::string folder = argc > 1 ? std::string(argv[1]) + "/" : "";  // the pictures, to look at
     std::string why;
     const auto presenter = gfx::Presenter::create({}, &why);
@@ -113,6 +149,32 @@ int main(int argc, char** argv) {
     const gfx::Image want = gfx::TestCard::picture(0);
     check(apart(p.read_frame(), want).most == 0, "the frame read back is the card");
     check(apart(shown("plain", kW, kH), want).most <= 1, "the frame shown at its size is the card");
+
+    // For a film, without waiting: the same pictures in turn, each with its time, three under way at most; fitted even
+    // where the window shows whole multiples alone.
+    check(p.take_presented().image.rgba.empty(), "nothing is taken that wasn't asked for");
+    const auto taken = [&] {
+        gfx::Presenter::Followed f;
+        for (int k = 0; k < 2000 && f.image.rgba.empty(); ++k) {
+            f = p.take_presented();
+            if (f.image.rgba.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return f;
+    };
+    check(p.ask_presented(kW, kH, 1.5) && p.ask_presented(960, 480, 2.5) && p.ask_presented(kW, kH, 3.5), "three are asked for");
+    check(!p.ask_presented(kW, kH, 4.5), "a fourth is not");
+    const gfx::Presenter::Followed first = taken(), second = taken(), third = taken();
+    check(first.at == 1.5 && second.at == 2.5 && third.at == 3.5, "in turn");
+    check(first.image.width == kW && apart(first.image, want).most <= 1 && apart(third.image, want).most <= 1, "each is the card");
+    check(second.image.width == 960 && apart(second.image, p.read_presented(960, 480)).most <= 1, "and of its own size");
+    gfx::Picture whole = plain;
+    whole.scaling = gfx::Picture::Scaling::Integer;
+    p.set_picture(whole);
+    check(p.ask_presented(kW * 3 / 2, kH * 3 / 2, 5), "asked for again");
+    const gfx::Image filled = taken().image;
+    check(!filled.rgba.empty() && (filled.rgba[0] | filled.rgba[1] | filled.rgba[2]) != 0, "no bars around a film's picture");
+    check(p.picture().scaling == gfx::Picture::Scaling::Integer, "the window's picture is as it was");
+    p.set_picture(plain);
 
     // Bars beside a picture of another shape; nothing of it outside.
     const gfx::Image wide = shown("wide", 960, 480);

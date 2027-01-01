@@ -31,6 +31,7 @@ bool steps_crowd(float rate);     // the game's steps come faster than `rate` pi
 const std::string& hint();  // what to press now and next in a dance or a duel, in English; empty: nothing
 std::string status();  // the line at sea, in English; empty anywhere else
 const ui::CaptainsBook& captains_book();  // as things stand now
+ui::Land land();                          // of the game's map
 void set_course(int32_t place);           // -1: none
 int32_t course();                         // the port it is for
 // What the player asked to be told of: in so many months, and what is still to come.

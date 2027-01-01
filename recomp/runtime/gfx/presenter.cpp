@@ -473,6 +473,8 @@ public:
     void set_overlay(std::function<void(void*)> draw) { overlay_ = std::move(draw); }
     Image read_frame(bool as_rendered) { return frame_ready() ? read(frame_, as_rendered) : Image{}; }
     Image read_presented(uint32_t width, uint32_t height, bool with_overlay, int turns);
+    bool ask_presented(uint32_t width, uint32_t height, double at);
+    Presenter::Followed take_presented();
     void set_gamma_ramp(const uint8_t ramp[3][256]);
     void pipelines_made(uint32_t count) {
         if (count) unsaved_pipelines_ += count, last_pipeline_ = std::chrono::steady_clock::now();
@@ -717,9 +719,25 @@ private:
     VkDeviceMemory readback_memory_ = VK_NULL_HANDLE;
     VkDeviceSize readback_size_ = 0;
     bool make_readback(VkDeviceSize bytes);
+    bool make_host_buffer(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceMemory* memory);
     uint64_t readback_frame_ = 0;                     // the frame last read back in
     static constexpr uint64_t kReadbackFrames = 600;  // kept that long after it
     void drop_readback();
+    // A film's pictures on their way from the card (ask_presented): each has its image and the buffer it is copied into.
+    struct Following {
+        Target image;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint64_t serial = 0;  // of the submission that makes it
+        double at = 0;
+        bool asked = false;
+    };
+    std::array<Following, 3> following_;
+    size_t follow_next_ = 0, follow_first_ = 0;  // the next to be asked for; the oldest not taken
+    uint64_t follow_frame_ = 0;                  // the frame one was last asked for in
+    bool follows() const { return following_[0].image.image || following_[1].image.image || following_[2].image.image; }
+    void drop_following(Following& f);
+    static void to_rgba(const std::vector<uint8_t>& from, VkFormat format, Image& to);
 
     bool recording_ = false;
     // Vulkan's pipeline cache, loaded from config_.pipeline_cache and saved
@@ -1476,6 +1494,7 @@ void VulkanPresenter::destroy() {
         if (early_signal_) vkDestroySemaphore(device_, early_signal_, nullptr), early_signal_ = VK_NULL_HANDLE;
         if (readback_) vkDestroyBuffer(device_, readback_, nullptr);
         if (readback_memory_) vkFreeMemory(device_, readback_memory_, nullptr);
+        for (Following& f : following_) drop_following(f);
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         for (VkSemaphore sem : rendered_) vkDestroySemaphore(device_, sem, nullptr);
         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
@@ -2118,7 +2137,11 @@ void VulkanPresenter::present(const Frame& frame, bool shown) {
     else submit();
     drop_unused_images();
     start_scene();
-    slot_count_ = scene_.active ? kSlots : 3;
+    if (follows() && frames_ - follow_frame_ > kReadbackFrames) {
+        wait_idle();
+        for (Following& f : following_) drop_following(f);
+    }
+    slot_count_ = scene_.active ? kSlots : follows() ? 4 : 3;  // (a film's picture is a submission of its own)
     ++frames_;
     if (readback_ && frames_ - readback_frame_ > kReadbackFrames) drop_readback();
 }
@@ -3663,15 +3686,15 @@ VkBuffer VulkanPresenter::staging_buffer(const void* data, VkDeviceSize bytes) {
 }
 
 // The read-back buffer, of this size. False: no memory for it.
-bool VulkanPresenter::make_readback(VkDeviceSize bytes) {
+bool VulkanPresenter::make_host_buffer(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceMemory* memory) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = bytes;
     info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkResult r = vkCreateBuffer(device_, &info, nullptr, &readback_);
+    VkResult r = vkCreateBuffer(device_, &info, nullptr, buffer);
     if (r == VK_SUCCESS) {
         VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(device_, readback_, &req);
+        vkGetBufferMemoryRequirements(device_, *buffer, &req);
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         // Cached memory where there is some: the CPU reads this buffer, and
         // memory that is only host-visible is write-combined on desktop GPUs,
@@ -3687,19 +3710,117 @@ bool VulkanPresenter::make_readback(VkDeviceSize bytes) {
         alloc.allocationSize = req.size;
         alloc.memoryTypeIndex = type;
         // (Out of memory: spare targets given up, then any visible type, as for images.)
-        r = vkAllocateMemory(device_, &alloc, nullptr, &readback_memory_);
-        if (r != VK_SUCCESS) r = allocate(req, visible, &readback_memory_);
-        if (r == VK_SUCCESS) r = vkBindBufferMemory(device_, readback_, readback_memory_, 0);
+        r = vkAllocateMemory(device_, &alloc, nullptr, memory);
+        if (r != VK_SUCCESS) r = allocate(req, visible, memory);
+        if (r == VK_SUCCESS) r = vkBindBufferMemory(device_, *buffer, *memory, 0);
     }
-    if (r == VK_SUCCESS) {
-        readback_size_ = bytes;
-        return true;
-    }
+    if (r == VK_SUCCESS) return true;
     if (!no_memory(r)) fatal("the read-back buffer", r);
-    if (readback_) vkDestroyBuffer(device_, readback_, nullptr);
-    if (readback_memory_) vkFreeMemory(device_, readback_memory_, nullptr);
-    readback_ = VK_NULL_HANDLE, readback_memory_ = VK_NULL_HANDLE;
+    if (*buffer) vkDestroyBuffer(device_, *buffer, nullptr);
+    if (*memory) vkFreeMemory(device_, *memory, nullptr);
+    *buffer = VK_NULL_HANDLE, *memory = VK_NULL_HANDLE;
     return false;
+}
+
+bool VulkanPresenter::make_readback(VkDeviceSize bytes) {
+    if (!make_host_buffer(bytes, &readback_, &readback_memory_)) return false;
+    readback_size_ = bytes;
+    return true;
+}
+
+void VulkanPresenter::drop_following(Following& f) {
+    destroy_target(f.image);
+    if (f.buffer) vkDestroyBuffer(device_, f.buffer, nullptr);
+    if (f.memory) vkFreeMemory(device_, f.memory, nullptr);
+    f = {};
+}
+
+// The card's four bytes a pixel as red, green, blue and alpha.
+void VulkanPresenter::to_rgba(const std::vector<uint8_t>& from, VkFormat format, Image& to) {
+    to.rgba.resize(from.size());
+    if (ten_bits(format)) {
+        const bool red_low = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        const auto byte = [](uint32_t ten) { return uint8_t((ten * 255 + 511) / 1023); };
+        for (size_t at = 0; at + 4 <= from.size(); at += 4) {
+            uint32_t v = 0;
+            std::memcpy(&v, &from[at], 4);
+            const uint32_t low = v & 1023, high = v >> 20 & 1023;
+            to.rgba[at] = byte(red_low ? low : high), to.rgba[at + 1] = byte(v >> 10 & 1023), to.rgba[at + 2] = byte(red_low ? high : low), to.rgba[at + 3] = 255;
+        }
+        return;
+    }
+    if (red_byte(format) == 0) {
+        std::ranges::copy(from, to.rgba.begin());
+        return;
+    }
+    for (size_t at = 0; at + 4 <= from.size(); at += 4)
+        to.rgba[at] = from[at + 2], to.rgba[at + 1] = from[at + 1], to.rgba[at + 2] = from[at], to.rgba[at + 3] = from[at + 3];
+}
+
+bool VulkanPresenter::ask_presented(uint32_t width, uint32_t height, double at) {
+    Following& f = following_[follow_next_];
+    if (f.asked || !width || !height || !frame_ready() || width > std::min(16384u, max_image_2d_) || height > std::min(16384u, max_image_2d_)) return false;
+    const VkFormat format = red_byte(swap_format_) >= 0 || ten_bits(swap_format_) ? swap_format_ : VK_FORMAT_B8G8R8A8_UNORM;  // (as read_presented)
+    if (f.image.width != width || f.image.height != height || f.image.format != format) {
+        drop_following(f);  // (taken: the card is done with it)
+        f.image = create_image(format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, width, height, true);
+        if (!f.image.image || !make_host_buffer(VkDeviceSize(width) * height * 4, &f.buffer, &f.memory)) return drop_following(f), false;
+    }
+    {
+        // FSR 1's images are made for the window's size: for another they'd be made anew twice a picture.
+        struct AsItWas {
+            Picture& picture;
+            const Picture was = picture;
+            ~AsItWas() { picture = was; }
+        } const as_it_was{picture_};
+        picture_.scaling = Picture::Scaling::Fit;
+        if (picture_.fsr) picture_.fsr = false, picture_.sharpening = 0;
+        int32_t dx = 0, dy = 0;
+        uint64_t dw = 0, dh = 0;
+        fit(width, height, &dx, &dy, &dw, &dh);
+        record_present(frame_, f.image.image, f.image.view, format, {width, height}, dx, dy, dw, dh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false, 0);
+    }
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {width, height, 1};
+    vkCmdCopyImageToBuffer(cmd_, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.buffer, 1, &region);
+    VkMemoryBarrier2 seen{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};  // (for the processor: see read())
+    seen.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    seen.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    seen.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    seen.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo to_host{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    to_host.memoryBarrierCount = 1;
+    to_host.pMemoryBarriers = &seen;
+    vkCmdPipelineBarrier2(cmd_, &to_host);
+    submit();
+    f.serial = submissions_, f.at = at, f.asked = true;
+    follow_frame_ = frames_;
+    follow_next_ = (follow_next_ + 1) % following_.size();
+    return true;
+}
+
+Presenter::Followed VulkanPresenter::take_presented() {
+    Presenter::Followed taken;
+    Following& f = following_[follow_first_];
+    if (!f.asked) return taken;
+    for (const Slot& s : slots_) {
+        if (!s.pending || s.serial != f.serial) continue;
+        const VkResult r = vkGetFenceStatus(device_, s.fence);
+        if (r == VK_NOT_READY) return taken;
+        check(r, "vkGetFenceStatus");
+    }
+    const VkDeviceSize bytes = VkDeviceSize(f.image.width) * f.image.height * 4;
+    std::vector<uint8_t> host(static_cast<size_t>(bytes));  // (one copy in order: see read())
+    void* mapped = nullptr;
+    check(vkMapMemory(device_, f.memory, 0, bytes, 0, &mapped), "vkMapMemory");
+    std::memcpy(host.data(), mapped, host.size());
+    vkUnmapMemory(device_, f.memory);
+    taken.at = f.at, taken.image.width = f.image.width, taken.image.height = f.image.height;
+    to_rgba(host, f.image.format, taken.image);
+    f.asked = false;
+    follow_first_ = (follow_first_ + 1) % following_.size();
+    return taken;
 }
 
 Image VulkanPresenter::read(Target& t, bool full) {
@@ -3940,6 +4061,16 @@ public:
         Image im;
         on([&](VulkanPresenter& p) { im = p.read_presented(width, height, with_overlay, turns); });
         return im;
+    }
+    bool ask_presented(uint32_t width, uint32_t height, double at) override {
+        bool asked = false;
+        on([&](VulkanPresenter& p) { asked = p.ask_presented(width, height, at); });
+        return asked;
+    }
+    Followed take_presented() override {
+        Followed taken;
+        on([&](VulkanPresenter& p) { taken = p.take_presented(); });
+        return taken;
     }
     void set_gamma_ramp(const uint8_t ramp[3][256]) override {
         std::memcpy(gamma_, ramp, sizeof gamma_);

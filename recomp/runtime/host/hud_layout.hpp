@@ -79,6 +79,7 @@ public:
         View v = film();
         v.x -= 0.5f * v.width * (zoom_ - 1), v.y -= 0.5f * v.height * (zoom_ - 1);
         v.width *= zoom_, v.height *= zoom_;
+        if (now_.map.planes > 1) v.x -= 0.5f * v.width * (now_.map.planes - 1), v.width *= now_.map.planes;
         return v;
     }
 
@@ -94,6 +95,7 @@ public:
         worlds_ = now_.world;
         if (!films_ || worlds_) captions_ = false;
         zoom_ = 1;
+        last_map_ = now_.map;
         now_.clear();
     }
     // From here to end_copy the game draws its picture a second time, into a texture: what it has there, a page or a room,
@@ -122,7 +124,10 @@ public:
         return now_.page || covered * 100 >= kColumns * kRows * 95;
     }
     // ... and has to have black beside it.
-    bool sides() const { return options_.widen != 1 && (now_.film || (!options_.stretched() && page())); }
+    bool sides() const {
+        if (now_.map.planes * 1.001f >= options_.widen) return false;  // (the map fills it)
+        return options_.widen != 1 && (now_.film || (!options_.stretched() && page()));
+    }
     // Where a text stands that belongs to something in the world, and not to a side: its left end, its middle or its
     // right end.
     enum class Anchor { Left, Middle, Right };
@@ -144,8 +149,10 @@ public:
             return kept();
         }
         if (now_.film && zoom_ > 1 && !now_.world) captions_ = true;
+        if (bounds) map_piece(*bounds);
         const View plane = now_.film || (films_ && !now_.world) ? film() : middle();
         if (!bounds) return plane;
+        if (now_.map.planes > 1) return on_map(*bounds, plane);
         if (bounds->right <= 0 || bounds->left >= 1 || (options_.widen < 1 && (bounds->bottom <= 0 || bounds->top >= 1))) {
             if (!options_.stretched() && !labelled(*bounds)) return std::nullopt;
             return plane;
@@ -159,6 +166,19 @@ public:
         if (const Group* g = group_of(*bounds)) return moved(*g);
         return moved(fresh(*bounds));
     }
+
+    // The game's map (host/wide_map.hpp). As wide as the picture, up to kMapPlanes planes: what the game draws of it past the
+    // plane's sides is known by its shape, and so is its lower edge, which has the corner with the buttons at the picture's
+    // right. Whatever is drawn over that corner from then on goes with it.
+    static constexpr float kMapPlanes = 2;
+    static constexpr Box kMapButtons{0.72f, 0.603f, 1.01f, 0.874f};  // where the game has them
+    static constexpr float kMapHeight = 440.0f / 480;
+    // How far past the plane's sides the map goes, in planes, and how far to the right its buttons are.
+    float map_side() const { return options_.widen > 1 && !options_.stretched() ? 0.5f * (std::min(options_.widen, kMapPlanes) - 1) : 0; }
+    float map_buttons() const { return std::max(map_side() - options_.clear.right * options_.widen, 0.0f); }
+    bool on_map_page() const { return last_map_.planes > 1; }
+    bool over_map() const { return now_.map.planes > 1; }  // in this frame, so far
+    bool has_map_buttons() const { return last_map_.buttons; }
 
     // The plane is smaller than the picture, as the last frame had it.
     bool narrower() const { return options_.widen != 1 && (films_ || !options_.stretched()); }
@@ -188,6 +208,23 @@ private:
     static constexpr size_t kMost = 1024;
     static constexpr size_t kColumns = 32, kRows = 24;     // the plane's cells, for what pieces cover together
     static constexpr float kGapX = 0.01f, kGapY = 0.013f;  // pieces this near are of one group
+
+    void map_piece(const Box& b) {
+        const auto at = [](float a, float there) { return std::fabs(a - there) < 0.003f; };
+        if (const float side = map_side(); side > 0) {
+            if (b.left < -0.005f && b.right < 0.1f && at(b.top, 0) && at(b.bottom, kMapHeight)) {
+                now_.map.planes = 1 + 2 * side;
+                now_.page = now_.film = true;
+            } else if (now_.map.planes > 1 && b.width() > 0.9f && at(b.right, 1 + side) && at(b.bottom, 1)) {
+                now_.map.buttons = true;
+            }
+        }
+    }
+    View on_map(const Box& b, View plane) {
+        const float x = 0.5f * (b.left + b.right), y = 0.5f * (b.top + b.bottom);
+        if (now_.map.buttons && b.width() < 0.9f && kMapButtons.holds(x, y)) plane.x += map_buttons() * plane.width;
+        return plane;
+    }
 
     static bool backdrop(const Box& b) { return b.width() >= 0.8f && b.height() >= 0.8f; }
     void cover(const Box& b) {
@@ -346,6 +383,11 @@ private:
     }
 
     HudOptions options_;
+    struct Map {
+        float planes = 0;      // how wide it is; 0: it isn't there
+        bool buttons = false;  // its corner is drawn
+    };
+    Map last_map_;
     // What a frame has had so far.
     struct Now {
         std::vector<Box> pieces;
@@ -353,9 +395,10 @@ private:
         std::array<uint32_t, kRows> covered{};
         bool page = false, film = false;  // a page or a film covers the plane: what is on it stays on it
         bool world = false;               // the world is drawn
+        Map map;
         void clear() {
             pieces.clear(), fresh.clear();
-            covered = {}, page = film = world = false;
+            covered = {}, page = film = world = false, map = {};
         }
     };
     Now now_, aside_;

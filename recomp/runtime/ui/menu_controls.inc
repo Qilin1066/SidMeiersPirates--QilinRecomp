@@ -245,13 +245,15 @@ std::string Menu::help_text() {
 void Menu::draw_help(const std::string& text) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float width = vp->WorkSize.x * 0.6f;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + vp->WorkSize.y * 0.92f), ImGuiCond_Always, ImVec2(0.5f, 1));
+    place_sign("##help", ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + vp->WorkSize.y * 0.92f), ImVec2(0.5f, 1));
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::Begin("##help", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PushTextWrapPos(width);
+    sign_font(1);
     ::ImGui::TextUnformatted(text.c_str());
+    ::ImGui::PopFont();
     ImGui::PopTextWrapPos();
     ImGui::End();
 }

@@ -291,6 +291,7 @@ void apply_settings() {
     const bool displays = s.frame_rate == platform::Settings::FrameRate::Display || s.frame_rate == platform::Settings::FrameRate::Under;
     g->hooks.eased_rate = g->ease.sixty() && !g->spared_now.most && displays;
     g->hooks.eased_processor = g->processor.sixty() && !g->spared_now.most && displays;
+    g->hooks.eased_to = float(platform::Settings::eased_rate(g->seen_refresh));
     const uint32_t less = std::max(g->ease.less(), g->spared_now.less);
     g->hooks.eased_size = g->ease.less() && !s.resolution;
     g->hooks.spared_size = g->spared_now.less > g->ease.less() && !s.resolution;
@@ -312,6 +313,8 @@ void apply_settings() {
                            part((1 - safe.bottom) * h - (h - y - float(shown.height)), shown.height));
     }
     ui::apply_settings(eased, g->hooks, *g->presenter, shape, lines, g->seen_refresh, g->spared_now.most != 0);
+    if ((g->hooks.eased_rate || g->hooks.eased_processor) && !g->resting && !clock::is_virtual() && g->hooks.frame_rate)
+        g->hooks.frame_rate(g->hooks.eased_to);
     follow_rate();
 }
 
@@ -382,7 +385,7 @@ bool ease_processor(double target, double wish) {
     const Load& s = g->load;
     if (!g->processor.second(s.pictures, s.ms, s.cpu_ms, target, wish)) return false;
     log_out("qilin_run: the processor %s (%.0f of %.0f pictures a second, %.1f ms of its work for each)\n",
-            g->processor.sixty() ? "is too slow for the pictures: 60 a second from now on" : "has room again: the screen's whole rate from now on",
+            g->processor.sixty() ? "is too slow for the pictures: fewer from now on" : "has room again: the screen's whole rate from now on",
             s.pictures * 1000 / s.ms, target, s.cpu_ms / s.pictures);
     apply_settings();
     return true;
@@ -403,7 +406,7 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     if (s.vsync) asked.target = std::min(asked.target, refresh);
     asked.wish = asked.target;
     if (g->spared_now.most || ((g->ease.sixty() || g->processor.sixty()) && displays))
-        asked.target = std::min(asked.target, double(g->spared_now.most ? g->spared_now.most : 60));
+        asked.target = std::min(asked.target, (g->spared_now.most ? double(g->spared_now.most) : platform::Settings::eased_rate(refresh)));
     g->target = asked.target;
     if (!clock::is_virtual() && ms < 500) report_game_work(int64_t(1e9 / (asked.target > 0 ? asked.target : refresh)));
     if (g->choice.running()) return look_for_settings(ms, std::max(spent, 0.0));
@@ -421,7 +424,7 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
             g->ease.less() < was_less     ? "has room again: a higher render resolution from now on"
             : was_sixty && !g->ease.sixty() ? "has room again: the screen's whole rate from now on"
             : g->ease.less()              ? "is too slow for the picture: a lower render resolution from now on"
-                                          : "is too slow for the picture: 60 pictures a second from now on",
+                                          : "is too slow for the picture: fewer pictures a second from now on",
             pictures * 1000 / std::max(second.ms, 1.0), asked.target, second.card_ms / pictures, second.showing_ms / pictures);
     apply_settings();
 }
@@ -1454,8 +1457,8 @@ void show_picture(gfx::Presenter& p, const gfx::Frame& frame) {
         else if (const uint32_t most = g->spared_now.most)
             lines.push_back(g->window->cooling() ? most == 30 ? "30 at most: the device is too hot" : "60 at most: the device is too hot"
                             : most == 30 ? "30 at most: the battery is spared" : "60 at most: the battery is spared");
-        else if (g->hooks.eased_processor) lines.push_back("60 at most: the processor is too slow for more");
-        else if (g->hooks.eased_rate) lines.push_back("60 at most: the graphics card is too slow for more");
+        else if (g->hooks.eased_processor) lines.push_back(strf("%.0f at most: the processor is too slow for more", double(g->hooks.eased_to)));
+        else if (g->hooks.eased_rate) lines.push_back(strf("%.0f at most: the graphics card is too slow for more", double(g->hooks.eased_to)));
         if (g->hooks.spared_size) lines.push_back("a lower resolution: the battery is spared, or the device too hot");
         else if (g->hooks.eased_size) lines.push_back("a lower resolution: the graphics card is too slow for the window's");
         load_lines(lines);

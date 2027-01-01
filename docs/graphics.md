@@ -1,6 +1,6 @@
 # The game's picture, and what the settings menu does to it
 
-Addresses are those of the GOG program at its own base (`recomp/src/game_addresses.hpp` holds the ones the runtime uses). They were read in the program. Seen in frames, at 4:3, 16:9 and 21:9: the menu, a page, the tavern, a town's page and sailing; the map and the governor's house at 16:9 only; both battles, the duel, the dance and sneaking at 4:3 and 21:9. Not seen yet: the films' own subtitles. At 21:9 a piece of plain light blue shows at the ballroom's left: a doorway's daylight of the game's own, which its 4:3 picture never reaches.
+Addresses are those of the GOG program at its own base (`recomp/src/game_addresses.hpp` holds the ones the runtime uses). They were read in the program. Seen in frames, at 4:3, 16:9 and 21:9: the menu, a page, the tavern, a town's page and sailing; the map at 4:3, 16:9 and 21:9, the governor's house at 16:9 only; both battles, the duel, the dance and sneaking at 4:3 and 21:9. Not seen yet: the films' own subtitles. At 21:9 a piece of plain light blue shows at the ballroom's left: a doorway's daylight of the game's own, which its 4:3 picture never reaches.
 
 ## How the game draws
 
@@ -50,6 +50,14 @@ The 2D's cameras aren't widened. Each 2D draw gets its place by its viewport (`h
 A page or a backdrop that covers the plane, as one piece or many, has black beside it, whatever the world behind it shows there: the rooms people are met in are such a backdrop behind a few things of the world, and a town is a painting that the world's own camera sees, 2% larger than its view. A plain colour from one side of the plane to the other (a fade, a film's black bars) goes from side to side of the picture. A film, or anything else drawn from a texture written over and over, keeps its shape also with "Stretched". The game stretches its films over the picture without a draw (`StretchRect` at `0x4ABFDE`); `PictureRenderer::set_films` gives those copies their place. They have black bars of 40 of their 480 lines: where there is room beside a film these are cut off and the film is shown up to 1.2 times larger, unless something else is drawn on it (`host/film_bars.hpp`).
 
 `beside_pages = blurred` shows the page itself there, blurred and half as bright (`gfx/d3d9/blurred_sides.hpp`): copies through four small images.
+
+### The map
+
+The game's map is a drawing 2048, 4096 or 6144 pixels wide, by the zoom. `0x4458D0` copies 1024 by 646 of them into a texture and draws it on 640 by 440 of the plane. On a wider picture `host/wide_map.cpp` has that function fill a texture for each side too and draws what lies beside the plane, as large as the middle (Hor+). The place it is scrolled to, which the loop keeps in its frame, goes only so far that the picture ends where the drawing does.
+
+What stands on the map is drawn past the plane's sides by the game itself. The torn lower edge is drawn in strips: its corner with the buttons at the picture's right, its flat part beside it, turned round each time. `HudLayout` knows the map by the shape of its sides and moves what is drawn over that corner; the game's zones for the buttons (`0x86C010`) and its test whether a town is under them (`0x444770`) are moved as far, and the windows of the buttons get the pointer where they have them. The map scrolls where the pointer is at the picture's own rim. The page's row of pictures stays in the middle, where the other pages have it.
+
+The drawing is twice the plane's width at the smallest zoom: on a picture wider than 8:3 the map ends there, with black beside it. With the HUD stretched, and on a picture narrower than 4:3, the map is the game's own. The treasure maps are another page, and stay 4:3.
 
 ### The HUD
 
