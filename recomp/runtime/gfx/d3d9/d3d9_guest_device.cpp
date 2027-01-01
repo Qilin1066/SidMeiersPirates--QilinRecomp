@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <cstring>
+#include <utility>
 
 #define DEVICE_SLOT(name) PIRATES_SLOT(IDirect3DDevice9, name)
 

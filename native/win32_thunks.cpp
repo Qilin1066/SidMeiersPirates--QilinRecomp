@@ -25,6 +25,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -903,8 +904,11 @@ public:
             const auto executable = std::filesystem::path(name);
             if (executable.is_absolute()) {
                 basename = executable.filename().native();
-                const auto parent = executable.parent_path().native();
-                // root_ is already canonical and uses the Win32 extended-length prefix.
+                // root_ is already canonical and uses the Win32 extended-length prefix. The folder's given name may hold
+                // a short one (C:\Users\RUNNER~1).
+                std::error_code unresolved;
+                const auto folder = std::filesystem::canonical(executable.parent_path(), unresolved);
+                const auto parent = unresolved ? executable.parent_path().native() : folder.native();
                 if (name.size() <= max_ansi_string && name.find(L'\0') == std::wstring::npos &&
                     equal_ordinal(parent, std::wstring_view(root_.native()).substr(4))) {
                     launch_path = std::move(name);

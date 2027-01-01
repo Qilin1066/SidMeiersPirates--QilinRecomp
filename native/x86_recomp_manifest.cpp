@@ -10,6 +10,8 @@
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <system_error>
+#include <utility>
 
 namespace pirates::recomp {
 

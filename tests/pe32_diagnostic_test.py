@@ -511,7 +511,7 @@ def memset_fixture(path, *, invalid=False):
 
 def command_line_fixture(path, arguments):
     image = single_module_fixture(path, ("GetCommandLineA",))
-    expected = subprocess.list2cmdline([str(path.resolve()), *arguments]).encode("mbcs", errors="replace") + b"\0"
+    expected = subprocess.list2cmdline([str(path.absolute()), *arguments]).encode("mbcs", errors="replace") + b"\0"
     code = bytearray(bytes.fromhex("89e5"))  # preserve the original ESP for a zero-argument stdcall check
     relocations = []
 
@@ -4429,7 +4429,7 @@ def reopen_main_image_fixture(path, *, outside_root=False):
     code = bytearray(bytes.fromhex("89e56a0068800000006a036a006a01680000008068"))
     relocations = [0x3000 | len(code)]
     name_offset = 0x140
-    name = str(path.resolve()).encode("mbcs", errors="replace") + b"\0"
+    name = str(path.absolute()).encode("mbcs", errors="replace") + b"\0"
     assert IDATA_RAW + name_offset + len(name) <= RELOC_RAW
     image[IDATA_RAW + name_offset:IDATA_RAW + name_offset + len(name)] = name
     code.extend(struct.pack("<I", IMAGE_BASE + IDATA_RVA + name_offset))
@@ -4860,7 +4860,7 @@ def startup_info_fixture(path, *, invalid=False):
     code.extend(bytes.fromhex("8d7e1031c0b90a000000f3af74020f0b"))  # window fields are zero
     code.extend(bytes.fromhex("b8ffffffffb903000000f3af74020f0b"))  # invalid standard handles
     code.extend(bytes.fromhex("66817e44a5a574020f0b"))  # suffix canary
-    title = str(path.resolve()).encode("mbcs", errors="replace") + b"\0"
+    title = str(path.absolute()).encode("mbcs", errors="replace") + b"\0"  # (as given: %TEMP% may hold a short name)
     title_offset = 0x100
     assert IDATA_RAW + title_offset + len(title) <= RELOC_RAW
     image[IDATA_RAW + title_offset:IDATA_RAW + title_offset + len(title)] = title

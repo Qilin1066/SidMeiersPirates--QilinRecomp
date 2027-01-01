@@ -18,6 +18,7 @@
 #include "d3d9_record.hpp"
 #include "present.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <iterator>
 #include <set>
+#include <utility>
 
 #define DEVICE_SLOT(name) PIRATES_SLOT(IDirect3DDevice9, name)
 

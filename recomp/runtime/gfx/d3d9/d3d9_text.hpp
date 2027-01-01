@@ -3,6 +3,7 @@
 #include "strf.hpp"
 
 #include <concepts>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <type_traits>

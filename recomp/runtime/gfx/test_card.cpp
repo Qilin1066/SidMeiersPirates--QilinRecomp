@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <type_traits>
 
 // (as in presenter.cpp: structures named by their sType alone, the rest zero)
 #if defined(__GNUC__)

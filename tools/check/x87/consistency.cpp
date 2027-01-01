@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <functional>
 #include <random>
+#include <utility>
 
 static long g_fallbacks = 0;
 #define QILIN_XM_FALLBACK(fn) ++g_fallbacks

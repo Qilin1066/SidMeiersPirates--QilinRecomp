@@ -27,6 +27,7 @@
 #include <clocale>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <format>
 #include <fstream>

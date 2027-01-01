@@ -5,6 +5,7 @@
 #include "wheel.hpp"
 
 #include <cmath>
+#include <system_error>
 #include <SDL3/SDL.h>
 
 #include <algorithm>

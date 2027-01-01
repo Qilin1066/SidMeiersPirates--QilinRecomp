@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "d3d9_program_keys.hpp"

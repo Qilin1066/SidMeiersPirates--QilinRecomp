@@ -2,6 +2,8 @@
 
 #include "d3d9_guest_engine.hpp"
 
+#include <tuple>
+
 // A developer's recording of chosen frames: the game's Direct3D calls with everything they point to, and before the
 // first of them the calls that make the device as it was: its resources with their contents, its states and bindings.
 // tools/d3d9_replay draws it again with Windows' own d3d9.dll and with this front end. It holds the game's data.

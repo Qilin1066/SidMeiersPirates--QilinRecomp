@@ -1,5 +1,6 @@
 #include "game_textures.hpp"
 
+#include <algorithm>
 #include <span>
 #include <vector>
 

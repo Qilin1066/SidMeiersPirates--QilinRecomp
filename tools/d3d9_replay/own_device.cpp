@@ -7,7 +7,9 @@
 #include "d3d9_guest_engine.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace replay {
 namespace {

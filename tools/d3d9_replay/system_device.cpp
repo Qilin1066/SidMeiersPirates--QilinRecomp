@@ -10,6 +10,7 @@
 #include <d3d9on12.h>
 
 #include <cstring>
+#include <utility>
 
 namespace replay {
 namespace {

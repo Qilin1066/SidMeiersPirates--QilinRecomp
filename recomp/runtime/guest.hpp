@@ -1315,7 +1315,15 @@ QILIN_COLD inline double x87_rest_of(double x, double y, double z) {
         (hm::fabs(x) < hm::fabs(y) ? x : y) *= 0x1p300;
         z *= 0x1p300;
     }
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
     return hm::fma(x, y, -z);
+#else
+    // Not the C library's fma: zig's gives some exact products a remainder. Dekker's product wants no huge factor.
+    if (hm::fabs(x) > 0x1p900) x *= 0x1p-200, y *= 0x1p200;
+    else if (hm::fabs(y) > 0x1p900) y *= 0x1p-200, x *= 0x1p200;
+    const xm::dd p = xm::two_prod(x, y);
+    return (p.hi - z) + p.lo;
+#endif
 }
 // The whole of it: the result r = op(a, b) is given; err gives its exact error.
 template <class Err>

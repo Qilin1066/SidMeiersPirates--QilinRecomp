@@ -14,8 +14,7 @@ namespace {
 
 constexpr auto validation_layer = "VK_LAYER_KHRONOS_validation";
 
-bool validation_requested() {
-    constexpr auto setting = "PIRATES_VULKAN_VALIDATION";
+bool requested(const char* setting) {
 #ifdef _MSC_VER
     char value[2]{};
     std::size_t length{};
@@ -28,7 +27,7 @@ bool validation_requested() {
 
 } // namespace
 
-VulkanValidationLog::VulkanValidationLog() : enabled_(validation_requested()) {}
+VulkanValidationLog::VulkanValidationLog() : enabled_(requested("PIRATES_VULKAN_VALIDATION")) {}
 
 template<typename Severity, typename Types, typename Data>
 VKAPI_ATTR VkBool32 VKAPI_CALL VulkanValidationLog::callback(Severity severity, Types, const Data* data,
@@ -73,8 +72,9 @@ void VulkanValidationLog::require_clean() const {
 std::optional<GraphicsAdapter> find_graphics_queue(const vk::raii::PhysicalDevice& device,
                                                    vk::SurfaceKHR surface) {
     const auto properties = device.getProperties();
+    // A driver that draws on the processor (Mesa's llvmpipe) is for test machines without a graphics card, which say so.
     if (properties.apiVersion < VK_API_VERSION_1_3 ||
-        properties.deviceType == vk::PhysicalDeviceType::eCpu) {
+        (properties.deviceType == vk::PhysicalDeviceType::eCpu && !requested("PIRATES_SOFTWARE_VULKAN"))) {
         return std::nullopt;
     }
 

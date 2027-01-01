@@ -5,6 +5,8 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <utility>
 
 namespace pirates::recomp {

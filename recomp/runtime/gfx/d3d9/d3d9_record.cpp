@@ -2,6 +2,9 @@
 
 #include <charconv>
 #include <cstring>
+#include <system_error>
+#include <tuple>
+#include <utility>
 
 #define DEVICE_SLOT(name) PIRATES_SLOT(IDirect3DDevice9, name)
 #define TEXTURE_SLOT(name) PIRATES_SLOT(IDirect3DTexture9, name)
@@ -328,7 +331,7 @@ void Recorder::contents(Storage& storage, std::uint32_t address) {
         note(text("The contents of depth surface {} before this are not recorded", hex(address)));
         return;
     }
-    if (storage.description.render_target && storage.faces() * storage.levels) {
+    if (storage.description.render_target && storage.faces() && storage.levels) {
         note(text("Render target {} ({}x{} format {}) starts with what this renderer drew before", hex(address),
                   storage.description.width, storage.description.height, hex(storage.description.format)));
     }

@@ -99,7 +99,7 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a env QILIN_REQUIRE_VULKAN=1 ctest --test-dir build -C Release --timeout 900 --output-on-failure
+            xvfb-run -a env QILIN_REQUIRE_VULKAN=1 PIRATES_SOFTWARE_VULKAN=1 ctest --test-dir build -C Release --timeout 900 --output-on-failure
           else
             ctest --test-dir build -C Release --timeout 900 --output-on-failure
           fi

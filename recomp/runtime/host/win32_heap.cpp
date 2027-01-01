@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <utility>
 
 #include "strf.hpp"
 #include "winhost.hpp"

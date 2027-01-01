@@ -3,6 +3,7 @@
 // the log, and the system's ways of asking a program to end.
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 
