@@ -77,8 +77,10 @@ std::optional<TypingField> typing_field();
 platform::Scene scene();
 // Asked as the player types a letter; false: the game doesn't hear of it. Main thread.
 void set_letter_hook(bool (*hook)(uint32_t letter));
-// The same for a key that goes down, by Windows' number for it; and one the game is to hear of after all.
+// Asked as a key goes down, or one of the mouse's two at its side (5 and 6), by Windows' number; true: the game doesn't
+// hear of it. Main thread.
 void set_key_hook(bool (*hook)(uint32_t key, bool shift));
+// A key the game is to hear of after all.
 void press_again(uint32_t key);
 // A question that comes up in play takes no key or click in its first half second.
 void set_calm_questions(bool on);

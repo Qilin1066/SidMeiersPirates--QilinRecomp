@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "aspect.hpp"
+#include "comfort_rules.hpp"
 #include "d3d9_picture_renderer.hpp"
 #include "fight_rules.hpp"
 #include "film_bars.hpp"
@@ -21,6 +22,7 @@
 #include "host.hpp"
 #include "hud_layout.hpp"
 #include "journal.hpp"
+#include "original_faults.hpp"
 #include "scene_motion.hpp"
 #include "scene_rules.hpp"
 #include "texture_decode.hpp"
@@ -347,6 +349,57 @@ void fights() {
           std::string_view(company(9)) == "Officers");
 }
 
+// The faults of the original's rules: each put right where it is one, and nothing else touched. (On the memory of the two
+// before.)
+void original_faults(rt::Context& c) {
+    using namespace faults;
+    CHECK(vm().reserve(0x810000, 0x50000, 4, false) && vm().commit(0x810000, 0x50000, 4));
+    const auto town = [](uint32_t k, uint32_t what) { return at::kTowns + k * at::kTownSize + what; };
+    const std::array<std::array<uint8_t, 4>, 4> kPeople{{{250, 4, 255, 0}, {250, 167, 167, 0}, {20, 30, 30, 0}, {240, 250, 250, 0}}};
+    for (uint32_t k = 0; k < 4; ++k) st8(c, town(k, at::kTownPeople), kPeople[k][0]), st8(c, town(k, at::kTownSoldiers), k ? 25 : 124);
+    before(c, at::kDelivery);
+    for (uint32_t k = 0; k < 4; ++k) st8(c, town(k, at::kTownPeople), kPeople[k][1]), st8(c, town(k, at::kTownSoldiers), k ? 24 : 134);
+    after(c, at::kDelivery);
+    for (uint32_t k = 0; k < 4; ++k) CHECK(ld8(c, town(k, at::kTownPeople)) == kPeople[k][2] && ld8(c, town(k, at::kTownSoldiers)) == (k ? 24 : 127));
+
+    const auto ship = [](uint32_t k, uint32_t what) { return at::kFleet + k * at::kFleetSize + what; };
+    const auto pair = [&](uint16_t gold) {
+        st16(c, ship(20, 0), 1), st16(c, ship(20, at::kFleetGold), uint16_t(gold * 2)), st16(c, ship(20, at::kFleetGuards), 30);
+        st16(c, ship(30, 0), 7), st16(c, ship(30, at::kFleetRole), at::kEscort), st16(c, ship(30, at::kFleetGold), 77), st16(c, ship(30, at::kFleetGuards), uint16_t(-20));
+        c.eax = 20, after(c, at::kNewShip);
+        return std::pair<int, int>(ld16(c, ship(20, at::kFleetGold)), ld16(c, ship(30, at::kFleetGold)));
+    };
+    platform::Settings::Play play;
+    choose(play);
+    CHECK(pair(1000) == std::pair(2000, 77) && pair(20000) == std::pair(32767, 77));
+    play.escort_gold = play.glad_crew = true, choose(play);
+    CHECK(pair(1000) == std::pair(2000, 500) && pair(20000) == std::pair(32767, 10000));
+    c.eax = 0xFFFFFFFF, after(c, at::kNewShip);
+
+    CHECK(one_of(0x88, 0) == 8 && one_of(0x88, 1) == 0x80 && one_of(0x88, 2) == 8 && one_of(0x10, 5) == 0x10 && one_of(0, 3) == 0);
+    c.esp = 0x8D0000, st32(c, c.esp + 4, 3), st16(c, at::kSought + 3 * at::kSoughtSize + at::kSoughtShip, 20), st16(c, ship(20, at::kFleetUpgrades), 0x0F);
+    before(c, at::kRumour);
+    CHECK(std::popcount(ld16(c, ship(20, at::kFleetUpgrades))) == 1);
+    after(c, at::kRumour);
+    CHECK(ld16(c, ship(20, at::kFleetUpgrades)) == 0x0F);
+
+    st32(c, at::kDifficulty, 1), st16(c, at::kDiscontent, 0);
+    before(c, at::kMood);
+    CHECK(ld16(c, at::kDiscontent) == 3);
+    after(c, at::kMood);
+    CHECK(ld16(c, at::kDiscontent) == 0);
+    comfort::Career s{.crew = 80, .gold = 300, .difficulty = 0};
+    CHECK(comfort::mood(s) == 2);
+    s.glad = true;
+    CHECK(comfort::mood(s) == 4 && (s.discontent = 9, comfort::mood(s)) == 1);
+    choose({});
+
+    c.eax = 999, after(c, at::kDeedKept);
+    CHECK(c.eax == 998);
+    after(c, at::kDeedKept);
+    CHECK(c.eax == 998);
+}
+
 void journal() {
     std::error_code ec;
     const std::filesystem::path folder = std::filesystem::temp_directory_path() / "qilin_journal_test", file = folder / "journal.txt";
@@ -529,6 +582,7 @@ void cameras() {
     g.set_open_view(1);
     repairs(c);
     spelling(c);
+    original_faults(c);
 }
 
 void motion() {

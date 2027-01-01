@@ -223,6 +223,9 @@ bool read_int(std::string_view v, int32_t lo, int32_t hi, int32_t* out) {
 const char* on(bool b) { return b ? "on" : "off"; }
 std::string level_text(int32_t level) { return level < 0 ? "career" : std::to_string(level); }
 constexpr std::string_view kFilms[] = {"all", "story", "none"};
+constexpr std::string_view kHire[] = {"all", "needed", "room"};
+constexpr std::string_view kSeaMusic[] = {"off", "ports", "own"};
+constexpr std::string_view kPointers[] = {"off", "yellow", "green", "pink"};
 // colour_aid's values, in Settings::ColourAid's order.
 constexpr std::string_view kColourAids[] = {"off", "protanopia", "deuteranopia", "tritanopia"};
 constexpr std::string_view kCornerShades[] = {"off", "light", "strong"};
@@ -266,7 +269,7 @@ bool read_touch_moves(const std::string& text, TouchMoves* out) {
 }
 
 bool known_section(std::string_view section) {
-    return section == "display" || section == "controls" || section == "keyboard" || section == "sound" || section == "game" || section == "play";
+    return section == "display" || section == "controls" || section == "keyboard" || section == "sound" || section == "game" || section == "play" || section == "access";
 }
 // "auto" (0:0), or W:H with both 1-10000.
 bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
@@ -423,7 +426,10 @@ void default_game(Settings& s) {
     s.muted = d.muted;
     s.mute_key = d.mute_key, s.mute_button = d.mute_button;
     s.night_mode = d.night_mode;
-    s.soft_music = d.soft_music, s.music_goes_on = d.music_goes_on;
+    s.soft_music = d.soft_music, s.music_goes_on = d.music_goes_on, s.music_even = d.music_even, s.sea_music = d.sea_music;
+    s.voices_volume = d.voices_volume, s.around_volume = d.around_volume, s.signs_volume = d.signs_volume, s.films_volume = d.films_volume;
+    s.bass = d.bass, s.treble = d.treble, s.swap_sides = d.swap_sides;
+    s.louder_key = d.louder_key, s.quieter_key = d.quieter_key;
     s.mute_unfocused = d.mute_unfocused;
     s.mono = d.mono;
     s.headphones = d.headphones, s.film_delay = d.film_delay;
@@ -433,7 +439,7 @@ void default_game(Settings& s) {
     s.language = d.language;
 }
 
-void default_play(Settings& s) { s.play = {}; }
+void default_play(Settings& s) { s.play = {}, s.access = {}; }
 void default_all(Settings& s) {
     default_display(s);
     default_controls(s);
@@ -836,6 +842,25 @@ std::string settings_text(const Settings& s) {
          "soft_music = " << on(s.soft_music) << "\n"
          "# on: music that comes again goes on where it was left; in the game it begins anew.\n"
          "music_goes_on = " << on(s.music_goes_on) << "\n"
+         "# on: the ports' pieces of music are all as loud as each other.\n"
+         "music_even = " << on(s.music_even) << "\n"
+         "# Music at sea, where the game has none: off, ports (the pieces the game has for its\n"
+         "# ports) or own (the .mp3, .flac and .wav files in the folder \"music\" beside this file).\n"
+         "sea_music = " << kSeaMusic[size_t(s.sea_music)] << "\n"
+         "# Sounds of a kind beside the others, 0-200 percent: voices, the surroundings (the sea,\n"
+         "# the wind, crowds), signals (menus, buttons) and films.\n"
+         "voices_volume = " << s.voices_volume << "\n"
+         "surroundings_volume = " << s.around_volume << "\n"
+         "signals_volume = " << s.signs_volume << "\n"
+         "films_volume = " << s.films_volume << "\n"
+         "# Low and high notes louder or quieter, -12 to 12 decibels.\n"
+         "bass = " << s.bass << "\n"
+         "treble = " << s.treble << "\n"
+         "# on: left and right the other way round.\n"
+         "swap_sides = " << on(s.swap_sides) << "\n"
+         "# Keys that make the sound louder and quieter in play, by their names. Empty: none.\n"
+         "louder_key = " << write_string(s.louder_key) << "\n"
+         "quieter_key = " << write_string(s.quieter_key) << "\n"
          "# Silent while another window has the focus: on or off.\n"
          "mute_unfocused = " << on(s.mute_unfocused) << "\n"
          "# on: both sides play the same (for one ear, or a single speaker).\n"
@@ -937,6 +962,10 @@ std::string settings_text(const Settings& s) {
          "calm_questions = " << on(play.calm_questions) << "\n"
          "# The game's small writing larger.\n"
          "large_text = " << on(play.large_text) << "\n"
+         "# Faults of the original game's rules put right: a crew is at its happiest right after the\n"
+         "# plunder is divided, and an escort carries half the gold of the ship it guards.\n"
+         "glad_crew = " << on(play.glad_crew) << "\n"
+         "escort_gold = " << on(play.escort_gold) << "\n"
          "# The last career's difficulty, skill and time are chosen on a new one's page.\n"
          "keep_career = " << on(play.keep_career) << "\n"
          "# With a course set in the menu: near its port no faster than the game's own speed.\n"
@@ -952,9 +981,56 @@ std::string settings_text(const Settings& s) {
          "# the good under the pointer. Empty: none.\n"
          "trade_hint = " << on(play.trade_hint) << "\n"
          "trade_key = " << write_string(play.trade_key) << "\n"
+         "# There, Shift with the left and right arrow keys trades ten at a time.\n"
+         "trade_tens = " << on(play.trade_tens) << "\n"
+         "# Of a tavern's men who want to join: all, needed (no more than the fleet needs) or\n"
+         "# room (no more than it has room for).\n"
+         "hire_most = " << kHire[size_t(play.hire_most)] << "\n"
+         "# A port is left by Escape only when it is pressed twice.\n"
+         "ask_leave = " << on(play.ask_leave) << "\n"
+         "# The game's own Load and Save pages also tell your own name of a save, your note and\n"
+         "# when it was written.\n"
+         "save_names = " << on(play.save_names) << "\n"
          "# The menu's Captain page also shows what your captain can't know.\n"
          "know_all = " << on(play.know_all) << "\n";
     kept("play");
+    const Settings::Access& access = s.access;
+    o << "\n[access]\n"
+         "# Read aloud by the system's voice: the game's stories, questions and answers; what\n"
+         "# of its writing the resting pointer is on; and this\n"
+         "# program's notices. Its speed (-10 to 10) and loudness (0-100), and the game quieter then.\n"
+         "read_game = " << on(access.read_game) << "\n"
+         "read_pointed = " << on(access.read_pointed) << "\n"
+         "read_notices = " << on(access.read_notices) << "\n"
+         "read_speed = " << access.read_speed << "\n"
+         "read_volume = " << access.read_volume << "\n"
+         "read_quiets_game = " << on(access.read_quiets) << "\n"
+         "# Keys, by their names, that read the last text again, say where the ship is, and show\n"
+         "# where the pointer is. Empty: none.\n"
+         "again_key = " << write_string(access.again_key) << "\n"
+         "where_key = " << write_string(access.where_key) << "\n"
+         "find_key = " << write_string(access.find_key) << "\n"
+         "# on: what is heard in words, on the side it comes from; the dance's beat to see.\n"
+         "captions = " << on(access.captions) << "\n"
+         "show_beat = " << on(access.beat) << "\n"
+         "# on: notes for the dance's next step and the opponent's move in a duel; and at sea from\n"
+         "# where the port of the course lies.\n"
+         "step_notes = " << on(access.tones) << "\n"
+         "course_notes = " << on(access.beacon) << "\n"
+         "# on: a large compass at sea; a dark edge around the game's writing.\n"
+         "compass = " << on(access.compass) << "\n"
+         "dark_edge = " << on(access.dark_edge) << "\n"
+         "# The pointer in one strong colour: off, yellow, green or pink.\n"
+         "pointer_colour = " << kPointers[size_t(access.pointer)] << "\n"
+         "# This program's signs over the game, 100-250 percent, and how long its notices stay,\n"
+         "# 100-400 percent.\n"
+         "sign_size = " << access.sign_size << "\n"
+         "sign_time = " << access.sign_time << "\n"
+         "# A pointer that rests so many milliseconds clicks: 0 (never), or 300 to 5000.\n"
+         "rest_clicks = " << access.dwell << "\n"
+         "# on: the pointer held in the top left corner opens the menu.\n"
+         "corner_menu = " << on(access.corner_menu) << "\n";
+    kept("access");
     // Sections this version doesn't have, in the order the file had them.
     std::vector<std::string_view> others;
     for (const auto& [where, line] : s.unknown)
@@ -1317,6 +1393,21 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "night_mode") ok = flag(&s.night_mode);
             else if (key == "soft_music") ok = flag(&s.soft_music);
             else if (key == "music_goes_on") ok = flag(&s.music_goes_on);
+            else if (key == "music_even") ok = flag(&s.music_even);
+            else if (key == "sea_music") {
+                const auto at = std::ranges::find(kSeaMusic, std::string_view(lv));
+                if ((ok = at != std::end(kSeaMusic))) s.sea_music = Settings::SeaMusic(at - std::begin(kSeaMusic));
+                expect = "off, ports or own";
+            }
+            else if (key == "voices_volume") ok = number(0, 200, &s.voices_volume);
+            else if (key == "surroundings_volume") ok = number(0, 200, &s.around_volume);
+            else if (key == "signals_volume") ok = number(0, 200, &s.signs_volume);
+            else if (key == "films_volume") ok = number(0, 200, &s.films_volume);
+            else if (key == "bass") ok = read_int(v, -12, 12, &s.bass), expect = "-12 to 12";
+            else if (key == "treble") ok = read_int(v, -12, 12, &s.treble), expect = "-12 to 12";
+            else if (key == "swap_sides") ok = flag(&s.swap_sides);
+            else if (key == "louder_key") ok = read_string(v, s.louder_key), expect = "a key's name, any quotes closed";
+            else if (key == "quieter_key") ok = read_string(v, s.quieter_key), expect = "a key's name, any quotes closed";
             else if (key == "balance") ok = read_int(v, -100, 100, &s.balance), expect = "-100 to 100";
             else if (key == "latency") ok = number(20, 200, &s.sound_latency);
             else if (key == "channels") {  // (of files from before: the game's sound is stereo, and nothing followed it)
@@ -1390,6 +1481,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "ask_load") ok = flag(&play.ask_load);
             else if (key == "calm_questions") ok = flag(&play.calm_questions);
             else if (key == "large_text") ok = flag(&play.large_text);
+            else if (key == "glad_crew") ok = flag(&play.glad_crew);
+            else if (key == "escort_gold") ok = flag(&play.escort_gold);
             else if (key == "keep_career") ok = flag(&play.keep_career);
             else if (key == "slow_near_course") ok = flag(&play.slow_near_course);
             else if (key == "warn_damage") ok = flag(&play.warn_damage);
@@ -1398,7 +1491,42 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "tell_people") ok = flag(&play.tell_people);
             else if (key == "trade_hint") ok = flag(&play.trade_hint);
             else if (key == "trade_key") ok = read_string(v, play.trade_key), expect = "a key's name, any quotes closed";
-            else if (key == "know_all") ok = flag(&play.know_all);
+            else if (key == "trade_tens") ok = flag(&play.trade_tens);
+            else if (key == "ask_leave") ok = flag(&play.ask_leave);
+            else if (key == "save_names") ok = flag(&play.save_names);
+            else if (key == "hire_most") {
+                const auto which = std::ranges::find(kHire, v);
+                ok = which != std::end(kHire), expect = "all, needed or room";
+                if (ok) play.hire_most = Settings::Play::Hire(which - std::begin(kHire));
+            } else if (key == "know_all") ok = flag(&play.know_all);
+            else ok = known = false;
+        } else if (section == "access") {
+            Settings::Access& access = s.access;
+            const auto key_name = [&](std::string* out) { return expect = "a key's name, any quotes closed", read_string(v, *out); };
+            if (key == "read_game") ok = flag(&access.read_game);
+            else if (key == "read_pointed") ok = flag(&access.read_pointed);
+            else if (key == "read_notices") ok = flag(&access.read_notices);
+            else if (key == "read_speed") ok = read_int(v, -10, 10, &access.read_speed), expect = "-10 to 10";
+            else if (key == "read_volume") ok = number(0, 100, &access.read_volume);
+            else if (key == "read_quiets_game") ok = flag(&access.read_quiets);
+            else if (key == "again_key") ok = key_name(&access.again_key);
+            else if (key == "where_key") ok = key_name(&access.where_key);
+            else if (key == "find_key") ok = key_name(&access.find_key);
+            else if (key == "captions") ok = flag(&access.captions);
+            else if (key == "show_beat") ok = flag(&access.beat);
+            else if (key == "step_notes") ok = flag(&access.tones);
+            else if (key == "course_notes") ok = flag(&access.beacon);
+            else if (key == "compass") ok = flag(&access.compass);
+            else if (key == "dark_edge") ok = flag(&access.dark_edge);
+            else if (key == "pointer_colour") {
+                const auto at = std::ranges::find(kPointers, std::string_view(lv));
+                if ((ok = at != std::end(kPointers))) access.pointer = Settings::Access::Pointer(at - std::begin(kPointers));
+                expect = "off, yellow, green or pink";
+            }
+            else if (key == "sign_size") ok = number(100, 250, &access.sign_size);
+            else if (key == "sign_time") ok = number(100, 400, &access.sign_time);
+            else if (key == "rest_clicks") ok = number(0, 5000, &access.dwell) && (!access.dwell || access.dwell >= 300 || (access.dwell = 0, false));
+            else if (key == "corner_menu") ok = flag(&access.corner_menu);
             else ok = known = false;
         } else {
             ok = known = false;

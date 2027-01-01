@@ -32,12 +32,15 @@ const std::string& hint();  // what to press now and next in a dance or a duel, 
 std::string status();  // the line at sea, in English; empty anywhere else
 const ui::CaptainsBook& captains_book();  // as things stand now
 void set_course(int32_t place);           // -1: none
+int32_t course();                         // the port it is for
 // What the player asked to be told of: in so many months, and what is still to come.
 void remind(int32_t months, const std::string& text);
 std::vector<ui::GameHooks::Reminder> reminders();
 void forget(size_t which);
-std::string trade_hint();  // at the merchant's, in English; empty anywhere else
-bool trade_all();          // all of the good under the pointer there; false: not there
+std::string trade_hint();  // at the merchant's, and of a save on the game's own page; in English, empty anywhere else
+// All of the good under the pointer there, or the one the arrow keys chose; at the shipwright's every repair; false: not there.
+bool trade_all();
+bool trade_marked(int32_t amount);  // so much of the one the arrow keys chose: above 0 bought
 
 std::vector<std::string> crew();  // the same crew's prospects, for the menu's journal; empty without a career
 const std::vector<std::string>& sea_log();

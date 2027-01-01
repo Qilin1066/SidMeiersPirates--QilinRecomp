@@ -19,6 +19,7 @@
 #include "../audio/flac.hpp"
 #include "../audio/mp3.hpp"
 #include "../audio/night_mode.hpp"
+#include "../audio/tone.hpp"
 #include "../audio/sinc.hpp"
 #include "clock.hpp"
 #include "miles_record.hpp"
@@ -89,6 +90,7 @@ struct Playing {
     // Past it lies what was heard before: a program held up for longer than the ring lasts is silent, not stuck.
     uint64_t rounds = 0, written = std::numeric_limits<uint64_t>::max();
     bool music = false;
+    Kind kind = Kind::plain;
     uint32_t rise = 0;  // frames still to come in over: a sound that begins in the middle of a wave
     float gain[2] = {1, 1}, now[2] = {1, 1};  // asked for, and as mixed: on its way there over a block
     // The ADPCM blocks worked out last.
@@ -162,6 +164,11 @@ Voice g_next = 0;
 Output g_output = nullptr;
 std::atomic<float> g_volume{1}, g_balance{0};
 std::atomic<bool> g_mono{false}, g_night{false}, g_headphones{false}, g_soft_ends{false};
+std::array<std::atomic<float>, size_t(Kind::kCount)> g_kinds{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+std::atomic<float> g_bass{0}, g_treble{0};
+std::atomic<bool> g_swapped{false}, g_hushed{false};
+audio::Tone g_tone;
+float g_hush = 1;  // as mixed
 std::atomic<bool> g_thumps{false};
 std::atomic<float> g_thump{0};
 audio::NightMode g_night_mode;
@@ -233,12 +240,13 @@ void mix_voice(Voice id, Playing& v, float* out, uint32_t frames) {
     const bool same = step == uint64_t(1) << 32 && !(v.at & 0xFFFFFFFFu);
     const uint64_t end = uint64_t(v.frames) << 32;
     if (!go_round(id, v, end)) return;  // (started at its very end)
-    if (v.gain[0] == 0 && v.gain[1] == 0 && v.now[0] == 0 && v.now[1] == 0) {
+    const float kind = g_kinds[size_t(v.kind)], gain[2] = {v.gain[0] * kind, v.gain[1] * kind};
+    if (gain[0] == 0 && gain[1] == 0 && v.now[0] == 0 && v.now[1] == 0) {
         v.at += step * frames;
         go_round(id, v, end);
         return;
     }
-    const float change[2] = {(v.gain[0] - v.now[0]) / float(kBlock), (v.gain[1] - v.now[1]) / float(kBlock)};
+    const float change[2] = {(gain[0] - v.now[0]) / float(kBlock), (gain[1] - v.now[1]) / float(kBlock)};
 
     // The source's frames this block reaches, and those around them that the sinc takes.
     const audio::Sinc& sinc = audio::Sinc::get();
@@ -273,7 +281,7 @@ void mix_voice(Voice id, Playing& v, float* out, uint32_t frames) {
             return;
         }
     }
-    if (frames == kBlock) v.now[0] = v.gain[0], v.now[1] = v.gain[1];
+    if (frames == kBlock) v.now[0] = gain[0], v.now[1] = gain[1];
 }
 
 // A playing sound is about to break off, or to go on somewhere else: what would have come next, fading.
@@ -297,8 +305,8 @@ void cut(Voice id, Playing& v) {
 }
 
 // The same for music, when it may take its time.
-void break_off(Voice id, Playing& v) {
-    if (!g_soft_ends || !v.music || v.state != State::playing || (v.now[0] == 0 && v.now[1] == 0)) return cut(id, v);
+void break_off(Voice id, Playing& v, bool slowly = false) {
+    if ((!slowly && (!g_soft_ends || !v.music)) || v.state != State::playing || (v.now[0] == 0 && v.now[1] == 0)) return cut(id, v);
     std::erase_if(g_leaving, [&](const Leaving& l) { return l.id == id; });
     if (g_leaving.size() >= 4) return cut(id, v);
     Leaving& l = g_leaving.emplace_back();
@@ -368,8 +376,12 @@ void finish_block(float* out, uint32_t frames) {
         g_statistics.clipped += size > 1.0f;
     }
     g_night_mode.process(out, frames, 2, g_night);
+    g_tone.process(out, frames, g_bass, g_treble);
+    if (g_swapped)
+        for (uint32_t i = 0; i < frames; ++i) std::swap(out[2 * i], out[2 * i + 1]);
     g_headphones_on.process(out, frames, g_headphones && !g_mono);
-    const float volume = g_volume, balance = g_balance;
+    g_hush = std::clamp(g_hush + (g_hushed ? -0.02f : 0.01f), 0.35f, 1.0f);
+    const float volume = g_volume * g_hush, balance = g_balance;
     const float to[2] = {volume * std::min(1.0f, 1.0f - balance), volume * std::min(1.0f, 1.0f + balance)};
     const float change[2] = {(to[0] - g_sides[0]) / float(frames), (to[1] - g_sides[1]) / float(frames)};
     // The other side's part of each: half of both in mono.
@@ -634,7 +646,14 @@ static double power_of(const Sound& s) {
 void as_loud_as(const std::shared_ptr<const Sound>& own, const Sound& other) {
     const double has = power_of(*own), wanted = power_of(other);
     if (has < 100 || wanted < 100) return;  // (as good as silent)
-    std::const_pointer_cast<Sound>(own)->level = float(std::clamp(std::sqrt(wanted / has), 0.1, 2.0));
+    auto& s = *std::const_pointer_cast<Sound>(own);
+    s.level = s.own_level = float(std::clamp(std::sqrt(wanted / has), 0.1, 2.0));
+}
+void make_even(const std::shared_ptr<const Sound>& piece, bool even) {
+    constexpr double kWanted = 0.1 * 32768 * 0.1 * 32768;  // (-20 dB: the middle of the ports' pieces)
+    auto& s = *std::const_pointer_cast<Sound>(piece);
+    const double has = even ? power_of(s) : 0;
+    s.level = has < 100 ? s.own_level : float(std::clamp(std::sqrt(kWanted / has), 0.2, 2.5));
 }
 
 void decode(const Sound& sound, uint32_t first, uint32_t count, int16_t* out) {
@@ -660,7 +679,7 @@ void set_sound(Voice id, std::shared_ptr<const Sound> sound) {
     if (!v) return;
     cut(id, *v);
     v->mp3.reset();
-    v->music = false;
+    v->music = false, v->kind = Kind::plain;
     v->sound = std::move(sound);
     if (v->sound && g_record) log("sound", id, told_of(*v->sound));
     v->ring = nullptr;
@@ -680,6 +699,7 @@ void set_ring(Voice id, const uint8_t* memory, uint32_t bytes, uint32_t channels
     Playing* v = find(id);
     if (!v) return;
     v->sound.reset();
+    v->kind = Kind::film;
     v->ring = memory;
     v->rounds = 0, v->written = std::numeric_limits<uint64_t>::max();
     v->ring_channels = channels;
@@ -708,7 +728,7 @@ void start(Voice id) {
     v->at = 0;
     v->looped = false;
     v->state = State::playing;
-    v->now[0] = v->gain[0], v->now[1] = v->gain[1];
+    v->now[0] = v->gain[0] * g_kinds[size_t(v->kind)], v->now[1] = v->gain[1] * g_kinds[size_t(v->kind)];
     float first[2];
     v->heard(0, first);
     v->rise = std::max(std::fabs(first[0]), std::fabs(first[1])) > 0.01f ? kRise : 0;
@@ -874,6 +894,21 @@ void set_music(Voice id, bool music) {
     if (Playing* v = find(id)) v->music = music;
 }
 void set_headphones(bool on) { g_headphones = on; }
+void set_kind(Voice id, Kind kind) {
+    const Held held;
+    if (Playing* v = find(id)) v->kind = kind;
+}
+void set_kind_volume(Kind kind, float volume) { g_kinds[size_t(kind)] = std::clamp(volume, 0.0f, 4.0f); }
+void set_tone(float bass, float treble) { g_bass = bass, g_treble = treble; }
+void set_swapped(bool on) { g_swapped = on; }
+void set_hushed(bool on) { g_hushed = on; }
+void fade(Voice id) {
+    const Held held;
+    Playing* const v = find(id);
+    if (!v) return;
+    break_off(id, *v, true);
+    v->state = State::done;
+}
 void try_out() {
     const std::lock_guard lock(g_mutex);
     if (!g_running || !g_paused || !g_output || g_record) return;

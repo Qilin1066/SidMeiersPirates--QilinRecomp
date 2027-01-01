@@ -140,6 +140,7 @@ public:
         float x = 0, y = 0, size = 1;
     };
     void show_pointer(Pointer p) { pointer_ = std::move(p); }
+    void show_menu() { if (!open_) toggle(); }
     // A phone or tablet: the controls on the screen come up as it is touched (or the preview's --phone).
     void phone();
 
@@ -188,12 +189,27 @@ private:
     // menu_play.inc:
     static constexpr int kOwnCapture = 2000, kExtraCapture = 3000;  // ... for an action of the player's own keys (scene_actions.hpp), and for a paddle
     static constexpr int kHurryCapture = 1001, kPauseCapture = 1002, kTradeCapture = 1003;  // capture_ as for the mute's key
+    static constexpr int kLouderCapture = 1004, kQuieterCapture = 1005, kAgainCapture = 1006, kWhereCapture = 1007, kFindCapture = 1008;
     std::string* play_key(int capture);
     void play_key_row(const char* label, int capture);
     void speed_slider(const char* label, uint32_t* percent);
     void more_slider(const char* label, uint32_t* percent);  // never slower
     void level_list(const char* label, int32_t* level);
     void play_page();
+    // menu_access.inc:
+    void help_choices();
+    void access_section();
+    bool access_pressed(const SDL_Event& e);
+    void sign_font(float times);
+    bool signs_wanted();
+    void draw_signs(ImDrawList* to);
+    struct Signs {
+        std::optional<GameHooks::Beat> beat;
+        std::optional<GameHooks::Compass> compass;
+        std::vector<GameHooks::Heard> heard;
+        bool finding = false;
+    } signs_;
+    uint64_t found_from_ = 0;  // when the player asked where the pointer is
     void journal_page();
     void keep_notes();
     bool pause_pressed(const SDL_Event& e);
@@ -269,7 +285,19 @@ private:
     void book_quests(const CaptainsBook& book);
     void book_career(const CaptainsBook& book);
     static std::string book_text(const CaptainsBook& book);
+    bool named_so(const CaptainsBook::Port& port) const;  // the letters looked for are in its name
     int book_part_ = 0, ports_of_ = 0;
+    std::array<char, 32> find_port_{};
+    // menu_port.inc:
+    void look_at_port(const PortDesk& desk);
+    void book_desk(const CaptainsBook& book, const PortDesk& desk);
+    void desk_goods(const CaptainsBook& book, const PortDesk& desk);
+    void desk_ships(const PortDesk& desk);
+    PortDesk::Who desk_was_ = PortDesk::Who::Nobody;
+    uint32_t desk_ships_ = 0;  // marked, a bit for each
+    int desk_months_ = 6;
+    bool desk_ordered_ = false;  // the menu closes for it
+    int32_t map_port_ = -1;      // the one the game's map showed last
     int32_t chosen_port_ = -1;
     platform::Scene start_scene_ = platform::Scene::Any;  // the last that was played
     uint64_t start_seen_ = 0;
@@ -310,6 +338,8 @@ private:
     // and Delete, a controller's Y or a right-click puts them back. An option of several parts: part() after each.
     template <class... T>
     void resets(T platform::Settings::*... of);
+    template <class... T>
+    void resets(T platform::Settings::Play::*... of);
     static const platform::Settings& usual();  // every setting at its default
     bool wants_reset() const;
     void part() { part_ |= wants_reset(); }

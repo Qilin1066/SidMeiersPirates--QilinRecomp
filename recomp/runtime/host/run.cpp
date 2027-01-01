@@ -54,11 +54,13 @@ using namespace qilin;
 
 #if defined(QILIN_D3D9)
 #include "aspect.hpp"
+#include "aloud.hpp"
 #include "comfort.hpp"
 #include "game_addresses.hpp"
 #include "game_picture.hpp"
 #include "game_repairs.hpp"
 #include "game_texts.hpp"
+#include "original_faults.hpp"
 #endif
 
 namespace qilin::host {
@@ -102,12 +104,18 @@ bool instead(rt::Context& c, uint32_t function) {
 namespace qilin::rt {
 #if defined(QILIN_D3D9)
 void before_entry(Context& c, uint32_t function) {
-    if (function == game::at::kText) host::settle_one(c), host::comfort::text(c);
+    bool text_drawn = false;
+    if (function == game::at::kText) host::settle_one(c), host::comfort::text(c), text_drawn = true;
+    host::faults::before(c, function);
     host::game_view().before(c, function);
     host::say_game_text(c, function);
+    if (text_drawn) host::aloud::drawn(c);
     if (function == game::at::kShowText) host::comfort::said(c);
 }
-void after_return(Context& c, uint32_t function) { host::game_view().after(c, function); }
+void after_return(Context& c, uint32_t function) {
+    host::faults::after(c, function);
+    host::game_view().after(c, function);
+}
 #else
 void before_entry(Context&, uint32_t) {}
 void after_return(Context&, uint32_t) {}
@@ -118,6 +126,7 @@ bool instead_of(Context& c, uint32_t function) { return host::instead(c, functio
 #if defined(QILIN_D3D9)
 #include "comfort.hpp"
 #include "d3d9_game.hpp"
+#include "port_desk.hpp"
 #include "present.hpp"
 #endif
 
@@ -393,6 +402,11 @@ int start(const Options& o) {
     host::game_hooks().hurry = host::comfort::hurry;
     host::game_hooks().status = host::comfort::status;
     host::game_hooks().hint = host::comfort::hint;
+    host::game_hooks().beat = host::aloud::beat;
+    host::game_hooks().compass = host::aloud::compass;
+    host::game_hooks().pointer = host::aloud::pointer;
+    host::game_hooks().read_again = host::aloud::again;
+    host::game_hooks().where = host::aloud::where;
     host::game_hooks().crew = host::comfort::crew;
     host::game_hooks().unsaved = host::comfort::unsaved;
     host::game_hooks().save_now = host::comfort::save_now;
@@ -406,8 +420,17 @@ int start(const Options& o) {
     host::game_hooks().forget = host::comfort::forget;
     host::game_hooks().trade_hint = host::comfort::trade_hint;
     host::game_hooks().trade_all = host::comfort::trade_all;
+    host::game_hooks().port = host::desk::now;
+    host::game_hooks().trade = host::desk::trade;
+    host::game_hooks().untrade = host::desk::untrade;
+    host::game_hooks().provision = host::desk::provision;
+    host::game_hooks().order = host::desk::order;
+    host::game_hooks().can_show = host::desk::can_show;
+    host::game_hooks().show_port = host::desk::show;
+    host::game_hooks().shown_port = host::desk::shown_port;
     host::game_hooks().reload_texts = host::load_game_texts;
     host::game_hooks().list_texts = host::list_game_texts;
+    host::game_hooks().access = host::aloud::choose;
     host::comfort::choose(host::shell_settings().play);
 #endif
     if (!host::import_address("d3d9.dll", "Direct3DCreate9")) host::register_import("d3d9.dll", "Direct3DCreate9", no_direct3d);

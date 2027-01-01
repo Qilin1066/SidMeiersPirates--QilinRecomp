@@ -95,14 +95,24 @@ CaptainsBook long_book() {
         p.merchants_gold = 5200, p.recruits = 120, p.stock = {99, 65, 99, 24, 99, 148};
         b.ports.push_back(p);
     }
-    for (uint32_t k = 0; k < 8; ++k) b.fleet.push_back({"Queen Anne's Revenge", "Ship of the Line", 300, 120, 375, 180, 45, 60, k * 31});
+    for (uint32_t k = 0; k < 8; ++k) b.fleet.push_back({"Queen Anne's Revenge", "Ship of the Line", 300, 120, 375, 180, 45, 60, 48, 8, k * 31});
     b.nations[0] = {-120, 1, {0, -1, -1, 1}}, b.nations[1] = {40, 9, {-1, 0, 1, 1}}, b.nations[2] = {2, 1, {}}, b.nations[3] = {12, 4, {}};
     b.people = {{"Baron Raymondo", "", "Santiago de los Caballeros", "Gran Granada", "Villahermosa", 4, 1, {840, 3}}, {"Blackbeard", "", "", "", "Nassau", -1, UINT32_MAX, {}}};
     b.quests = {{0, 2}, {1, 4}, {2, 0}, {3, 3}};
     b.milestones = {{"September 1684: Married Governor of Santiago de los Caballeros's beautiful daughter.", 100}};
     b.counts = {120, 30, 4, 22, 3, 2, 5, 1, 1, 3, 1, 2, 64, {40, 20, 30, 10, 20, 0, 0, 0}};
-    b.upgrade_names.fill("Copper Plating"), b.specialist_names.fill("Quartermaster"), b.rank_names.fill("Marquis");
+    b.upgrade_names.fill("Copper Plating"), b.upgrade_effects.fill("sail faster and turn better"), b.specialist_names.fill("Quartermaster"), b.rank_names.fill("Marquis");
     return b;
+}
+
+PortDesk g_desk;
+PortDesk a_desk(PortDesk::Who who) {
+    PortDesk d;
+    d.who = who, d.port = "Santiago de los Caballeros", d.gold = 125000, d.hold_free = 412, d.months = 3, d.crew = 1240, d.merchants_gold = 12500;
+    d.goods.fill({1250, 1250, 46, -1250});
+    d.fits = "Copper Plating";
+    d.fleet.assign(8, {"Queen Anne's Revenge", "Ship of the Line", 45, 60, 130, 375, 48, 8, 1250, 12500, 2400, false});
+    return d;
 }
 
 GameHooks all_hooks() {
@@ -138,6 +148,14 @@ GameHooks all_hooks() {
     static const CaptainsBook book = long_book();
     h.book = [] -> const CaptainsBook& { return book; };
     h.course = [](int32_t) {};
+    h.port = [] { return g_desk; };
+    h.trade = [](int32_t, int32_t) { return true; };
+    h.untrade = [] {};
+    h.provision = [](int32_t) {};
+    h.order = [](PortOrder, uint32_t) {};
+    h.can_show = [](uint32_t) { return true; };
+    h.show_port = [](uint32_t) {};
+    h.shown_port = [] { return 3; };
     h.remind = [](int32_t, const std::string&) {};
     h.reminders = [] { return std::vector<GameHooks::Reminder>{{3, "Back to Port Royal: the governor promised a letter for the one in Santiago."}}; };
     h.forget = [](size_t) {};
@@ -329,6 +347,11 @@ struct MenuLayoutTest {
         menu.chosen_port_ = 1, settings.play.know_all = true;
         static const char* const kParts[] = {"Captain, prices", "Captain, ports", "Captain, nations", "Captain, fleet", "Captain, quests", "Captain, career"};
         for (int part = 0; part < 6; ++part) page(kParts[part], [&] { menu.book_part_ = part; });
+        g_desk = a_desk(PortDesk::Who::Merchant);
+        page("Captain, at a merchant's", [&] { menu.book_part_ = 6; });
+        g_desk = a_desk(PortDesk::Who::Shipwright), menu.desk_ships_ = 0xFE;
+        page("Captain, at a shipwright's", [&] { menu.book_part_ = 6, menu.desk_ships_ = 0xFE; });
+        g_desk = {};
         page("Journal", tab(5));
         menu.mods_listed_ = true;
         page("Mods, none", tab(6));

@@ -270,11 +270,29 @@ int main() {
                         .films = Settings::Play::Films::None, .autosave_ports = true, .autosave_minutes = 15, .autosave_quit = true, .status = true, .warn_food = 3, .tell_food = true, .warn_mood = true,
                         .message_time = 200, .sea_life = true, .dance_steps = true, .dance_words = true, .dance_early = true, .duel_hints = true,
                         .battle_mine = true, .battle_foe = true, .battle_odds = true, .battle_away = true, .fire_waits = true, .chase_speed = 250, .land_units = true, .land_target = true, .enemy_turn_speed = 250, .ask_withdraw = true, .sneak_line = true, .tell_ship = true, .wait_start = true, .rumble_cues = true, .dance_count = true,
-                        .quick_scenes = true, .ask_load = true, .calm_questions = true, .large_text = true, .keep_career = true, .slow_near_course = true, .warn_damage = true, .warn_hands = true, .warn_undivided = 12, .tell_people = true,
-                        .trade_hint = true, .trade_key = "Tab", .know_all = true};
+                        .quick_scenes = true, .ask_load = true, .calm_questions = true, .large_text = true, .glad_crew = true, .escort_gold = true, .keep_career = true, .slow_near_course = true, .warn_damage = true, .warn_hands = true, .warn_undivided = 12, .tell_people = true,
+                        .trade_hint = true, .trade_key = "Tab", .trade_tens = true, .hire_most = Settings::Play::Hire::Room, .ask_leave = true, .save_names = true, .know_all = true};
             std::vector<std::string> said;
             CHECK(parse_settings(settings_text(own), said).play == own.play && said.empty());
             CHECK(parse_settings("[play]\nduel_level = 5\nfilms = some\nsailing_speed = 401\n", said).play == Settings::Play{} && said.size() == 3);
+        }
+        {  // The sound's further settings and [access]: as the game has it, and kept.
+            Settings own = default_settings();
+            CHECK(own.access == Settings::Access{} && !own.access.read_game && !own.access.captions && !own.access.dwell && own.films_volume == 100);
+            own.music_even = own.swap_sides = true, own.sea_music = Settings::SeaMusic::Own, own.bass = -12, own.treble = 5;
+            own.voices_volume = 0, own.around_volume = 200, own.signs_volume = 40, own.films_volume = 70, own.louder_key = "=", own.quieter_key = "-";
+            Settings::Access& a = own.access;
+            a.read_game = a.read_pointed = a.read_notices = a.captions = a.beat = a.tones = a.beacon = a.compass = a.dark_edge = a.corner_menu = true, a.read_quiets = false;
+            a.read_speed = -3, a.read_volume = 60, a.again_key = "R", a.where_key = "#", a.find_key = ";", a.pointer = Settings::Access::Pointer::Pink;
+            a.sign_size = 200, a.sign_time = 400, a.dwell = 800;
+            std::vector<std::string> said;
+            Settings read = parse_settings(settings_text(own), said);
+            CHECK(said.empty() && read.access == own.access && settings_text(read) == settings_text(own));
+            CHECK(read.music_even && read.swap_sides && read.sea_music == own.sea_music && read.bass == -12 && read.treble == 5 && read.voices_volume == 0 &&
+                  read.around_volume == 200 && read.signs_volume == 40 && read.films_volume == 70 && read.louder_key == "=" && read.quieter_key == "-");
+            default_all(read);
+            CHECK(settings_text(read) == settings_text(default_settings()));
+            CHECK(parse_settings("[access]\nrest_clicks = 200\npointer_colour = blue\nsign_size = 90\n[sound]\nsea_music = loud\nbass = 13\n", said).access == Settings::Access{} && said.size() == 5);
         }
         {  // The mute, the night mode and the buttons on the screen put elsewhere: off, and kept.
             const Settings usual = default_settings();

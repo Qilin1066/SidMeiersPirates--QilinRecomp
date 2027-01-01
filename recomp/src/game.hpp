@@ -68,11 +68,13 @@ inline ModuleFacts executable_facts() {
     // (host/aspect.cpp, which gets each by rt::before_entry and rt::after_return).
     m.conventions.before_entry = {at::kCameraPlanes, at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
                                   at::kDissolve, at::kGlow, at::kFreeze, at::kWindowInput, at::kLayoutToWorld, at::kPlaceOf, at::kText, at::kShowText,
-                                  at::kArchiveRead, at::kTurnPiece, at::kSphereAround};
+                                  at::kArchiveRead, at::kTurnPiece, at::kSphereAround, at::kDelivery, at::kMonthEnd, at::kRumour, at::kMood};
     // And what it does whole (host/win32_kernel.cpp, host/mesh_work.hpp).
     m.conventions.instead = {at::kArchiveRead, at::kTurnPiece, at::kSphereAround};
     m.conventions.after_return = {at::kCameraPlanes, at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
-                                  at::kDissolve, at::kGlow, at::kFreeze, at::kWindowInput, at::kLayoutToWorld, at::kPlaceOf, at::kClock};
+                                  at::kDissolve, at::kGlow, at::kFreeze, at::kWindowInput, at::kLayoutToWorld, at::kPlaceOf, at::kClock,
+                                  at::kDelivery, at::kMonthEnd, at::kNewShip, at::kRumour,
+                                  at::kMood, at::kDeedKept};
     // Direct3DX picks its maths by the processor (0x653CD7 asks cpuid,
     // 0x653DBD fills the table), and rt::cpuid names a Pentium III: SSE, no
     // SSE2 and no 3DNow!.

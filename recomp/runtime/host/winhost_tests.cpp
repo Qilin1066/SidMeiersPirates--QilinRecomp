@@ -31,6 +31,9 @@
 #include "../audio/mp3.hpp"
 #include "miles.hpp"
 #include "miles_mixer.hpp"
+#include "miles_names.hpp"
+#include "miles_own.hpp"
+#include "../audio/tone.hpp"
 #include "../audio/limiter.hpp"
 #include "mp3_test_data.inc"
 #include "path.hpp"
@@ -1107,6 +1110,82 @@ void test_mixer() {
     CHECK(mixed[2 * 5900] == 0 && mixer::state(v) == mixer::State::done);
     CHECK(mixer::take_ended().size() == 1);
     CHECK(mixer::position(v) == 4800);
+
+    // A kind of sound half as loud, until the voice has another; a song brought to the loudness of all, and back.
+    mixer::set_kind(v, mixer::Kind::around), mixer::set_kind_volume(mixer::Kind::around, 0.5f);
+    mixer::start(v);
+    mixer::mix_for_test(mixed.data(), 6000);
+    CHECK(std::abs(mixed[2 * 2000] - 0.125f) < 0.01f);
+    mixer::set_kind_volume(mixer::Kind::around, 1);
+    const auto song = mixer::read_wav(tone_file(), &why);
+    mixer::make_even(song, true);
+    CHECK(song->level < 0.9f || song->level > 1.1f);
+    mixer::make_even(song, false);
+    CHECK(song->level == 1);
+
+    // Which file a sound in memory was, by its first bytes; and what is heard, on its side.
+    {
+        namespace sounds = win::sounds;
+        const auto file = tone_file();
+        sounds::file_read("x/Assets/Sounds/sbattle/CannonShotMany-002.wav", file);
+        const auto known = sounds::about(std::span<const uint8_t>(file));
+        CHECK(known.words && std::string_view(known.words) == "Cannon fire" && known.kind == mixer::Kind::plain);
+        CHECK(sounds::about("Assets\\Sounds\\sailing\\OceanWaves.wav").kind == mixer::Kind::around && sounds::about("Assets\\Sounds\\Interface\\IFBack.wav").kind == mixer::Kind::sign);
+        CHECK(sounds::about("Assets\\Sounds\\carib\\speech\\ChiefBuy-000.wav").kind == mixer::Kind::voice && sounds::of_a_port("C:\\P\\Assets\\Sounds\\Carib\\Music\\TownMain-001.wav"));
+        sounds::want_captions(true);
+        sounds::heard(known, 0.1f, 0.8f), sounds::heard(known, 0.1f, 0.7f), sounds::heard(known, 0.5f, 0.5f), sounds::heard({}, 1, 1);
+        const auto said = sounds::captions();
+        CHECK(said.size() == 2 && said[0].side == 1 && said[0].count == 2 && said[1].side == 0);
+        sounds::want_captions(false);
+    }
+    // A note is on its side; and the player's own pieces are heard at sea after a while of quiet, and end with it.
+    {
+        namespace own = win::own_sounds;
+        const auto loudest = [](size_t side) {
+            std::vector<float> out(2 * 4800);
+            mixer::mix_for_test(out.data(), 4800);
+            float most = 0;
+            for (size_t i = side; i < out.size(); i += 2) most = std::max(most, std::abs(out[i]));
+            return most;
+        };
+        own::note(440, 100, -1);
+        CHECK(loudest(0) > 0.05f);
+        own::note(440, 100, -1);
+        CHECK(loudest(1) < 0.01f);
+        loudest(0);
+        const std::filesystem::path folder = std::filesystem::temp_directory_path() / "qilin_winhost_sea_music";
+        std::filesystem::create_directories(folder);
+        std::vector<uint8_t> tone = tone_file();
+        std::ofstream(folder / "one.wav", std::ios::binary).write(reinterpret_cast<const char*>(tone.data()), std::streamsize(tone.size()));
+        own::choose_sea_music(platform::Settings::SeaMusic::Own, folder);
+        own::at_sea(1);
+        CHECK(loudest(0) < 0.001f);
+        bool heard_it = false;
+        for (int k = 0; k < 300 && !heard_it; ++k) {
+            clock::advance_to(clock::now() + std::chrono::milliseconds(100));
+            own::at_sea(1);
+            heard_it = loudest(0) > 0.01f;
+        }
+        CHECK(heard_it);
+        own::choose_sea_music(platform::Settings::SeaMusic::Off, {});
+        for (int k = 0; k < 30; ++k) loudest(0);
+        CHECK(loudest(0) < 0.001f);
+        std::filesystem::remove_all(folder);
+    }
+    // Low notes louder leave the high ones alone, and the other way round.
+    {
+        const auto gain = [](float pitch, float bass, float treble) {
+            audio::Tone tone;
+            std::vector<float> wave(2 * 9600);
+            for (size_t i = 0; i < 9600; ++i) wave[2 * i] = wave[2 * i + 1] = 0.1f * std::sin(6.2831853f * pitch * float(i) / 48000);
+            tone.process(wave.data(), 9600, bass, treble);
+            float most = 0;
+            for (size_t i = 4800; i < 9600; ++i) most = std::max(most, std::abs(wave[2 * i]));
+            return most / 0.1f;
+        };
+        CHECK(std::abs(gain(30, 6, 0) - 2) < 0.1f && std::abs(gain(3000, 6, 0) - 1) < 0.05f);
+        CHECK(std::abs(gain(14000, 0, -6) - 0.5f) < 0.05f && std::abs(gain(300, 0, -6) - 1) < 0.05f);
+    }
 
     // Twice round: no seam, every sample in its place.
     std::vector<int16_t> ramp(2000);

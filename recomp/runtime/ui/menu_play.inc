@@ -14,7 +14,9 @@ void play_note(const char* text) {
 
 // The keys that hurry and pause the game, caught as the mute's is.
 std::string* Menu::play_key(int capture) {
-    return capture == kHurryCapture ? &s_.play.hurry_key : capture == kPauseCapture ? &s_.play.pause_key : capture == kTradeCapture ? &s_.play.trade_key : nullptr;
+    return capture == kHurryCapture ? &s_.play.hurry_key : capture == kPauseCapture ? &s_.play.pause_key : capture == kTradeCapture ? &s_.play.trade_key
+           : capture == kLouderCapture ? &s_.louder_key : capture == kQuieterCapture ? &s_.quieter_key : capture == kAgainCapture ? &s_.access.again_key
+           : capture == kWhereCapture ? &s_.access.where_key : capture == kFindCapture ? &s_.access.find_key : nullptr;
 }
 
 void Menu::play_key_row(const char* label, int capture) {
@@ -29,9 +31,11 @@ void Menu::play_key_row(const char* label, int capture) {
         const std::string shown = (key.empty() ? std::string("Choose") : key_label(key)) + "##key";
         beside(button_width(shown.c_str()));
         if (ImGui::Button(shown.c_str())) capture_ = capture, capture_pad_ = false, capture_until_ = SDL_GetTicks() + 5000, note_.clear();
+        part();
         if (!key.empty()) {
             beside(button_width("No key"));
             if (ImGui::Button("No key")) key.clear(), changed();
+            part();
         }
     }
     ImGui::PopID();
@@ -57,112 +61,189 @@ void Menu::level_list(const char* label, int32_t* level) {
 }
 
 void Menu::play_page() {
-    platform::Settings::Play& play = s_.play;
+    using Play = platform::Settings::Play;
+    Play& play = s_.play;
     waits(bool(hooks_.play));
     ImGui::SeparatorText("Speed");
     speed_slider("Sailing", &play.sail_speed);
+    resets(&Play::sail_speed);
     speed_slider("Battles at sea", &play.battle_speed);
+    resets(&Play::battle_speed);
     speed_slider("Duels", &play.duel_speed);
+    resets(&Play::duel_speed);
     more_slider("Chases out of every gun's reach", &play.chase_speed);
+    resets(&Play::chase_speed);
     speed_slider("Battles on land", &play.land_speed);
+    resets(&Play::land_speed);
     more_slider("The enemy's turn on land", &play.enemy_turn_speed);
+    resets(&Play::enemy_turn_speed);
     speed_slider("Sneaking", &play.sneak_speed);
+    resets(&Play::sneak_speed);
     if (ImGui::Checkbox("Sail no faster than 100% while a ship is near", &play.slow_near_ships)) changed();
+    resets(&Play::slow_near_ships);
     if (ImGui::Checkbox("And near the port of my course", &play.slow_near_course)) changed();
+    resets(&Play::slow_near_course);
     play_note("100% is the game's own speed. Everything in that part of the game goes as much faster or slower, your enemies too.");
 #if !defined(QILIN_MENU_HANDHELD)
     play_key_row("Three times as fast while held:", kHurryCapture);
+    resets(&Play::hurry_key);
     play_note("Scenes and credits too, but not duels and dances. Choose a key the game doesn't use.");
     play_key_row("Pause with a key:", kPauseCapture);
+    resets(&Play::pause_key);
     play_note("The game stands still anywhere, without this menu over it.");
 #endif
     if (!note_.empty()) warn(note_);
 
     ImGui::SeparatorText("Difficulty");
     level_list("Battles at sea##level", &play.battle_level);
+    resets(&Play::battle_level);
     level_list("Duels##level", &play.duel_level);
+    resets(&Play::duel_level);
     level_list("Battles on land##level", &play.land_level);
+    resets(&Play::land_level);
     level_list("Sneaking##level", &play.sneak_level);
+    resets(&Play::sneak_level);
     level_list("Dances##level", &play.dance_level);
+    resets(&Play::dance_level);
     play_note("For that part alone; the career keeps its own difficulty and its share of the plunder. As an Apprentice the dance shows its steps.");
 
     ImGui::SeparatorText("Battles at sea");
     if (ImGui::Checkbox("Show my guns, whether they bear, and the wind", &play.battle_mine)) changed();
+    resets(&Play::battle_mine);
     if (ImGui::Checkbox("Show what the enemy is about, her guns and her damage", &play.battle_foe)) changed();
+    resets(&Play::battle_foe);
     if (ImGui::Checkbox("Show how the crews compare", &play.battle_odds)) changed();
+    resets(&Play::battle_odds);
     if (ImGui::Checkbox("Show how near the battle is to ending in the dusk", &play.battle_away)) changed();
+    resets(&Play::battle_away);
     if (ImGui::Checkbox("Fire as soon as the guns are loaded, if ordered too early", &play.fire_waits)) changed();
+    resets(&Play::fire_waits);
 
     ImGui::SeparatorText("Battles on land and sneaking");
     if (ImGui::Checkbox("List my companies: men, spirit, range and moves", &play.land_units)) changed();
+    resets(&Play::land_units);
     if (ImGui::Checkbox("Show whom the chosen company aims at", &play.land_target)) changed();
+    resets(&Play::land_target);
     if (ImGui::Checkbox("Shift+Page Down withdraws only when pressed twice", &play.ask_withdraw)) changed();
+    resets(&Play::ask_withdraw);
     if (ImGui::Checkbox("Sneaking: show the alarm and the nearest guard", &play.sneak_line)) changed();
+    resets(&Play::sneak_line);
 
     ImGui::SeparatorText("Duels and dances");
     if (ImGui::Checkbox("Duels: what answers the opponent's move, in large letters", &play.duel_hints)) changed();
+    resets(&Play::duel_hints);
     if (ImGui::Checkbox("Dances show their steps at any difficulty", &play.dance_steps)) changed();
+    resets(&Play::dance_steps);
     if (ImGui::Checkbox("Dances: this step and the next in large letters", &play.dance_words)) changed();
+    resets(&Play::dance_words);
     play_note("With the key of the number pad for each. The next step is there before the lady shows it.");
     if (ImGui::Checkbox("A dance step pressed too early counts", &play.dance_early)) changed();
+    resets(&Play::dance_early);
     if (ImGui::Checkbox("Dances: count the steps that were right", &play.dance_count)) changed();
+    resets(&Play::dance_count);
     if (ImGui::Checkbox("Battles, duels and sneaking begin when I press something", &play.wait_start)) changed();
+    resets(&Play::wait_start);
     if (ImGui::Checkbox("The controller shakes for loaded guns, guards and blows", &play.rumble_cues)) changed();
+    resets(&Play::rumble_cues);
     if (ImGui::Checkbox("The views before and after duels and dances pass in a moment", &play.quick_scenes)) changed();
+    resets(&Play::quick_scenes);
 
     ImGui::SeparatorText("Autosave");
     if (ImGui::Checkbox("When I leave a port", &play.autosave_ports)) changed();
+    resets(&Play::autosave_ports);
     static const char* const kEvery[] = {"Off", "5 minutes", "10 minutes", "15 minutes", "30 minutes", "60 minutes"};
     static constexpr uint32_t kMinutes[] = {0, 5, 10, 15, 30, 60};
     int every = 0;
     for (int k = 0; k < 6; ++k)
         if (play.autosave_minutes >= kMinutes[k]) every = k;
     if (list("At sea, every", &every, kEvery, 6)) play.autosave_minutes = kMinutes[every], changed();
+    resets(&Play::autosave_minutes);
     if (ImGui::Checkbox("When I close the game at sea", &play.autosave_quit)) changed();
+    resets(&Play::autosave_quit);
     play_note("In slots 13 to 15 of the game's Load page, one after the other. A save of your own there is left alone.");
 
     ImGui::SeparatorText("At sea");
     if (ImGui::Checkbox("Show the crew's mood, their gold and how well the wind is used", &play.status)) changed();
+    resets(&Play::status);
     if (ImGui::Checkbox("Show the ship I could attack, and if her nation is a friend", &play.tell_ship)) changed();
+    resets(&Play::tell_ship);
     static const char* const kFood[] = {"Off", "2 months", "3 months", "4 months", "6 months"};
     static constexpr uint32_t kMonthsLeft[] = {0, 2, 3, 4, 6};
     int food = 0;
     for (int k = 0; k < 5; ++k)
         if (play.warn_food >= kMonthsLeft[k]) food = k;
     if (list("Warn when the food lasts for less than", &food, kFood, 5)) play.warn_food = kMonthsLeft[food], changed();
+    resets(&Play::warn_food);
     if (ImGui::Checkbox("The first mate counts the food each month", &play.tell_food)) changed();
+    resets(&Play::tell_food);
     play_note("A message the original game writes and never shows.");
     if (ImGui::Checkbox("Warn when the crew is less happy than before", &play.warn_mood)) changed();
+    resets(&Play::warn_mood);
     if (ImGui::Checkbox("Dolphins far out, and parrots near land", &play.sea_life)) changed();
+    resets(&Play::sea_life);
     play_note("The original game has them and never lets them come.");
     if (ImGui::Checkbox("Shift+L and Shift+A load a save only when pressed twice", &play.ask_load)) changed();
+    resets(&Play::ask_load);
     play_note("At sea they load at once: your quick save, or the save from your last port. With Caps Lock on, A does too.");
     if (ImGui::Checkbox("Questions take no answer in their first half second", &play.calm_questions)) changed();
+    resets(&Play::calm_questions);
     play_note("A key meant for the ship no longer answers one that just came up.");
     if (ImGui::Checkbox("Warn when the hull or the sails are badly damaged", &play.warn_damage)) changed();
+    resets(&Play::warn_damage);
     if (ImGui::Checkbox("Warn when the crew is too small for the fleet", &play.warn_hands)) changed();
+    resets(&Play::warn_hands);
     static const char* const kUndivided[] = {"Off", "6 months", "12 months", "18 months", "24 months"};
     int undivided = int(std::min(play.warn_undivided / 6, 4u));
     if (list("Remind me to divide the plunder, every", &undivided, kUndivided, 5)) play.warn_undivided = uint32_t(undivided) * 6, changed();
+    resets(&Play::warn_undivided);
     if (ImGui::Checkbox("Tell me near a port where somebody I seek was last seen", &play.tell_people)) changed();
+    resets(&Play::tell_people);
     int shown = int(play.message_time);
     if (ImGui::SliderInt("How long messages stay", &shown, 100, 250, "%d%%", ImGuiSliderFlags_AlwaysClamp)) play.message_time = uint32_t(shown), changed();
+    resets(&Play::message_time);
+
+    ImGui::SeparatorText("The original game's mistakes");
+    if (ImGui::Checkbox("The crew is happiest right after a division", &play.glad_crew)) changed();
+    play_note("In the original it is less happy then than some months later, on all difficulties but Swashbuckler.");
+    if (ImGui::Checkbox("An escort carries half the gold of the ship it guards", &play.escort_gold)) changed();
+    play_note("In the original it has half the gold of some other ship.");
 
     ImGui::SeparatorText("At the merchant's");
     if (ImGui::Checkbox("Show where each good costs the most and the least", &play.trade_hint)) changed();
+    resets(&Play::trade_hint);
     play_note("Of the ports you know, as the game's own map has their prices.");
 #if !defined(QILIN_MENU_HANDHELD)
     play_key_row("Buy or sell all of the good under the pointer:", kTradeCapture);
+    resets(&Play::trade_key);
+    play_note("Or of the one the arrow keys chose: sold, or bought with none aboard. At the shipwright's: every ship repaired.");
+    if (ImGui::Checkbox("Shift with the left and right keys trades ten at a time", &play.trade_tens)) changed();
+    resets(&Play::trade_tens);
 #endif
+
+    ImGui::SeparatorText("In port");
+    static const char* const kHire[] = {"All who want to", "No more than the fleet needs", "No more than it has room for"};
+    int hire = int(play.hire_most);
+    if (list("Of the tavern's men join", &hire, kHire, 3)) play.hire_most = Play::Hire(hire), changed();
+    resets(&Play::hire_most);
+    if (ImGui::Checkbox("Escape leaves a port only when pressed twice", &play.ask_leave)) changed();
+    resets(&Play::ask_leave);
+    if (ImGui::Checkbox("The game's Load and Save pages tell my name of a save and when it was written", &play.save_names)) changed();
+    resets(&Play::save_names);
+    play_note("In the game's questions the keys 1 to 9 choose a line. On your captain's pages they, Page Up and Page Down (controller: X and Y) turn the pages. On the map a letter goes to a port, Tab sets the course for the one shown.");
 
     ImGui::SeparatorText("Starting");
     static const char* const kFilms[] = {"All of them", "Without the makers' at the start", "None"};
     int films = int(play.films);
     if (list("Films", &films, kFilms, 3)) play.films = platform::Settings::Play::Films(films), changed();
+    resets(&Play::films);
     if (ImGui::Checkbox("The game's small writing larger", &play.large_text)) changed();
+    resets(&Play::large_text);
     if (ImGui::Checkbox("A new career starts from my last choices", &play.keep_career)) changed();
+    resets(&Play::keep_career);
     play_note("The difficulty, the skill and the time you chose last are marked already.");
+    reset_help();
     waited(bool(hooks_.play));
+    access_section();
     if (confirmed_button("This page back to the defaults", "Every setting on this page goes back to its default.", "Reset"))
         platform::default_play(s_), changed();
 }
@@ -327,8 +408,8 @@ void Menu::draw_status(const char* name, const std::string& text, float height, 
     ImGui::Begin(name, nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    if (large) ::ImGui::PushFont(nullptr, ::ImGui::GetStyle().FontSizeBase * 2.5f);
+    sign_font(large ? 2.5f : 1.0f);
     ImGui::TextUnformatted(text.c_str());
-    if (large) ::ImGui::PopFont();
+    ::ImGui::PopFont();
     ImGui::End();
 }

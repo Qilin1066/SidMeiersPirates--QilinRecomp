@@ -19,6 +19,8 @@ void set_sound_delay(uint32_t (*milliseconds)());
 void set_film_delay(uint32_t milliseconds);
 // A piece of music that comes again goes on where it was broken off, not from its beginning.
 void set_music_goes_on(bool on);
+void set_music_even(bool on);  // the ports' pieces as loud as each other, from the next on
+bool music_plays();            // a piece of the game's own, now
 
 // An IDirectSound over the mixer: what Bink plays a film's sound through.
 uint32_t direct_sound_object(rt::Context& c);

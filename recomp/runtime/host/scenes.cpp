@@ -6,6 +6,7 @@
 #include <iterator>
 #include <utility>
 
+#include "aloud.hpp"
 #include "game_addresses.hpp"
 #include "game_picture.hpp"
 #include "scene_rules.hpp"
@@ -65,6 +66,9 @@ void dance(rt::Context& c, const Play& play) {
         st32(c, at::kSeenFlags, flags & ~at::kHasDanced), g_signs_hidden = true;
     // A key pressed before its beat is still there as the beat begins, and only counted if pressed after.
     if (play.dance_early && first_beat && pressed && pressed == wanted) st32(c, at::kDanceRight, 1);
+    const uint32_t row = ld32(c, c.esp + at::kDanceRow), column = ld32(c, c.esp + at::kDanceColumn);
+    const uint32_t next = row < 64 && column < 8 ? ld8(c, at::kDanceTable + row * 8 + column) : 0;
+    aloud::dance(beats, beat, next);
     g_hint.clear();
     // (A step is made on the first beat; whether it was right the game looks up, and forgets, as the second begins.)
     if (first_beat) g_asked_for = wanted != 0, g_was_right |= ld32(c, at::kDanceRight) != 0;
@@ -73,13 +77,12 @@ void dance(rt::Context& c, const Play& play) {
     g_on_first = first_beat;
     if (play.dance_count && g_steps) g_hint = "Steps right: " + std::to_string(g_right) + " of " + std::to_string(g_steps);
     if (!play.dance_words) return;
-    const uint32_t row = ld32(c, c.esp + at::kDanceRow), column = ld32(c, c.esp + at::kDanceColumn);
-    const uint32_t next = row < 64 && column < 8 ? ld8(c, at::kDanceTable + row * 8 + column) : 0;
     if (const std::string words = dance_words(first_beat ? wanted : 0, next); !words.empty()) g_hint = words + (g_hint.empty() ? "" : "\n") + g_hint;
 }
 
 void duel(rt::Context& c, const Play& play) {
     g_hint.clear();
+    aloud::duel(ld32(c, at::kFoeTime) < 1000 ? ld32(c, at::kFoeDoes) : 0, ld32(c, at::kCaptainDoes));
     if (play.duel_hints && ld32(c, at::kFoeTime) < 1000)
         g_hint = duel_words(ld32(c, at::kFoeDoes), ld32(c, at::kCaptainDoes));
 }

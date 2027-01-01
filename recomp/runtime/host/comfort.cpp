@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <charconv>
@@ -12,13 +13,17 @@
 #include "../platform/file_store.hpp"
 #include "../platform/saves.hpp"
 #include "../ui/menu_text.hpp"
+#include "aloud.hpp"
 #include "captains_book.hpp"
 #include "comfort_rules.hpp"
 #include "fight_help.hpp"
 #include "game_addresses.hpp"
 #include "journal.hpp"
 #include "log.hpp"
+#include "miles_own.hpp"
+#include "original_faults.hpp"
 #include "path.hpp"
+#include "port_desk.hpp"
 #include "scenes.hpp"
 #include "sched.hpp"
 #include "win32_window.hpp"
@@ -75,6 +80,7 @@ uint32_t g_near = at::kTownCount;  // the port nearby where somebody was seen
 uint32_t g_merchant = 0;
 std::string g_trade;
 bool g_trade_asked = false;
+int32_t g_trade_amount = 0;
 
 // A new career's page.
 bool g_choosing = false;
@@ -192,7 +198,8 @@ Career career(rt::Context& c) {
             .undivided = word(at::kUndivided),
             .cheer = int32_t(int8_t(ld8(c, at::kCheer))),
             .cooper = (specialists & at::kCooper) != 0,
-            .quartermaster = (specialists & at::kQuartermaster) != 0};
+            .quartermaster = (specialists & at::kQuartermaster) != 0,
+            .glad = g_play.glad_crew};
 }
 
 // ---- Saves made by themselves
@@ -275,6 +282,7 @@ void message(rt::Context& c, const Career& now) {
     const uint32_t steps = ld8(c, at::kSeaMessageSteps), before = std::exchange(g_message_steps, steps);
     if (!steps || steps <= before) return;
     note(c, now, letters_at(c, at::kSeaMessage, 400), false);
+    aloud::read(journal_text(letters_at(c, at::kSeaMessage, 400)));
     if (g_play.message_time > 100) {
         g_message_steps = std::min(steps * g_play.message_time / 100, 255u);
         st8(c, at::kSeaMessageSteps, uint8_t(g_message_steps));
@@ -363,6 +371,8 @@ void look_around(rt::Context& c, const Career& now, bool month, bool same) {
 
 void at_sea(rt::Context& c) {
     g_journal.show(captain(c));
+    aloud::at_sea(c, course(c));
+    win::own_sounds::at_sea(std::bit_cast<float>(ld32(c, at::kMasterVolume)) * std::bit_cast<float>(ld32(c, at::kMusicVolume)));
     const uint32_t flags = ld32(c, at::kCareerFlags);
     const Career now = career(c);
     const uint32_t ms = win::tick_count(), passed = std::exchange(g_last_ms, ms);
@@ -469,17 +479,26 @@ std::string best_prices(rt::Context& c) {
 }
 void merchant(rt::Context& c) {
     const bool asked = std::exchange(g_trade_asked, false);
-    if (!g_play.trade_hint && g_play.trade_key.empty()) return void(g_merchant = 0);
+    const int32_t amount = std::exchange(g_trade_amount, 0);
+    if (!g_play.trade_hint && g_play.trade_key.empty() && !g_play.trade_tens) return void(g_merchant = 0);
     const uint32_t window = book::merchants_window(c);
     if (std::exchange(g_merchant, window) != window) g_trade = window && g_play.trade_hint && book::career(c) ? best_prices(c) : std::string();
-    if (asked && window) book::trade(c, window, book::pointed_at(c, window));
+    if (!window || (!asked && !amount)) return;
+    const int32_t pointed = book::pointed_at(c, window), marked = book::marked(c, window);
+    if (amount) {
+        if (marked >= 0) (void)book::trade(c, window, amount > 0 ? marked + 8 : marked, std::abs(amount));
+    } else if (pointed >= 0) {
+        (void)book::trade(c, window, pointed);
+    } else if (marked >= 0) {  // (sold, and with none aboard bought)
+        (void)book::trade(c, window, ld32(c, at::kFood + 4 * uint32_t(marked)) ? marked : marked + 8);
+    }
 }
 
 }  // namespace
 
-void choose(const Play& play) { g_play = play, win::set_calm_questions(play.calm_questions); }
+void choose(const Play& play) { g_play = play, desk::choose(play), win::set_calm_questions(play.calm_questions), faults::choose(play); }
 void hurry(bool held) { g_hurried = held; }
-void set_data_dir(const std::filesystem::path& folder) { g_folder = folder, g_journal.read(folder / "journal.txt"); }
+void set_data_dir(const std::filesystem::path& folder) { g_folder = folder, desk::set_data_dir(folder), g_journal.read(folder / "journal.txt"); }
 
 void time_asked(rt::Context& c) {
     if (!sched::on_main_thread()) return;
@@ -487,6 +506,7 @@ void time_asked(rt::Context& c) {
     const Part part = part_of(ld32(c, c.esp));
     if (part == Part::None) return;
     g_merchant = 0;
+    if (!g_asked) desk::played(c);
     // (A step's wait asks many times.)
     const bool first = !std::exchange(g_asked, true);
     if (first) {
@@ -502,6 +522,7 @@ void time_asked(rt::Context& c) {
         g_enemys_turn = part == Part::Land && g_play.enemy_turn_speed != 100 && fight::enemys_turn(c);
         g_fight = part == Part::Battle ? fight::at_sea(c, g_play) : part == Part::Land ? fight::on_land(c, g_play) : part == Part::Sneaking ? fight::in_town(c, g_play) : std::string();
     }
+    if (part != Part::Sailing) win::own_sounds::not_at_sea(true);
     set_percent(percent_of(part));
 }
 
@@ -514,6 +535,7 @@ void saving(rt::Context& c) {
 
 void picture(rt::Context& c) {
     g_memory = c.mem;
+    aloud::picture();
     const bool passing = scenes::passing();  // (a view that led to this step is over)
     if (std::exchange(g_asked, false)) return;
     // No step since the last picture: another page is up, or the part is over.
@@ -521,16 +543,20 @@ void picture(rt::Context& c) {
     scenes::left(c);
     fight::left();
     g_fight.clear(), g_chasing = g_enemys_turn = false;
+    aloud::left();
+    win::own_sounds::not_at_sea(false);
     g_part = Part::None;
     g_at_sea = false, g_away = true;
     if (!ld8(c, at::kNoMainMenu)) g_unsaved_ms = 0, g_career.reset(), shaders_off(c);  // (left, which the game asked about)
     set_percent(passing ? kPassing : percent_of(Part::None));
     new_career(c);
     merchant(c);
+    desk::picture(c);
 }
 
 // (The first number behind the text and its place is its size in percent; names and figures are written at 40 to 55.)
 void text(rt::Context& c) {
+    if (sched::on_main_thread()) desk::text(c);
     if (!g_play.large_text) return;
     constexpr uint32_t kSize = 16, kSmall = 58;
     if (const uint32_t size = ld32(c, c.esp + kSize); size >= 30 && size <= kSmall) st32(c, c.esp + kSize, size * 6 / 5);
@@ -574,6 +600,10 @@ const ui::CaptainsBook& captains_book() {
     return known;
 }
 
+int32_t course() {
+    const rt::Context* const c = current_context();
+    return c && book::career(*c) ? course(*c) : -1;
+}
 void set_course(int32_t place) {
     rt::Context* const c = current_context();
     if (!c || !book::career(*c)) return;
@@ -612,9 +642,10 @@ void forget(size_t which) {
     }
 }
 
-std::string trade_hint() { return g_merchant && g_play.trade_hint ? g_trade : std::string(); }
+std::string trade_hint() { return g_merchant && g_play.trade_hint ? g_trade : desk::note(); }
 // (Done as the page is next shown: between two of the game's own looks at its numbers.)
-bool trade_all() { return g_merchant && (g_trade_asked = true); }
+bool trade_all() { return g_merchant ? (g_trade_asked = true) : desk::repair_all(); }
+bool trade_marked(int32_t amount) { return g_merchant && (g_trade_amount = amount) != 0; }
 
 std::string status() { return g_at_sea && g_fight.empty() ? g_status : g_fight; }
 std::vector<std::string> crew() {

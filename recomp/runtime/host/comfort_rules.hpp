@@ -14,11 +14,12 @@ struct Career {
     int32_t crew = 0, gold = 0, food = 0, food_over = 0, difficulty = 0, time = 0, first_year = 1660;
     int32_t discontent = 0, undivided = 0, cheer = 0;
     bool cooper = false, quartermaster = false;
+    bool glad = false;  // the player's choice that a division leaves the crew at its happiest (original_faults.hpp)
 };
 
 // 0 (mutinous) to 4 (very happy).
 constexpr int32_t mood(const Career& s) {
-    const int32_t months = s.discontent + s.difficulty - 4;
+    const int32_t since = s.discontent + s.difficulty - 4, months = s.glad ? std::max(since, 0) : since;
     const int32_t wants = std::clamp(months * months / 4 - 4 * s.cheer, 1, 999);
     return std::clamp((s.gold + 500) / (s.crew + (s.quartermaster ? 1 : 20)) / wants, 0, 4);
 }

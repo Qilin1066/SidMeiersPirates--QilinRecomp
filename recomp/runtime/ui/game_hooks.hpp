@@ -21,6 +21,7 @@
 
 #include "captains_book.hpp"
 #include "gfx.hpp"
+#include "port_desk.hpp"
 #include "settings.hpp"
 
 namespace qilin::ui {
@@ -81,10 +82,33 @@ struct GameHooks {
     // What makes playing easier (Settings::Play), and its key held that hurries the game.
     std::function<void(const platform::Settings::Play&)> play;
     std::function<void(bool held)> hurry;
+    // For a player who sees or hears little (Settings::Access); the language of the game's texts, its place in kMenuLanguages.
+    std::function<void(const platform::Settings::Access&, size_t language)> access;
     // For the line at sea: the crew and the stores, in English; empty anywhere else.
     std::function<std::string()> status;
     // What to press now and next in a dance or a duel, a line each; empty: nothing.
     std::function<std::string()> hint;
+    // The dance's beat: of so many in a measure, the first being the one its step is made on.
+    struct Beat {
+        uint32_t beats = 0, now = 0;
+    };
+    std::function<std::optional<Beat>()> beat;
+    // At sea: where the ship heads, where the wind comes from and where the course's port lies, clockwise from north.
+    struct Compass {
+        float heading = 0, wind = 0;
+        std::optional<float> course;
+    };
+    std::function<std::optional<Compass>()> compass;
+    // What is heard just now, in English, and on which side: -1 left, 1 right. So often in a row.
+    struct Heard {
+        std::string words;
+        int side = 0;
+        uint32_t count = 1;
+    };
+    std::function<std::vector<Heard>()> heard;
+    std::function<void(float x, float y, float rested)> pointer;  // on the game's picture, 0 to 1; and for how many seconds there
+    std::function<void()> read_again;      // the game's last text, aloud
+    std::function<std::string()> where;    // the ship's place and way, in English; empty: not at sea
     // The same crew's prospects, a line each; empty without a career.
     std::function<std::vector<std::string>()> crew;
     // What the captain knows of the world and has done in it; a course set for one of its ports (-1: none).
@@ -101,6 +125,16 @@ struct GameHooks {
     // At the merchant's: what the known ports pay, in English; and all of the good under the pointer traded (false: not there).
     std::function<std::string()> trade_hint;
     std::function<bool()> trade_all;
+    // The merchant's or the shipwright's page that is up, and what can be done there for all at once (host/port_desk.hpp).
+    std::function<PortDesk()> port;
+    std::function<bool(int32_t good, int32_t amount)> trade;  // above 0 bought, below 0 sold
+    std::function<void()> untrade;
+    std::function<void(int32_t months)> provision;
+    std::function<void(PortOrder what, uint32_t ships)> order;  // done once the menu is closed
+    // A port on the game's own map, from a page that leads there; and the one it shows (-1: none).
+    std::function<bool(uint32_t place)> can_show;
+    std::function<void(uint32_t place)> show_port;
+    std::function<int32_t()> shown_port;
     // The messages the game has shown this captain at sea, the newest last, each with its month.
     std::function<const std::vector<std::string>&()> sea_log;
     std::function<const std::vector<std::string>&()> talk_log;  // and what the captain was told in taverns and elsewhere
@@ -183,6 +217,8 @@ inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, 
     if (hooks.films) hooks.films(s.films);
     if (hooks.scene) hooks.scene(s.fsr3);
     if (hooks.play) hooks.play(s.play);
+    // (As it is installed: the only one it has, else English.)
+    if (hooks.access) hooks.access(s.access, s.language ? s.language - 1 : hooks.languages.size() == 1 && hooks.languages[0] ? hooks.languages[0] - 1 : 0);
     if (hooks.textures) hooks.textures(s.texture_packs, s.dump_textures);
 }
 

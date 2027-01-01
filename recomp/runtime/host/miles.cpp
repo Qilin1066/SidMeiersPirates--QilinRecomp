@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "miles_mixer.hpp"
+#include "miles_names.hpp"
 #include "path.hpp"
 #include "sched.hpp"
 #include "strf.hpp"
@@ -54,11 +55,14 @@ struct Sample {
     // 3D
     Vector position, velocity, face{0, 0, 1}, up{0, 1, 0};
     float most = 200, least = 1;
+    sounds::About about;
+    float sides[2] = {0, 0};  // how loud it is on each
+    bool untold = false;      // it began, but hasn't been loud enough yet for its words
 };
 std::map<uint32_t, Sample> g_samples;  // by handle: an address in guest memory of its own
 // Where pieces of music were broken off, by their files, when they are to go on from there.
 std::map<std::string, uint32_t> g_music_left;
-std::atomic<bool> g_music_goes_on{false};
+std::atomic<bool> g_music_goes_on{false}, g_music_even{false};
 constexpr uint32_t kHandles = 64;      // of samples, 3D samples and streams together
 
 uint32_t g_driver = 0, g_listener = 0, g_error_at = 0;
@@ -84,6 +88,10 @@ Sample* find(uint32_t handle) {
 float loudness(float volume) { return std::pow(std::clamp(volume, 0.0f, 1.0f), 5.0f / 3.0f); }
 
 // How loud a 3D sample is on each side, and how fast it runs by its and the listener's speed.
+// Its words, once each time it is played: some begin silent and come near.
+void tell(Sample& s) {
+    if (s.untold && sounds::heard(s.about, s.sides[0], s.sides[1])) s.untold = false;
+}
 void place(Sample& s) {
     if (s.kind != Kind::sample_3d) return;
     Vector to = s.position - g_ear.position;
@@ -102,7 +110,9 @@ void place(Sample& s) {
             if (f.dot(to) < 0) volume *= 0.75f;
         }
     }
-    mixer::set_gains(s.voice, std::min(pan * volume, 1.0f), std::min((1 - pan) * volume, 1.0f));
+    s.sides[0] = std::min(pan * volume, 1.0f), s.sides[1] = std::min((1 - pan) * volume, 1.0f);
+    mixer::set_gains(s.voice, s.sides[0], s.sides[1]);
+    tell(s);
 
     // Speeds are in units a millisecond; sound's own in air is 0.355 of the library's.
     double rate = s.rate;
@@ -123,7 +133,9 @@ void set_gains(Sample& s) {
         left = std::pow(1.0f - pan, 0.3f) * volume;
         right = std::pow(pan, 0.3f) * volume;
     }
-    mixer::set_gains(s.voice, std::min(left, 1.0f), std::min(right, 1.0f));
+    s.sides[0] = std::min(left, 1.0f), s.sides[1] = std::min(right, 1.0f);
+    mixer::set_gains(s.voice, s.sides[0], s.sides[1]);
+    tell(s);
 }
 void set_rate(Sample& s, int32_t rate) {
     s.rate = rate;
@@ -136,6 +148,7 @@ void begin(Sample& s) {
     s.position = s.velocity = {};
     s.face = {0, 0, 1}, s.up = {0, 1, 0};
     s.most = 200, s.least = 1;
+    s.about = {}, s.untold = false;
     mixer::set_sound(s.voice, nullptr);
     mixer::set_loops(s.voice, 1);
     set_rate(s, 11025);
@@ -297,6 +310,8 @@ bool set_file(rt::Context& c, Sample& s, uint32_t at, uint32_t size) {
     // (The library's provider refused anything but uncompressed mono: a player's own sound in stereo was silence.)
     if (s.kind == Kind::sample_3d) sound = mixer::as_mono_pcm(sound);
     mixer::set_sound(s.voice, sound);
+    s.about = sounds::about(std::span<const uint8_t>(range(c, at, size), size));
+    mixer::set_kind(s.voice, s.about.kind);
     set_rate(s, int32_t(sound->rate));
     return true;
 }
@@ -313,6 +328,8 @@ void start_sample(rt::Context& c) {
     if (Sample* s = find(arg(c, 0))) {
         place(*s);
         const auto left = g_music_goes_on && !s->music.empty() ? g_music_left.find(s->music) : g_music_left.end();
+        s->untold = true;
+        tell(*s);
         if (left == g_music_left.end()) {
             mixer::start(s->voice);
         } else {
@@ -325,7 +342,7 @@ void start_sample(rt::Context& c) {
     ret(c, c.eax, 4);
 }
 void stop_sample(rt::Context& c) {
-    if (Sample* s = find(arg(c, 0))) mixer::stop(s->voice);
+    if (Sample* s = find(arg(c, 0))) mixer::stop(s->voice), s->untold = false;
     ret(c, c.eax, 4);
 }
 void resume_sample(rt::Context& c) {
@@ -494,7 +511,10 @@ void open_stream(rt::Context& c) {
     const uint32_t h = allocate(c, Kind::stream);
     if (!h) return g_error = "Out of sample handles.", ret(c, 0, 12);
     Sample& s = g_samples[h];
+    if (sounds::of_a_port(name)) mixer::make_even(sound, g_music_even);
     mixer::set_sound(s.voice, sound);
+    s.about = sounds::about(name);
+    mixer::set_kind(s.voice, s.about.kind);
     set_rate(s, int32_t(sound->rate));
     if (sound->frames / std::max(1u, sound->rate) >= 8) {  // (shorter: somebody speaks)
         s.music = full_path(name);
@@ -602,6 +622,10 @@ void set_sound_output(void (*open)(), void (*close)()) {
 }
 
 void set_music_goes_on(bool on) { g_music_goes_on = on; }
+void set_music_even(bool on) { g_music_even = on; }
+bool music_plays() {
+    return std::ranges::any_of(g_samples, [](const auto& each) { return each.second.used && !each.second.music.empty() && status(each.second) == kPlaying; });
+}
 void register_miles() {
     static constexpr Import imports[] = {
         {"_AIL_startup@0", answer<1, 0>},

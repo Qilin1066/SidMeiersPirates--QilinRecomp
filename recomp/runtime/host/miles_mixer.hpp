@@ -34,7 +34,8 @@ struct Sound {
     bool plain() const { return !adpcm && !mp3 && !flac; }  // samples as they are
     uint32_t frames = 0;
     uint32_t bytes_per_second = 0;  // of the data as it is in the file
-    float level = 1;                // how much louder it is mixed than it is (as_loud_as)
+    float level = 1;                // how much louder it is mixed than it is (as_loud_as, make_even)
+    float own_level = 1;            // the same without make_even
 };
 // A WAV file read into a sound. Null with the reason.
 std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string* why);
@@ -42,6 +43,8 @@ std::shared_ptr<const Sound> read_wav(std::span<const uint8_t> file, std::string
 std::shared_ptr<const Sound> read_sound(std::span<const uint8_t> file, std::string* why);
 // `own`, just read, to be mixed as loud as `other` is on the whole: a player's music is mastered far louder than the game's.
 void as_loud_as(const std::shared_ptr<const Sound>& own, const Sound& other);
+// A piece of music brought to one loudness that is the same for all, or back to its own.
+void make_even(const std::shared_ptr<const Sound>& piece, bool even);
 // Frames from `first` on, of which there must be `count`, as left and right by turns.
 void decode(const Sound& sound, uint32_t first, uint32_t count, int16_t* out);
 
@@ -49,6 +52,9 @@ void decode(const Sound& sound, uint32_t first, uint32_t count, int16_t* out);
 std::shared_ptr<const Sound> as_mono_pcm(const std::shared_ptr<const Sound>& from);
 
 enum class State : uint8_t { done, playing, stopped };
+
+// What a sound is, for the player's volumes: music and the rest have the game's own.
+enum class Kind : uint8_t { plain, voice, around, sign, film, kCount };
 
 using Voice = uint32_t;  // 0: none
 Voice add_voice();
@@ -91,6 +97,12 @@ void set_night_mode(bool on);
 void set_soft_ends(bool on);
 void set_music(Voice v, bool music);  // (until its next sound)
 void set_headphones(bool on);
+void set_kind(Voice v, Kind kind);          // (until its next sound; a DirectSound buffer is a film)
+void set_kind_volume(Kind kind, float volume);  // 1: as the game has it
+void set_tone(float bass, float treble);    // decibels
+void set_swapped(bool on);                  // left and right the other way round
+void set_hushed(bool on);                   // all of it quieter, while something is read aloud
+void fade(Voice v);                         // over at once, and out in a second or so
 // While paused, under the settings menu: two soft notes, the left side's and then the right's, by the settings above, to
 // hear what they do. One under way goes on.
 void try_out();  // a little of each side for the other ear (audio/headphones.hpp)

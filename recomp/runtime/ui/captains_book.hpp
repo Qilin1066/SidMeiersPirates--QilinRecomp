@@ -43,7 +43,8 @@ struct CaptainsBook {
     struct Ship {
         std::string name, kind;
         int32_t crew = 0, needed = 0, room = 0, hold = 0, hull = 0, sails = 0;  // hull and sails: damage in percent
-        uint32_t upgrades = 0;                                                  // a bit for each
+        int32_t guns = 0, best = 0;  // the most she takes; her speed with the best wind for her, in the game's measure
+        uint32_t upgrades = 0;       // a bit for each
     };
     struct Nation {
         int32_t standing = 0, rank = 0;
@@ -86,7 +87,7 @@ struct CaptainsBook {
     Counts counts;
     int32_t course = -1;  // the place a course is set for
     // The game's own words, in its language; empty where it couldn't be asked.
-    std::array<std::string, 8> upgrade_names, specialist_names;
+    std::array<std::string, 8> upgrade_names, upgrade_effects, specialist_names;
     std::array<std::string, 11> rank_names;
 };
 

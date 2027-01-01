@@ -28,6 +28,8 @@
 #include "log.hpp"
 #include "miles.hpp"
 #include "miles_mixer.hpp"
+#include "miles_names.hpp"
+#include "miles_own.hpp"
 #include "path.hpp"
 #include "platform/audio_out.hpp"
 #include "platform/battery_watch.hpp"
@@ -37,6 +39,7 @@
 #include "platform/file_worker.hpp"
 #include "platform/saves.hpp"
 #include "platform/phone.hpp"
+#include "platform/speech.hpp"
 #include "platform/picture_rate.hpp"
 #include "platform/window.hpp"
 #include "questions.hpp"
@@ -203,6 +206,16 @@ void sound_settings(const platform::Settings& s) {
     win::set_film_delay(s.film_delay);
     win::mixer::set_soft_ends(s.soft_music);
     win::set_music_goes_on(s.music_goes_on);
+    win::set_music_even(s.music_even);
+    using Kind = win::mixer::Kind;
+    win::mixer::set_kind_volume(Kind::voice, float(s.voices_volume) / 100.0f);
+    win::mixer::set_kind_volume(Kind::around, float(s.around_volume) / 100.0f);
+    win::mixer::set_kind_volume(Kind::sign, float(s.signs_volume) / 100.0f);
+    win::mixer::set_kind_volume(Kind::film, float(s.films_volume) / 100.0f);
+    win::mixer::set_tone(float(s.bass), float(s.treble));
+    win::mixer::set_swapped(s.swap_sides);
+    win::own_sounds::choose_sea_music(s.sea_music, g->options.data / "music");
+    win::sounds::want_captions(s.access.captions);
 }
 
 // A phone's screen follows the rate of the pictures shown, and is let go while the app isn't in front.
@@ -258,7 +271,7 @@ void apply_settings() {
         static std::string device = s.sound_device;
         if (std::exchange(device, s.sound_device) != s.sound_device) win::change_sound_device(s.sound_device.c_str());
         // A change under the menu is heard at once: the game stands still there.
-        const auto heard = std::tuple(s.volume, s.balance, s.mono, s.headphones, s.muted);
+        const auto heard = std::tuple(s.volume, s.balance, s.mono, s.headphones, s.muted, s.bass, s.treble, s.swap_sides);
         static auto before = heard;
         if (std::exchange(before, heard) != heard && g->in_menu && !s.muted) win::mixer::try_out();
     }
@@ -445,13 +458,26 @@ void follow_window() {
 }
 
 // ------------------------------------------------------------ the pointer
+// A pointer of the game's in the player's one strong colour: its light parts in it, its dark ones black.
+void colour(uint8_t* pixel) {
+    using Pointer = platform::Settings::Access::Pointer;
+    const Pointer wanted = g->settings.access.pointer;
+    if (wanted == Pointer::Own || !pixel[3]) return;
+    constexpr uint8_t kColours[][3] = {{255, 230, 0}, {60, 255, 60}, {255, 70, 220}};
+    const bool light = 2 * pixel[0] + 5 * pixel[1] + pixel[2] > 8 * 70;
+    for (size_t k = 0; k < 3; ++k) pixel[k] = light ? kColours[size_t(wanted) - 1][k] : 0;
+    pixel[3] = 255;
+}
+
 SDL_Surface* surface_of(const CursorImage::Frame& f, uint32_t scale) {
     SDL_Surface* const s = SDL_CreateSurface(int(f.width * scale), int(f.height * scale), SDL_PIXELFORMAT_RGBA32);
     if (!s) return nullptr;
     for (uint32_t y = 0; y < f.height * scale; ++y) {
         uint8_t* const row = static_cast<uint8_t*>(s->pixels) + size_t(y) * size_t(s->pitch);
-        for (uint32_t x = 0; x < f.width * scale; ++x)
+        for (uint32_t x = 0; x < f.width * scale; ++x) {
             std::memcpy(row + size_t(x) * 4, f.rgba.data() + (size_t(y / scale) * f.width + x / scale) * 4, 4);
+            colour(row + size_t(x) * 4);
+        }
     }
     return s;
 }
@@ -543,6 +569,17 @@ bool draw_pointer(const std::shared_ptr<const CursorImage>& image) {
     ui::Menu::Pointer p;
     p.width = f.width, p.height = f.height;
     p.pixels = {owner, &f.rgba};
+    if (static std::shared_ptr<std::vector<uint8_t>> coloured; g->settings.access.pointer != platform::Settings::Access::Pointer::Own) {
+        static const CursorImage::Frame* of = nullptr;
+        static auto as = platform::Settings::Access::Pointer::Own;
+        static std::shared_ptr<const CursorImage> kept;
+        if (!coloured || of != &f || as != g->settings.access.pointer) {
+            of = &f, as = g->settings.access.pointer, kept = owner;
+            coloured = std::make_shared<std::vector<uint8_t>>(f.rgba);
+            for (size_t k = 0; k + 4 <= coloured->size(); k += 4) colour(coloured->data() + k);
+        }
+        p.pixels = coloured;
+    }
     p.size = std::max(place.h / std::max(place.game_height, 1.0f), 1.0f) * float(image->frames.empty() ? 1u : std::clamp(g->settings.pointer_size, 1u, 4u));
     p.x = place.x + g->game.x() * place.w - float(f.hot_x) * p.size;
     p.y = place.y + g->game.y() * place.h - float(f.hot_y) * p.size;
@@ -564,7 +601,8 @@ void follow_cursor() {
         scale = std::clamp(
             uint32_t(std::lround(double(g->presenter->shown(uint32_t(w), uint32_t(h)).height) / g->height)), 1u, 8u);
     if (wanted->frames.size()) scale *= std::clamp(g->settings.pointer_size, 1u, 4u);
-    if (g->cursor_set && wanted == g->shown_cursor && scale == g->cursor_scale) return;
+    static auto colour_shown = g->settings.access.pointer;
+    if (std::exchange(colour_shown, g->settings.access.pointer) == g->settings.access.pointer && g->cursor_set && wanted == g->shown_cursor && scale == g->cursor_scale) return;
     SDL_Cursor* const made = make_cursor(*wanted, scale);
     if (!made) {
         static bool said = false;
@@ -975,6 +1013,33 @@ void hurry() {
     g->hooks.hurry(code != SDL_SCANCODE_UNKNOWN && int(code) < count && held[code]);
 }
 
+// A pointer that rests clicks by itself, once each time it has come to rest; and the one held in the corner opens the
+// menu. Moved by the mouse, a controller or whatever else moves it.
+void rest_clicks() {
+    static float x = -1, y = -1;
+    static Steady::time_point since{};
+    static bool clicked = true, held = false;
+    const auto& access = g->settings.access;
+    if (std::exchange(held, false)) g->game.click(false);
+    const auto now = Steady::now();
+    const float new_x = g->game.x(), new_y = g->game.y();
+    if (std::abs(new_x - x) > 0.004f || std::abs(new_y - y) > 0.006f) {
+        x = new_x, y = new_y, since = now, clicked = false;
+        if (g->hooks.pointer) g->hooks.pointer(x, y, 0);
+        return;
+    }
+    if (g->hooks.pointer) g->hooks.pointer(x, y, std::chrono::duration<float>(now - since).count());
+    if (clicked || (!access.dwell && !access.corner_menu) || (!g->focused && has_player()) || g->game.held(platform::kPressMouseLeft)) return;
+    const auto rested = now - since;
+    if (access.corner_menu && x < 0.01f && y < 0.015f) {
+        if (rested >= 1s && g->menu && !g->menu->open()) clicked = true, g->menu->show_menu();
+        return;
+    }
+    if (!access.dwell || rested < std::chrono::milliseconds(access.dwell)) return;
+    clicked = held = true;
+    g->game.click(true);
+}
+
 void pump() {
     if (!g || g->stopped || g->pumping || !sched::on_main_thread()) return;
     g->pumping = true;
@@ -1034,6 +1099,7 @@ void pump() {
             if (port != g->input.in_hand() && controller_used(g->input.state(port))) g->input.rumble(g->input.in_hand(), 0, 0), g->input.take_in_hand(port);
         g->input.rumble(g->input.in_hand(), step(heavy), step(light));
         hurry();
+        rest_clicks();
         std::vector<platform::GameEvent> events = g->game.take();
         who_plays(pad, events);
         if (has_player() && win::typing_field()) std::erase_if(events, types_by_controller);
@@ -1261,6 +1327,12 @@ bool start_shell(const ShellOptions& options, std::string* why) {
     }
     platform::AudioOut::set_cushion(g->settings.sound_latency);  // (before the device opens)
     if (options.sound) win::use_sound_device(g->settings.sound_device.c_str());
+    platform::speech::set_heard(options.sound && !options.hidden);
+    g->hooks.heard = [] {
+        std::vector<ui::GameHooks::Heard> all;
+        for (const win::sounds::Caption& each : win::sounds::captions()) all.push_back({each.words, each.side, each.count});
+        return all;
+    };
     win::set_window_hooks(hooks);
     win::set_nap_length(nap_length);
     apply_settings();
@@ -1405,6 +1477,7 @@ void watch_battery() {
 void before_frame(gfx::Presenter& p) {
     follow_window();
     if (has_player()) watch_battery();
+    win::mixer::set_hushed(g->settings.access.read_quiets && platform::speech::speaking());
     for (std::string& note : platform::saves::take_notes())
         if (g->menu) g->menu->banner(std::move(note));
     if (g->menu && g->menu->let_go_of() && g->menu->take_up()) {

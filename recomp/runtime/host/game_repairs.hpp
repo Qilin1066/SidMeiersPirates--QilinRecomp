@@ -65,6 +65,17 @@ inline constexpr Spelling kSpellings[] = {
      "in the @NATIONALITY city of @CITYNAME. He's the mayor of one of the local settlements I believe.'\n", 45},
     {0x706C20, "consumate sea-dog, Swashbuckler will test", "consummate seadog, Swashbuckler will test", 8},
     {0x707FF8, "crewman is a skilled @SPEC who can @SPECED. ", "crewmen is a skilled @SPEC who can @SPECED. ", 24},
+    {0x6FA0B0, "indian territory.", "Indian territory.", 104},
+    {0x6FA6A8, "indian attack might", "Indian attack might", 39},
+    {0x701620, "indians attacked @CITYNAME", "Indians attacked @CITYNAME", 0},
+    {0x7038C0, "indian territory.", "Indian territory.", 105},
+    {0x703B28, "@CHAR @NPCNAME", "@CHAR. @NPCNAME", 4},
+    {0x703C10, "indian medicine man has", "Indian medicine man has", 4},
+    {0x703C98, "indian medicine man works", "Indian medicine man works", 4},
+    {0x704458, "indian attack.", "Indian attack.", 61},
+    {0x7047C0, "indians are quite", "Indians are quite", 126},
+    {0x704BF8, "spaniard: Colonel", "Spaniard: Colonel", 43},
+    {0x708160, "indian mercenaries", "Indian mercenaries", 81},
 };
 inline void settle_spelling(rt::Context& c) {
     for (const Spelling& each : kSpellings) {

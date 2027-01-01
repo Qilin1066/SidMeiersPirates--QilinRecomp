@@ -477,7 +477,7 @@ bool Menu::handle(const SDL_Event& e) {
         io.ClearInputMouse();
     }
     if (preview_event.consume) return true;
-    if (pause_pressed(e) || trade_pressed(e)) return true;
+    if (pause_pressed(e) || trade_pressed(e) || access_pressed(e)) return true;
     if (mute_pressed(e) && !(e.type == SDL_EVENT_KEY_DOWN && platform::key_reserved(s_.mute_key))) {  // (F1 written there by hand kept the menu shut)
         mute(!s_.muted);
         return true;
@@ -989,8 +989,9 @@ void Menu::tick() {
     if (name_keys) place_name_keys();
     else if (name_finger_ || name_mouse_) name_finger_ = 0, name_mouse_ = false, name_keys_.up();
     const bool pointer = !open_ && pointer_.pixels, clock = !open_ && s_.clock != platform::Settings::Clock::Off;
+    const bool signs = signs_wanted();
     const std::string help = open_ || paused_ || typing_ ? std::string() : help_text();
-    if (!open_ && !hint && !counter && !touch && !name_keys && !pointer && status.empty() && help.empty() && trade.empty() && !clock) {
+    if (!open_ && !hint && !counter && !touch && !name_keys && !pointer && !signs && status.empty() && help.empty() && trade.empty() && !clock) {
         if (drawing_) renderer_.set_overlay({}), drawing_ = false;
         return;
     }
@@ -998,7 +999,7 @@ void Menu::tick() {
     // is drawn again, without a new frame of ImGui's.
     TouchPicture picture;
     touch_faint_ = s_.touch_idle_fades && !open_ && touch_.untouched(now);
-    if (touch && !open_ && !hint && !counter && !name_keys && !pointer && status.empty() && help.empty() && trade.empty() && !clock)
+    if (touch && !open_ && !hint && !counter && !name_keys && !pointer && !signs && status.empty() && help.empty() && trade.empty() && !clock)
         picture = {touch_.layout(), touch_.show(), touch_.left(), touch_.right(), touch_.pressed(), touch_faint_ ? s_.touch_opacity / 3 : s_.touch_opacity, touch_.pad()};
     if (drawing_ && !textures_waiting_ && picture.show != platform::TouchControls::Show::None && picture == touch_drawn_) return;
     touch_drawn_ = picture;
@@ -1046,6 +1047,7 @@ void Menu::tick() {
 #endif
     if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == platform::TouchControls::Show::All);
     if (name_keys) draw_name_keys(ImGui::GetBackgroundDrawList());
+    if (signs) draw_signs(ImGui::GetBackgroundDrawList());
     if (pointer) draw_pointer(ImGui::GetForegroundDrawList());
     if (counter) draw_frame_times();
     if (!status.empty()) {
@@ -1158,9 +1160,10 @@ void Menu::save_screenshot(bool drawn_for_it) {
 }
 
 void Menu::banner(std::string text, std::string_view about) {
-    const uint64_t left = std::max<uint64_t>(6000, text.size() * 60);  // (a long one: the time to read it)
+    const uint64_t left = std::max<uint64_t>(6000, text.size() * 60) * s_.access.sign_time / 100;  // (a long one: the time to read it)
     std::erase_if(notices_, [&](const Notice& n) { return n.text == text || (!about.empty() && n.about == about); });
     if (notices_.size() > 5) notices_.erase(notices_.begin() + 1);
+    if (s_.access.read_notices) platform::speech::say(qilin::text::say(text), size_t(qilin::text::g_language.load(std::memory_order_relaxed)), true);
     notices_.push_back({std::move(text), std::string(about), left});
 }
 
@@ -1212,7 +1215,9 @@ void Menu::draw_hint() {
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     // (A capture's or a file's path can be longer than the window is wide.)
     ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 8, vp->WorkSize.x - 48));
+    sign_font(1);
     ImGui::TextUnformatted(paused_ ? "Paused. Press any key to go on." : !notices_.empty() ? notices_.front().text.c_str() : touch_device_ ? kTouchHint : kHint);
+    ::ImGui::PopFont();
     ImGui::PopTextWrapPos();
     ImGui::End();
 }
@@ -2232,12 +2237,40 @@ void Menu::game_page() {
     if (volume > 100) dim("(above 100: louder than the game, for quiet speakers)");
     mute_settings();
 #if !defined(QILIN_MENU_HANDHELD)
+    play_key_row("Louder with a key:", kLouderCapture);
+    play_key_row("Quieter with a key:", kQuieterCapture);
+#endif
+#if !defined(QILIN_MENU_HANDHELD)
     if (ImGui::Checkbox("Mute when another window has the focus", &s_.mute_unfocused)) changed();
     resets(&platform::Settings::mute_unfocused);
 #endif
     if (!note_.empty()) warn(note_);
     if (ImGui::Checkbox("Night mode (quiet sounds louder, loud ones quieter)", &s_.night_mode)) changed();
     resets(&platform::Settings::night_mode);
+    const auto loudness = [&](const char* label, uint32_t* of) {
+        int percent = int(*of);
+        if (ImGui::SliderInt(label, &percent, 0, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp)) *of = uint32_t(percent), changed();
+    };
+    loudness("Voices", &s_.voices_volume);
+    resets(&platform::Settings::voices_volume);
+    loudness("Surroundings (the sea, the wind, crowds)", &s_.around_volume);
+    resets(&platform::Settings::around_volume);
+    loudness("Signals of the menus and buttons", &s_.signs_volume);
+    resets(&platform::Settings::signs_volume);
+    loudness("Films##loudness", &s_.films_volume);
+    resets(&platform::Settings::films_volume);
+    dim("(beside the others: 100% is as the game has them; its own audio settings have the music's and the effects')");
+    if (ImGui::SliderInt("Bass", &s_.bass, -12, 12, "%d dB", ImGuiSliderFlags_AlwaysClamp)) changed();
+    resets(&platform::Settings::bass);
+    if (ImGui::SliderInt("Treble", &s_.treble, -12, 12, "%d dB", ImGuiSliderFlags_AlwaysClamp)) changed();
+    resets(&platform::Settings::treble);
+    static const char* const kSeaMusic[] = {"Off (the game's own)", "The pieces of its ports", "My own, from the folder \"music\""};
+    int sea_music = int(s_.sea_music);
+    if (list("Music at sea", &sea_music, kSeaMusic, 3)) s_.sea_music = platform::Settings::SeaMusic(sea_music), changed();
+    resets(&platform::Settings::sea_music);
+    if (s_.sea_music == platform::Settings::SeaMusic::Own) dim("(MP3, FLAC or WAV files, in the data folder)");
+    if (ImGui::Checkbox("The ports' music always equally loud", &s_.music_even)) changed();
+    resets(&platform::Settings::music_even);
     if (ImGui::Checkbox("Music fades out when the scene changes", &s_.soft_music)) changed();
     resets(&platform::Settings::soft_music);
     if (ImGui::Checkbox("Music goes on where it was left", &s_.music_goes_on)) changed();
@@ -2246,6 +2279,8 @@ void Menu::game_page() {
     resets(&platform::Settings::mono);
     if (!s_.mono && ImGui::Checkbox("For headphones (a little of each side in the other ear)", &s_.headphones)) changed();
     if (!s_.mono) resets(&platform::Settings::headphones);
+    if (!s_.mono && ImGui::Checkbox("Left and right the other way round", &s_.swap_sides)) changed();
+    if (!s_.mono) resets(&platform::Settings::swap_sides);
     int balance = s_.balance;
     if (ImGui::SliderInt("Balance", &balance, -100, 100, balance < 0 ? "%d (left)" : balance > 0 ? "%d (right)" : "%d", ImGuiSliderFlags_AlwaysClamp))
         s_.balance = balance, changed();
@@ -2395,8 +2430,10 @@ void Menu::as_the_game_reads(int16_t* x, int16_t* y) const {
 
 #include "menu_more.inc"
 #include "menu_play.inc"
+#include "menu_access.inc"
 #include "menu_controls.inc"
 #include "menu_captain.inc"
+#include "menu_port.inc"
 #include "name_keys.inc"
 #include "menu_own.inc"
 #include "menu_help.inc"

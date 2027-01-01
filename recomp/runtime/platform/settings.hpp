@@ -260,6 +260,13 @@ struct Settings {
     bool headphones = false;           // a little of each side for the other ear too (audio/headphones.hpp)
     bool soft_music = false;           // music that is broken off fades out instead
     bool music_goes_on = false;        // a piece that comes again goes on where it was left
+    bool music_even = false;           // the ports' pieces all as loud as each other
+    enum class SeaMusic : uint8_t { Off, Ports, Own } sea_music = SeaMusic::Off;  // at sea, where the game has none: its ports', or the folder "music"
+    // How loud sounds of a kind are beside the others, 0-200: voices, the surroundings (sea, wind, crowds), signals and films.
+    uint32_t voices_volume = 100, around_volume = 100, signs_volume = 100, films_volume = 100;
+    int32_t bass = 0, treble = 0;      // decibels, -12 to 12
+    bool swap_sides = false;           // left and right the other way round
+    std::string louder_key, quieter_key;  // by SDL's name; empty: none
     uint32_t film_delay = 0;           // ms a film's pictures wait for its sound beyond what is known, 0-500
     int32_t balance = 0;               // -100 (the left alone) to 100 (the right alone)
     uint32_t sound_latency = 60;       // the sound kept queued ahead of the device, 20-200 ms (more where the device needs it)
@@ -308,6 +315,8 @@ struct Settings {
         bool ask_load = false;          // the keys that load a save at sea have to be pressed twice
         bool calm_questions = false;    // a question that comes up in play takes no answer in its first half second
         bool large_text = false;        // the game's small writing larger
+        bool glad_crew = false;         // a crew is at its happiest right after a division (host/original_faults.hpp)
+        bool escort_gold = false;       // an escort carries half the gold of the ship it guards
         bool keep_career = false;       // the last career's choices stand on the next one's page
         bool slow_near_course = false;  // sailing no faster than the game's own speed near the port a course is set for
         bool warn_damage = false;       // the flagship's hull or sails half gone
@@ -316,10 +325,36 @@ struct Settings {
         bool tell_people = false;       // near a port where somebody sought was last seen
         bool trade_hint = false;        // at the merchant's, what the known ports pay
         std::string trade_key;          // at the merchant's, all of the good under the pointer; empty: none
+        bool trade_tens = false;        // there, Shift and the arrow keys trade ten at a time
+        enum class Hire : uint8_t { All, Needed, Room } hire_most = Hire::All;  // of a tavern's men: as many as the fleet needs, or has room for
+        bool ask_leave = false;         // a port's menu is left by Escape only when it is pressed twice
+        bool save_names = false;        // the game's pages that load and save tell the player's own name of a save, and when it was written
         bool know_all = false;          // the captain's book also has what the captain can't know
         bool operator==(const Play&) const = default;
     };
     Play play;
+    // [access] For poor sight or hearing, or hands that can't do everything.
+    struct Access {
+        bool read_game = false;        // the game's stories, questions and answers, and the messages at sea read aloud
+        bool read_pointed = false;     // the game's writing under a resting pointer: buttons, lists, pages
+        bool read_notices = false;     // and this program's own notices
+        int32_t read_speed = 0;        // -10 to 10, the system's voice's own steps
+        uint32_t read_volume = 100;    // percent of it
+        bool read_quiets = true;       // the game is quieter while something is read
+        std::string again_key, where_key, find_key;  // reads the last text again; says where the ship is; shows the pointer
+        bool captions = false;         // what is heard, in words, on the side it comes from
+        bool beat = false;             // the dance's beat to see
+        bool tones = false;            // the dance's next step and the opponent's move as notes
+        bool beacon = false;           // at sea, a note from where the port of the course lies
+        bool compass = false;          // at sea, a large compass with the course and the wind
+        bool dark_edge = false;        // a dark edge around the game's writing
+        enum class Pointer : uint8_t { Own, Yellow, Green, Pink } pointer = Pointer::Own;  // the pointer in one strong colour
+        uint32_t sign_size = 100, sign_time = 100;  // this program's signs over the game and how long its notices stay, percent; to 250, 400
+        uint32_t dwell = 0;            // ms after which a resting pointer clicks; 0: never
+        bool corner_menu = false;      // the pointer held in the top left corner opens the menu
+        bool operator==(const Access&) const = default;
+    };
+    Access access;
     // Lines this version doesn't know (a setting a newer version wrote, or a
     // section of its own), by their section's name: written back as they
     // were, in their section, so saving here doesn't drop them.

@@ -152,6 +152,7 @@ public:
     void aim(float x, float y);
     // Everything let go, which the game is told: the menu opens, or the window loses the focus.
     void let_go();
+    void click(bool down) { set(kRest, kPressMouseLeft, down); }  // the left button, by a pointer that rests
 
     // What happened since the last call.
     std::vector<GameEvent> take();
@@ -160,7 +161,7 @@ public:
     float y() const { return y_; }
 
 private:
-    enum Source : uint8_t { kPlayer, kController, kScript, kFinger, kLetter, kTouchpad, kOwn, kLatch, kWalk, kTilt, kTap, kSources };
+    enum Source : uint8_t { kPlayer, kController, kScript, kFinger, kLetter, kTouchpad, kOwn, kLatch, kWalk, kTilt, kTap, kRest, kSources };
     void set(Source source, uint16_t press, bool down);
     void point(float x, float y, float dx, float dy);
     void wheel(float notches);

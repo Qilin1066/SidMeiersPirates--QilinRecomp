@@ -212,6 +212,10 @@ inline constexpr uint32_t kSpecialists = 0x869B34, kCooper = 4, kQuartermaster =
 // and how far it is; the game offers to attack it from 150 on. How well each kind of ship sails at an angle to the
 // wind: 16 bytes for each of nine (0x477450).
 inline constexpr uint32_t kWind = 0x7253BC, kShipKind = 0x8142F8, kHeading = 0x81430C, kWindTable = 0x724238;
+// The size the game's texts and signs are placed by.
+inline constexpr uint32_t kScreenAcross = 0x72637C, kScreenDown = 0x726380;
+// The game's own volumes, 0 to 1.
+inline constexpr uint32_t kMasterVolume = 0x726388, kMusicVolume = 0x72638C;
 inline constexpr uint32_t kNearestShip = 0x8B9988, kNearestDistance = 0x8B9984;
 // The ships at sea, the captain's first (kShipKind): so many, each of so many bytes.
 inline constexpr uint32_t kFleetMost = 256, kFleetShipSize = 0x45C;
@@ -261,25 +265,52 @@ inline constexpr uint32_t kTownVisited = 1, kTownKnown = 0x101;      // what its
 inline constexpr uint32_t kTownInRuins = 0x80000000, kNoShipwright = 0xC0000000;
 inline constexpr uint32_t kAllTownsKnown = 0x20;                     // of kCareerFlags
 inline constexpr uint32_t kTrades = 0x85BF70, kTradeSize = 0x94;     // the same towns' trade and governors
-inline constexpr uint32_t kTradeNumber = 4, kTradeDaughter = 8, kTradeMerchantsGold = 0x24, kTradeStock = 0x28;
+inline constexpr uint32_t kTradeNumber = 4, kTradeDaughter = 8, kTradeMerchantsGold = 0x24, kTradeStock = 0x2C;
 inline constexpr uint32_t kTradePrices = 0x46, kTradeRecruits = 0x52, kTradeAcres = 0x20;
 inline constexpr uint32_t kTownNames = 0x8DBD08, kShipNames = 0x8DB618, kPirateNames = 0x8CB100, kNameSize = 12, kNameText = 8;
 inline constexpr uint32_t kWantedNames = 0x8CB19C, kEvilNames = 0x8CB178, kCaptainEntry = 0x726638;
 inline constexpr uint32_t kFleet = 0x8142F8, kFleetSize = 0x45C, kFleetCount = 8;
 inline constexpr uint32_t kFleetX = 0xC, kFleetY = 0x10, kFleetSails = 0x20, kFleetHull = 0x22, kFleetCrew = 0x26, kFleetUpgrades = 0x2C;
+inline constexpr uint32_t kShipCount = 256, kFleetRole = 2, kEscort = 6, kFleetGold = 0x30;  // the ships of others come after the fleet's
+inline constexpr uint32_t kFleetGuards = 0x62;  // (a word) the number of its escort; an escort's: minus that of the ship it guards
 inline constexpr uint32_t kShipX = 0x814304, kShipY = 0x814308, kMapUnit = 1000000;  // the flagship's place, in a town's measure
 inline constexpr uint32_t kShipKinds = 0x723B08, kShipKindSize = 0x44, kShipKindCount = 27;
-inline constexpr uint32_t kKindNeeds = 0, kKindCrew = 0xC, kKindHold = 0x14;
+inline constexpr uint32_t kKindNeeds = 0, kKindCrew = 0xC, kKindGuns = 0x10, kKindHold = 0x14;
 inline constexpr uint32_t kStanding = 0x869A78, kRank = 0x869A88, kAccords = 0x85A168;  // accords: 8 numbers for each nation
 inline constexpr uint32_t kPlunderOfAll = 0x869B14;
 inline constexpr uint32_t kSought = 0x861B78, kSoughtSize = 0x24, kSoughtCount = 32;
 inline constexpr uint32_t kSoughtHome = 4, kSoughtKnown = 8, kSoughtWho = 0x10, kSoughtTime = 0x14, kSoughtGoing = 0x20, kSoughtSeen = 0x22;
+inline constexpr uint32_t kSoughtShip = 2;  // (a word) the ship such a person sails in
 inline constexpr uint32_t kQuests = 0x85A270, kQuestSize = 0x148, kQuestPieces = 0x110;
 inline constexpr uint32_t kDeeds = 0x862D10, kDeedSize = 0x1C, kDeedCount = 0x85A100, kDeedText = 0x43B8E0;
+// Functions that the faults of their rules are put right around (host/original_faults.hpp): (ship or quest, how it ended)
+// what a ship brought or didn't bring; a month's end; one more ship at sea, its number in eax; (sought person) a rumour
+// about them; the crew's mood, in eax; (kind, its numbers) a deed kept, its place in the log in eax.
+inline constexpr uint32_t kDelivery = 0x44D2E0, kMonthEnd = 0x460480, kNewShip = 0x413710, kRumour = 0x4497D0, kMood = 0x404810;
+inline constexpr uint32_t kDeedKept = 0x43A970, kDeedsMost = 999;
 // In kTexts: the names its texts can have in them, of a kind (a list of words), a name and, for that kind, its list.
 inline constexpr uint32_t kTextNames = 0x3C, kTextNameCount = 0x44, kTextNameList = 3;
 // The merchant's window (0x4DCF20): the return into its maker, its numbers, and its two buttons' work: one sold, one bought.
 inline constexpr uint32_t kMerchantMade = 0x4DD065, kMerchantKept = 0x28, kSellOne = 0x4DFF80, kBuyOne = 0x4E0030;
+inline constexpr uint32_t kMerchantMarked = 0x48;  // in its numbers: the good the arrow keys chose, 1 to 6
+// The pages of a port and the captain's own (host/port_desk.hpp). A key or button waiting for the page that is up, as its
+// number (512 and on: the page's own buttons), and which port the captain is in.
+inline constexpr uint32_t kKeyWaiting = 0x86C338, kInPort = 0x72C774, kMenInTavern = 0x72C65C;
+// The captain's pages (their current one first, a byte at +12: their buttons are there); what shows one of them, the one
+// before and after, a port on the map (+ its number), a ship at the shipwright's (+ its number).
+inline constexpr uint32_t kStatusPages = 0x8CABE8, kFirstTab = 368, kTabBefore = 378, kTabAfter = 379, kShowPort = 523, kShowShip = 305;
+inline constexpr uint32_t kShipwrightsShip = 0x7263C0, kFleetShips = 0x869AD0;  // the ship shown there; (a word) how many there are
+// What they cost there, for a ship (ecx) in a port (eax).
+inline constexpr uint32_t kRepairCosts = 0x4D8960, kShipSells = 0x4D8A90, kUpgradeCosts = 0x4D8B30;
+// Where kText returns to while each of those pages draws: a question's words and lines, with its caller, lines and barred
+// lines in its frame, the port's menu's, the tavern, the shipwright's page, the map with its ports' names and signboard, and
+// the titles of the pages that load and save.
+inline constexpr uint32_t kQuestion = 0x430190, kQuestionEnd = 0x4311D0, kQuestionWords = 0x43096D, kQuestionBarredLine = 0x4309BA,
+                          kQuestionMarkedLine = 0x430A1D, kQuestionLine = 0x430AB1;
+inline constexpr uint32_t kAskedFrom = 0xEC4, kQuestionMarked = 0x14, kQuestionChoices = 0x5C, kQuestionBarred = 0xED4, kAskedInPort = 0x410CC7, kPortAsks = 0x411923;
+inline constexpr uint32_t kTavern = 0x406F60, kTavernEnd = 0x40A600, kTavernLeft = 0x411DA3, kTavernLeftByNight = 0x405C73, kShipwright = 0x4D6600, kShipwrightEnd = 0x4D8060;
+inline constexpr uint32_t kMap = 0x4461C0, kMapEnd = 0x449330, kMapName = 0x447866, kMapNameSlanted = 0x4478A2, kMapNameFar = 0x447BED, kMapSign = 0x4489CD;
+inline constexpr uint32_t kCourseColour = 0xC00000, kLoadTitle = 0x4B629A, kSaveTitle = 0x4B718A;
 
 // ---- The engine's objects, by their tables of functions
 inline constexpr uint32_t kTriShape = 0x6C2478, kTriStrips = 0x6C1A00, kParticles = 0x6C5A90;

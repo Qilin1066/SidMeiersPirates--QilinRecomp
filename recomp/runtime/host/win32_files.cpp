@@ -37,6 +37,7 @@
 #include "file_time.hpp"
 #include "load_cost.hpp"
 #include "path.hpp"
+#include "miles_names.hpp"
 #include "read_ahead.hpp"
 #include "platform/file_store.hpp"
 #include "platform/file_worker.hpp"
@@ -535,6 +536,17 @@ public:
         return !failed;
     }
     bool read(uint8_t* to, uint32_t bytes, uint32_t* done) {
+        const bool from_start = position == 0;
+        if (!read_on(to, bytes, done)) return false;
+        if (from_start && *done && sounds::is_sound(path)) {
+            const std::span<const uint8_t> first = memory ? std::span<const uint8_t>(memory->data(), memory->size())
+                                                   : buffer_at_ == 0 && !buffer_.empty() ? std::span<const uint8_t>(buffer_.data(), buffer_.size())
+                                                                                         : std::span<const uint8_t>(to, *done);
+            if (first.size() >= std::min<uint64_t>(size, sounds::kFirst)) sounds::file_read(path, first);
+        }
+        return true;
+    }
+    bool read_on(uint8_t* to, uint32_t bytes, uint32_t* done) {
         *done = 0;
         if (writing_) std::fflush(f), writing_ = false;
         bytes = uint32_t(std::min<uint64_t>(bytes, position < size ? size - position : 0));

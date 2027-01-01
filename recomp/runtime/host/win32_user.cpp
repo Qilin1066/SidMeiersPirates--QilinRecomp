@@ -276,12 +276,12 @@ void take_event(rt::Context& c, const HostEvent& e) {
         if (!window) return;
         // Alt alone, or anything with it but not Control, is the system's.
         const bool control = (g_now[kControlKey] & 0x80) != 0;
+        if (e.down && !control && !alt && g_key_hook && g_key_hook(key, (g_now[kShift] & 0x80) != 0)) return;
         const bool system = (key == kAlt && !control) || (alt && !control) || key == 0x79;
         const uint32_t scan = e.b ? e.b : scan_of(key);
         uint32_t lparam =
             1 | (scan & 0xFF) << 16 | (e.extended ? 1u << 24 : 0) | (alt ? 1u << 29 : 0) | (was ? 1u << 30 : 0);
         if (!e.down) lparam |= 1u << 31;
-        if (e.down && !system && g_key_hook && !g_key_hook(key, (g_now[kShift] & 0x80) != 0)) return;
         post(window, e.down ? (system ? kSysKeyDown : kKeyDown) : (system ? kSysKeyUp : kKeyUp), key, lparam);
         if (e.down && e.x && !system && g_hooks.sends_text)
             if (const uint32_t typed = typed_by(key, g_now); typed >= 32 && typed != 127 && wanted_letter(typed)) post(window, kChar, typed, lparam);
@@ -303,6 +303,7 @@ void take_event(rt::Context& c, const HostEvent& e) {
         change_key(kKeys[e.a], e.down);
         const Window* w = find(window);
         if (!w) return;
+        if (e.down && e.a >= 3 && g_key_hook && g_key_hook(kKeys[e.a], false)) return;
         uint32_t message = kDown[e.a] + (e.down ? 0 : 1);
         if (e.down) {
             const uint32_t time = tick_count();

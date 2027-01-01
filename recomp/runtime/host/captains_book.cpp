@@ -83,13 +83,13 @@ void own_words(const rt::Context& c, std::string_view of, std::array<std::string
 
 struct Words {
     std::array<std::string, at::kShipKindCount> ships;
-    std::array<std::string, 8> upgrades, specialists;
+    std::array<std::string, 8> upgrades, effects, specialists;
     std::array<std::string, 11> ranks;
 };
 const Words& words(const rt::Context& c) {
     static Words known;
     if (known.ships[0].empty()) {
-        own_words(c, "SHIPTYPE", known.ships), own_words(c, "UPGRADE", known.upgrades);
+        own_words(c, "SHIPTYPE", known.ships), own_words(c, "UPGRADE", known.upgrades), own_words(c, "UPGRADED", known.effects);
         own_words(c, "SPEC", known.specialists), own_words(c, "RANK", known.ranks);
     }
     return known;
@@ -137,7 +137,8 @@ std::optional<CaptainsBook::Ship> ship(const rt::Context& c, uint32_t which) {
     s.crew = word(c, a + at::kFleetCrew), s.hull = std::clamp(word(c, a + at::kFleetHull), 0, 100), s.sails = std::clamp(word(c, a + at::kFleetSails), 0, 100);
     s.upgrades = ld32(c, a + at::kFleetUpgrades) & 0xFF;
     s.needed = crew_needed(kind, whole(c, made + at::kKindNeeds), s.hull + s.sails, whole(c, at::kDifficulty));
-    s.room = whole(c, made + at::kKindCrew), s.hold = whole(c, made + at::kKindHold);
+    s.room = whole(c, made + at::kKindCrew), s.hold = whole(c, made + at::kKindHold), s.guns = whole(c, made + at::kKindGuns);
+    for (uint32_t k = 0; k < 16; ++k) s.best = std::max(s.best, int32_t(int8_t(ld8(c, at::kWindTable + 16 * (uint32_t(kind) % 9) + k))));
     if (s.upgrades & 4) s.room += s.room / 2;  // (the third, more hammocks)
     return s;
 }
@@ -227,6 +228,21 @@ int32_t hands_needed(const rt::Context& c) {
     return all;
 }
 
+int32_t hands_room(const rt::Context& c) {
+    int32_t all = 0;
+    for (uint32_t k = 0; k < at::kFleetCount; ++k)
+        if (const auto s = ship(c, k)) all += s->room;
+    return all;
+}
+int32_t hold_free(const rt::Context& c) {
+    int32_t all = 0;
+    for (uint32_t k = 0; k < at::kFleetCount; ++k)
+        if (const auto s = ship(c, k)) all += s->hold;
+    for (uint32_t k = 0; k < CaptainsBook::kGoods; ++k) all -= whole(c, at::kFood + 4 * k);
+    return all;
+}
+int32_t shipwrights_upgrade(const rt::Context& c, uint32_t place) { return place < at::kPortCount ? port(c, place).upgrade : -1; }
+
 std::pair<uint32_t, std::string> somebody_near(const rt::Context& c, int32_t leagues) {
     std::pair<uint32_t, std::string> nearest{at::kTownCount, {}};
     for (uint32_t k = 0; k < at::kSoughtCount; ++k) {
@@ -256,7 +272,7 @@ CaptainsBook read(rt::Context& c, bool all) {
     book.date = comfort::date(when);
     book.crew = whole(c, at::kCrew), book.gold = whole(c, at::kGold);
     book.specialists = ld32(c, at::kSpecialists);
-    book.upgrade_names = own.upgrades, book.specialist_names = own.specialists, book.rank_names = own.ranks;
+    book.upgrade_names = own.upgrades, book.upgrade_effects = own.effects, book.specialist_names = own.specialists, book.rank_names = own.ranks;
     for (uint32_t k = 0; k < at::kTownCount; ++k) {
         const int32_t kind = whole(c, town(k) + at::kTownKind);
         if (kind < 0 || kind > 7 || whole(c, town(k) + at::kTownX) <= 0) continue;
@@ -316,13 +332,18 @@ int32_t pointed_at(const rt::Context& c, uint32_t window) {
     return at >= 0 && at <= 5 ? at + 8 : at >= 6 && at <= 11 ? at - 6 : -1;
 }
 
-bool trade(rt::Context& c, uint32_t window, int32_t pointed) {
+int32_t marked(const rt::Context& c, uint32_t window) {
+    const int32_t good = whole(c, window + at::kMerchantMarked);
+    return good >= 1 && good <= 6 ? good - 1 : -1;
+}
+
+bool trade(rt::Context& c, uint32_t window, int32_t pointed, int32_t most) {
     if (pointed < 0) return false;
     const bool buys = pointed >= 8;
     const uint32_t good = uint32_t(pointed % 8) + 1, store = at::kGold + 4 * good;
     const rt::Context was = c;
     const uint32_t before = ld32(c, store);
-    for (int32_t k = 0; k < 5000; ++k) {
+    for (int32_t k = 0; k < most; ++k) {
         const uint32_t had = ld32(c, store);
         c.ebx = 0;  // without its sound each time
         c.edi = buys ? window : good;

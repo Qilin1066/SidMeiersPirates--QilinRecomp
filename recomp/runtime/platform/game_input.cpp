@@ -888,7 +888,7 @@ void GameInput::let_go() {
     own_held_.clear(), taps_.clear(), ignored_.reset(), let_go_at_.clear();
     swipe_ = Swipe::None, back_used_ = true;
     helm_ = 0, way_ = way_next_ = again_ = kPressNone;
-    for (uint8_t source : {kPlayer, kController, kFinger, kLetter, kTouchpad, kOwn, kLatch, kWalk, kTilt, kTap})
+    for (uint8_t source : {kPlayer, kController, kFinger, kLetter, kTouchpad, kOwn, kLatch, kWalk, kTilt, kTap, kRest})
         for (uint16_t press = 1; press < kPressWheelUp; ++press)
             if (by_[source][press]) set(Source(source), press, false);
 }

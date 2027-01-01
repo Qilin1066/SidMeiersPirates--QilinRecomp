@@ -52,7 +52,14 @@ void Menu::port_cell(const CaptainsBook::Port& port) {
     if (::ImGui::Selectable(label.c_str(), chosen_port_ == int32_t(port.place), ImGuiSelectableFlags_SpanAllColumns)) chosen_port_ = int32_t(port.place);
 }
 
+bool Menu::named_so(const CaptainsBook::Port& port) const {
+    const std::string_view wanted(find_port_.data());
+    const auto small = [](char ch) { return ch >= 'A' && ch <= 'Z' ? char(ch + 32) : ch; };
+    return !std::ranges::search(port.name, wanted, {}, small, small).empty() || wanted.empty();
+}
+
 void Menu::book_prices(const CaptainsBook& book) {
+    (void)ImGui::InputText("Look for a port", find_port_.data(), find_port_.size());
     if (const Book::Port* const best = best_port(book, [&](const Book::Port& p) { return hold_worth(book, p); }); best && hold_worth(book, *best) > 0)
         ImGui::TextWrapped("Your luxuries, goods, spice and sugar bring the most in %s: %d gold, %d leagues away.", best->name.c_str(), hold_worth(book, *best), best->way.leagues);
     if (ImGui::BeginTable("prices", 9, kBookTable | ImGuiTableFlags_Sortable)) {
@@ -66,7 +73,7 @@ void Menu::book_prices(const CaptainsBook& book) {
         range.fill({INT32_MAX, 0});
         for (const Book::Port& p : book.ports) {
             if (!p.market) continue;
-            ports.push_back(&p);
+            if (named_so(p)) ports.push_back(&p);
             for (size_t k = 0; k < Book::kGoods; ++k) range[k] = {std::min(range[k].first, p.prices[k]), std::max(range[k].second, p.prices[k])};
         }
         const auto [by, upwards] = sorted_by(1);
@@ -120,6 +127,7 @@ void Menu::book_prices(const CaptainsBook& book) {
 void Menu::book_ports(const CaptainsBook& book) {
     static const char* const kWhose[] = {"Every nation's", "Spain", "England", "France", "Netherlands", "Pirates", "Indians", "Jesuits", "Settlers"};
     (void)list("Ports of", &ports_of_, kWhose, 9);
+    (void)ImGui::InputText("Look for a port", find_port_.data(), find_port_.size());
     if (ImGui::BeginTable("ports", 6, kBookTable | ImGuiTableFlags_Sortable)) {
         ImGui::TableSetupColumn("Port", ImGuiTableColumnFlags_None, 2.2f);
         ImGui::TableSetupColumn("Nation", ImGuiTableColumnFlags_None, 1.5f);
@@ -130,7 +138,7 @@ void Menu::book_ports(const CaptainsBook& book) {
         ImGui::TableHeadersRow();
         std::vector<const Book::Port*> ports;
         for (const Book::Port& p : book.ports)
-            if (!ports_of_ || p.nation == ports_of_ - 1) ports.push_back(&p);
+            if ((!ports_of_ || p.nation == ports_of_ - 1) && named_so(p)) ports.push_back(&p);
         const auto [by, upwards] = sorted_by(2);
         std::ranges::stable_sort(ports, [&, column = by, up = upwards](const Book::Port* a, const Book::Port* b) {
             if (column == 0) return up ? a->name < b->name : b->name < a->name;
@@ -185,7 +193,10 @@ void Menu::book_port(const CaptainsBook& book) {
     }
     const bool set = book.course == chosen_port_;
     if (ImGui::Button(set ? "Forget the course" : "Set a course")) hooks_.course(set ? -1 : chosen_port_);
-    dim_beside("(how far it is and where stands at the top at sea, until you leave that port)");
+    if (hooks_.can_show && hooks_.can_show(port->place)) {
+        if (ImGui::Button("Show it on the game's map")) hooks_.show_port(port->place), desk_ordered_ = true;
+    }
+    dim("(how far it is and where stands at the top at sea, until you leave that port)");
 }
 
 void Menu::book_nations(const CaptainsBook& book) {
@@ -219,24 +230,26 @@ void Menu::book_nations(const CaptainsBook& book) {
 }
 
 void Menu::book_fleet(const CaptainsBook& book) {
-    if (ImGui::BeginTable("fleet", 6, kBookTable)) {
+    if (ImGui::BeginTable("fleet", 8, kBookTable)) {
         ImGui::TableSetupColumn("Ship", ImGuiTableColumnFlags_None, 2.0f);
         ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_None, 1.8f);
         ImGui::TableSetupColumn("Crew", ImGuiTableColumnFlags_None, 1.4f);
         ImGui::TableSetupColumn("Hull", ImGuiTableColumnFlags_None, 0.9f);
         ImGui::TableSetupColumn("Sails", ImGuiTableColumnFlags_None, 0.9f);
         ImGui::TableSetupColumn("Hold", ImGuiTableColumnFlags_None, 0.9f);
+        ImGui::TableSetupColumn("Guns", ImGuiTableColumnFlags_None, 0.9f);
+        ImGui::TableSetupColumn("Speed", ImGuiTableColumnFlags_None, 1.0f);
         ImGui::TableHeadersRow();
         for (const Book::Ship& s : book.fleet) {
             ImGui::TableNextRow();
             cell(s.name), cell(s.kind);
             cell(std::to_string(s.needed) + "-" + std::to_string(s.room));
             cell(std::to_string(100 - s.hull) + "%"), cell(std::to_string(100 - s.sails) + "%");
-            cell(s.hold);
+            cell(s.hold), cell(s.guns), cell(s.best);
         }
         ImGui::EndTable();
     }
-    dim("(crew: the hands she needs and the most she takes)");
+    dim("(crew: the hands she needs and the most she takes; speed: with the wind she likes best)");
     ImGui::Text("Hands: %d (the fleet needs %d)", book.crew, book.crew_needed);
     if (book.crew < book.crew_needed) warn("You are short of hands: your ships sail and fight worse.");
     ImGui::Text("Room for more: %d", std::max(book.crew_room - book.crew, 0));
@@ -258,6 +271,9 @@ void Menu::book_fleet(const CaptainsBook& book) {
         ImGui::SeparatorText((s.name + "##upgrades").c_str());
         listed(book.upgrade_names, s.upgrades, "Fitted", "Not fitted");
     }
+    ImGui::SeparatorText("What the upgrades do");
+    for (size_t k = 0; k < 8; ++k)
+        if (!book.upgrade_names[k].empty() && !book.upgrade_effects[k].empty()) ImGui::BulletText("%s: %s", book.upgrade_names[k].c_str(), book.upgrade_effects[k].c_str());
     ImGui::SeparatorText("Specialists");
     listed(book.specialist_names, book.specialists, "Aboard", "Still to be found");
 }
@@ -343,18 +359,23 @@ void Menu::captain_page() {
     if (!hooks_.book) return dim("(not connected to the game yet)");
     const Book& book = hooks_.book();
     if (!book.under_way) return dim("Your captain's book opens once a career is under way.");
-    static const char* const kParts[] = {"Prices", "Ports", "Nations", "Fleet", "Quests", "Career"};
-    (void)list("Show", &book_part_, kParts, 6);
+    static const char* const kParts[] = {"Prices", "Ports", "Nations", "Fleet", "Quests", "Career", "In port"};
+    const PortDesk desk = hooks_.port ? hooks_.port() : PortDesk{};
+    look_at_port(desk);
+    (void)list("Show", &book_part_, kParts, 7);
     switch (book_part_) {
     case 0: book_prices(book), book_port(book); break;
     case 1: book_ports(book), book_port(book); break;
     case 2: book_nations(book); break;
     case 3: book_fleet(book); break;
     case 4: book_quests(book); break;
-    default: book_career(book); break;
+    case 5: book_career(book); break;
+    default: book_desk(book, desk); break;
     }
+    if (std::exchange(desk_ordered_, false)) close_asked_ = true;
     ImGui::Separator();
     if (ImGui::Checkbox("Also what your captain can't know", &s_.play.know_all)) changed();
+    resets(&platform::Settings::Play::know_all);
     play_note("Every port, what each merchant has, and the men in each tavern. Without it, the book holds what the game's own map shows you.");
     if (ImGui::Button("Write the book to a text file")) {
         const bool written = platform::atomic_write(folder_ / "captains_book.txt", book_text(book));

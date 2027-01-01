@@ -23,6 +23,16 @@ void Menu::resets(T platform::Settings::*... of) {
     }
     mark_changed();
 }
+template <class... T>
+void Menu::resets(T platform::Settings::Play::*... of) {
+    part();
+    const bool asked = std::exchange(part_, false);
+    const platform::Settings::Play& own = usual().play;
+    if (((s_.play.*of == own.*of) && ...)) return;
+    if (!asked) return mark_changed();
+    ((s_.play.*of = own.*of), ...);
+    changed();
+}
 void Menu::mark_changed() {
     if (indexing_) {
         if (!index_.empty()) index_.back().changed = true;
@@ -236,6 +246,8 @@ void Menu::welcome_page() {
     bool saves = play.autosave_ports && play.autosave_quit;
     if (ImGui::Checkbox("When I leave a port, and when I close the game at sea", &saves)) play.autosave_ports = play.autosave_quit = saves, changed();
     play_note("In slots 13 to 15 of the game's Load page, one after the other. A save of your own there is left alone.");
+    ImGui::Spacing();
+    help_choices();
     ImGui::Spacing();
     if (ImGui::Button("Play")) close_asked_ = true;
     if (focus_welcome_) ImGui::SetKeyboardFocusHere(-1), focus_welcome_ = false;

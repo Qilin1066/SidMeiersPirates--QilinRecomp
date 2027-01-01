@@ -16,6 +16,7 @@
 #include "cache_seal.hpp"
 #include "clock.hpp"
 #include "comfort.hpp"
+#include "port_desk.hpp"
 #include "d3d9_device.hpp"
 #include "d3d9_one_thread.hpp"
 #include "d3d9_guest.hpp"
@@ -725,7 +726,7 @@ void register_d3d9() {
     set_time_hook(step_asked);
     set_save_hook(comfort::saving);
     set_letter_hook(comfort::letter);
-    set_key_hook(comfort::key);
+    set_key_hook([](uint32_t key, bool shift) { return !comfort::key(key, shift) || desk::key(key, shift); });
     game_picture().set_kept(while_drawing);
 }
 

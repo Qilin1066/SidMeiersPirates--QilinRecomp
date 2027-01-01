@@ -9,13 +9,13 @@
 namespace qilin::host::book {
 
 using ui::leagues;
-// The way there by the compass's eighths, clockwise from the north; the map's y grows to the south.
+// The way there by the compass's eighths, clockwise from the north; the map's y grows to the north (Havana has 184, Cartagena 38).
 constexpr uint32_t way(int32_t x, int32_t y) {
-    const int32_t across = x < 0 ? -x : x, down = y < 0 ? -y : y;
+    const int32_t across = x < 0 ? -x : x, upward = y < 0 ? -y : y;
     // (tan 22.5 degrees is 0.414)
-    const bool sideways = across * 1000 > down * 414, upright = down * 1000 > across * 414;
-    if (sideways && upright) return x > 0 ? (y < 0 ? 1 : 3) : (y > 0 ? 5 : 7);
-    return sideways ? (x > 0 ? 2 : 6) : (y > 0 ? 4 : 0);
+    const bool sideways = across * 1000 > upward * 414, upright = upward * 1000 > across * 414;
+    if (sideways && upright) return x > 0 ? (y > 0 ? 1 : 3) : (y < 0 ? 5 : 7);
+    return sideways ? (x > 0 ? 2 : 6) : (y < 0 ? 4 : 0);
 }
 
 // The least crew a ship sails well with (0x45BA40): `need` is its kind's, a larger number in a class a quarter more.
@@ -38,7 +38,7 @@ constexpr int32_t next_wealth(int32_t wealth) {
 // The service to a crown that its next rank takes (0x40CE7A), less what a governor's own favour adds.
 constexpr int32_t service_for(int32_t rank) { return (rank + 1) * (rank + 1) / 2 + (rank == 9 ? 0 : rank); }
 
-static_assert(leagues(3, -4) == 25 && way(0, -5) == 0 && way(4, -4) == 1 && way(9, 1) == 2 && way(-3, 3) == 5);
+static_assert(leagues(3, -4) == 25 && way(0, 5) == 0 && way(4, 4) == 1 && way(9, 1) == 2 && way(-3, -3) == 5);
 static_assert(next_wealth(0) == 1000 && next_wealth(1000) == 3000 && next_wealth(300000) == 0);
 
 }  // namespace qilin::host::book
