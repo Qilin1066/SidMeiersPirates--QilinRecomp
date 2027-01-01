@@ -58,6 +58,9 @@ public:
     void set_waiting(bool waiting) { waiting_ = waiting; }
     // The phone or tablet saves its battery (power_saving.hpp; looked at every five seconds). Any thread.
     bool saves_power() const { return saves_power_; }
+    // The computer runs on its battery (looked at as often; a phone always does, which is saves_power's). Any thread.
+    bool on_battery() const { return on_battery_; }
+    bool has_battery() const { return has_battery_; }
     void hide();  // the end: gone from the screen at once, while saving goes on. The window's thread.
     // It is too hot to go on as it is (looked at as often). Any thread.
     bool hot() const { return hot_; }
@@ -92,6 +95,9 @@ public:
     // known); none where the window can't be moved (iPadOS, Android).
     std::vector<std::string> screens(int* current) const;
     void request_screen(int index);  // by screens' order, applied by pump(); full screen stays full screen there
+    void request_size(int width, int height) { size_requested_ = uint32_t(width) << 16 | uint32_t(height & 0xFFFF); }  // applied by pump(), in the window's units
+    // The mouse's pointer kept in the window while it has the focus. The window's thread.
+    void hold_pointer(bool on);
     // Full screen at a refresh that is a whole multiple of 60 Hz, where the
     // desktop's isn't and the screen has one at its size. Applied by pump().
     void request_even_refresh(bool on) { even_requested_ = on; }
@@ -141,6 +147,10 @@ private:
     void switch_for_test();
     int switches_for_test_ = 0;
     std::atomic<int> screen_requested_{-1};
+    std::atomic<uint32_t> size_requested_{0};
+    std::atomic<bool> on_battery_{false}, has_battery_{false};
+    bool held_ = false;         // hold_pointer's
+    uint64_t next_battery_ = 0;
     std::atomic<bool> even_requested_{false};
     bool take_full_mode();           // full screen's mode, chosen for the screen the window is on now
     uint32_t mode_screen_ = 0, moved_screen_ = 0;  // (SDL_DisplayID) the screen it was chosen for; the one the window was last seen on

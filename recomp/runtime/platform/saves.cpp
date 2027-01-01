@@ -204,6 +204,49 @@ std::string damage(std::string_view start, uint64_t size) {
         return "it isn't a saved game";
     return size < line + kWorld ? "a part of it is missing" : "";
 }
+Title title(std::string_view start) {
+    if (start.size() < 4 || !damage(start, uint64_t(1) << 40).empty()) return {};
+    uint32_t line = 0;
+    for (size_t k = 0; k < 4; ++k) line |= uint32_t(uint8_t(start[k])) << 8 * k;
+    std::string_view rest = start.substr(4, line);
+    std::array<std::string, 4> part;  // captain, (difficulty), place, date
+    for (size_t k = 0; k < part.size(); ++k) {
+        const size_t cut = k + 1 < part.size() ? rest.find('|') : std::string_view::npos;
+        for (const char each : rest.substr(0, cut)) {
+            // (Code page 1252, whose letters are Latin-1's.)
+            const uint8_t c = uint8_t(each);
+            if (c >= 0xA0) part[k] += char(0xC0 | c >> 6), part[k] += char(0x80 | (c & 0x3F));
+            else if (c >= 0x20 && c < 0x80) part[k] += char(c);
+        }
+        rest = cut == std::string_view::npos ? std::string_view() : rest.substr(cut + 1);
+    }
+    return {std::move(part[0]), std::move(part[2]), std::move(part[3])};
+}
+std::vector<Listed> listed(const fs::path& folder) {
+    std::vector<Listed> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(long_form(folder), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string file = utf8_path(it->path().filename());
+        std::error_code entry;
+        if (!is_save(file) || !it->is_regular_file(entry)) continue;
+        Listed one;
+        one.name = file.substr(0, file.size() - kSaveEnding.size());
+        one.time = unix_time(it->path());
+        const std::tm at = local(one.time);
+        char when[32];
+        if (std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", &at)) one.when = when;
+        std::string start(512, '\0');
+        std::FILE* const f = open_file(it->path(), "rb");
+        start.resize(f ? std::fread(start.data(), 1, start.size(), f) : 0);
+        if (f) std::fclose(f);
+        const uint64_t size = it->file_size(entry);
+        one.damage = !f || entry ? "it can't be read" : damage(start, size);
+        one.title = title(start);
+        out.push_back(std::move(one));
+    }
+    std::ranges::sort(out, [](const Listed& a, const Listed& b) { return a.time != b.time ? a.time > b.time : a.name < b.name; });
+    return out;
+}
 fs::path game_folder(const fs::path& data) { return data / "documents" / "My Games" / "Pirates"; }
 
 bool collect(const fs::path& given, std::vector<File>& files, std::string* error) {

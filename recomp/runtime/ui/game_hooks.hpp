@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "gfx.hpp"
@@ -35,6 +36,7 @@ struct GameHooks {
     std::function<void(bool custom, uint32_t inset_x, uint32_t inset_y)> hud_placement;
     // Pictures a second, the game's own speed unchanged: 0 as the game paces itself, below 0 as many as can be.
     std::function<void(float rate)> frame_rate;
+    std::string computer;  // "Windows 11, <processor>, 16 threads, 32768 MB of memory", for a report
     bool eased_rate = false, eased_size = false;  // lowered for a slow graphics card (card_ease.hpp): the menu says so
     // The samplers' anisotropy, 1 (the game's own) to 16.
     std::function<void(uint32_t most)> anisotropy;

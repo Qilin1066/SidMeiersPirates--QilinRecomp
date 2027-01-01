@@ -114,6 +114,13 @@ std::vector<EarlierSave> earlier_saves(const fs::path& folder_of_data) {
             if (first && c.at - *first <= kOneSaving) continue;
             first = c.at;
             here.push_back({file, name, c.at, local_time(c.at)});
+            if (std::FILE* const f = open_file(c.file, "rb")) {
+                std::string start(512, '\0');
+                start.resize(std::fread(start.data(), 1, start.size(), f));
+                std::fclose(f);
+                const saves::Title title = saves::title(start);
+                here.back().where = title.place + (title.place.empty() || title.date.empty() ? "" : ", ") + title.date;
+            }
         }
         found.insert(found.end(), here.rbegin(), here.rend());
     }

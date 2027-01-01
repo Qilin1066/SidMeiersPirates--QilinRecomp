@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include "game_hooks.hpp"
 #include "game_input.hpp"
 #include "input.hpp"
+#include "saves.hpp"
 #include "settings.hpp"
 #include "touch_controls.hpp"
 
@@ -44,6 +46,9 @@ class Input;
 }  // namespace qilin::platform
 
 namespace qilin::ui {
+
+// The language of everything shown, for a message before there is a menu: Settings::menu_language.
+void choose_language(uint32_t setting);
 
 class Menu {
 public:
@@ -99,7 +104,9 @@ public:
     void card_back(bool another);
     void card_changed();  // (nothing failed: the window went to a screen another card shows)
     // A line shown bottom left for a few seconds (where the hint goes).
-    void banner(std::string text);
+    // Several wait for one another, each there for as long as it takes to read while the menu is shut; a later one
+    // `about` the same thing takes the earlier's place.
+    void banner(std::string text, std::string_view about = {});
     // For the preview's pictures of the pages: the page to open at, how far
     // down it is scrolled (0 to 1), and the screen's scale to lay it out for
     // in place of the window's own (0: that).
@@ -130,7 +137,7 @@ private:
     bool earlier_listed_ = false;
     void about_section();
     std::string pause_why_;  // why the menu opened by itself, on its top line
-    std::string about_note_;
+    std::string about_note_, saves_note_, sets_note_;
     bool told_unread_ = false;
     // A button that asks first, in a popup saying `what`: true when it's confirmed.
     bool confirmed_button(const char* label, const char* what, const char* yes);
@@ -185,6 +192,34 @@ private:
     uint64_t try_b_from_ = 0;       // since when B is held in it (0: it isn't)
     uint64_t used_at_ = 0, drawn_at_ = 0;  // wants_frame: when the menu was last used, and drawn
     uint64_t pad_quiet_from_ = 0;   // when pad_quiet_ began (0: it's off)
+    // menu_own.inc:
+    // The option just drawn stands for these settings: where they aren't at their defaults it is marked at the left,
+    // and Delete, a controller's Y or a right-click puts them back. An option of several parts: part() after each.
+    template <class... T>
+    void resets(T platform::Settings::*... of);
+    static const platform::Settings& usual();  // every setting at its default
+    bool wants_reset() const;
+    void part() { part_ |= wants_reset(); }
+    void mark_changed() const;
+    void reset_help();
+    void take(platform::Settings to);  // all settings at once; what is the window's and the file's stays
+    void sets_section();
+    void window_size();
+    void overlay_options();
+    void screenshot_options();
+    void saves_list();
+    void open_folder(const std::filesystem::path& folder);
+    bool screenshot_pressed(const SDL_Event& e) const;
+    void controller_news(const SDL_Event& e);
+    bool part_ = false;     // one part of the option was asked back
+    bool seeing_ = false;   // a slider of the picture's look is held: the menu lets the picture through
+    bool was_seeing_ = false;
+    std::optional<platform::Settings> before_;  // as the menu was opened
+    std::string before_text_;
+    std::vector<std::string> sets_;             // when each of the player's own was kept; empty: it isn't there
+    std::vector<platform::saves::Listed> saves_;
+    std::vector<std::string> sound_devices_;
+    std::vector<uint32_t> low_pads_;            // the controllers whose low battery was told
     void display_page();
     void aspect_combo();
     bool waits(bool connected);   // greys what follows out where the game isn't connected to it; gives `connected` back
@@ -287,8 +322,12 @@ private:
     std::string last_screenshot_;     // its file's name
     std::string screenshot_note_;     // what became of it, for the page
     float preview_scroll_ = -1, screen_scale_ = 0;  // preview_view's
-    std::string banner_;
-    uint64_t banner_until_ = 0;
+    struct Notice {
+        std::string text, about;
+        uint64_t left = 0;  // milliseconds it is still to be seen
+    };
+    std::vector<Notice> notices_;  // the first is shown
+    uint64_t notice_seen_ = 0;     // when its time was last taken off; 0: it isn't on the screen
 };
 
 }  // namespace qilin::ui

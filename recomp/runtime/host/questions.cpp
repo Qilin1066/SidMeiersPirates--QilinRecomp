@@ -5,8 +5,10 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #include "log.hpp"
+#include "ui/menu_text.hpp"
 
 namespace qilin::host::questions {
 namespace {
@@ -48,7 +50,18 @@ bool ask(const SDL_MessageBoxData& box, int* pressed) {
             return true;
         }
     }
-    return SDL_ShowMessageBox(&box, pressed);
+    // In the player's language. (Not by text::say, whose lock a stop may come under.)
+    const auto words = [](const char* english) {
+        return text::translate(text::g_language.load(std::memory_order_relaxed), english ? english : "");
+    };
+    SDL_MessageBoxData shown = box;
+    const std::string message = words(box.message);
+    std::vector<std::string> labels;
+    std::vector<SDL_MessageBoxButtonData> buttons(box.buttons, box.buttons + box.numbuttons);
+    for (const SDL_MessageBoxButtonData& b : buttons) labels.push_back(words(b.text));
+    for (size_t k = 0; k < buttons.size(); ++k) buttons[k].text = labels[k].c_str();
+    shown.message = message.c_str(), shown.buttons = buttons.data();
+    return SDL_ShowMessageBox(&shown, pressed);
 }
 
 void tell(bool error, const std::string& title, const std::string& text) {

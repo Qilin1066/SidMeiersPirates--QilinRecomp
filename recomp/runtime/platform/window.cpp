@@ -511,6 +511,11 @@ bool Window::move_to_screen(int index) {
     return ok;  // (Wayland places windows itself: refused there)
 }
 #endif
+void Window::hold_pointer(bool on) {
+    if (hidden_ || held_ == on) return;
+    held_ = on;
+    if (!SDL_SetWindowMouseGrab(window_, on)) qilin::log_out("qilin_run: the system doesn't keep the pointer in the window (SDL: %s)\n", SDL_GetError());
+}
 void Window::request_screen(int index) { screen_requested_ = index; }
 
 void Window::request_fullscreen(bool on) {
@@ -585,6 +590,11 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         qilin::log_out("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
     if (const int to = screen_requested_.exchange(-1); to >= 0 && !move_to_screen(to))
         qilin::log_out("qilin_run: the system didn't move the window to the other screen (SDL: %s)\n", SDL_GetError());
+    if (const uint32_t to = size_requested_.exchange(0); to && !fullscreen()) {
+        if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window_);
+        if (!SDL_SetWindowSize(window_, int(to >> 16), int(to & 0xFFFF)))
+            qilin::log_out("qilin_run: the system didn't change the window's size (SDL: %s)\n", SDL_GetError());
+    }
     // Full screen taken to another screen (the system's own keys do that): the
     // mode chosen was the first one's, and its refresh rate went along. Looked
     // at again once the window has stayed there for half a second.
@@ -656,6 +666,13 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         next_look = now + 5000;
         if (const bool was = hot_, hot = hot_after(was, thermal_status()); hot != was) hot_ = hot;
         saves_power_ = platform::saves_power();
+    }
+#else
+    if (const uint64_t now = SDL_GetTicks(); now >= next_battery_) {
+        next_battery_ = now + 5000;
+        const SDL_PowerState power = SDL_GetPowerInfo(nullptr, nullptr);
+        on_battery_ = power == SDL_POWERSTATE_ON_BATTERY;
+        has_battery_ = power == SDL_POWERSTATE_ON_BATTERY || power == SDL_POWERSTATE_CHARGING || power == SDL_POWERSTATE_CHARGED;
     }
 #endif
     // (SDL hides it only over this window.)

@@ -175,6 +175,11 @@ int main() {
             fs::last_write_time(file, now - std::chrono::minutes(minutes_ago));
         };
         CHECK(!history.empty() && saves::history_of(data, root / "elsewhere").empty());
+        // What the game writes first in a save: the captain, the place and the date, in its code page.
+        const std::string heading = "Ren\xE9|(Apprentice)|in St. Kitts|1 January, 1660";
+        const saves::Title title = saves::title(std::string(1, char(heading.size())) + std::string(3, '\0') + heading + "more");
+        CHECK(title.captain == "Ren\xC3\xA9" && title.place == "in St. Kitts" && title.date == "1 January, 1660");
+        CHECK(saves::title("").captain.empty() && saves::title(std::string(512, 'x')).captain.empty());
         put(save, "now", 1);
         put(history / "1.bin", "older", 60), put(history / "2.bin", "oldest", 300);
         const auto list = earlier_saves(data);

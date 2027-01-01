@@ -51,6 +51,16 @@ std::expected<fs::path, std::string> find_executable(const fs::path& given) {
     if (!fs::exists(p, ec)) return std::unexpected("no such file or folder: " + utf8_path(given));
     if (!fs::is_directory(p, ec)) return p;
     auto found = find_in_folder(p, game::kExecutable);
+    if (found && found->empty()) {
+        std::vector<fs::path> below;
+        for (fs::directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code entry;
+            if (!it->is_directory(entry)) continue;
+            if (const auto in = find_in_folder(it->path(), game::kExecutable); in && !in->empty()) below.push_back(*in);
+        }
+        if (below.size() == 1) return below[0];
+        if (below.size() > 1) return std::unexpected(utf8_path(p) + " holds more than one folder with " + std::string(game::kExecutable));
+    }
     if (found && found->empty()) return std::unexpected(utf8_path(p) + " doesn't hold " + std::string(game::kExecutable));
     return found;
 }

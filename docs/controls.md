@@ -45,8 +45,11 @@ A touch on one of the controls on the screen is never also a click, and one that
 | F1 | opens and closes the settings menu; the game stands still and silent under it |
 | F3 | the performance overlay |
 | F11, Alt+Enter | full screen |
+| F12 | a screenshot |
 
 These don't reach the game. F11 is the game's Quest Log: Shift+F11 is given to the game as F11, and so are Shift+F1, F3, F9 and F12.
+
+In the menu, Ctrl+Page Up and Ctrl+Page Down turn its pages, as a controller's shoulder buttons do. An option that isn't at its default has a yellow bar at its left; Delete, the controller's Y or a right-click on it puts it back.
 
 ## Typing a name
 

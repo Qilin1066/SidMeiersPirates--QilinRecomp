@@ -69,7 +69,7 @@ struct Shell {
     uint32_t series_left = 0, series_taken = 0;
     clock::Clock::time_point began{}, updated{};
     uint32_t width = 640, height = 480;  // the game's own picture
-    bool pumping = false, in_menu = false, focused = true;
+    bool pumping = false, in_menu = false, focused = true, asking = false;  // asking: a message box is up
     // The end asked for: the game is told once, and has until then to end by itself.
     bool quitting = false;
     Steady::time_point quit_by{};
@@ -86,7 +86,8 @@ struct Shell {
     float rate = 0;                   // frame_rate's: 0 the game's own, below 0 unlimited
     uint32_t seen_w = 0, seen_h = 0;  // the window as the settings were last applied to it
     float seen_refresh = 0;
-    bool saving = false;
+    bool saving = false, resting = false;  // on the battery, too hot; behind another window (Settings::rest_away)
+    double target = 0;                     // the pictures a second asked for, as ease_card last saw it
     ui::CardEase ease;
     ui::EarlyWait early;
     Steady::time_point turn_began{};     // when the last frame had been shown
@@ -173,6 +174,8 @@ void apply_settings() {
     g->hooks.eased_rate = g->ease.sixty() && s.frame_rate == platform::Settings::FrameRate::Display && !g->saving;
     g->hooks.eased_size = g->ease.less() && !s.resolution;
     if (g->hooks.eased_rate) eased.frame_rate = platform::Settings::FrameRate::Sixty;
+    if (g->resting && (s.frame_rate != platform::Settings::FrameRate::Limit || s.frame_rate_limit > 30))
+        eased.frame_rate = platform::Settings::FrameRate::Limit, eased.frame_rate_limit = 30;
     if (g->hooks.eased_size) {
         uint32_t x = 1, y = 1;
         platform::resolution_scale(s, 4.0f / 3.0f, lines, &x, &y, g->hooks.height);
@@ -187,7 +190,7 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     const double card = frame.card_ms + p.card_ms(), spent = card - std::exchange(g->card_ms, card);
     const double showing = p.card_ms() - std::exchange(g->showing_ms, p.card_ms());
     if (spent >= 0) g->early.turn(g->turn_ms, spent);
-    if (g->options.hidden || spent < 0) return;
+    if (g->options.hidden || spent < 0 || g->resting) return;
     using Rate = platform::Settings::FrameRate;
     const platform::Settings& s = g->settings;
     const double refresh = g->seen_refresh > 0 ? double(g->seen_refresh) : 60;
@@ -197,6 +200,7 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     if (s.vsync) asked.target = std::min(asked.target, refresh);
     asked.wish = asked.target;
     if (g->saving || (g->ease.sixty() && s.frame_rate == Rate::Display)) asked.target = std::min(asked.target, 60.0);
+    g->target = asked.target;
     asked.rate = s.frame_rate == Rate::Display && !g->saving;
     asked.size = !s.resolution;
     asked.lines = p.resolution_scale_y();
@@ -219,10 +223,11 @@ void follow_window() {
     if (!g->window || !g->presenter) return;
     uint32_t w = 0, h = 0;
     g->window->pixel_size(&w, &h);
-    const bool saving = g->window->saves_power() || g->window->hot();
-    if (w == g->seen_w && h == g->seen_h && saving == g->saving && g->window->refresh_rate() == g->seen_refresh) return;
+    const bool saving = g->window->saves_power() || g->window->hot() || (g->settings.spare_battery && g->window->on_battery());
+    const bool resting = g->settings.rest_away && !g->focused && has_player();
+    if (w == g->seen_w && h == g->seen_h && saving == g->saving && resting == g->resting && g->window->refresh_rate() == g->seen_refresh) return;
     if (g->saving && !saving) g->ease.restart();  // (cooled down, or charged: it may manage again)
-    g->saving = saving;
+    g->saving = saving, g->resting = resting;
     apply_settings();
 }
 
@@ -291,6 +296,7 @@ void follow_cursor() {
     if (g->presenter && SDL_GetWindowSize(g->window->sdl(), &w, &h) && w > 0 && h > 0)
         scale = std::clamp(
             uint32_t(std::lround(double(g->presenter->shown(uint32_t(w), uint32_t(h)).height) / g->height)), 1u, 8u);
+    if (wanted->frames.size()) scale *= std::clamp(g->settings.pointer_size, 1u, 4u);
     if (g->cursor_set && wanted == g->shown_cursor && scale == g->cursor_scale) return;
     SDL_Cursor* const made = make_cursor(*wanted, scale);
     if (!made) {
@@ -657,6 +663,7 @@ void pump() {
                 g->game.set_picture(
                     {float(at.x), float(at.y), float(at.width), float(at.height), float(g->width), float(g->height)});
         }
+        g->window->hold_pointer(g->settings.hold_pointer && !g->in_menu && !g->asking);
         hear_phone();
         if (has_player()) follow_name();
     }
@@ -728,7 +735,10 @@ uint32_t message_box(const std::string& title, const std::string& text, uint32_t
     {
         const Pause pause;
         g->game.let_go();
+        g->window->hold_pointer(false);
+        g->asking = true;
         if (!questions::ask(box, &pressed) || pressed < 0) pressed = refuse;
+        g->asking = false;
     }
     return uint32_t(pressed);
 }
@@ -740,6 +750,7 @@ void menu_loop(gfx::Presenter& p) {
     g->in_menu = true;
     platform::phone::say(platform::phone::Say::Menu, 1);
     g->window->want_cursor(true);
+    g->window->hold_pointer(false);
     g->window->set_waiting(true);
     g->game.let_go();
     while (g->menu->open() && !g->quitting && !p.lost()) {
@@ -821,6 +832,7 @@ bool start_shell(const ShellOptions& options, std::string* why) {
     std::string changed;
     for (const std::string& line : platform::changed_settings(g->settings)) changed += line + "; ";
     kept_report::fact(kept_report::Fact::Settings, "settings: " + (changed.empty() ? "the defaults" : changed));
+    g->hooks.computer = computer_line();
     g->began = clock::now();
     if (!g->hooks.frame_rate) g->hooks.frame_rate = [](float rate) { g->rate = rate, g->next_frame = {}; };
 
@@ -930,10 +942,17 @@ void show_picture(gfx::Presenter& p, const gfx::Frame& frame) {
                                    : r == Rate::Display ? "the display's"
                                    : r == Rate::Limit   ? "your own"
                                                         : "unlimited";
-        g->menu->frame_shown(
-            std::chrono::duration<double, std::milli>(now - g->last_shown).count(),
-            {strf("target: %s  (display %.0f Hz)", target, double(g->window->refresh_rate())),
-             strf("the game draws %ux%u, vsync %s", frame.width, frame.height, g->settings.vsync ? "on" : "off")});
+        std::vector<std::string> lines{
+            strf("target: %s  (display %.0f Hz)", target, double(g->window->refresh_rate())),
+            strf("the game draws %ux%u, vsync %s", frame.width, frame.height, g->settings.vsync ? "on" : "off")};
+        // What was lowered and why, and what a player could do about a rate that is missed.
+        if (g->resting) lines.push_back("30 at most: another window is in front");
+        else if (g->saving) lines.push_back(g->window->hot() ? "60 at most: the device is too hot" : "60 at most: the battery is spared");
+        else if (g->hooks.eased_rate) lines.push_back("60 at most: the graphics card is too slow for more");
+        if (g->hooks.eased_size) lines.push_back("a lower resolution: the graphics card is too slow for the window's");
+        else if (const auto& s = g->ease.judged(); g->target > 0 && s.ms > 0 && double(s.pictures) * 1000 < 0.9 * g->target * s.ms && s.card_ms > 0.85 * s.ms)
+            lines.push_back("The graphics card is the limit: a lower render resolution helps");
+        g->menu->frame_shown(std::chrono::duration<double, std::milli>(now - g->last_shown).count(), std::move(lines));
     }
     g->last_shown = now;
 }

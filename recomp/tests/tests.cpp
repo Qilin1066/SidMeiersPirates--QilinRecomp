@@ -478,6 +478,17 @@ void test_game_file() {
         CHECK(beside && read_module_file(*beside).has_value());
         CHECK(!find_in_folder(found->parent_path(), "mss32.dll").value_or(fs::path()).has_filename());
     }
+    {  // (the folder around the game's, as long as it is the only one there)
+        const auto install = [&](const char* name) {
+            fs::create_directories(dir / "around" / name, ec);
+            put(dir / "around" / name / "Pirates!.exe", image);
+        };
+        install("one");
+        const auto one = find_executable(dir / "around");
+        CHECK(one && one->parent_path().filename() == "one");
+        install("two");
+        CHECK(!find_executable(dir / "around"));
+    }
     CHECK(!find_executable(dir / "missing") && !find_executable(dir / "empty") && !read_module_file(dir / "zero.exe"));
     fs::remove_all(dir, ec);
 }

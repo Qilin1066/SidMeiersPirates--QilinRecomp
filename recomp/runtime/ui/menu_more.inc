@@ -9,7 +9,7 @@ void Menu::mute(bool off) {
     s_.muted = off;
     changed();
     save();
-    banner(off ? "Sound off" : "Sound on");
+    banner(off ? "Sound off" : "Sound on", "sound");
 }
 
 // The player's own key or button for it, in play (with the menu up they are the menu's).

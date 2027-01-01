@@ -18,6 +18,7 @@ std::unique_ptr<Window> Window::create(const std::string&, uint32_t, uint32_t, b
 Window::~Window() = default;
 void Window::pixel_size(uint32_t* width, uint32_t* height) const { *width = 1280, *height = 720; }
 float Window::refresh_rate() const { return 60.0f; }
+float Window::screen_aspect() const { return 1.6f; }
 bool Window::has_focus() const { return false; }
 bool Window::fullscreen_keys(const SDL_Event&) { return false; }
 std::vector<std::string> Window::screens(int* current) const { return *current = 0, std::vector<std::string>{"Dell Inc. AW3423DWF (DisplayPort)", "LG TV"}; }
@@ -244,6 +245,8 @@ struct MenuLayoutTest {
         settings.look = platform::Settings::Look::Crt, settings.hud_placement = platform::Settings::HudPlacement::Custom;
         settings.frame_rate = platform::Settings::FrameRate::Limit, settings.resolution = 4;
         settings.graphics_card = "AMD Radeon RX 7900 XT";
+        settings.performance_overlay = settings.spare_battery = settings.rest_away = true;
+        settings.screenshot_button = settings.mute_button = "misc1";
         renderer.all_refused = true;
         page("Display, all chosen and refused", {});
         page("Display, the colours", press_on(1, "Colours"));
@@ -260,6 +263,8 @@ struct MenuLayoutTest {
         menu.earlier_ = {{"SAVE0", "Barbie", 1, "2026-12-24 18:03"}, {"SAVE1", "", 2, "2026-12-23 21:15"}}, menu.earlier_listed_ = true;
         menu.restore_ = menu.earlier_[0];
         menu.about_note_ = "This can't be kept for the next start: the data folder can't be written to.";
+        menu.saves_ = {{"Port Royal", {"Anne Bonny", "near San Juan", "23 January, 1660"}, 2, "2026-12-24 18:03", ""}, {"SAVE2", {}, 1, "2026-12-23 21:15", "a part of it is missing"}};
+        menu.sets_ = {"2026-12-24 18:03", "", "2026-12-23 21:15"};
         settings.sound_device = "Speakers (Realtek High Definition Audio)", settings.balance = -40;
         page("Game, with saves", {});
         page("Game, back to the defaults", press_on(2, "This page back to the defaults"));

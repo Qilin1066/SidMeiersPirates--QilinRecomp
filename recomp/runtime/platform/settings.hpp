@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,7 +49,7 @@ constexpr PadMap default_pad_map() {
     return m;
 }
 // Keys the program takes before the game sees them: F1 (the menu), F3 (the
-// frame times), F9 (a capture), F11 (full screen); and Escape, which the game
+// frame times), F9 (a capture), F11 (full screen), F12 (a screenshot); and Escape, which the game
 // and the menu both need. None of them can be the mute's key. A controller's
 // control may press any of them: that goes to the game alone.
 bool key_reserved(const std::string& sdl_key_name);
@@ -116,6 +117,13 @@ struct Settings {
     // The frame rate counter, top left (F3 switches it): frames a second, the
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
+    // Which corner of the picture it is in, and whether it is the frames a second alone.
+    enum class Corner : uint8_t { TopLeft, TopRight, BottomLeft, BottomRight } overlay_corner = Corner::TopLeft;
+    bool overlay_short = false;
+    bool menu_contrast = false;        // the settings menu, the notices and the counter in black, white and yellow, with nothing showing through
+    uint32_t pointer_size = 1;         // the game's pointer, this many times as large as the picture has it, 1-4
+    bool spare_battery = false;        // 60 pictures a second at most while the computer runs on its battery
+    bool rest_away = false;            // and 30 while another window has the focus
     uint32_t menu_size = 100;          // the settings menu's text and all, 75-200 percent (as far as the window has room)
     uint32_t menu_language = 0;        // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
     // The graphics card that draws, by the name the settings menu lists it
@@ -149,6 +157,8 @@ struct Settings {
     // How fast the sticks answer, 50-200 percent (100: as they are); a full
     // push stays a full push (input.hpp, stick_response).
     uint32_t stick_sensitivity = 100;
+    bool hold_pointer = false;         // the mouse's pointer stays in the window while the game plays
+    std::string screenshot_button;     // a controller's button for a screenshot, by mute_button.hpp's names; empty: none
     uint32_t pointer_speed = 100;      // how fast a stick moves the mouse's pointer, 10-400 percent
     // What each of the controller's controls presses in the game: SDL's key names ("Keypad 8", "Space"), or the
     // mouse's ("Mouse left", "Wheel up", "Pointer left": game_input.hpp). Two may press the same.
@@ -192,6 +202,8 @@ struct Settings {
     // section of its own), by their section's name: written back as they
     // were, in their section, so saving here doesn't drop them.
     std::vector<std::pair<std::string, std::string>> unknown;
+    // What was found wrong with the file as it was read, for the player; empty: nothing.
+    std::string trouble;
     // The file is there but couldn't be read (a cloud copy not downloaded,
     // held by another program, no permission): these are the defaults, and
     // save_settings won't write them over the player's own.
@@ -200,6 +212,7 @@ struct Settings {
     // "vsync = of"; a line that isn't a setting): load_settings keeps the
     // file as it was beside it, as pirates.ini.bak, so a hand edit isn't lost.
     bool dropped_lines = false;
+    uint32_t dropped = 0;  // how many
 };
 
 // How many times smaller FSR 3 draws the scene in each mode (1 off and native).
@@ -220,6 +233,7 @@ void default_keys(Settings& s);  // what the controls press and the controllers'
 void default_controls(Settings& s);
 void default_display(Settings& s);
 void default_game(Settings& s);
+void default_all(Settings& s);  // all three
 
 // pirates.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);
@@ -233,6 +247,16 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s);
 // The settings that aren't at their defaults, "name = value" each, for a log
 // or a report: without the names of the player's own devices.
 std::vector<std::string> changed_settings(const Settings& s);
+// The player's own sets of settings, 1 to kSettingsSets, each a file like pirates.ini in `folder`/settings-sets:
+// for a television, say, a battery or another screen. keep_set writes one; kept_set reads it, nothing where there is
+// none or it is damaged. What belongs to the computer and not to a way of playing stays as it is in `now`: the
+// graphics card, the sound device, the menu's language and full screen.
+inline constexpr uint32_t kSettingsSets = 3;
+std::filesystem::path set_file(const std::filesystem::path& folder, uint32_t set);
+bool keep_set(const std::filesystem::path& folder, uint32_t set, const Settings& s);
+std::optional<Settings> kept_set(const std::filesystem::path& folder, uint32_t set, const Settings& now);
+// The menu's language as the file has it, for a message before the settings are loaded; nothing is changed or logged.
+uint32_t menu_language_of(const std::filesystem::path& folder);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 // The game's data folder (the settings, saves, the pipeline cache): the
 // platform's per-user data directory, under qilin/pirates.

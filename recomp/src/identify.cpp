@@ -1,5 +1,6 @@
 #include "identify.hpp"
 
+#include <algorithm>
 #include <format>
 
 #include "game.hpp"
@@ -31,6 +32,8 @@ Identity identify(const fs::path& input, std::string_view want) {
     const auto executable = find_executable(input);
     if (!executable) {
         std::error_code ec;
+        if (fs::is_directory(input, ec) && executable.error().find("more than one") != std::string::npos)
+            return unreadable(std::format("There is more than one {} there. Choose the folder of the one to play.", game::kExecutable));
         if (fs::is_directory(input, ec))
             return unreadable(std::format("This folder doesn't hold {}. Choose the folder the game is installed in.", game::kExecutable));
         return unreadable(std::format("Can't read the game: {}.", executable.error()));
@@ -47,6 +50,27 @@ Identity identify(const fs::path& input, std::string_view want) {
     if (!build) {
         id.title = utf8_path(executable->filename());
         id.version = std::format("{:08X}", image->timestamp);
+        // What the player has instead, where its file says so.
+        const auto has = [&](std::string_view name) {
+            return std::ranges::any_of(image->sections, [&](const Section& s) { return s.name.starts_with(name); });
+        };
+        const auto lower = [](std::string s) {
+            for (char& c : s)
+                if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+            return s;
+        };
+        if (lower(id.title) != lower(std::string(game::kExecutable))) {
+            id.message = std::format("{} isn't the game's program. Choose {}, or the folder the game is installed in. An installer has to be run first.",
+                                     id.title, game::kExecutable);
+            return id;
+        }
+        if (has(".bind") || has("stxt")) {
+            id.message = has(".bind") ? std::format("This is the Steam release, whose program is locked and can't be read. Needed: {}. Its SHA-256 is {}.",
+                                                    game::kBuilds[0].title, hash)
+                                      : std::format("This is a disc release, whose program is locked and can't be read. Needed: {}. Its SHA-256 is {}.",
+                                                    game::kBuilds[0].title, hash);
+            return id;
+        }
         id.message = std::format("This is another release of the game, or a changed {}. Needed: {}. Its SHA-256 is {}.",
                                  game::kExecutable, game::kBuilds[0].title, hash);
         return id;

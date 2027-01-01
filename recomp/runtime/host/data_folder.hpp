@@ -16,6 +16,9 @@ void tell_player(const std::string& text, bool box);
 // goes.
 bool claim_data_folder(const std::filesystem::path& data, bool box);
 
+// Saving will soon fail for want of room on the data folder's disk: a line for the menu's banner; "": there is enough.
+std::string little_space(const std::filesystem::path& data);
+
 // With the folder claimed and before the game runs: an earlier save asked for in the settings menu put back, and the
 // saves copied into save-backups if they have changed.
 void look_after_saves(const std::filesystem::path& data, bool box);

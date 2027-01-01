@@ -26,6 +26,20 @@ bool is_save(std::string_view file_name);
 // The game reads whatever is there: a file cut short loads with the rest of the world as it was before, and one of
 // something else stops it.
 std::string damage(std::string_view start, uint64_t size);
+// What the game itself wrote at a save's beginning (its first 512 bytes), for its list, in UTF-8. Empty: nothing readable.
+struct Title {
+    std::string captain, place, date;  // "Anne Bonny", "in St. Kitts", "1 January, 1660"
+};
+Title title(std::string_view start);
+// The saves in a game folder for the player to look at: the last played first.
+struct Listed {
+    std::string name;
+    Title title;
+    int64_t time = 0;
+    std::string when;    // that, "2026-12-22 14:25" in the player's time
+    std::string damage;  // "": whole
+};
+std::vector<Listed> listed(const std::filesystem::path& folder);
 std::filesystem::path game_folder(const std::filesystem::path& data);  // documents/My Games/Pirates
 
 struct File {

@@ -41,6 +41,7 @@
 #include "start_up.hpp"
 #include "threads.hpp"
 #include "trouble.hpp"
+#include "ui/menu.hpp"
 #include "winhost.hpp"
 
 using namespace qilin;
@@ -202,6 +203,7 @@ int start(const Options& o) {
     const std::filesystem::path data = o.data ? native_path(o.data) : platform::default_data_folder();
     if (o.saves.what != host::SavesCommand::What::None)
         return host::run_saves_command(o.saves, data, o.game ? native_path(o.game) : std::filesystem::path());
+    if (seen) ui::choose_language(platform::menu_language_of(data));  // (for what is said before there is a menu)
     const auto program = find_executable(native_path(o.game));
     if (!program) {
         host::tell_player(program.error(), seen);
@@ -218,6 +220,7 @@ int start(const Options& o) {
     if (!host::claim_data_folder(data, seen)) return 3;
     host::ShellOptions shell;
     shell.banner = host::watch_for_stops(data, seen);
+    if (shell.banner.empty() && seen) shell.banner = host::little_space(data);
     if (window) host::begin_start(data);
 #if defined(QILIN_D3D9)
     gfx::load_driver_ahead();  // while the rest of this and the window are made

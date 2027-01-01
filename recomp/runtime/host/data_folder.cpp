@@ -109,6 +109,14 @@ bool claim_data_folder(const fs::path& data, bool box) {
     return true;
 }
 
+std::string little_space(const fs::path& data) {
+    constexpr uint64_t kMega = 1024 * 1024;
+    std::error_code ec;
+    const auto space = fs::space(data, ec);
+    if (ec || space.available >= 50 * kMega) return {};
+    return "Only " + std::to_string(space.available / kMega) + " MB are free on the disk your saves are on: free some, or saving may fail.";
+}
+
 void look_after_saves(const fs::path& data, bool box) {
     (void)platform::put_earlier_back(data);
     std::vector<saves::File> files;

@@ -211,7 +211,7 @@ std::string texts_of(const std::filesystem::path& folder) {
     std::error_code ec;
     for (const auto& each : std::filesystem::recursive_directory_iterator(folder, ec)) {
         const std::string name = each.path().filename().string();
-        if ((!name.ends_with(".cpp") && !name.ends_with(".hpp") && name != "menu_more.inc" && name != "name_keys.inc") || name == "menu_text.hpp") continue;
+        if ((!name.ends_with(".cpp") && !name.ends_with(".hpp") && name != "menu_more.inc" && name != "menu_own.inc" && name != "name_keys.inc") || name == "menu_text.hpp") continue;
         for (const Literal& literal : literals(source(each.path()))) all += with_places(literal.text) + "\n";
     }
     return all;
@@ -221,7 +221,7 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     // What of the menus' texts nobody reads on screen: files' names, ImGui's names, a report's text (it
     // stays English).
     const std::set<std::string_view> unseen = {
-        "file://", "file:///", "%d ms", "screenshots", "pages", "page", "QILIN_TEXT_SCALE", "keys", "key", "SMAA", "FSR 1", "FSR 3",
+        "sound", "screenshot", "textures", " Hz)", "file://", "file:///", "%d ms", "screenshots", "pages", "page", "QILIN_TEXT_SCALE", "keys", "key", "SMAA", "FSR 1", "FSR 3",
         "Deutsch", "Franxc3xa7ais", "Espaxc3xb1ol", "Italiano", "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ",
         " Hz\nSettings not at their defaults:\n",
         "LT", "RT", "BACK", "START", "Sid Meier's Pirates!", "KeyMap.ini", "add", "Escape", "LB", "RB", " QilinRecomp ",
@@ -229,7 +229,7 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     std::string all = texts_of(folder);
     for (const std::filesystem::path& other : others) all += texts_of(other);
     std::size_t shown = 0;
-    for (const char* name : {"menu.cpp", "menu_more.inc", "name_keys.inc"}) {
+    for (const char* name : {"menu.cpp", "menu_more.inc", "menu_own.inc", "name_keys.inc"}) {
         if (!std::filesystem::exists(folder / name)) continue;
         for (const Literal& each : literals(source(folder / name))) {
             const std::string_view before = each.before;

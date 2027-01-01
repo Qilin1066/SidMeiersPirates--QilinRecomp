@@ -273,6 +273,29 @@ int main() {
         CHECK(parse_settings("[game]\nlanguage = klingon\n", warnings).language == 0 && warnings.size() == 1);
         CHECK(settings_text(b) == settings_text(s));
     }
+    // The player's own sets: what was kept comes back, but for what belongs to the computer; a damaged one doesn't.
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / ("qilin-pirates-settings-sets-" + std::to_string(std::random_device{}()));
+        Settings s = default_settings();
+        s.overlay_corner = Settings::Corner::BottomRight, s.overlay_short = s.menu_contrast = s.spare_battery = s.rest_away = s.hold_pointer = true;
+        s.pointer_size = 3, s.screenshot_button = "paddle2", s.sound_device = "Television", s.graphics_card = "Old card", s.fullscreen = true;
+        CHECK(!kept_set(base, 1, s) && keep_set(base, 1, s) && !kept_set(base, 2, s));
+        Settings now = default_settings();
+        now.sound_device = "Headset", now.menu_language = 2;
+        const auto back = kept_set(base, 1, now);
+        CHECK(back && back->sound_device == "Headset" && back->graphics_card.empty() && back->menu_language == 2 && back->fullscreen == now.fullscreen);
+        now.overlay_corner = s.overlay_corner, now.overlay_short = now.menu_contrast = now.spare_battery = now.rest_away = now.hold_pointer = true;
+        now.pointer_size = 3, now.screenshot_button = "paddle2";
+        CHECK(back && settings_text(*back) == settings_text(now));
+        default_all(now);
+        now.menu_language = 0;
+        CHECK(settings_text(now) == settings_text(default_settings()));
+        std::ofstream(set_file(base, 1), std::ios::binary | std::ios::trunc) << std::string(200, '\0');
+        CHECK(!kept_set(base, 1, now));
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
     // Lines that can't be read: each named, each left at its default, the rest still read.
     {
         std::vector<std::string> warnings;

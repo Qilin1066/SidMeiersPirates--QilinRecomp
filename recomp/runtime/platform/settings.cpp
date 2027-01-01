@@ -223,6 +223,7 @@ const char* on(bool b) { return b ? "on" : "off"; }
 // colour_aid's values, in Settings::ColourAid's order.
 constexpr std::string_view kColourAids[] = {"off", "protanopia", "deuteranopia", "tritanopia"};
 // touch_controls' values, in Settings::Touch's order.
+constexpr std::string_view kCorners[] = {"top_left", "top_right", "bottom_left", "bottom_right"};  // overlay_corner's
 constexpr std::string_view kTouch[] = {"auto", "always", "off"};
 // name_keyboard's, in Settings::NameKeyboard's order.
 constexpr std::string_view kNameKeyboards[] = {"automatic", "always", "never"};
@@ -291,7 +292,7 @@ const char* pad_input_name(Control input) {
 }
 bool key_reserved(const std::string& name) {
     return same_key(name, "Escape") || same_key(name, "F1") || same_key(name, "F3") || same_key(name, "F9") ||
-           same_key(name, "F11");
+           same_key(name, "F11") || same_key(name, "F12");
 }
 
 void default_keys(Settings& s) {
@@ -307,6 +308,8 @@ void default_controls(Settings& s) {
     s.stick_deadzone = d.stick_deadzone;
     s.stick_sensitivity = d.stick_sensitivity;
     s.pointer_speed = d.pointer_speed;
+    s.hold_pointer = d.hold_pointer;
+    s.pointer_size = d.pointer_size;
     s.name_keyboard = d.name_keyboard;
     s.touch = d.touch;
     s.touch_size = d.touch_size;
@@ -343,6 +346,13 @@ void default_display(Settings& s) {
     s.menu_size = d.menu_size;
     s.low_latency = d.low_latency;
     s.performance_overlay = d.performance_overlay;
+    s.overlay_corner = d.overlay_corner;
+    s.overlay_short = d.overlay_short;
+    s.menu_contrast = d.menu_contrast;
+    s.spare_battery = d.spare_battery;
+    s.rest_away = d.rest_away;
+    s.screenshot_button = d.screenshot_button;
+    s.graphics_card = d.graphics_card;
     s.anisotropy = d.anisotropy;
     s.texture_packs = d.texture_packs;
     s.dump_textures = d.dump_textures;
@@ -369,6 +379,12 @@ void default_game(Settings& s) {
     s.sound_latency = d.sound_latency;
     s.sound_device = d.sound_device;
     s.language = d.language;
+}
+
+void default_all(Settings& s) {
+    default_display(s);
+    default_controls(s);
+    default_game(s);
 }
 
 float aspect_ratio(const Settings& s, float screen) {
@@ -514,8 +530,20 @@ std::string settings_text(const Settings& s) {
          "low_latency = " << on(s.low_latency) << "\n"
          "# on: the frame rate counter, top left (F3 switches it).\n"
          "performance_overlay = " << on(s.performance_overlay) << "\n"
+         "# Its corner: top_left, top_right, bottom_left or bottom_right; and on: the\n"
+         "# frames a second alone.\n"
+         "overlay_corner = " << kCorners[size_t(s.overlay_corner)] << "\n"
+         "overlay_short = " << on(s.overlay_short) << "\n"
+         "# A computer on its battery, on: 60 pictures a second at most.\n"
+         "spare_battery = " << on(s.spare_battery) << "\n"
+         "# on: 30 pictures a second at most while another window has the focus.\n"
+         "rest_away = " << on(s.rest_away) << "\n"
+         "# A controller's button for a screenshot, by the names mute_button has; empty: none.\n"
+         "screenshot_button = " << s.screenshot_button << "\n"
          "# The settings menu's size, 75-200 percent (as far as the window has room).\n"
          "menu_size = " << s.menu_size << "\n"
+         "# on: the settings menu in black, white and yellow, with nothing showing through.\n"
+         "menu_contrast = " << on(s.menu_contrast) << "\n"
          "# The settings menu's own language: system, english, german, french, spanish or italian.\n"
          "menu_language = " << (s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system") << "\n"
          "# Texture filtering: 1 (the game's own), 2, 4, 8 or 16.\n"
@@ -566,6 +594,10 @@ std::string settings_text(const Settings& s) {
          "stick_sensitivity = " << s.stick_sensitivity << "\n"
          "# How fast a stick moves the mouse's pointer, 10-400 percent.\n"
          "pointer_speed = " << s.pointer_speed << "\n"
+         "# The game's pointer: 1 as large as the picture has it, 2 to 4 that many times larger.\n"
+         "pointer_size = " << s.pointer_size << "\n"
+         "# on: the mouse's pointer can't leave the window while the game plays.\n"
+         "hold_pointer = " << on(s.hold_pointer) << "\n"
          "# on: the game pauses, with the settings menu up, when another window takes\n"
          "# the focus or controller 1 is unplugged.\n"
          "auto_pause = " << on(s.auto_pause) << "\n"
@@ -671,7 +703,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         auto warn = [&](const std::string& why) { warnings.push_back("line " + std::to_string(n) + ": " + why + " (ignored)"); };
         if (eq == std::string::npos) {
             warn("not a setting");
-            s.dropped_lines = true;
+            s.dropped_lines = true, ++s.dropped;
             continue;
         }
         // Names and words are read whatever their case ("Scaling = Fit", as a
@@ -755,6 +787,17 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             }
             else if (key == "low_latency") ok = flag(&s.low_latency);
             else if (key == "performance_overlay") ok = flag(&s.performance_overlay);
+            else if (key == "overlay_corner") {
+                const auto at = std::ranges::find(kCorners, std::string_view(lv));
+                ok = at != std::end(kCorners);
+                if (ok) s.overlay_corner = Settings::Corner(at - std::begin(kCorners));
+                expect = "top_left, top_right, bottom_left or bottom_right";
+            }
+            else if (key == "overlay_short") ok = flag(&s.overlay_short);
+            else if (key == "menu_contrast") ok = flag(&s.menu_contrast);
+            else if (key == "spare_battery") ok = flag(&s.spare_battery);
+            else if (key == "rest_away") ok = flag(&s.rest_away);
+            else if (key == "screenshot_button") s.screenshot_button = lv;
             else if (key == "graphics_card") {
                 ok = read_string(v, s.graphics_card);
                 expect = "a graphics card's name, any quotes closed";
@@ -799,6 +842,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = number(50, 200, &s.stick_sensitivity);
             } else if (key == "pointer_speed") {
                 ok = number(10, 400, &s.pointer_speed);
+            } else if (key == "pointer_size") {
+                ok = number(1, 4, &s.pointer_size);
+            } else if (key == "hold_pointer") {
+                ok = flag(&s.hold_pointer);
             } else if (key == "auto_pause") {
                 ok = flag(&s.auto_pause);
             } else if (key == "pause_asleep") {
@@ -896,7 +943,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         // here). A value that can't be read is a known setting's: written
         // back with the setting's value in effect.
         if (!known && !section.empty()) s.unknown.emplace_back(section, line);
-        else s.dropped_lines = true;
+        else s.dropped_lines = true, ++s.dropped;
         // Said so a hand edit can be put right: a name no section has, or a
         // section no file has, or the values the setting takes.
         if (!known && section.empty()) warn("\"" + line + "\" is before any [section]");
@@ -1012,6 +1059,7 @@ Settings load_settings(const std::filesystem::path& folder) {
     std::filesystem::path good = path;
     good += ".last";
     const bool damaged = damaged_text(text);
+    std::string trouble;
     if (std::string last; damaged && read_file(good, last) && !damaged_text(last)) {
         // (A second damaged file took the first one's place, with what could still be read in it.)
         const std::filesystem::path aside = keep_aside(path, ".damaged", text);
@@ -1019,15 +1067,22 @@ Settings load_settings(const std::filesystem::path& folder) {
                     aside.empty() ? "" : (" (kept as " + named(aside) + ")").c_str());
         text = std::move(last);
         if (atomic_write(path, text)) seen(path, text);
+        trouble = "The settings file was damaged: the settings of the last start are used.";
+    } else if (damaged) {
+        trouble = "The settings file was damaged, and there is no copy of it: what could still be read is used.";
     }
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
+    s.trouble = std::move(trouble);
     for (const std::string& w : warnings) qilin::log_out("qilin_run: %s, %s\n", named(path).c_str(), w.c_str());
     // The lines that couldn't be read go when the menu next writes the file:
     // the file as it was is kept beside it, so a hand edit isn't lost.
     if (s.dropped_lines) {
         if (const std::filesystem::path backup = keep_aside(path, ".bak", text); !backup.empty())
             qilin::log_out("qilin_run: the settings file as it was is kept in %s\n", named(backup).c_str());
+        if (s.trouble.empty() && s.dropped)
+            s.trouble = "The settings file has " + std::to_string(s.dropped) + (s.dropped == 1 ? " line" : " lines") +
+                        " that can't be read: what it says there is left at its default.";
     } else if (std::string last; !damaged && (!read_file(good, last) || last != text)) {
         atomic_write(good, text);  // (a good start's, for the next damaged one)
     }
@@ -1044,9 +1099,40 @@ Settings load_settings(const std::filesystem::path& folder) {
     return s;
 }
 
+std::filesystem::path set_file(const std::filesystem::path& folder, uint32_t set) {
+    return folder / "settings-sets" / (std::to_string(set) + ".ini");
+}
+uint32_t menu_language_of(const std::filesystem::path& folder) {
+    std::string text;
+    std::vector<std::string> warnings;
+    return read_file(settings_file(folder), text) && !damaged_text(text) ? parse_settings(text, warnings).menu_language : 0;
+}
+bool keep_set(const std::filesystem::path& folder, uint32_t set, const Settings& s) {
+    const std::filesystem::path file = set_file(folder, set);
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    return !ec && atomic_write(file, settings_text(s));
+}
+std::optional<Settings> kept_set(const std::filesystem::path& folder, uint32_t set, const Settings& now) {
+    std::string text;
+    if (!read_file(set_file(folder, set), text) || damaged_text(text)) return std::nullopt;
+    std::vector<std::string> warnings;
+    Settings s = parse_settings(text, warnings);
+    s.fullscreen = now.fullscreen;
+    s.graphics_card = now.graphics_card;
+    s.sound_device = now.sound_device;
+    s.menu_language = now.menu_language;
+    s.language = now.language;
+    s.unknown = now.unknown;
+    s.unread = now.unread;
+    s.dropped_lines = false;
+    return s;
+}
+
 std::vector<std::string> changed_settings(const Settings& s) {
     Settings shown = s;
     shown.sound_device.clear();
+    shown.trouble.clear();
     shown.unknown.clear();
     const auto lines = [](const Settings& of) {
         std::vector<std::string> found;

@@ -20,6 +20,7 @@ struct EarlierSave {
     std::string name;    // as the player gave it in the game
     int64_t before = 0;  // seconds since 1970: the save as it was until then
     std::string when;    // that, "2026-12-22 14:25" in the player's time
+    std::string where = {};  // the place and the date in the game then, "in St. Kitts, 1 January, 1660"; empty: not known
     bool operator==(const EarlierSave& o) const { return file == o.file && before == o.before; }
 };
 // Newest first within each save.
