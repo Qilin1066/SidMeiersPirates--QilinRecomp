@@ -4200,7 +4200,9 @@ void sample_vulkan_depth(Renderer& renderer, bool sampled) {
     dynamic_cast<VulkanRenderer&>(renderer).sample_depth(sampled);
 }
 
-bool vulkan_renderer_lost(const Renderer& renderer) { return dynamic_cast<const VulkanRenderer&>(renderer).lost(); }
+// Asked after each of the game's calls, thousands a picture: no dynamic_cast, which took longer than many of them. (`renderer` is one of
+// make_vulkan_renderer's: D3D9Device's own, the one that asks.)
+bool vulkan_renderer_lost(const Renderer& renderer) { return static_cast<const VulkanRenderer&>(renderer).lost(); }
 void lose_vulkan_renderer(Renderer& renderer) { dynamic_cast<VulkanRenderer&>(renderer).lose(); }
 void stop_preparing_pipelines(Renderer& renderer, std::chrono::milliseconds limit) {
     dynamic_cast<VulkanRenderer&>(renderer).stop_preparing(limit);
