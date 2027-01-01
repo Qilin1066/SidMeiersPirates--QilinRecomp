@@ -80,6 +80,15 @@ struct FixedFunctionState {
 // Decodes one D3DTA_* token, including complement and alpha replicate.
 [[nodiscard]] TextureArgument decode_texture_argument(std::uint32_t value);
 
+// What one combiner reads. Argument bits are ARG1, ARG2 and ARG0; source bit n is TextureSource n.
+struct CombinerInputs {
+    unsigned arguments = 0;
+    unsigned sources = 0;
+};
+[[nodiscard]] CombinerInputs combiner_inputs(const TextureCombiner& combiner);
+// A vec4 GLSL expression over diffuse, current, texel, textureFactor, specular, temporary and stageConstant.
+[[nodiscard]] std::string combiner_expression(const TextureCombiner& combiner);
+
 // Combines fragment varyings from COLOR0/1 (locations 0/1) and TEXCOORDn
 // (location 2+n). Each active 2D sampler is in set 0 at its stage index.
 [[nodiscard]] ShaderSource translate_fixed_function(const FixedFunctionState& state);

@@ -1,0 +1,219 @@
+// Controllers, through SDL3's gamepad API, as the Xbox's four controller
+// ports. Any controller SDL knows (Xbox, PlayStation, Switch, generic, over
+// USB or Bluetooth) is read through its standard layout and mapped onto the
+// Xbox controller's: the face buttons, Black and White on the shoulder
+// buttons, the triggers, both sticks and the d-pad.
+//
+// On Windows, when SDL lists no gamepad, Windows' own XInput is read
+// directly instead (its four slots as the four ports), so an Xbox-compatible
+// controller works whatever SDL makes of it.
+//
+// Controllers take the lowest free port as they connect, and keep it until
+// they're removed. The keyboard and the mouse aren't here: the game has them
+// as they are, and what a controller presses there is game_input.hpp's.
+//
+// While the game's window lacks the keyboard focus the controllers read as
+// idle and their motors rest: a pad used in another program would otherwise
+// play the game too (SDL reports controllers in the background, which
+// hot-plugging needs). A run with no window never loses the focus.
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "phone_motor.hpp"
+#include "quick_presses.hpp"
+#include "settings.hpp"
+
+union SDL_Event;
+struct SDL_Gamepad;
+
+namespace qilin::platform {
+
+// One port's state, in the Xbox's terms (XINPUT_GAMEPAD).
+struct PadState {
+    bool connected = false;
+    uint16_t buttons = 0;        // XINPUT_GAMEPAD_DPAD_UP 0x1, DOWN 0x2, LEFT 0x4, RIGHT 0x8, START 0x10, BACK 0x20,
+                                 // LEFT_THUMB 0x40, RIGHT_THUMB 0x80
+    uint8_t analog[8] = {};      // A, B, X, Y, BLACK, WHITE, LEFT_TRIGGER, RIGHT_TRIGGER: 0 (released) to 255
+    int16_t thumbs[4] = {};      // left x, left y, right x, right y; y is positive up
+    uint8_t extras = 0;          // bit n: the controller's own button kExtraPaddle1 + n (settings.hpp); never the game's
+    bool operator==(const PadState&) const = default;
+};
+
+enum PadButton : uint16_t {
+    kPadUp = 0x1, kPadDown = 0x2, kPadLeft = 0x4, kPadRight = 0x8, kPadStart = 0x10, kPadBack = 0x20,
+    kPadLeftThumb = 0x40, kPadRightThumb = 0x80,
+};
+enum PadAnalog : uint8_t { kPadA, kPadB, kPadX, kPadY, kPadBlack, kPadWhite, kPadLeftTrigger, kPadRightTrigger };
+
+// What a finger beside the controls on the screen does to the picture (touch_controls.hpp says it, game_input.hpp makes it
+// the mouse's): a tap clicks, one held or drawn along holds the left button, two at once hold the right one.
+struct PictureTouch {
+    enum class Kind : uint8_t { Tap, Left, Right, Move, Up } kind = Kind::Tap;
+    float x = 0, y = 0;  // in the window's units
+    bool operator==(const PictureTouch&) const = default;
+};
+
+class Input {
+public:
+    static constexpr uint32_t kPorts = 4;
+
+    // Starts SDL's gamepad support. False (with a message printed) if it
+    // can't; the ports then stay empty.
+    Input() = default;
+    Input(const Input&) = delete;
+    Input& operator=(const Input&) = delete;
+    bool start();
+    ~Input();
+
+    // Mappings for controllers SDL doesn't know, from a file in SDL's
+    // gamecontrollerdb.txt form (the data folder's): how many it took for
+    // this system, or -1 when there is no such file or it can't be read.
+    // A joystick already connected that it makes a gamepad is taken at once.
+    int add_mappings(const std::filesystem::path& file);
+    void on_event(const SDL_Event& e);  // connections, removals and the window's focus; the window forwards relevant events
+
+    // The controllers connected: none, the one Android's app draws on the screen (TouchPad.java) alone, or a real one.
+    enum class PadsThere : uint8_t { None, OnScreen, Real };
+    static PadsThere pads_there();
+
+    PadState state(uint32_t port) const;  // as of the last events handled
+    // A controller SDL doesn't list, read through Windows' XInput directly:
+    // its state as it is (the Xbox layout, before the settings' layout and
+    // dead zone), for the settings menu, which otherwise sees only SDL's
+    // events. False when there is none (always, off Windows).
+    bool direct_pad(uint32_t port, PadState* out) const;
+    bool has_controller(uint32_t port) const;
+    uint32_t connected_ports() const;     // bit n: port n has a controller
+    // A stable identity until the device leaves the port, or zero when absent.
+    uint64_t connection_id(uint32_t port) const;
+    // The port (from 0) SDL's gamepad `id` plays, or -1: a fifth controller
+    // waits for one to be let go.
+    int port_of(uint32_t id) const;
+
+    // Rumble, the two motors' speeds from 0 to 65535 (the Xbox's left motor
+    // is the low-frequency one). Lasts until changed: kept while the motors
+    // rest (rumble off, the window without the focus, the game paused under
+    // the settings menu) and taken up again after.
+    void rumble(uint32_t port, uint16_t left, uint16_t right);
+    void set_rumble(bool on);
+    // The settings' rumble strength (0-100 percent of what the game asks
+    // for) and stick dead zone (stick_dead_zone, 0-50 percent).
+    void set_rumble_strength(uint32_t percent);
+    void set_stick_deadzone(uint32_t percent);
+    void set_stick_sensitivity(uint32_t percent);  // stick_response, 50-200
+    // Every controller's motors run for a moment at the settings' strength,
+    // paused or not: how strong that is, felt from the settings menu.
+    // keep_rumbling ends it.
+    void try_rumble();
+    // Linux: controllers connected as it started that this account may not
+    // read, by name (SDL lists none of them): for the menu, too.
+    const std::vector<std::string>& refused_pads() const { return refused_pads_; }
+    bool focused() const { return focused_; }  // the window has the keyboard focus (always, with no window)
+    // The motors stopped and what the game asked for forgotten (the end):
+    // they start again when the game sets them.
+    void stop_rumble();
+    // The motors rest while paused (the settings menu up, the app in the
+    // background) and take up what the game last asked for after; each
+    // pause_rumble(true) is undone by a pause_rumble(false).
+    void pause_rumble(bool paused);
+    // Called every frame or so: SDL ends a rumble after about 65 s whatever
+    // it's asked, so one the game set once and left (as XInput's motors run
+    // until changed) is asked for again before then.
+    void keep_rumbling();
+    // What the game may see of a controller's Back and Start (kBack 1, kStart
+    // 2: ui/menu_shortcut.hpp), `physical` as they are held now, `id` SDL's of
+    // it, or kDirectId + port for one read through Windows' XInput directly.
+    // Set by the settings menu before the game runs; called on the game's thread.
+    static constexpr uint32_t kDirectId = 0xFFFFFFF0u;  // apart from SDL's joystick ids (counted up from 1)
+    using ChordFilter = std::function<unsigned(uint32_t id, unsigned physical)>;
+    void set_chord_filter(ChordFilter filter) { chord_filter_ = std::move(filter); }
+    // Every port's buttons and triggers read as let go until each is (the
+    // settings menu just closed by a press: Start, or A on Close, was the
+    // game's too as it resumed, and paused it or chose in its menus). The
+    // sticks are read as they are.
+    void hold_until_released();
+    // The controllers' button for each control (Settings::pad), on every port.
+    void set_pad(const PadMap& map) { pad_ = map; }
+    // The controller drawn on the screen (touch_controls.hpp), as the fingers
+    // hold it: player 1's, with controller 1. Its buttons
+    // are named on it, so the controllers' own mapping isn't applied; the
+    // stick sensitivity is.
+    void set_touch(const PadState& s);
+    // The phone's own motor plays controller 1's rumble while none is connected (Android).
+    void set_phone_rumble(bool on);
+    void touch_tick() { motor_.tick(); }  // under a button pressed on the screen
+
+private:
+    struct Port {
+        uint32_t id = 0;  // SDL_JoystickID, 0 for none
+        ::SDL_Gamepad* pad = nullptr;
+        uint16_t left = 0, right = 0;  // rumble asked for
+        uint16_t sent_left = 0, sent_right = 0;  // the motors as last set (SDL)
+        uint64_t sent_at = 0;                    // when, in SDL's milliseconds (0: resting)
+    };
+    std::array<Port, kPorts> ports_{};
+    bool started_ = false;
+    bool rumble_on_ = true;
+    uint32_t rumble_paused_ = 0;  // pause_rumble(true)s not yet undone (the menu, and the app away, can overlap)
+    mutable std::array<std::atomic<uint32_t>, kPorts> wait_release_{};  // hold_until_released: the controls not let go since (PadButton's bits, PadAnalog's above them)
+    void apply_rumble(uint32_t port, bool again = false);  // the motors to what's asked (now resting or not)
+    bool focused_ = true;  // the window has the keyboard focus (true with no window)
+    uint32_t rumble_strength_ = 100, stick_deadzone_ = 0, stick_sensitivity_ = 100;
+    uint64_t try_until_ = 0;  // try_rumble's end, in SDL's milliseconds (0: none under way)
+    ChordFilter chord_filter_;
+    // Presses too short for the game to see (quick_presses.hpp), by control.
+    mutable std::mutex quick_mutex_;
+    mutable std::array<QuickPresses<kPadInputCount>, kPorts> quick_pads_{};
+    void quick_press(const SDL_Event& e);
+    void drop_quick();
+    void add_quick(uint32_t port, PadState& s) const;
+    std::vector<uint32_t> mapped_wheels_;  // steering wheels given a layout this run (wheel.hpp): each once
+    bool map_wheel(uint32_t id);
+    PadMap pad_ = default_pad_map();
+    mutable std::mutex touch_mutex_;  // (on iPadOS the events' thread isn't the game's)
+    PadState touch_;
+    PhoneMotor motor_;
+    bool phone_rumble_ = false;
+    std::vector<uint32_t> unused_;  // controllers past the fourth, already said so in the log
+    std::vector<uint32_t> unknown_;  // joysticks without a gamepad mapping, already said so in the log
+    mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // each port's remapped buttons last read (remap_pad's held)
+    void say_unknown(uint32_t id);
+    std::vector<std::string> refused_pads_;
+    void attach(uint32_t id);
+    void detach(uint32_t id);
+    bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
+};
+
+// A controller's state with its controls moved as `map` has them: control c
+// reads the controller's own control map[c] (none: idle). A button pressed
+// by a stick direction or trigger needs it pushed a quarter of the way, and
+// is let go below three sixteenths (`held`: the buttons pressed at the last
+// read), so one resting at the line doesn't chatter; a stick direction or
+// trigger pressed by a button is pushed fully.
+PadState remap_pad(const PadState& raw, const PadMap& map, uint16_t held = 0);
+// A controller's state as the controls it presses (bit c: Control c): a
+// button, a stick pushed most of the way one way, an analog button or
+// trigger pressed most of the way. What the settings menu binds.
+uint32_t pressed_controls(const PadState& s);
+
+// A stick's dead zone, round: within `percent` (0-50) of its travel from
+// the centre it reads as the centre; beyond, the rest of its travel is
+// stretched over the whole range, so a stick pushed fully still reads fully.
+void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent);
+
+// How fast a stick answers: 100 percent as it is, 200 much sooner (a push a
+// quarter of the way reads as half), 50 later (half reads as a quarter), for
+// finer steering. The centre and a full push stay what they are, and so does
+// the direction.
+void stick_response(int16_t* x, int16_t* y, uint32_t percent);
+
+}  // namespace qilin::platform

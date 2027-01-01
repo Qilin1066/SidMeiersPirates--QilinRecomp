@@ -64,6 +64,34 @@ private:
     X86ThreadState thread_{};
 };
 
+void check_growable_heaps() {
+    Harness harness;
+    constexpr std::uint32_t failed = UINT32_MAX;
+    const auto fixed = harness.call("HeapCreate", {0, 0, 256});
+    const auto heap = harness.call("HeapCreate", {HEAP_NO_SERIALIZE, 0, 0});
+    const auto small = harness.call("HeapAlloc", {heap, 0, 16});
+    check(small && harness.call("HeapSize", {heap, 0, small}) == 16, "HeapSize did not return the requested size");
+    std::ranges::fill(harness.memory().write(small, 16), std::byte{0x35});
+    check(!harness.call("HeapAlloc", {fixed, 0, 1024}), "A heap with a maximum size grew");
+    const auto filler = harness.call("HeapAlloc", {heap, 0, 1500});
+    check(filler && !harness.call("HeapReAlloc", {heap, HEAP_REALLOC_IN_PLACE_ONLY, small, 1000}),
+          "An in-place reallocation moved to another segment");
+    const auto moved = harness.call("HeapReAlloc", {heap, HEAP_ZERO_MEMORY, small, 1000});
+    check(moved && !harness.call("HeapReAlloc", {heap, 0, moved, 2100}), "A private heap grew past its arena");
+    const auto contents = harness.memory().read(moved, 1000);
+    check(std::ranges::all_of(contents.first(16), [](auto value) { return value == std::byte{0x35}; }) &&
+          std::ranges::all_of(contents.subspan(16), [](auto value) { return value == std::byte{}; }),
+          "Moving between segments lost data or did not zero the tail");
+    const auto extra = harness.call("HeapAlloc", {heap, 0, 400});
+    check(extra && harness.call("HeapSize", {heap, 0, extra}) == 400 &&
+          harness.call("HeapSize", {fixed, 0, extra}) == failed, "An allocation belongs to the wrong heap");
+    check(harness.call("HeapFree", {heap, 0, moved}) == TRUE && harness.call("HeapFree", {heap, 0, extra}) == TRUE &&
+          harness.call("HeapDestroy", {heap}) == TRUE && harness.call("HeapDestroy", {fixed}) == TRUE,
+          "Could not release a grown heap");
+    const auto process = harness.call("GetProcessHeap");
+    check(harness.call("HeapAlloc", {process, 0, 3900}) != 0, "HeapDestroy kept a segment");
+}
+
 void check_private_heaps() {
     Harness harness;
     const auto process = harness.call("GetProcessHeap");
@@ -157,6 +185,7 @@ void check_fixed_allocations() {
 int main() {
     try {
         check_private_heaps();
+        check_growable_heaps();
         check_fixed_allocations();
         std::cout << "PASS: Win32 x86 private heap lifecycle, reservations, guards and fixed local/global allocation\n";
         return 0;

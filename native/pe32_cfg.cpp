@@ -4,10 +4,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 #include <deque>
 #include <format>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <optional>
@@ -23,7 +25,8 @@ using Json = nlohmann::json;
 using Rva = std::uint32_t;
 
 enum class Flow { next, call, jump, conditional, stop };
-enum Origin : unsigned { entry = 1u, exported = 2u, direct_call = 4u, prologue = 8u, configured = 16u };
+enum Origin : unsigned { entry = 1u, exported = 2u, direct_call = 4u, prologue = 8u, configured = 16u, code_pointer = 32u,
+                       data_pointer = 64u };
 
 struct OperandMemory {
     x86_reg base;
@@ -46,11 +49,49 @@ struct Instruction {
     std::optional<OperandMemory> memory{};
     std::optional<CompareBound> bound{};
     std::optional<std::uint32_t> addend{};
+    std::optional<OperandMemory> byte_memory{};
+    std::optional<std::uint32_t> mask_limit{};
+    std::array<std::uint32_t, 2> constants{};
     x86_reg operand_reg{X86_REG_INVALID};
+    x86_reg source_reg{X86_REG_INVALID};
+    std::uint8_t written_registers{};
+    std::uint8_t constant_count{};
+    bool writes_flags{};
     bool restores_frame{};
+    bool unlikely{};
 
     Rva end() const noexcept { return rva + size; }
 };
+
+// Bit positions follow the x86 register encoding. A partial write counts as a write to its DWORD register.
+std::uint8_t register_bit(x86_reg reg) {
+    switch (reg) {
+    case X86_REG_EAX: case X86_REG_AX: case X86_REG_AL: case X86_REG_AH: return 1u << 0;
+    case X86_REG_ECX: case X86_REG_CX: case X86_REG_CL: case X86_REG_CH: return 1u << 1;
+    case X86_REG_EDX: case X86_REG_DX: case X86_REG_DL: case X86_REG_DH: return 1u << 2;
+    case X86_REG_EBX: case X86_REG_BX: case X86_REG_BL: case X86_REG_BH: return 1u << 3;
+    case X86_REG_ESP: case X86_REG_SP: return 1u << 4;
+    case X86_REG_EBP: case X86_REG_BP: return 1u << 5;
+    case X86_REG_ESI: case X86_REG_SI: return 1u << 6;
+    case X86_REG_EDI: case X86_REG_DI: return 1u << 7;
+    default: return 0;
+    }
+}
+
+// Ring-zero, port and far-pointer instructions show that a speculative decode is reading data.
+bool is_unlikely(unsigned int opcode) {
+    switch (opcode) {
+    case X86_INS_IN: case X86_INS_OUT: case X86_INS_INSB: case X86_INS_INSD: case X86_INS_INSW:
+    case X86_INS_OUTSB: case X86_INS_OUTSD: case X86_INS_OUTSW: case X86_INS_HLT: case X86_INS_CLI:
+    case X86_INS_STI: case X86_INS_LES: case X86_INS_LDS: case X86_INS_ARPL: case X86_INS_BOUND:
+    case X86_INS_INTO: case X86_INS_LCALL: case X86_INS_LJMP: case X86_INS_RETF: case X86_INS_IRET:
+    case X86_INS_IRETD: case X86_INS_AAA: case X86_INS_AAS: case X86_INS_AAM: case X86_INS_AAD:
+    case X86_INS_DAA: case X86_INS_DAS: case X86_INS_SALC: case X86_INS_INT: case X86_INS_INT1:
+        return true;
+    default:
+        return false;
+    }
+}
 
 std::optional<std::uint32_t> address32(std::int64_t value) {
     if (value < std::numeric_limits<std::int32_t>::min() ||
@@ -67,8 +108,8 @@ std::optional<Rva> to_rva(std::uint32_t image_base, std::uint32_t address) {
     return address - image_base;
 }
 
-std::optional<OperandMemory> dword_memory(const cs_x86_op& operand) {
-    if (operand.type == X86_OP_MEM && operand.size == 4 &&
+std::optional<OperandMemory> memory_operand(const cs_x86_op& operand, std::uint8_t size) {
+    if (operand.type == X86_OP_MEM && operand.size == size &&
         (operand.mem.segment == X86_REG_INVALID || operand.mem.segment == X86_REG_DS)) {
         if (const auto displacement = address32(operand.mem.disp)) {
             return OperandMemory{operand.mem.base, operand.mem.index, operand.mem.scale, *displacement};
@@ -122,6 +163,25 @@ public:
         }
 
         const auto& x86 = instruction_->detail->x86;
+        result.unlikely = is_unlikely(result.opcode);
+        cs_regs registers_read{}, registers_written{};
+        std::uint8_t read_count{}, write_count{};
+        if (cs_regs_access(handle_, instruction_, registers_read, &read_count, registers_written, &write_count) !=
+            CS_ERR_OK) {
+            throw std::runtime_error("Could not query x86 register access");
+        }
+        for (std::uint8_t index = 0; index < write_count; ++index) {
+            const auto reg = static_cast<x86_reg>(registers_written[index]);
+            result.written_registers |= register_bit(reg);
+            result.writes_flags |= reg == X86_REG_EFLAGS;
+        }
+        for (std::uint8_t index = 0; index < x86.op_count; ++index) {
+            const auto& operand = x86.operands[index];
+            if ((result.opcode == X86_INS_MOV || result.opcode == X86_INS_PUSH) &&
+                operand.type == X86_OP_IMM && operand.size == 4 && result.constant_count < result.constants.size()) {
+                result.constants[result.constant_count++] = static_cast<std::uint32_t>(operand.imm);
+            }
+        }
         result.restores_frame = (result.opcode == X86_INS_LEAVE && result.size == 1) ||
                                 (result.opcode == X86_INS_POP && x86.op_count == 1 &&
                                  x86.operands[0].type == X86_OP_REG && x86.operands[0].reg == X86_REG_EBP);
@@ -133,7 +193,7 @@ public:
                     result.direct = to_rva(image_base, *value);
                 }
             } else if (x86.op_count == 1) {
-                result.memory = dword_memory(operand);
+                result.memory = memory_operand(operand, 4);
                 if (result.opcode == X86_INS_JMP && operand.type == X86_OP_REG && operand.size == 4) {
                     result.operand_reg = operand.reg;
                 }
@@ -141,7 +201,17 @@ public:
         } else if (x86.op_count == 2 && x86.operands[0].type == X86_OP_REG && x86.operands[0].size == 4) {
             const auto& source = x86.operands[1];
             if (result.opcode == X86_INS_MOV) {
-                result.memory = dword_memory(source);
+                result.memory = memory_operand(source, 4);
+                result.operand_reg = x86.operands[0].reg;
+                if (source.type == X86_OP_REG) {
+                    result.source_reg = source.reg;
+                }
+            } else if (result.opcode == X86_INS_MOVZX) {
+                result.byte_memory = memory_operand(source, 1);
+                result.operand_reg = x86.operands[0].reg;
+            } else if (result.opcode == X86_INS_AND && source.type == X86_OP_IMM && source.imm >= 0 &&
+                       source.imm < 0xffff) {
+                result.mask_limit = static_cast<std::uint32_t>(source.imm);
                 result.operand_reg = x86.operands[0].reg;
             } else if (result.opcode == X86_INS_ADD && source.type == X86_OP_IMM) {
                 result.addend = address32(source.imm);
@@ -164,6 +234,15 @@ struct JumpTable {
     std::optional<Rva> table_rva;
     std::vector<Rva> targets;
     bool overridden{};
+    std::optional<Rva> byte_table{};
+    std::uint32_t byte_count{};
+    bool inferred{}; // The entries bound the table because no range check precedes the jump.
+};
+
+struct Selector {
+    std::uint32_t count;
+    Rva first;                     // The first instruction that the range check protects.
+    std::optional<Rva> byte_table; // Maps the selector to a jump-table index.
 };
 
 struct FunctionSeed {
@@ -185,7 +264,19 @@ private:
     void discover();
     void find_prologues();
     bool has_frame_epilogue(Rva start, std::span<const std::byte> bytes);
+    bool plausible_entry(Rva start);
+    bool in_jump_table(Rva rva) const;
+    bool follows_boundary(Rva rva) const;
+    bool add_pointer_target(Rva rva, Origin origin, bool accept_alignment);
+    bool find_code_pointers(bool accept_alignment);
+    bool find_data_pointers(bool accept_alignment);
+    bool never_returns(const Instruction& call);
     std::optional<JumpTable> jump_table(std::map<Rva, Instruction>::const_iterator jump) const;
+    std::optional<JumpTable> inferred_table(Rva site, Rva table_rva) const;
+    std::optional<Rva> table_target(std::span<const std::byte> data, std::size_t index,
+                                    std::uint32_t relative_base) const;
+    std::map<Rva, Instruction>::const_iterator predecessor(std::map<Rva, Instruction>::const_iterator current) const;
+    std::optional<Selector> bounded_selector(std::map<Rva, Instruction>::const_iterator use, x86_reg index) const;
     std::vector<Rva> successors(const Instruction& instruction) const;
     Json make_cfg() const;
 
@@ -199,18 +290,27 @@ private:
     std::set<Rva> indirect_jumps_;
     std::set<Rva> branch_targets_;
     std::set<Rva> scheduled_;
+    std::set<Rva> rejected_pointers_;
+    std::set<Rva> no_return_slots_;
     std::deque<Rva> work_;
 };
 
 Analysis::Analysis(const Pe32AnalysisImage& image, std::span<const Pe32JumpTableOverride> jump_overrides)
     : image_(image) {
     for (const auto& section : image_.sections) {
-        if (section.name == ".text" && section.executable && !section.bytes.empty()) {
+        if (section.executable && !section.bytes.empty()) {
             text_.push_back(&section);
         }
     }
     if (text_.empty()) {
         throw std::runtime_error("PE32 image has no file-backed executable .text section");
+    }
+    constexpr std::array no_return_imports{"_CxxThrowException", "exit", "_exit", "abort", "ExitProcess", "ExitThread",
+                                           "?terminate@@YAXXZ", "_amsg_exit", "_endthreadex", "_purecall"};
+    for (const auto& import : image_.imports) {
+        if (!import.ordinal && std::ranges::find(no_return_imports, import.symbol) != no_return_imports.end()) {
+            no_return_slots_.insert(import.iat_rva);
+        }
     }
     for (const auto& override : jump_overrides) {
         const auto site = override.site_rva;
@@ -274,17 +374,9 @@ std::optional<JumpTable> Analysis::jump_table(std::map<Rva, Instruction>::const_
         const auto& memory = jump->second.memory;
         const auto table_rva = memory && memory->base == X86_REG_INVALID ? to_rva(image_.image_base, memory->address)
                                                                          : std::nullopt;
-        return JumpTable{table_rva, {override->second.begin(), override->second.end()}, true};
+        return JumpTable{.table_rva = table_rva, .targets = {override->second.begin(), override->second.end()},
+                         .overridden = true};
     }
-
-    // Every interior instruction must be reached only by falling through from the previous instruction.
-    const auto predecessor = [&](auto current) {
-        if (current == instructions_.begin() || branch_targets_.contains(current->first) || seeds_.contains(current->first)) {
-            return instructions_.end();
-        }
-        const auto previous = std::prev(current);
-        return previous->second.end() == current->first ? previous : instructions_.end();
-    };
 
     auto indexed = jump;
     std::uint32_t relative_base = 0;
@@ -306,45 +398,161 @@ std::optional<JumpTable> Analysis::jump_table(std::map<Rva, Instruction>::const_
     if (!memory || memory->base != X86_REG_INVALID || memory->index == X86_REG_INVALID || memory->scale != 4) {
         return std::nullopt;
     }
-    const auto guard = predecessor(indexed);
-    if (guard == instructions_.end() ||
-        (guard->second.opcode != X86_INS_JA && guard->second.opcode != X86_INS_JAE) || !guard->second.direct) {
-        return std::nullopt;
-    }
-    const auto compare = predecessor(guard);
-    if (compare == instructions_.end() || !compare->second.bound || compare->second.bound->reg != memory->index ||
-        (*guard->second.direct >= compare->first && *guard->second.direct < jump->second.end()) ||
-        code_at(*guard->second.direct).empty()) {
-        return std::nullopt;
-    }
-
     const auto table_rva = to_rva(image_.image_base, memory->address);
     if (!table_rva) {
         return std::nullopt;
     }
-    const auto data = image_.bytes_at(*table_rva);
-    const auto count = std::uint64_t{compare->second.bound->bound} + (guard->second.opcode == X86_INS_JA ? 1 : 0);
-    if (!count || count > data.size() / sizeof(std::uint32_t) ||
-        std::uint64_t{*table_rva} + count * 4 > std::numeric_limits<Rva>::max() ||
-        intersects_decoded(*table_rva, static_cast<Rva>(*table_rva + count * 4))) {
+    if (const auto selector = bounded_selector(indexed, memory->index)) {
+        auto count = std::uint64_t{selector->count};
+        if (selector->byte_table) {
+            // A dense byte table selects the DWORD entry. Its largest value bounds the jump table.
+            const auto bytes = image_.bytes_at(*selector->byte_table);
+            if (count > bytes.size() ||
+                intersects_decoded(*selector->byte_table, static_cast<Rva>(*selector->byte_table + count))) {
+                return std::nullopt;
+            }
+            const auto largest = std::ranges::max(bytes.first(static_cast<std::size_t>(count)));
+            count = std::to_integer<std::uint64_t>(largest) + 1;
+        }
+        const auto data = image_.bytes_at(*table_rva);
+        if (count > data.size() / sizeof(std::uint32_t) ||
+            std::uint64_t{*table_rva} + count * 4 > std::numeric_limits<Rva>::max() ||
+            intersects_decoded(*table_rva, static_cast<Rva>(*table_rva + count * 4))) {
+            return std::nullopt;
+        }
+        JumpTable table{.table_rva = *table_rva, .byte_table = selector->byte_table,
+                        .byte_count = selector->byte_table ? selector->count : 0};
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto target = table_target(data, index, relative_base);
+            if (!target || (*target >= selector->first && *target < jump->second.end()) ||
+                (*target >= *table_rva && *target < *table_rva + count * 4)) {
+                return std::nullopt;
+            }
+            table.targets.push_back(*target);
+        }
+        return table;
+    }
+    return indexed == jump ? inferred_table(jump->first, *table_rva) : std::nullopt;
+}
+
+std::optional<Rva> Analysis::table_target(std::span<const std::byte> data, std::size_t index,
+                                          std::uint32_t relative_base) const {
+    std::uint32_t address{};
+    static_assert(std::endian::native == std::endian::little);
+    std::memcpy(&address, data.data() + 4 * index, sizeof(address));
+    address += relative_base; // DWORD arithmetic matches x86 ADD for signed table displacements.
+    const auto target = to_rva(image_.image_base, address);
+    return target && !code_at(*target).empty() && !intersects_decoded(*target, *target) ? target : std::nullopt;
+}
+
+std::map<Rva, Instruction>::const_iterator Analysis::predecessor(
+    std::map<Rva, Instruction>::const_iterator current) const {
+    // The instruction must be reached only by falling through from the previous instruction.
+    if (current == instructions_.begin() || branch_targets_.contains(current->first) || seeds_.contains(current->first)) {
+        return instructions_.end();
+    }
+    const auto previous = std::prev(current);
+    return previous->second.end() == current->first ? previous : instructions_.end();
+}
+
+std::optional<Selector> Analysis::bounded_selector(std::map<Rva, Instruction>::const_iterator use,
+                                                   x86_reg index) const {
+    // Compilers schedule unrelated instructions between CMP, the range check, the byte-table load and the jump.
+    constexpr unsigned search_limit = 24;
+    auto tracked = index;
+    std::optional<Rva> byte_table;
+    std::optional<Rva> first_guarded;
+    bool inclusive = false;
+    for (unsigned steps = 0; steps < search_limit; ++steps) {
+        use = predecessor(use);
+        if (use == instructions_.end()) {
+            return std::nullopt;
+        }
+        const auto& instruction = use->second;
+        if (instruction.flow == Flow::call) {
+            constexpr std::uint8_t caller_saved = 0x07; // EAX, ECX and EDX.
+            if (first_guarded || (register_bit(tracked) & caller_saved)) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        if (instruction.flow != Flow::next) {
+            if (first_guarded || !instruction.direct ||
+                (instruction.opcode != X86_INS_JA && instruction.opcode != X86_INS_JAE) ||
+                code_at(*instruction.direct).empty()) {
+                return std::nullopt;
+            }
+            first_guarded = use->first;
+            inclusive = instruction.opcode == X86_INS_JA;
+            continue;
+        }
+        if (first_guarded && instruction.bound && instruction.bound->reg == tracked) {
+            const auto count = std::uint64_t{instruction.bound->bound} + inclusive;
+            if (!count || count > 65536) {
+                return std::nullopt;
+            }
+            return Selector{static_cast<std::uint32_t>(count), *first_guarded, byte_table};
+        }
+        if (first_guarded && instruction.writes_flags) {
+            return std::nullopt;
+        }
+        if (!(instruction.written_registers & register_bit(tracked))) {
+            continue;
+        }
+        if (instruction.mask_limit && !first_guarded && instruction.operand_reg == tracked) {
+            return Selector{*instruction.mask_limit + 1, use->first, byte_table};
+        }
+        if (instruction.byte_memory && !byte_table && instruction.opcode == X86_INS_MOVZX) {
+            const auto& load = *instruction.byte_memory;
+            const bool by_base = load.base != X86_REG_INVALID && load.index == X86_REG_INVALID;
+            const bool by_index = load.base == X86_REG_INVALID && load.index != X86_REG_INVALID && load.scale == 1;
+            byte_table = by_base || by_index ? to_rva(image_.image_base, load.address) : std::nullopt;
+            if (!byte_table) {
+                return std::nullopt;
+            }
+            tracked = by_base ? load.base : load.index;
+            continue;
+        }
+        if (instruction.opcode == X86_INS_MOV && instruction.operand_reg == tracked &&
+            register_bit(instruction.source_reg)) {
+            tracked = instruction.source_reg;
+            continue;
+        }
         return std::nullopt;
     }
+    return std::nullopt;
+}
 
-    JumpTable table{*table_rva, {}};
-    for (std::size_t index = 0; index < count; ++index) {
-        std::uint32_t address{};
-        static_assert(std::endian::native == std::endian::little);
-        std::memcpy(&address, data.data() + 4 * index, sizeof(address));
-        address += relative_base; // DWORD arithmetic matches x86 ADD for signed table displacements.
-        const auto target = to_rva(image_.image_base, address);
-        if (!target || code_at(*target).empty() || intersects_decoded(*target, *target) ||
-            (*target >= guard->first && *target < jump->second.end()) ||
-            (*target >= *table_rva && *target < *table_rva + count * 4)) {
-            return std::nullopt;
+std::optional<JumpTable> Analysis::inferred_table(Rva site, Rva table_rva) const {
+    // MSVC stores each switch table in .text beside its function. Accept the leading run of plausible case
+    // addresses when the range check is out of reach. Extra entries only add reachable instruction starts.
+    constexpr Rva function_span = 64 * 1024;
+    const auto data = code_at(table_rva);
+    auto limit = static_cast<Rva>(std::min<std::size_t>(data.size(), 4 * 1024));
+    if (const auto next = instructions_.lower_bound(table_rva); next != instructions_.end()) {
+        limit = std::min(limit, next->first - table_rva);
+    }
+    for (const auto& [other, table] : tables_) {
+        if (other != site && table.table_rva && *table.table_rva > table_rva) {
+            limit = std::min(limit, *table.table_rva - table_rva);
+        }
+    }
+    if (intersects_decoded(table_rva, table_rva)) {
+        return std::nullopt;
+    }
+    JumpTable table{.table_rva = table_rva, .inferred = true};
+    for (Rva offset = 0; offset + 4 <= limit; offset += 4) {
+        const auto target = table_target(data, offset / 4, 0);
+        if (!target || (*target >= table_rva && *target < table_rva + offset + 4) ||
+            (*target > site ? *target - site : site - *target) > function_span) {
+            break;
+        }
+        if (*target > table_rva) {
+            limit = std::min(limit, *target - table_rva);
         }
         table.targets.push_back(*target);
     }
-    return table;
+    return table.targets.empty() ? std::nullopt : std::optional{std::move(table)};
 }
 
 void Analysis::discover_instructions() {
@@ -367,7 +575,8 @@ void Analysis::discover_instructions() {
                 schedule(*instruction.direct);
             }
         }
-        if (instruction.flow == Flow::next || instruction.flow == Flow::call || instruction.flow == Flow::conditional) {
+        if (instruction.flow == Flow::next || instruction.flow == Flow::conditional ||
+            (instruction.flow == Flow::call && !never_returns(instruction))) {
             schedule(instruction.end());
         }
         if (instruction.flow == Flow::jump &&
@@ -460,12 +669,7 @@ void Analysis::find_prologues() {
             if (intersects_decoded(rva, rva)) {
                 continue;
             }
-            const bool in_table = std::ranges::any_of(tables_, [rva](const auto& entry) {
-                const auto& table = entry.second;
-                return !table.overridden && table.table_rva && rva >= *table.table_rva &&
-                       rva - *table.table_rva < table.targets.size() * 4;
-            });
-            if (in_table) {
+            if (in_jump_table(rva)) {
                 continue;
             }
             if (seeds_.contains(rva)) {
@@ -478,6 +682,165 @@ void Analysis::find_prologues() {
             }
         }
     }
+}
+
+bool Analysis::in_jump_table(Rva rva) const {
+    return std::ranges::any_of(tables_, [rva](const auto& entry) {
+        const auto& table = entry.second;
+        return (!table.overridden && table.table_rva && rva >= *table.table_rva &&
+                rva - *table.table_rva < table.targets.size() * 4) ||
+               (table.byte_table && rva >= *table.byte_table && rva - *table.byte_table < table.byte_count);
+    });
+}
+
+bool Analysis::never_returns(const Instruction& call) {
+    // Compilers place data or another function after these calls.
+    const auto import_slot = [&](const Instruction& instruction) -> std::optional<Rva> {
+        const auto& memory = instruction.memory;
+        return memory && memory->base == X86_REG_INVALID && memory->index == X86_REG_INVALID
+            ? to_rva(image_.image_base, memory->address) : std::nullopt;
+    };
+    auto slot = import_slot(call);
+    if (call.direct && !code_at(*call.direct).empty()) {
+        const auto target = decoder_.decode(*call.direct, image_.image_base, code_at(*call.direct));
+        if (target && target->flow == Flow::jump) {
+            slot = import_slot(*target);
+        }
+    }
+    return slot && no_return_slots_.contains(*slot);
+}
+
+bool Analysis::plausible_entry(Rva start) {
+    // Follow every local path from the candidate. Real functions decode cleanly to a return, a tail jump or
+    // known code. Data soon reaches an invalid, privileged or overlapping instruction.
+    constexpr std::size_t instruction_budget = 512;
+    std::map<Rva, Rva> reached;
+    std::deque<Rva> pending{start};
+    bool exits = false;
+    while (!pending.empty() && reached.size() < instruction_budget) {
+        const auto rva = pending.front();
+        pending.pop_front();
+        if (reached.contains(rva) || instructions_.contains(rva)) {
+            exits |= instructions_.contains(rva);
+            continue;
+        }
+        const auto code = code_at(rva);
+        const auto instruction = code.empty() || in_jump_table(rva)
+            ? std::nullopt : decoder_.decode(rva, image_.image_base, code);
+        if (!instruction || instruction->unlikely || intersects_decoded(rva, instruction->end())) {
+            return false;
+        }
+        const auto next = reached.lower_bound(rva);
+        if ((next != reached.end() && next->first < instruction->end()) ||
+            (next != reached.begin() && std::prev(next)->second > rva)) {
+            return false;
+        }
+        reached.emplace(rva, instruction->end());
+        if (instruction->direct) {
+            if (code_at(*instruction->direct).empty() || intersects_decoded(*instruction->direct, *instruction->direct)) {
+                return false;
+            }
+            if (instruction->flow != Flow::call) {
+                pending.push_back(*instruction->direct);
+            }
+        }
+        if (instruction->flow == Flow::next || instruction->flow == Flow::conditional ||
+            (instruction->flow == Flow::call && !never_returns(*instruction))) {
+            pending.push_back(instruction->end());
+        } else {
+            exits = true;
+        }
+    }
+    return exits || !pending.empty();
+}
+
+bool Analysis::follows_boundary(Rva rva) const {
+    // A function starts after a return, a jump, a switch table, padding or a compiler filler.
+    if (rva && in_jump_table(rva - 1)) {
+        return true;
+    }
+    const auto next = instructions_.lower_bound(rva);
+    if (next != instructions_.begin()) {
+        const auto& previous = std::prev(next)->second;
+        if (previous.end() == rva) {
+            return previous.flow == Flow::stop || previous.flow == Flow::jump;
+        }
+    }
+    const auto ends_with = [&](std::initializer_list<unsigned char> bytes) {
+        const auto size = static_cast<Rva>(bytes.size());
+        const auto code = rva >= size ? code_at(rva - size) : std::span<const std::byte>{};
+        return code.size() > size && std::ranges::equal(bytes, code.first(size), {}, {},
+                                                        [](std::byte value) { return std::to_integer<unsigned char>(value); });
+    };
+    return ends_with({0xcc}) || ends_with({0x90}) || ends_with({0xc3}) || ends_with({0x8b, 0xff}) ||
+           ends_with({0x8d, 0x49, 0x00}) || ends_with({0x8d, 0x64, 0x24, 0x00}) ||
+           ends_with({0x8d, 0xa4, 0x24, 0x00, 0x00, 0x00, 0x00});
+}
+
+bool Analysis::add_pointer_target(Rva rva, Origin origin, bool accept_alignment) {
+    if (code_at(rva).empty() || rejected_pointers_.contains(rva)) {
+        return false;
+    }
+    if (const auto known = seeds_.find(rva); known != seeds_.end()) {
+        known->second.origins |= origin;
+        return false;
+    }
+    // Exception continuations can name any decoded label through an immediate. Other values need a boundary,
+    // because packed data and text often fall inside the .text address range.
+    if (!(origin == code_pointer && instructions_.contains(rva)) && !follows_boundary(rva) &&
+        !(accept_alignment && rva % 16 == 0 && !instructions_.contains(rva))) {
+        return false;
+    }
+    if (intersects_decoded(rva, rva) || in_jump_table(rva) ||
+        (!instructions_.contains(rva) && !plausible_entry(rva))) {
+        rejected_pointers_.insert(rva);
+        return false;
+    }
+    seed(rva, origin);
+    discover();
+    return true;
+}
+
+bool Analysis::find_code_pointers(bool accept_alignment) {
+    // Callback arguments, exception handlers and vtable-free function pointers appear as immediates.
+    std::set<Rva> candidates;
+    for (const auto& [rva, instruction] : instructions_) {
+        if (instruction.direct) {
+            continue;
+        }
+        for (std::uint8_t index = 0; index < instruction.constant_count; ++index) {
+            if (const auto target = to_rva(image_.image_base, instruction.constants[index]);
+                target && !code_at(*target).empty()) {
+                candidates.insert(*target);
+            }
+        }
+    }
+    bool changed = false;
+    for (const auto target : candidates) {
+        changed |= add_pointer_target(target, code_pointer, accept_alignment);
+    }
+    return changed;
+}
+
+bool Analysis::find_data_pointers(bool accept_alignment) {
+    // Virtual tables, initializer lists and exception unwind maps hold aligned absolute addresses.
+    bool changed = false;
+    for (const auto& section : image_.sections) {
+        if (section.executable || section.name == ".rsrc" || section.name == ".reloc") {
+            continue;
+        }
+        for (std::size_t offset = (4 - section.rva % 4) % 4; offset + 4 <= section.bytes.size(); offset += 4) {
+            if (in_jump_table(section.rva + static_cast<Rva>(offset))) {
+                continue;
+            }
+            std::uint32_t address{};
+            std::memcpy(&address, section.bytes.data() + offset, sizeof(address));
+            if (const auto target = to_rva(image_.image_base, address)) {
+                changed |= add_pointer_target(*target, data_pointer, accept_alignment);
+            }
+        }
+    }
+    return changed;
 }
 
 std::vector<Rva> Analysis::successors(const Instruction& instruction) const {
@@ -552,6 +915,8 @@ Json Analysis::make_cfg() const {
         if (info.origins & direct_call) { origins.push_back("direct_call"); }
         if (info.origins & prologue) { origins.push_back("prologue"); }
         if (info.origins & configured) { origins.push_back("configured"); }
+        if (info.origins & code_pointer) { origins.push_back("code_pointer"); }
+        if (info.origins & data_pointer) { origins.push_back("data_pointer"); }
 
         std::set<Rva> seen{rva};
         std::deque<Rva> queue{rva};
@@ -611,6 +976,12 @@ Json Analysis::make_cfg() const {
         if (table.overridden) {
             description["overridden"] = true;
         }
+        if (table.byte_table) {
+            description["byte_table"] = {{"rva", *table.byte_table}, {"size", table.byte_count}};
+        }
+        if (table.inferred) {
+            description["inferred"] = true;
+        }
         tables.push_back(std::move(description));
     }
 
@@ -654,6 +1025,11 @@ Json Analysis::run(std::span<const Rva> extra_roots) {
     discover();
     find_prologues();
     discover();
+    // Alignment alone is weaker evidence than a boundary. Use it once the firmer candidates are exhausted.
+    for (bool accept_alignment = false, changed = true; changed || !accept_alignment;) {
+        accept_alignment = !changed;
+        changed = find_code_pointers(accept_alignment) | find_data_pointers(accept_alignment);
+    }
     for (const auto& [site, targets] : jump_overrides_) {
         schedule(site);
     }

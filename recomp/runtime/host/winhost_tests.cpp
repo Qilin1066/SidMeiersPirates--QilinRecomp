@@ -1,0 +1,1359 @@
+// The natives by themselves, called as lifted code calls them, over the runtime's own guest memory and scheduler.
+// `winhost_tests` runs the checks; `winhost_tests --cases FILE` writes what crt_cases.hpp's calls give.
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <span>
+#include <string>
+#include <vector>
+#if defined(_WIN32)
+#include <io.h>
+#include <sys/locking.h>
+#endif
+
+#include <SDL3/SDL.h>
+
+#include "clock.hpp"
+#include "crt_cases_print.hpp"
+#include "game_addresses.hpp"
+#include "game_events.hpp"
+#include "guest_unwind.hpp"
+#include "../audio/mp3.hpp"
+#include "miles_mixer.hpp"
+#include "mp3_test_data.inc"
+#include "path.hpp"
+#include "read_ahead.hpp"
+#include "platform/file_store.hpp"
+#include "platform/file_worker.hpp"
+#include "saves.hpp"
+#include "sched.hpp"
+#include "win32_window.hpp"
+#include "winhost.hpp"
+
+using namespace qilin;
+using namespace qilin::host;
+
+// The generated table: here, the tests' own functions.
+namespace {
+std::map<uint32_t, gen::Entry>& lifted() {
+    static std::map<uint32_t, gen::Entry> table;
+    return table;
+}
+uint32_t lift(uint32_t address, void (*fn)(rt::Context&)) {
+    lifted()[address] = {address, fn};
+    return address;
+}
+}  // namespace
+namespace qilin::gen {
+const Entry* lookup(uint32_t address) {
+    const auto it = lifted().find(address);
+    return it == lifted().end() ? nullptr : &it->second;
+}
+}  // namespace qilin::gen
+
+namespace {
+
+int g_failed = 0, g_checked = 0;
+void check(bool good, const char* what, int line) {
+    ++g_checked;
+    if (good) return;
+    ++g_failed;
+    std::printf("line %d: %s\n", line, what);
+}
+#define CHECK(x) check((x), #x, __LINE__)
+
+rt::Context g_c{};
+std::filesystem::path g_folder;
+
+uint32_t call(const char* module, const char* name, std::initializer_list<uint32_t> args) {
+    const uint32_t at = import_address(module, name);
+    if (!at) {
+        std::printf("%s has no %s\n", module, name);
+        std::exit(2);
+    }
+    const uint32_t esp = g_c.esp, result = call_guest(g_c, at, args);
+    g_c.esp = esp;  // a cdecl caller takes its arguments away
+    return result;
+}
+uint32_t k32(const char* name, std::initializer_list<uint32_t> args) { return call("kernel32.dll", name, args); }
+uint32_t crt(const char* name, std::initializer_list<uint32_t> args) { return call("msvcr71.dll", name, args); }
+uint32_t usr(const char* name, std::initializer_list<uint32_t> args) { return call("user32.dll", name, args); }
+
+// Guest memory for the tests' arguments.
+uint32_t room(uint32_t bytes) {
+    const uint32_t at = guest_alloc(bytes);
+    std::memset(g_c.mem + at, 0, bytes);
+    return at;
+}
+uint32_t text(const char* s) {
+    const uint32_t at = room(uint32_t(std::strlen(s)) + 1);
+    win::put_text(g_c, at, s);
+    return at;
+}
+std::string string_at(uint32_t at) { return guest_string(g_c, at); }
+
+// ------------------------------------------------------------ crt_cases.hpp
+struct CaseApi {
+    std::FILE* f;
+    double zero() {
+        static volatile double z = 0;
+        return z;
+    }
+    uint32_t base = room(0x10000);
+    void call(const char* name, cases::Gives gives, std::initializer_list<cases::Arg> args) {
+        uint32_t words[16] = {}, n = 0, at = base;
+        std::vector<std::pair<uint32_t, uint32_t>> buffers;
+        const auto word = [&](uint32_t w) { words[n++] = w; };
+        for (const cases::Arg& a : args) {
+            if (a.kind == cases::Arg::word) {
+                word(uint32_t(a.bits));
+            } else if (a.kind == cases::Arg::wide || a.kind == cases::Arg::real) {
+                const uint64_t v = a.kind == cases::Arg::real ? std::bit_cast<uint64_t>(a.d) : a.bits;
+                word(uint32_t(v)), word(uint32_t(v >> 32));
+            } else {
+                const cases::Bytes b = cases::buffer(a);
+                std::memcpy(g_c.mem + at, b.data(), b.size());
+                buffers.emplace_back(at, uint32_t(b.size()));
+                word(at);
+                at += (uint32_t(b.size()) + 15) & ~15u;
+            }
+        }
+        const uint32_t esp = g_c.esp;
+        const uint32_t r = call_guest(g_c, import_address("msvcr71.dll", name),
+                                      {words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+                                       words[8], words[9], words[10], words[11]});
+        g_c.esp = esp;
+        const double d = gives == cases::Gives::real ? pop_st0(g_c) : 0;
+        const int place = gives == cases::Gives::place && r && !buffers.empty() ? int(r - buffers[0].first) : -1;
+        std::vector<cases::Bytes> after;
+        for (const auto& [from, size] : buffers) after.emplace_back(g_c.mem + from, g_c.mem + from + size);
+        cases::print(f, name, gives, args, r, d, place, after);
+    }
+    void push(double v) {
+        g_c.ftop = (g_c.ftop - 1) & 7;
+        g_c.ftag = rt::tag_rotl(g_c.ftag, 1u) | 1u;
+        g_c.st[g_c.ftop] = v;
+    }
+    double in_registers(const char* name) {
+        call_guest(g_c, import_address("msvcr71.dll", name), {});
+        return pop_st0(g_c);
+    }
+    void stack(const char* name, double a) {
+        push(a);
+        cases::print_real(f, name, a, 0, false, in_registers(name));
+    }
+    void stack2(const char* name, double a, double b) {
+        push(a), push(b);
+        cases::print_real(f, name, a, b, true, in_registers(name));
+    }
+    void ftol(double a) {
+        push(a);
+        const uint32_t low = crt("_ftol", {});
+        cases::print_long(f, a, low, g_c.edx);
+    }
+    static inline int calls = 0;
+    static void compare(rt::Context& c) {
+        ++calls;
+        ret(c, uint32_t(int(ld16(c, arg(c, 0))) - int(ld16(c, arg(c, 1)))), 0);
+    }
+    void sort(int n, int kind) {
+        std::vector<unsigned> v = cases::sort_input(n, kind);
+        if (n) std::memcpy(g_c.mem + base, v.data(), v.size() * 4);
+        calls = 0;
+        crt("qsort", {base, uint32_t(n), 4, native_callback("compare", compare)});
+        if (n) std::memcpy(v.data(), g_c.mem + base, v.size() * 4);
+        cases::print_sort(f, n, kind, v, calls);
+    }
+    void search(int key, int n) {
+        for (int i = 0; i < n; ++i) st32(g_c, base + 16 + 4 * uint32_t(i), uint32_t(i * 2));
+        st32(g_c, base, uint32_t(key));
+        calls = 0;
+        const uint32_t at = crt("bsearch", {base, base + 16, uint32_t(n), 4, native_callback("compare", compare)});
+        cases::print_search(f, key, n, at ? int(at - base - 16) / 4 : -1, calls);
+    }
+};
+
+// ------------------------------------------------------------ the groups
+void test_text() {
+    const uint32_t out = room(100);
+    const auto printed = [&](const char* pattern, double v) {
+        const uint64_t bits = std::bit_cast<uint64_t>(v);
+        crt("sprintf", {out, text(pattern), uint32_t(bits), uint32_t(bits >> 32)});
+        return string_at(out);
+    };
+    CHECK(printed("%.2f", 1.005) == "1.00");
+    CHECK(printed("%.0f", 2.5) == "3");  // away from zero, where newer libraries round to even
+    CHECK(printed("%e", 12345.678) == "1.234568e+004");
+    CHECK(crt("atoi", {text("99999999999")}) == 1215752191);
+    CHECK(int32_t(crt("_stricmp", {text("a_"), text("aZ")})) < 0);
+}
+
+void test_heap() {
+    std::map<uint32_t, uint32_t> live;
+    uint32_t x = 1;
+    for (int i = 0; i < 20000; ++i) {
+        x = x * 1664525 + 1013904223;
+        const uint32_t size = (x >> 8) % ((x & 0xF0) ? 300 : 70000);
+        if (live.size() > 500) {
+            const auto it = live.begin();
+            CHECK(crt("_msize", {it->first}) >= it->second);
+            if (it->second)
+                CHECK(ld8(g_c, it->first) == uint8_t(it->second) &&
+                      ld8(g_c, it->first + it->second - 1) == uint8_t(it->second));
+            crt("free", {it->first});
+            live.erase(it);
+        }
+        const uint32_t at = crt("malloc", {size});
+        CHECK(at && !(at & 7));
+        const auto next = live.lower_bound(at);
+        CHECK(next == live.end() || at + size <= next->first);
+        CHECK(next == live.begin() || std::prev(next)->first + std::prev(next)->second <= at);
+        std::memset(g_c.mem + at, uint8_t(size), size);
+        live[at] = size;
+    }
+    for (const auto& [at, size] : live) crt("free", {at});
+    const uint32_t big = k32("VirtualAlloc", {0, 0x30000, 0x3000, 4});
+    CHECK(big && !(big & 0xFFFF));
+    CHECK(k32("VirtualFree", {big, 0, 0x8000}) == 1);
+}
+
+void test_files() {
+    const uint32_t done = room(4), buffer = room(600);
+    const auto open = [&](const char* name, uint32_t access, uint32_t how) {
+        return k32("CreateFileA", {text(name), access, 1, 0, how, 0x80, 0});
+    };
+    uint32_t h = open("assets\\HELLO.txt", 0x80000000u, 3);  // in the game's folder, by another case
+    CHECK(h != 0xFFFFFFFFu);
+    CHECK(k32("ReadFile", {h, buffer, 100, done, 0}) == 1 && ld32(g_c, done) == 5 && string_at(buffer) == "hello");
+    CHECK(k32("GetFileSize", {h, 0}) == 5);
+    CHECK(k32("CloseHandle", {h}) == 1);
+    CHECK(open("none.txt", 0x80000000u, 3) == 0xFFFFFFFFu && win::last_error(g_c) == 2);
+    CHECK(open("none\\none.txt", 0x80000000u, 3) == 0xFFFFFFFFu && win::last_error(g_c) == 3);
+
+    // Writing to one of the game's own files writes the player's copy.
+    h = open("C:\\Pirates\\Assets\\hello.txt", 0xC0000000u, 3);
+    CHECK(h != 0xFFFFFFFFu);
+    CHECK(k32("WriteFile", {h, text("J"), 1, done, 0}) == 1);
+    k32("CloseHandle", {h});
+    const uint32_t f = crt("fopen", {text("Assets/Hello.txt"), text("rb")});
+    CHECK(f && crt("fread", {buffer, 1, 10, f}) == 5);
+    st8(g_c, buffer + 5, 0);
+    CHECK(string_at(buffer) == "Jello");
+    crt("fclose", {f});
+    std::FILE* original = open_file(g_folder / "game" / "Assets" / "hello.txt", "rb");
+    char bytes[6] = {};
+    CHECK(original && std::fread(bytes, 1, 5, original) == 5 && std::string(bytes) == "hello");
+    if (original) std::fclose(original);
+
+    const uint32_t out = crt("fopen", {text("C:\\My Documents\\log.txt"), text("w")});  // text: \n becomes \r\n
+    CHECK(out != 0);
+    crt("fwrite", {text("a\nb"), 1, 3, out});
+    crt("fclose", {out});
+    CHECK(std::filesystem::file_size(g_folder / "user" / "documents" / "log.txt") == 4);
+
+    const uint32_t found = room(320);
+    const uint32_t search = k32("FindFirstFileA", {text("Assets\\*.txt"), found});
+    CHECK(search != 0xFFFFFFFFu);
+    CHECK(win::same_name(string_at(found + 44), "hello.txt"));
+    CHECK(ld32(g_c, found + 32) == 5 && ld32(g_c, found + 24) != 0);  // its size and its time: the player's copy's
+    CHECK(k32("FindNextFileA", {search, found}) == 0 && win::last_error(g_c) == 18);
+    k32("FindClose", {search});
+    // A name as macOS writes it, the accents after their letters: the letters of code page 1252, and found by them.
+    const auto documents = g_folder / "user" / "documents" / "Mac";
+    std::filesystem::create_directories(documents);
+    std::ofstream(documents / native_path("Ju\xCC\x88rgen Nin\xCC\x83o.txt")) << "ahoy";
+    const uint32_t accents = k32("FindFirstFileA", {text("C:\\My Documents\\Mac\\*.txt"), found});
+    CHECK(accents != 0xFFFFFFFFu && string_at(found + 44) == "J\xFCrgen Ni\xF1o.txt");
+    k32("FindClose", {accents});
+    h = open("C:\\My Documents\\Mac\\J\xDCRGEN ni\xD1o.txt", 0x80000000u, 3);
+    CHECK(h != 0xFFFFFFFFu && k32("GetFileSize", {h, 0}) == 4);
+    k32("CloseHandle", {h});
+    CHECK(k32("DeleteFileA", {text("Assets\\hello.txt")}) == 1);
+    CHECK(k32("GetFileAttributesA", {text("Assets\\hello.txt")}) == 0xFFFFFFFFu);
+    CHECK(std::filesystem::exists(g_folder / "game" / "Assets" / "hello.txt"));
+}
+
+void test_read_ahead() {
+    const std::filesystem::path folder = g_folder / "user" / "ahead";
+    std::filesystem::create_directories(folder);
+    std::vector<std::filesystem::path> files;
+    for (const char* name : {"a", "b"}) {
+        files.push_back(folder / name);
+        std::FILE* const f = open_file(files.back(), "wb");
+        CHECK(f && std::fwrite(name, 1, 1, f) == 1);
+        if (f) std::fclose(f);
+    }
+    files.push_back(folder / "missing");
+    ReadAhead ahead;
+    ahead.wait();
+    ahead.post({});
+    ahead.post(files);
+    ahead.wait();
+    CHECK(ahead.files_read() == 2);
+    std::error_code error;
+    std::filesystem::remove_all(folder, error);  // nothing holds them open
+    CHECK(!error);
+}
+
+#if defined(_WIN32)
+// A copy that fails part way leaves what was there: no part of a file where a whole one was or is looked for.
+void test_failed_copies() {
+    const auto game = g_folder / "game" / "Assets" / "large.bin";
+    const uint32_t out = crt("fopen", {text("C:\\My Documents\\kept.txt"), text("wb")});
+    crt("fwrite", {text("kept"), 1, 4, out});
+    crt("fclose", {out});
+    std::FILE* const held = open_file(game, "r+b");
+    CHECK(held && _lseek(_fileno(held), 600000, SEEK_SET) == 600000 && _locking(_fileno(held), _LK_NBLCK, 10) == 0);
+    CHECK(k32("CopyFileA", {text("Assets\\large.bin"), text("C:\\My Documents\\kept.txt"), 0}) == 0);
+    CHECK(win::last_error(g_c) == 112);
+    CHECK(std::filesystem::file_size(g_folder / "user" / "documents" / "kept.txt") == 4);
+    CHECK(k32("CreateFileA", {text("Assets\\large.bin"), 0xC0000000u, 1, 0, 3, 0x80, 0}) == 0xFFFFFFFFu);
+    if (held) _lseek(_fileno(held), 600000, SEEK_SET), _locking(_fileno(held), _LK_UNLCK, 10), std::fclose(held);
+    CHECK(!std::filesystem::exists(g_folder / "user" / "files" / "Assets" / "large.bin"));
+    CHECK(k32("CopyFileA", {text("Assets\\large.bin"), text("C:\\My Documents\\kept.txt"), 0}) == 1);
+    CHECK(std::filesystem::file_size(g_folder / "user" / "documents" / "kept.txt") == 700000);
+}
+#endif
+
+void test_registry() {
+    const uint32_t key = room(4), type = room(4), size = room(4), data = room(64);
+    const auto adv = [](const char* name, std::initializer_list<uint32_t> args) {
+        return call("advapi32.dll", name, args);
+    };
+    CHECK(adv("RegOpenKeyExA", {0x80000002u, text("Software\\Nobody"), 0, 0x20019, key}) == 2);
+    CHECK(adv("RegCreateKeyExA", {0x80000001u, text("Software\\Test"), 0, 0, 0, 0xF003F, 0, key, 0}) == 0);
+    const uint32_t k = ld32(g_c, key);
+    CHECK(adv("RegSetValueExA", {k, text("Name"), 0, 1, text("Ann"), 4}) == 0);
+    st32(g_c, size, 64);
+    CHECK(adv("RegQueryValueExA", {k, text("NAME"), 0, type, data, size}) == 0);
+    CHECK(ld32(g_c, type) == 1 && ld32(g_c, size) == 4 && string_at(data) == "Ann");
+    st32(g_c, size, 2);
+    CHECK(adv("RegQueryValueExA", {k, text("Name"), 0, type, data, size}) == 234 && ld32(g_c, size) == 4);
+    CHECK(adv("RegCloseKey", {k}) == 0);
+}
+
+uint32_t g_event = 0, g_section = 0, g_count = 0;
+void other_thread(rt::Context& c) {
+    for (int i = 0; i < 200; ++i) {
+        call_guest(c, import_address("kernel32.dll", "EnterCriticalSection"), {g_section});
+        const uint32_t was = ld32(c, g_count);
+        if (i % 50 == 0) call_guest(c, import_address("kernel32.dll", "Sleep"), {0});
+        st32(c, g_count, was + 1);
+        call_guest(c, import_address("kernel32.dll", "LeaveCriticalSection"), {g_section});
+    }
+    if (ld32(c, g_count) == 600) call_guest(c, import_address("kernel32.dll", "SetEvent"), {g_event});
+    ret(c, 77, 4);
+}
+void test_threads() {
+    g_section = room(24), g_count = room(4);
+    k32("InitializeCriticalSection", {g_section});
+    g_event = k32("CreateEventA", {0, 0, 0, 0});
+    CHECK(k32("WaitForSingleObject", {g_event, 5}) == 0x102);
+    const uint32_t id = room(4), handles = room(12), code = room(4),
+                   entry = native_callback("other thread", other_thread);
+    for (uint32_t i = 0; i < 3; ++i) st32(g_c, handles + 4 * i, k32("CreateThread", {0, 0, entry, 0, 0, id}));
+    CHECK(k32("WaitForSingleObject", {g_event, 5000}) == 0);
+    CHECK(k32("WaitForMultipleObjects", {3, handles, 1, 5000}) == 0);
+    CHECK(ld32(g_c, g_count) == 600);
+    CHECK(k32("GetExitCodeThread", {ld32(g_c, handles), code}) == 1 && ld32(g_c, code) == 77);
+    const uint32_t slot = k32("TlsAlloc", {});
+    CHECK(k32("TlsSetValue", {slot, 99}) == 1 && k32("TlsGetValue", {slot}) == 99);
+    const uint32_t mutex = k32("CreateMutexA", {0, 1, text("one")});
+    const uint32_t again = k32("CreateMutexA", {0, 0, text("one")});
+    CHECK(again != 0 && win::last_error(g_c) == 183);
+    // The name lasts as long as any handle, not the first alone.
+    const uint32_t gone = k32("CreateEventA", {0, 1, 1, text("two")});
+    const uint32_t kept = k32("CreateEventA", {0, 1, 0, text("two")});
+    k32("CloseHandle", {gone});
+    const uint32_t third = k32("CreateEventA", {0, 1, 0, text("two")});
+    CHECK(third && win::last_error(g_c) == 183 && k32("WaitForSingleObject", {third, 0}) == 0);
+    k32("CloseHandle", {kept}), k32("CloseHandle", {third});
+    const uint32_t anew = k32("CreateEventA", {0, 1, 0, text("two")});
+    CHECK(anew && win::last_error(g_c) == 0 && k32("WaitForSingleObject", {anew, 0}) == 0x102);
+    k32("CloseHandle", {anew}), k32("CloseHandle", {again});
+    CHECK(k32("ReleaseMutex", {mutex}) == 1);
+    const uint32_t before = k32("GetTickCount", {});
+    k32("Sleep", {30});
+    const uint32_t slept = k32("GetTickCount", {}) - before;
+    CHECK(slept >= 25 && slept < 300);
+}
+
+// A window procedure that writes down what it is told.
+std::vector<uint32_t> g_messages;
+void window_procedure(rt::Context& c) {
+    const uint32_t message = arg(c, 1);
+    g_messages.push_back(message);
+    if (message == 2) call_guest(c, import_address("user32.dll", "PostQuitMessage"), {3});
+    ret(c, call_guest(c, import_address("user32.dll", "DefWindowProcA"), {arg(c, 0), message, arg(c, 2), arg(c, 3)}),
+        16);
+}
+void test_windows() {
+    const uint32_t info = room(48);
+    st32(g_c, info, 48);
+    st32(g_c, info + 8, native_callback("window procedure", window_procedure));
+    st32(g_c, info + 40, text("Test"));
+    CHECK(usr("RegisterClassExA", {info}) != 0);
+    const uint32_t w =
+        usr("CreateWindowExA", {0, text("TEST"), text("A title"), 0x90000000u, 0, 0, 640, 480, 0, 0, 0, 0});
+    CHECK(w != 0);
+    const std::vector<uint32_t> created = {0x81, 1, 0x18, 0x1C, 0x86, 6, 7, 5, 3};
+    CHECK(g_messages == created);
+    g_messages.clear();
+    const uint32_t m = room(28);
+    const auto take = [&] {
+        std::vector<uint32_t> got;
+        while (usr("PeekMessageA", {m, 0, 0, 0, 1})) {
+            got.push_back(ld32(g_c, m + 4));
+            if (got.back() == 0x12) break;
+            usr("TranslateMessage", {m});
+            usr("DispatchMessageA", {m});
+        }
+        return got;
+    };
+    CHECK(take() == std::vector<uint32_t>{0xF});
+    win::post_key(0x10, 0x2A, false, true);
+    win::post_key('A', 0x1E, false, true);
+    win::post_mouse_move(5, 6);
+    win::post_mouse_move(10, 20);
+    win::post_mouse_button(win::MouseButton::left, true);
+    const std::vector<uint32_t> expected = {0x100, 0x100, 0x102, 0x200, 0x201};
+    CHECK(take() == expected);
+    CHECK(ld32(g_c, m + 8) == 5 && ld32(g_c, m + 12) == (10 | 20 << 16));  // MK_LBUTTON and MK_SHIFT
+    CHECK((usr("GetAsyncKeyState", {'A'}) & 0x8001) == 0x8001);
+    CHECK((usr("GetAsyncKeyState", {'A'}) & 0x8001) == 0x8000);
+    g_messages.clear();
+    win::post_active(false);
+    take();
+    const std::vector<uint32_t> left = {0x86, 6, 0x1C, 8};
+    CHECK(g_messages == left && !(usr("GetAsyncKeyState", {'A'}) & 0x8000));
+    // The number pad without Num Lock: the left arrow, in both directions.
+    win::post_active(true);
+    win::post_key(0xA0, 0x2A, false, true);
+    win::post_key('S', 0x1F, false, true);
+    take();
+    CHECK(ld32(g_c, m + 8) == 'S' && (usr("GetAsyncKeyState", {0x10}) & 0x8000));
+    win::post_key('S', 0x1F, false, false);
+    win::post_key(0xA0, 0x2A, false, false);
+    take();
+    CHECK(!(usr("GetAsyncKeyState", {0x10}) & 0x8000) && !(usr("GetAsyncKeyState", {0xA0}) & 0x8000));
+    win::post_key(0x64, 0x4B, false, true);
+    take();
+    CHECK((usr("GetAsyncKeyState", {0x25}) & 0x8000) && !(usr("GetAsyncKeyState", {0x64}) & 0x8000));
+    win::post_key(0x64, 0x4B, false, false);
+    take();
+    CHECK(ld32(g_c, m + 8) == 0x25 && !(usr("GetAsyncKeyState", {0x25}) & 0x8000));
+    win::post_close();
+    CHECK(take().back() == 0x12 && ld32(g_c, m + 8) == 3);
+    CHECK(!win::window_exists());
+}
+
+// A captain's name typed on the keyboards phones have: the events SDL makes of them (SDL_androidkeyboard.c and
+// SDL_uikitviewcontroller.m: text as it is, each Backspace a key down and up at once), the game's input, its window's
+// messages, and a loop like the game's that takes one character at a time.
+void test_names() {
+    const uint32_t info = room(48);
+    st32(g_c, info, 48);
+    st32(g_c, info + 8, native_callback("name's window procedure", window_procedure));
+    st32(g_c, info + 40, text("Names"));
+    CHECK(usr("RegisterClassExA", {info}) != 0);
+    CHECK(usr("CreateWindowExA", {0, text("NAMES"), text("A title"), 0x90000000u, 0, 0, 640, 480, 0, 0, 0, 0}) != 0);
+    win::WindowHooks hooks;
+    hooks.sends_text = true;
+    win::set_window_hooks(hooks);
+
+    const uint32_t m = room(28), name = room(80) + 4;
+    std::string is = "Incognito";
+    const auto put = [&] {
+        st32(g_c, name - 4, uint32_t(is.size()));
+        win::put_text(g_c, name, is);
+    };
+    // The game's look for a message, its stack as the loop for a captain's name has it there.
+    const auto peek = [&] {
+        put();
+        const uint32_t esp = g_c.esp, at = (esp - 0x100) & ~15u;
+        const uint32_t words[] = {game::at::kInputLooked, m, 0, 0, 0, 1};
+        for (uint32_t k = 0; k < 6; ++k) st32(g_c, at + 4 * k, words[k]);
+        st32(g_c, at + game::at::kInputCaller, game::at::kNameFields[0].asked);
+        st32(g_c, at + game::at::kInputCaller + game::at::kInputName, name);
+        g_c.esp = at;
+        rt::call(g_c, import_address("user32.dll", "PeekMessageA"));
+        g_c.esp = esp;
+        return g_c.eax != 0;
+    };
+    const auto loop = [&] {
+        while (peek()) {
+            usr("TranslateMessage", {m});
+            if (ld32(g_c, m + 4) != 0x102) continue;
+            const uint32_t c = ld32(g_c, m + 8);
+            if (c == 8 && !is.empty()) is.pop_back();
+            else if (c == 27) is.clear();
+            else if (c == 13 && is.empty()) is = "Incognito";
+            else if (c >= 32 && (std::isalnum(int(c & 0x7F)) || c == ' ' || c >= 0xC0) && is.size() < 12) is += char(c);
+        }
+        peek();
+    };
+    platform::GameInput input;
+    input.set_picture({0, 0, 640, 480, 640, 480});
+    const auto send = [&] {
+        win::post_game_events(input.take(), 640, 480);
+    };
+    const auto typed = [&](const char* utf8) {
+        SDL_Event e;
+        std::memset(&e, 0, sizeof e);
+        e.type = SDL_EVENT_TEXT_INPUT, e.text.text = utf8;
+        input.on_event(e);
+        send();
+    };
+    const auto key = [&](SDL_Scancode code, int times = 1) {
+        for (; times; --times)
+            for (const bool down : {true, false}) {
+                SDL_Event e;
+                std::memset(&e, 0, sizeof e);
+                e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, e.key.scancode = code, e.key.down = down;
+                input.on_event(e);
+            }
+        send();
+    };
+    loop();
+    CHECK(win::typing_field() && win::typing_field()->name == "Incognito");
+    const uint32_t changes = win::typing_field()->changes;
+    key(SDL_SCANCODE_BACKSPACE, 9);  // all in one look of the game's
+    typed("A");
+    loop();
+    CHECK(is == "A");
+    // A word written again with each letter, and what follows it in the same look.
+    key(SDL_SCANCODE_BACKSPACE), typed("An"), key(SDL_SCANCODE_BACKSPACE, 2), typed("Ann"), typed(" ");
+    loop();
+    CHECK(is == "Ann ");
+    // Characters the name doesn't take, taken back with others: what the game has stays.
+    typed("O'"), typed("\xF0\x9F\x98\x80");
+    loop();
+    CHECK(is == "Ann O");
+    key(SDL_SCANCODE_BACKSPACE, 2);
+    loop();
+    CHECK(is == "Ann O");
+    key(SDL_SCANCODE_BACKSPACE);
+    loop();
+    CHECK(is == "Ann ");
+    // Past its end: the same.
+    typed("Bonnyandmore");
+    loop();
+    CHECK(is == "Ann Bonnyand");
+    key(SDL_SCANCODE_BACKSPACE, 7);
+    loop();
+    CHECK(is == "Ann Bonny");
+    CHECK(win::typing_field()->changes == changes);
+    // Accents: the code page's own, others without them, and one that came by itself.
+    key(SDL_SCANCODE_BACKSPACE, 9);
+    typed("Ren\xC3\xA9\xC5\x82\xC5\x9F\xE1\xBA\xBF"), typed("e\xCC\x81");
+    loop();
+    CHECK(win::typing_field()->name == "Ren\xC3\xA9lsee");
+    // An empty name isn't taken: the old one is back, and the keyboard hears of it.
+    key(SDL_SCANCODE_BACKSPACE, 8);
+    loop();
+    CHECK(is.empty());
+    key(SDL_SCANCODE_RETURN);
+    loop();
+    CHECK(is == "Incognito" && win::typing_field()->changes == changes + 1);
+    // Beside a name's loop every key is the game's.
+    typed("'");
+    key(SDL_SCANCODE_BACKSPACE);
+    uint32_t keys = 0;
+    while (usr("PeekMessageA", {m, 0, 0, 0, 1})) keys += ld32(g_c, m + 4) == 0x100;
+    CHECK(keys == 1);
+    win::set_window_hooks({});
+    win::post_close();
+    while (usr("PeekMessageA", {m, 0, 0, 0, 1}) && ld32(g_c, m + 4) != 0x12) usr("DispatchMessageA", {m});
+}
+
+// A C++ function with a try block, made by hand: `tried` calls `thrower`, which throws an int; the catch takes it by
+// value and the function goes on after it.
+constexpr uint32_t kTried = 0x401000, kAfter = 0x401080, kCatch = 0x401100, kCleanup = 0x401180, kHandler = 0x401200,
+                   kThrower = 0x401300;
+uint32_t g_function_info = 0, g_throw_info = 0;
+int g_cleaned = 0, g_caught = 0;
+bool g_rethrow = false;
+void push(rt::Context& c, uint32_t v) { st32(c, c.esp -= 4, v); }
+void handler_code(rt::Context& c) {
+    c.eax = g_function_info;
+    rt::call(c, import_address("msvcr71.dll", "__CxxFrameHandler"));
+}
+void open_frame(rt::Context& c, uint32_t state) {  // ebp; the registration under it; locals
+    push(c, c.ebp);
+    c.ebp = c.esp;
+    push(c, state);
+    push(c, kHandler);
+    push(c, ld32(c, c.fs_base));
+    st32(c, c.fs_base, c.esp);
+    c.esp -= 32;
+    st32(c, c.ebp - 16, c.esp);
+}
+void close_frame(rt::Context& c, uint32_t result) {
+    st32(c, c.fs_base, ld32(c, c.ebp - 12));
+    c.esp = c.ebp;
+    c.ebp = ld32(c, c.esp);
+    c.esp += 4;
+    ret(c, result, 0);
+}
+void thrower_body(rt::Context& c) {
+    const uint32_t object = c.esp - 64;
+    c.esp -= 128;
+    st32(c, object, 1234);
+    call_guest(c, import_address("msvcr71.dll", "_CxxThrowException"), {object, g_throw_info});
+    std::printf("the throw came back\n");
+    std::exit(2);
+}
+void tried_body(rt::Context& c) {
+    open_frame(c, 1);  // inside the try, with one object to clean up
+    c.ebx = 42;
+    st32(c, c.ebp - 24, c.ebx);
+    rt::call(c, (push(c, 0), kThrower));
+}
+void tried(rt::Context& c) { rt::resumable<tried_body>(c); }
+void after_catch(rt::Context& c) { close_frame(c, ld32(c, c.ebp - 20) + ld32(c, c.ebp - 24)); }
+void catch_code(rt::Context& c) {
+    ++g_caught;
+    CHECK(ld32(c, c.ebp - 20) == 1234);
+    if (g_rethrow) {
+        g_rethrow = false;
+        call_guest(c, import_address("msvcr71.dll", "_CxxThrowException"), {0, 0});
+    }
+    ret(c, kAfter, 0);
+}
+void cleanup_code(rt::Context& c) {
+    ++g_cleaned;
+    CHECK(ld32(c, c.ebp - 24) == 42);
+    ret(c, 0, 0);
+}
+constexpr uint32_t kJumper = 0x401400, kLanded = 0x401480;
+uint32_t g_buffer = 0;
+void jumper_body(rt::Context& c) {
+    push(c, c.ebp);
+    c.ebp = c.esp;
+    c.esi = 7;
+    push(c, 0);
+    push(c, g_buffer);
+    push(c, kLanded);
+    rt::call(c, import_address("msvcr71.dll", "_setjmp3"));
+    rt::call(c, kLanded);
+}
+void landed(rt::Context& c) {  // where setjmp returns
+    if (!c.eax) {
+        c.esi = 0;
+        call_guest(c, import_address("msvcr71.dll", "longjmp"), {g_buffer, 5});
+    }
+    const uint32_t result = c.eax * 100 + c.esi;
+    c.esp = c.ebp;
+    c.ebp = ld32(c, c.esp);
+    c.esp += 4;
+    ret(c, result, 0);
+}
+void jumper(rt::Context& c) { rt::resumable<jumper_body>(c); }
+
+void test_exceptions() {
+    lift(kTried, tried), lift(kAfter, after_catch), lift(kCatch, catch_code), lift(kCleanup, cleanup_code);
+    lift(kHandler, handler_code), lift(kThrower, thrower_body), lift(kJumper, jumper), lift(kLanded, landed);
+    const uint32_t type = room(16);  // type_info of int
+    win::put_text(g_c, type + 8, ".H");
+    const uint32_t one = room(28), types = room(8);
+    st32(g_c, one, 1), st32(g_c, one + 4, type), st32(g_c, one + 12, 0xFFFFFFFFu), st32(g_c, one + 20, 4);
+    st32(g_c, types, 1), st32(g_c, types + 4, one);
+    g_throw_info = room(16);
+    st32(g_c, g_throw_info + 12, types);
+    const uint32_t unwind = room(24), block = room(20), handler = room(16);
+    st32(g_c, unwind, 0xFFFFFFFFu);  // state 0: the try's start
+    st32(g_c, unwind + 8, 0), st32(g_c, unwind + 12, kCleanup);
+    st32(g_c, unwind + 16, 0xFFFFFFFFu);
+    st32(g_c, block, 0), st32(g_c, block + 4, 1), st32(g_c, block + 8, 2), st32(g_c, block + 12, 1),
+        st32(g_c, block + 16, handler);
+    st32(g_c, handler + 4, type), st32(g_c, handler + 8, uint32_t(-20)), st32(g_c, handler + 12, kCatch);
+    g_function_info = room(20);
+    st32(g_c, g_function_info, 0x19930520), st32(g_c, g_function_info + 4, 3), st32(g_c, g_function_info + 8, unwind);
+    st32(g_c, g_function_info + 12, 1), st32(g_c, g_function_info + 16, block);
+    const uint32_t chain = ld32(g_c, g_c.fs_base), esp = g_c.esp, ebp = g_c.ebp;
+    CHECK(call_guest(g_c, kTried, {}) == 1234 + 42);
+    CHECK(g_caught == 1 && g_cleaned == 1);
+    CHECK(ld32(g_c, g_c.fs_base) == chain && g_c.esp == esp && g_c.ebp == ebp);
+    g_buffer = room(64);
+    CHECK(call_guest(g_c, kJumper, {}) == 507);
+    CHECK(ld32(g_c, g_c.fs_base) == chain && g_c.esp == esp && g_c.ebp == ebp);
+}
+
+std::vector<uint8_t> tone_file() {  // a tenth of a second at a quarter of full scale
+    std::vector<uint8_t> file = {'R', 'I', 'F', 'F', 0xA4, 0x25, 0,    0,    'W', 'A', 'V', 'E', 'f', 'm', 't',
+                                 ' ', 16,  0,   0,   0,    1,    0,    1,    0,   0x80, 0xBB, 0,  0,   0,   0x77,
+                                 1,   0,   2,   0,   16,   0,    'd',  'a',  't', 'a', 0x80, 0x25, 0,  0};
+    for (int i = 0; i < 4800; ++i) file.push_back(0), file.push_back(0x20);
+    return file;
+}
+
+int g_ends = 0;
+void end_of_sample(rt::Context& c) {
+    ++g_ends;
+    ret(c, 0, 4);
+}
+void test_miles() {
+    const auto ail = [](const char* name, std::initializer_list<uint32_t> args) {
+        return call("mss32.dll", name, args);
+    };
+    const auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };
+    CHECK(ail("_AIL_startup@0", {}) == 1);
+    const uint32_t driver = ail("_AIL_open_digital_driver@16", {44100, 16, 2, 0});
+    CHECK(driver != 0);
+    CHECK(ail("_AIL_open_stream@12", {driver, text("Assets\\none.wav"), 0}) == 0);
+    const uint32_t stream = ail("_AIL_open_stream@12", {driver, text("Assets\\Tone.wav"), 0});
+    CHECK(stream != 0);
+    const uint32_t total = room(4), now = room(4);
+    ail("_AIL_stream_ms_position@12", {stream, total, now});
+    CHECK(ld32(g_c, total) == 100 && ld32(g_c, now) == 0);
+    ail("_AIL_register_stream_callback@8", {stream, native_callback("end of sample", end_of_sample)});
+    ail("_AIL_set_stream_loop_count@8", {stream, 2});
+    ail("_AIL_start_stream@4", {stream});
+    k32("Sleep", {120});
+    CHECK(ail("_AIL_stream_loop_count@4", {stream}) == 1 && g_ends == 0);
+    k32("Sleep", {250});
+    CHECK(g_ends == 1);
+    ail("_AIL_close_stream@4", {stream});
+
+    // (The game loses the last provider's answer: with a single one its audio settings read through a null pointer.)
+    const uint32_t next = room(4), provider = room(4), name = room(4);
+    uint32_t providers = 0;
+    while (ail("_AIL_enumerate_3D_providers@12", {next, provider, name})) {
+        ++providers;
+        CHECK(ail("_AIL_open_3D_provider@4", {ld32(g_c, provider)}) == 0);
+        ail("_AIL_close_3D_provider@4", {ld32(g_c, provider)});
+    }
+    CHECK(providers >= 2 && guest_string(g_c, ld32(g_c, name)) == "Miles Fast 2D Positional Audio");
+    CHECK(ail("_AIL_open_3D_provider@4", {providers + 1}) != 0);
+
+    const uint32_t sample = ail("_AIL_allocate_3D_sample_handle@4", {1});
+    if (!sample) {  // the provider has to be open
+        CHECK(ail("_AIL_open_3D_provider@4", {1}) == 0);
+    }
+    const uint32_t s3 = sample ? sample : ail("_AIL_allocate_3D_sample_handle@4", {1});
+    CHECK(s3 != 0);
+    const std::vector<uint8_t> tone = tone_file();
+    const uint32_t data = room(uint32_t(tone.size()));
+    std::memcpy(g_c.mem + data, tone.data(), tone.size());
+    CHECK(ail("_AIL_set_3D_sample_file@8", {s3, data}) == 1);
+    ail("_AIL_set_3D_sample_volume@8", {s3, bits(1)});
+    CHECK(ail("_AIL_3D_sample_status@4", {s3}) == 2);
+    ail("_AIL_start_3D_sample@4", {s3});
+    CHECK(ail("_AIL_3D_sample_status@4", {s3}) == 4);
+    ail("_AIL_stop_3D_sample@4", {s3});
+    CHECK(ail("_AIL_3D_sample_status@4", {s3}) == 8);
+    ail("_AIL_release_3D_sample_handle@4", {s3});
+}
+
+// A WAV file of 22050 Hz.
+std::vector<uint8_t> wav_file(std::span<const int16_t> samples, uint32_t channels = 1) {
+    std::vector<uint8_t> f;
+    const auto words = [&f](std::initializer_list<uint32_t> v) {
+        for (const uint32_t w : v)
+            for (int k = 0; k < 4; ++k) f.push_back(uint8_t(w >> 8 * k));
+    };
+    const uint32_t bytes = uint32_t(samples.size() * 2);
+    words({0x46464952, 36 + bytes, 0x45564157, 0x20746D66, 16, 1 | channels << 16, 22050, 44100 * channels});
+    words({channels * 2 | 16 << 16, 0x61746164, bytes});
+    for (const int16_t v : samples) f.push_back(uint8_t(v)), f.push_back(uint8_t(v >> 8));
+    return f;
+}
+// What the mix is now, once it has settled: a block of a level sound.
+std::pair<float, float> level_now() {
+    float out[2 * 768];
+    win::mixer::mix_for_test(out, 768);
+    return {out[2 * 700], out[2 * 700 + 1]};
+}
+
+// Against what the game's own library gave in the emulator: how loud each side is, the handles, positions and answers
+// without a handle.
+void test_miles_laws() {
+    const auto ail = [](const char* name, std::initializer_list<uint32_t> args) {
+        return call("mss32.dll", name, args);
+    };
+    const auto f = [](double v) { return std::bit_cast<uint32_t>(float(v)); };
+    const auto near_to = [](std::pair<float, float> got, double left, double right) {
+        return std::abs(got.first - left) < 0.0006 && std::abs(got.second - right) < 0.0006;
+    };
+    const uint32_t driver = ail("_AIL_open_digital_driver@16", {44100, 16, 2, 0}), wav = text(".wav");
+    const std::vector<uint8_t> level = wav_file(std::vector<int16_t>(20000, 16384));
+    const uint32_t data = room(uint32_t(level.size())), out = room(8);
+    std::memcpy(g_c.mem + data, level.data(), level.size());
+
+    const uint32_t s = ail("_AIL_allocate_sample_handle@4", {driver});
+    CHECK(s && ail("_AIL_sample_status@4", {s}) == 2);
+    // A file cut short: its header has more than there is, and the memory after it isn't the game's.
+    const uint32_t end = k32("VirtualAlloc", {0, 0x10000, 0x3000, 4});
+    std::memcpy(g_c.mem + end + 0x10000 - 4096, level.data(), 4096);
+    CHECK(ail("_AIL_set_named_sample_file@20", {s, wav, end + 0x10000 - 4096, 0, 0}) == 1);
+    CHECK(ail("_AIL_set_named_sample_file@20", {s, wav, data, uint32_t(level.size()), 0}) == 1);
+    ail("_AIL_set_sample_loop_count@8", {s, 0});
+    ail("_AIL_start_sample@4", {s});
+    struct Law {
+        double volume, pan, left, right;
+    };
+    constexpr Law kLaws[] = {{1, 0.5, 0.812, 0.812},     {1, 0.1, 0.9688, 0.5011},   {0.9, 0.5, 0.6815, 0.6815},
+                             {0.75, 0.1, 0.5997, 0.3102}, {0.5, 0.5, 0.2558, 0.2558}, {0.3, 0.1, 0.1303, 0.0674},
+                             {0.1, 0.5, 0.0175, 0.0175},  {2, 0.5, 1, 1},             {1, 1.5, 0, 1},
+                             {1, -0.5, 1, 0},             {-1, 0.5, 0, 0}};
+    for (const Law& law : kLaws) {
+        ail("_AIL_set_sample_volume_pan@12", {s, f(law.volume), f(law.pan)});
+        const bool full = law.volume == 2;  // (louder than the library's own full volume it never is)
+        CHECK(near_to(level_now(), law.left / 2 * (full ? 0.8123 : 1), law.right / 2 * (full ? 0.8123 : 1)));
+        ail("_AIL_sample_volume_pan@12", {s, out, out + 4});
+        CHECK(ld32(g_c, out) == f(law.volume) && ld32(g_c, out + 4) == f(law.pan));
+    }
+
+    // Rates of nothing and less change nothing; there is no highest.
+    for (const auto& [asked, left] : {std::pair{0u, 22050u}, {0xFFFFFFFBu, 22050u}, {50u, 50u}, {2000000u, 2000000u}}) {
+        ail("_AIL_set_sample_playback_rate@8", {s, asked});
+        CHECK(ail("_AIL_sample_playback_rate@4", {s}) == left);
+    }
+    // To its end, where it stays; going on from there ends it again.
+    ail("_AIL_end_sample@4", {s});
+    CHECK(ail("_AIL_sample_loop_count@4", {s}) == 1);
+    ail("_AIL_set_sample_playback_rate@8", {s, 22050});
+    const auto ms = [&](uint32_t* total) {
+        ail("_AIL_sample_ms_position@12", {s, out, out + 4});
+        *total = ld32(g_c, out);
+        return ld32(g_c, out + 4);
+    };
+    uint32_t total = 0;
+    for (const auto& [asked, there, bytes] :
+         {std::array{1u, 1u, 44u}, {3u, 3u, 132u}, {7u, 7u, 310u}, {333u, 333u, 14686u}, {906u, 906u, 39956u}}) {
+        ail("_AIL_set_stream_ms_position@8", {s, asked});  // (the game has it for streams alone)
+        CHECK(ms(&total) == there && total == 907 && ail("_AIL_sample_position@4", {s}) == bytes);
+    }
+    ail("_AIL_set_sample_position@8", {s, 1001});
+    CHECK(ail("_AIL_sample_position@4", {s}) == 1002);
+    ail("_AIL_set_sample_playback_rate@8", {s, 11025});
+    CHECK(ms(&total) == 45 && total == 1814);
+    ail("_AIL_set_sample_playback_rate@8", {s, 22050});
+    const int ends = g_ends;
+    ail("_AIL_register_EOS_callback@8", {s, native_callback("end of sample", end_of_sample)});
+    ail("_AIL_start_sample@4", {s});
+    k32("Sleep", {1000});
+    CHECK(ail("_AIL_sample_status@4", {s}) == 2 && ail("_AIL_sample_position@4", {s}) == 40000 && g_ends == ends + 1);
+    ail("_AIL_resume_sample@4", {s});
+    k32("Sleep", {40});
+    CHECK(ail("_AIL_sample_status@4", {s}) == 2 && ail("_AIL_sample_position@4", {s}) == 40000 && g_ends == ends + 2);
+    // By the game's own word it is over at once, where it is, and so is its callback.
+    ail("_AIL_start_sample@4", {s});
+    k32("Sleep", {100});
+    ail("_AIL_end_sample@4", {s});
+    const uint32_t at = ail("_AIL_sample_position@4", {s});
+    CHECK(at > 3000 && at < 6000 && g_ends == ends + 3);
+    ail("_AIL_end_sample@4", {s});
+    CHECK(g_ends == ends + 3);
+
+    CHECK(ail("_AIL_open_3D_provider@4", {2}) == 0);
+    const uint32_t ear = ail("_AIL_open_3D_listener@4", {2}), s3 = ail("_AIL_allocate_3D_sample_handle@4", {2});
+    CHECK(ear && ail("_AIL_set_3D_sample_file@8", {s3, data}) == 1);
+    ail("_AIL_set_3D_sample_loop_count@8", {s3, 0});
+    ail("_AIL_start_3D_sample@4", {s3});
+    struct Place {
+        double x, z, volume, most, least, rolloff, left, right;
+    };
+    constexpr Place kPlaces[] = {{10, 0, 1, 200, 5, 1, 0, 0.5},
+                                 {-3, 4, 0.5, 200, 1, 1, 0.0444, 0.01859},
+                                 {0, -20, 1, 200, 5, 2, 0.05357, 0.05357},
+                                 {0, 60, 1, 50, 5, 1, 0, 0}};
+    for (const Place& p : kPlaces) {
+        ail("_AIL_set_3D_rolloff_factor@8", {2, f(p.rolloff)});
+        ail("_AIL_set_3D_sample_volume@8", {s3, f(p.volume)});
+        ail("_AIL_set_3D_sample_distances@12", {s3, f(p.most), f(p.least)});
+        ail("_AIL_set_3D_position@16", {s3, f(p.x), 0, f(p.z)});
+        CHECK(near_to(level_now(), p.left / 2, p.right / 2));
+    }
+    ail("_AIL_set_3D_rolloff_factor@8", {2, f(1)});
+
+    // Sixty-four in all, of whatever kind.
+    std::vector<uint32_t> others;
+    while (const uint32_t h = ail("_AIL_allocate_sample_handle@4", {driver})) others.push_back(h);
+    CHECK(others.size() == 62 && ail("_AIL_allocate_3D_sample_handle@4", {2}) == 0);
+    CHECK(ail("_AIL_open_stream@12", {driver, text("Assets\\Tone.wav"), 0}) == 0);
+    CHECK(guest_string(g_c, ail("_AIL_last_error@0", {})) == "Out of sample handles.");
+    for (const uint32_t h : others) ail("_AIL_release_sample_handle@4", {h});
+    ail("_AIL_release_sample_handle@4", {s}), ail("_AIL_release_3D_sample_handle@4", {s3});
+
+    CHECK(ail("_AIL_sample_status@4", {0}) == 0 && ail("_AIL_sample_playback_rate@4", {0}) == 0);
+    CHECK(ail("_AIL_sample_loop_count@4", {0}) == 0xFFFFFFFFu && ail("_AIL_3D_sample_loop_count@4", {0}) == 0);
+    CHECK(ail("_AIL_stream_loop_count@4", {0}) == 0xFFFFFFFFu);
+    CHECK(ail("_AIL_stream_playback_rate@4", {0}) == 0xFFFFFFFFu);
+
+    // A player's own MP3, as a stream and out of the memory.
+    const uint32_t song = ail("_AIL_open_stream@12", {driver, text("Assets\\song.mp3"), 0});
+    CHECK(song && ail("_AIL_stream_playback_rate@4", {song}) == 22050);
+    ail("_AIL_stream_ms_position@12", {song, out, out + 4});
+    CHECK(ld32(g_c, out) == 324 && ld32(g_c, out + 4) == 0);
+    ail("_AIL_start_stream@4", {song});
+    k32("Sleep", {200});
+    ail("_AIL_stream_ms_position@12", {song, out, out + 4});
+    CHECK(ld32(g_c, out + 4) >= 195 && ld32(g_c, out + 4) <= 205);
+    ail("_AIL_close_stream@4", {song});
+}
+
+void test_direct_sound() {
+    const uint32_t out = room(4);
+    CHECK(call("dsound.dll", "DirectSoundCreate", {0, out, 0}) == 0);
+    const uint32_t device = ld32(g_c, out);
+    const auto method = [](uint32_t object, uint32_t index, std::initializer_list<uint32_t> args) {
+        return call_guest(g_c, ld32(g_c, ld32(g_c, object) + 4 * index), args);
+    };
+    const uint32_t format = room(18), description = room(20), parts = room(16);
+    st16(g_c, format, 1), st16(g_c, format + 2, 2), st32(g_c, format + 4, 48000), st32(g_c, format + 8, 192000);
+    st16(g_c, format + 12, 4), st16(g_c, format + 14, 16);
+    st32(g_c, description, 20), st32(g_c, description + 8, 19200), st32(g_c, description + 16, format);
+    CHECK(method(device, 3, {device, description, out, 0}) == 0);
+    const uint32_t buffer = ld32(g_c, out);
+    CHECK(method(buffer, 11, {buffer, 19000, 400, parts, parts + 4, parts + 8, parts + 12, 0}) == 0);  // Lock, round
+    CHECK(ld32(g_c, parts + 4) == 200 && ld32(g_c, parts + 12) == 200);
+    CHECK(ld32(g_c, parts) == ld32(g_c, parts + 8) + 19000);
+    CHECK(method(buffer, 12, {buffer, 0, 0, 1}) == 0);  // Play, looping
+    k32("Sleep", {50});
+    CHECK(method(buffer, 4, {buffer, parts, parts + 4}) == 0);
+    const uint32_t played = ld32(g_c, parts);
+    CHECK(played >= 40 * 192 && played <= 90 * 192 && !(played & 3));
+    CHECK(method(buffer, 18, {buffer}) == 0);
+    CHECK(method(buffer, 2, {buffer}) == 0);
+}
+
+void test_system() {
+    // winmm's RIFF reading
+    const auto mm = [](const char* name, std::initializer_list<uint32_t> args) {
+        return call("winmm.dll", name, args);
+    };
+    const uint32_t file = mm("mmioOpenA", {text("Assets\\tone.wav"), 0, 0}), riff = room(20), chunk = room(20);
+    CHECK(file != 0);
+    st32(g_c, riff + 8, mm("mmioStringToFOURCCA", {text("WAVE"), 0}));
+    CHECK(mm("mmioDescend", {file, riff, 0, 0x20}) == 0 && ld32(g_c, riff + 12) == 8);
+    st32(g_c, chunk, mm("mmioStringToFOURCCA", {text("data"), 0}));
+    CHECK(mm("mmioDescend", {file, chunk, riff, 0x10}) == 0 && ld32(g_c, chunk + 4) == 9600);
+    CHECK(mm("mmioRead", {file, chunk, 2}) == 2 && ld16(g_c, chunk) == 0x2000);
+    CHECK(mm("mmioClose", {file, 0}) == 0);
+    const uint32_t joystick = room(52);
+    st32(g_c, joystick, 52);
+    CHECK(mm("joyGetPosEx", {0, joystick}) == 167);
+
+    // DirectX's version as the game asks DxDiag for it, and no shortcuts
+    const uint32_t out = room(4), id = room(16), variant = room(16);
+    const uint32_t diagnosis[4] = {0xA65B8071u, 0x42133BFEu, 0x1D495B9Au, 0xA71C46A4u},
+                   link[4] = {0x00021401u, 0, 0xC0, 0x46000000u};
+    for (uint32_t i = 0; i < 4; ++i) st32(g_c, id + 4 * i, link[i]);
+    CHECK(call("ole32.dll", "CoCreateInstance", {id, 0, 1, id, out}) == 0x80040154u);
+    for (uint32_t i = 0; i < 4; ++i) st32(g_c, id + 4 * i, diagnosis[i]);
+    CHECK(call("ole32.dll", "CoCreateInstance", {id, 0, 1, id, out}) == 0);
+    const auto method = [](uint32_t object, uint32_t index, std::initializer_list<uint32_t> args) {
+        return call_guest(g_c, ld32(g_c, ld32(g_c, object) + 4 * index), args);
+    };
+    const auto wide = [](const char* s) {
+        const uint32_t at = room(2 * uint32_t(std::strlen(s)) + 2);
+        for (uint32_t i = 0; s[i]; ++i) st16(g_c, at + 2 * i, uint8_t(s[i]));
+        return at;
+    };
+    const uint32_t provider = ld32(g_c, out);
+    CHECK(method(provider, 4, {provider, out}) == 0);
+    const uint32_t root = ld32(g_c, out);
+    CHECK(method(root, 5, {root, wide("DxDiag_SystemInfo"), out}) == 0);
+    const uint32_t info = ld32(g_c, out);
+    CHECK(method(info, 8, {info, wide("dwDirectXVersionMajor"), variant}) == 0 && ld32(g_c, variant + 8) == 9);
+    CHECK(method(info, 8, {info, wide("szDirectXVersionLetter"), variant}) == 0 && ld16(g_c, variant) == 8);
+    CHECK(call_guest(g_c, import_address("oleaut32.dll", "#7"), {ld32(g_c, variant + 8)}) == 1);
+    CHECK(call_guest(g_c, import_address("oleaut32.dll", "#9"), {variant}) == 0);
+    CHECK(method(info, 2, {info}) == 0 && method(root, 2, {root}) == 0 && method(provider, 2, {provider}) == 0);
+    CHECK(call("shell32.dll", "ShellExecuteA", {0, 0, text("http://example.com"), 0, 0, 1}) <= 32);
+}
+
+void test_mixer() {
+    namespace mixer = win::mixer;
+    std::string why;
+    const auto sound = mixer::read_wav(tone_file(), &why);
+    CHECK(sound && sound->frames == 4800 && sound->rate == 48000);
+    const mixer::Voice v = mixer::add_voice();
+    mixer::set_sound(v, sound);
+    mixer::set_rate(v, 48000);
+    mixer::set_gains(v, 1, 0.5f);
+    mixer::start(v);
+    std::vector<float> mixed(2 * 6000);
+    mixer::mix_for_test(mixed.data(), 6000);
+    CHECK(std::abs(mixed[2 * 2000] - 0.25f) < 0.01f && std::abs(mixed[2 * 2000 + 1] - 0.125f) < 0.01f);
+    CHECK(mixed[2 * 5900] == 0 && mixer::state(v) == mixer::State::done);
+    CHECK(mixer::take_ended().size() == 1);
+    CHECK(mixer::position(v) == 4800);
+
+    // Twice round: no seam, every sample in its place.
+    std::vector<int16_t> ramp(2000);
+    for (size_t i = 0; i < ramp.size(); ++i) ramp[i] = int16_t(4 * i);
+    const auto rising = mixer::read_wav(wav_file(ramp), &why);
+    mixer::set_sound(v, rising);
+    mixer::set_rate(v, 48000), mixer::set_gains(v, 1, 1), mixer::set_loops(v, 2);
+    mixer::start(v);
+    mixer::mix_for_test(mixed.data(), 4096);
+    bool whole = true;
+    for (size_t i = 0; i < 4096; ++i)
+        whole = whole && mixed[2 * i] == (i < 4000 ? float(ramp[i % 2000]) / 32768.0f : 0.0f);
+    CHECK(whole);
+
+    // Broken off, it fades over a block, and comes in again the same way.
+    const auto steepest = [&](size_t frames) {
+        float most = 0;
+        for (size_t i = 1; i < frames; ++i) most = std::max(most, std::abs(mixed[2 * i] - mixed[2 * i - 2]));
+        return most;
+    };
+    mixer::set_sound(v, sound), mixer::set_rate(v, 48000), mixer::set_loops(v, 0), mixer::start(v);
+    mixer::mix_for_test(mixed.data(), 256);
+    mixer::stop(v);
+    mixer::mix_for_test(mixed.data() + 512, 512);
+    mixer::resume(v);
+    mixer::mix_for_test(mixed.data() + 1536, 512);
+    CHECK(steepest(1280) < 0.0011f && mixed[2 * 600] == 0 && mixed[2 * 1279] == 0.25f);
+    mixer::set_position(v, 100), mixer::set_gains(v, 0, 0);
+    mixer::mix_for_test(mixed.data() + 2560, 768);
+    CHECK(steepest(2048) < 0.0021f && mixed[2 * 2000] == 0);
+    mixer::end(v), mixer::take_ended();
+    mixer::mix_for_test(mixed.data(), 256);
+
+    // IMA ADPCM, worked out by hand: the steps 7, 16, 34, 73 and 157 and what they come to.
+    std::vector<uint8_t> blocks = {'R', 'I', 'F', 'F', 72, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 20, 0, 0, 0,
+                                   17,  0,   1,   0,   0x22, 0x56, 0, 0, 0x22, 0x2B, 0, 0, 8, 0, 4, 0, 2, 0, 9, 0,
+                                   'f', 'a', 'c', 't', 4, 0, 0, 0, 7, 0, 0, 0, 'd', 'a', 't', 'a', 16, 0, 0, 0,
+                                   0, 0, 0, 0, 0x77, 0x77, 0x0F, 0, 100, 0, 0, 0, 0x07, 0, 0, 0};
+    const auto small = mixer::read_sound(blocks, &why);
+    CHECK(small && small->adpcm && small->frames == 18);  // (whatever the file's "fact" says)
+    int16_t samples[2 * 18] = {};
+    if (small) mixer::decode(*small, 0, 18, samples);
+    constexpr int kFirst[6] = {0, 11, 41, 104, 240, -53};
+    for (int i = 0; i < 6; ++i) CHECK(samples[2 * i] == kFirst[i] && samples[2 * i + 1] == kFirst[i]);
+    CHECK(samples[2 * 9] == 100 && samples[2 * 10] == 111);
+    mixer::remove_voice(v);
+}
+
+// MP3 files against what FFmpeg makes of them; and one decoded from the middle against the whole.
+void test_mp3() {
+    namespace mixer = win::mixer;
+    std::string why;
+    const auto compare = [&](std::span<const uint8_t> file, uint32_t channels, uint32_t rate, uint32_t frames,
+                             std::span<const int16_t> heard) {
+        const auto sound = mixer::read_sound(file, &why);
+        CHECK(sound && sound->channels == channels && sound->rate == rate && sound->frames == frames);
+        if (!sound) return;
+        std::vector<int16_t> all(2 * size_t(frames)), part(2 * 700);
+        mixer::decode(*sound, 0, frames, all.data());
+        int worst = 0;
+        for (size_t i = 0; i < heard.size(); ++i)
+            worst = std::max(worst, std::abs(all[2 * 53 * (i / channels) + i % channels] - heard[i]));
+        CHECK(worst <= 1);
+        mixer::decode(*sound, frames / 2, 700, part.data());
+        CHECK(std::equal(part.begin(), part.end(), all.begin() + 2 * std::ptrdiff_t(frames / 2)));
+        // Damaged files give something, or nothing, but no more than that.
+        std::vector<uint8_t> bad(file.begin(), file.end());
+        for (size_t i = 200; i < bad.size(); i += 97) bad[i] = uint8_t(bad[i] * 7 + i);
+        bad.resize(bad.size() - 50);
+        if (const auto s = mixer::read_sound(bad, &why); s && s->frames)
+            mixer::decode(*s, 0, s->frames / 2, all.data());
+    };
+    compare(kStereoFile, 2, 44100, kStereoFrames, kStereoHeard);
+    compare(kMonoFile, 1, 22050, kMonoFrames, kMonoHeard);
+    CHECK(!mixer::read_sound(std::vector<uint8_t>(5000, 0x41), &why) && why == "no MPEG layer III sound in it");
+}
+
+std::vector<float> recorded(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(f)), {});
+    std::vector<float> v(bytes.size() > 56 ? (bytes.size() - 56) / 4 : 0);
+    if (!v.empty()) std::memcpy(v.data(), bytes.data() + 56, v.size() * 4);
+    return v;
+}
+
+// The sound of a run written down: the whole mix, and as the sum of its voices.
+void test_recording() {
+    namespace mixer = win::mixer;
+    const auto file = g_folder / "sound.wav";
+    std::string why;
+    CHECK(mixer::record(file, true, &why));
+    const auto sound = mixer::read_wav(tone_file(), &why);
+    const mixer::Voice a = mixer::add_voice(), b = mixer::add_voice();
+    for (const mixer::Voice v : {a, b})
+        mixer::set_sound(v, sound), mixer::set_rate(v, 48000), mixer::set_gains(v, 1, 0.5f);
+    mixer::start(a);
+    k32("Sleep", {40});
+    mixer::start(b);
+    k32("Sleep", {40});
+    mixer::pause(true);
+    mixer::pause(false);
+    k32("Sleep", {100});
+    mixer::remove_voice(a), mixer::remove_voice(b);
+    const mixer::Statistics s = mixer::finish_record();
+    CHECK(s.peak > 0.49f && s.peak < 0.53f && !s.clipped);
+    const std::vector<float> mix = recorded(file);
+    CHECK(mix.size() / 2 >= 8000 && mix.size() / 2 <= 9000);
+    CHECK(std::ranges::count(mix, 0.5f) > 500 && std::ranges::count(mix, 0.25f) > 2000);
+    const std::vector<float> one = recorded(g_folder / ("sound-" + std::to_string(a) + ".wav"));
+    CHECK(one.size() / 2 >= 4800 && one.size() / 2 < 5400 && one[2000] == 0.25f);
+    std::ifstream f(g_folder / "sound.txt");
+    const std::string log((std::istreambuf_iterator<char>(f)), {});
+    CHECK(log.find("start " + std::to_string(a)) != std::string::npos && log.find("pause") != std::string::npos);
+    CHECK(log.find("ended " + std::to_string(b)) != std::string::npos);
+}
+
+// What the settings menu does to the mix, and the game's driver closed and opened again: each by a fade, never a step.
+void test_player_settings() {
+    namespace mixer = win::mixer;
+    const auto file = g_folder / "settings.wav";
+    std::string why;
+    CHECK(mixer::record(file, false, &why));
+    std::vector<int16_t> sides(2 * 200000);
+    for (size_t i = 0; i < sides.size(); i += 2) sides[i] = 16384, sides[i + 1] = -8192;
+    const auto sound = mixer::read_wav(wav_file(sides, 2), &why);
+    const mixer::Voice v = mixer::add_voice();
+    mixer::set_sound(v, sound), mixer::set_rate(v, 48000), mixer::set_gains(v, 1, 1), mixer::start(v);
+    const auto wait = [] { k32("Sleep", {50}), mixer::catch_up(); };
+    wait();
+    mixer::set_volume(0), wait();  // muted
+    mixer::set_volume(0.5f), wait();
+    mixer::set_volume(1), mixer::set_sides(true, 0), wait();
+    mixer::set_sides(false, 0.5f), wait();
+    mixer::set_sides(false, -1), wait();
+    mixer::set_sides(false, 0), wait();
+    mixer::pause(true), k32("Sleep", {500});
+    mixer::pause(false), wait();
+    mixer::remove_voice(v), wait();
+    mixer::finish_record();
+    const std::vector<float> mix = recorded(file);
+    std::vector<std::pair<float, float>> levels;  // those that held for 20 ms
+    size_t held = 0;
+    for (size_t i = 2; i < mix.size(); i += 2) {
+        held = mix[i] == mix[i - 2] && mix[i + 1] == mix[i - 1] ? held + 1 : 0;
+        const std::pair now{mix[i], mix[i + 1]};
+        if (held == 960 && (levels.empty() || levels.back() != now)) levels.push_back(now);
+    }
+    const std::vector<std::pair<float, float>> expected = {{0.5f, -0.25f},   {0.0f, 0.0f},  {0.25f, -0.125f},
+                                                           {0.125f, 0.125f}, {0.25f, -0.25f}, {0.5f, 0.0f},
+                                                           {0.5f, -0.25f},   {0.0f, 0.0f}};
+    CHECK(levels.size() == expected.size());
+    if (levels.size() == expected.size())
+        for (size_t i = 0; i < levels.size(); ++i)
+            CHECK(levels[i].first == expected[i].first && levels[i].second == expected[i].second);
+    // (But where the sound itself starts.)
+    float steepest = 0;
+    for (size_t i = 2 * 512; i < mix.size(); ++i) steepest = std::max(steepest, std::abs(mix[i] - mix[i - 2]));
+    CHECK(steepest < 0.003f);
+}
+
+}  // namespace
+
+// A saved game: beside its place while it is written, in it once it is closed, and the one before kept.
+void test_saves() {
+    const auto folder = g_folder / "user" / "documents" / "My Games" / "Pirates" / "Game";
+    const auto save = folder / "one.pirates_savegame";
+    k32("CreateDirectoryA", {text("C:\\My Documents\\My Games"), 0});
+    k32("CreateDirectoryA", {text("C:\\My Documents\\My Games\\Pirates"), 0});
+    k32("CreateDirectoryA", {text("C:\\My Documents\\My Games\\Pirates\\Game"), 0});
+    const auto write = [&](const char* words) {
+        const uint32_t f = crt("fopen", {text("C:\\My Documents\\My Games\\Pirates\\Game\\one.pirates_savegame"), text("wb")});
+        CHECK(f != 0);
+        crt("fwrite", {text(words), 1, uint32_t(std::strlen(words)), f});
+        crt("fflush", {f});
+        return f;
+    };
+    const uint32_t first = write("first");
+    CHECK(!std::filesystem::exists(save));
+    crt("fclose", {first});
+    // (The game sees it at once, whether or not it is in its place yet.)
+    CHECK(k32("GetFileAttributesA", {text("C:\\My Documents\\My Games\\Pirates\\Game\\one.pirates_savegame")}) != 0xFFFFFFFFu);
+    CHECK(std::filesystem::exists(save) && std::filesystem::file_size(save) == 5);
+    const uint32_t second = write("the second");
+    CHECK(std::filesystem::file_size(save) == 5);
+    crt("fclose", {second});
+    platform::file_writes().wait();
+    CHECK(std::filesystem::file_size(save) == 10);
+    size_t kept = 0;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(g_folder / "user" / "save-history"))
+        if (e.is_regular_file() && e.file_size() == 5) ++kept;
+    CHECK(kept == 1);
+#if defined(_WIN32)
+    // A save that can't be written (here a locked range): fclose says so, and the one before stays.
+    const uint32_t third =
+        crt("fopen", {text("C:\\My Documents\\My Games\\Pirates\\Game\\one.pirates_savegame"), text("wb")});
+    std::filesystem::path written;
+    for (const auto& e : std::filesystem::directory_iterator(folder))
+        if (e.path() != save) written = e.path();
+    std::FILE* const held = open_file(written, "r+b");
+    CHECK(held && _locking(_fileno(held), _LK_NBLCK, 100) == 0);
+    crt("fwrite", {text("the third one"), 1, 13, third});
+    CHECK(int32_t(crt("fclose", {third})) == -1);
+    if (held) std::fclose(held);
+    CHECK(std::filesystem::file_size(save) == 10);
+#endif
+    platform::saves::take_notes();
+    // One that is damaged isn't there to read, but is to write over.
+    const auto open = [&](uint32_t access, uint32_t how) {
+        return k32("CreateFileA", {text("C:\\My Documents\\My Games\\Pirates\\Game\\one.pirates_savegame"), access, 1, 0, how, 0x80, 0});
+    };
+    CHECK(open(0x80000000u, 3) == 0xFFFFFFFFu);
+    CHECK(platform::saves::take_notes().size() == 1);
+    {
+        std::ofstream out(save, std::ios::binary);
+        out << std::string("\x0F\0\0\0Anne|(x)|a|1660", 19) << std::string(1'000'000, '\1');
+    }
+    // The disk full part way through the next: refused by its name, the one there whole, and the player told.
+    const auto whole = std::filesystem::file_size(save);
+    platform::leave_room(1000);
+    const uint32_t cut = open(0x40000000u, 2), block = room(4096), done = room(4);
+    CHECK(cut != 0xFFFFFFFFu);
+    CHECK(k32("WriteFile", {cut, block, 600, done, 0}) == 1 && ld32(g_c, done) == 600);
+    CHECK(k32("WriteFile", {cut, block, 4096, done, 0}) == 0 && k32("GetLastError", {}) == 112);
+    k32("CloseHandle", {cut});
+    platform::leave_room({});
+    CHECK(std::filesystem::file_size(save) == whole && platform::saves::take_notes().size() == 1);
+    size_t beside = 0;
+    for (const auto& e : std::filesystem::directory_iterator(folder)) beside += e.is_regular_file();
+    CHECK(beside == 1);
+    const uint32_t good = open(0x80000000u, 3);
+    CHECK(good != 0xFFFFFFFFu);
+    k32("CloseHandle", {good});
+}
+
+// Under the menu the game's clock stands still, and goes on from there.
+void test_pause() {
+    const uint32_t before = k32("GetTickCount", {});
+    win::pause_clock(true);
+    sched::sleep_until(clock::now() + std::chrono::milliseconds(500));
+    CHECK(k32("GetTickCount", {}) - before < 50);
+    win::pause_clock(false);
+    CHECK(k32("GetTickCount", {}) - before < 50);
+    sched::sleep_until(clock::now() + std::chrono::milliseconds(100));
+    CHECK(k32("GetTickCount", {}) - before >= 90);
+}
+
+// Committed pages are zeros, whether the host gives them new, kept or again.
+void test_pages() {
+    constexpr uint32_t kSmall = 0x20000, kLarge = 0x6000000;  // (over the 64 MB that are kept)
+    for (const uint32_t size : {kSmall, kSmall, kLarge, kLarge}) {
+        const uint32_t at = vm().reserve(0, size, 4, false);
+        CHECK(at && vm().commit(at + 0x3000, 0x1000, 4));
+        CHECK(vm().committed(at + 0x3FFF) && !vm().committed(at + 0x2FFF) && !vm().committed(at + 0x4000));
+        st32(g_c, at + 0x3000, 7);
+        CHECK(vm().commit(at, size, 4));  // around a page in use, which stays as it is
+        CHECK(ld32(g_c, at + 0x3000) == 7u);
+        for (uint32_t k = 0; k < size; k += 0x1000) {
+            if (k != 0x3000) CHECK(ld32(g_c, at + k + 0x10) == 0u);
+            st32(g_c, at + k + 0x10, 9);
+        }
+        CHECK(vm().decommit(at, 0x10000) && !vm().committed(at + 0x3000) && vm().committed(at + 0x10000));
+        CHECK(vm().commit(at, 0x10000, 4));
+        CHECK(ld32(g_c, at + 0x10) == 0u);
+        CHECK(vm().release(at) && !vm().committed(at) && !vm().committed(at + size - 1));
+    }
+}
+
+// Files as the host's mappings: what they hold, zeros after their end, and their places used again.
+void test_mapped_files() {
+    constexpr uint32_t kSize = 0x23456;
+    const auto path = g_folder / "mapped.bin";
+    std::vector<uint8_t> bytes(kSize);
+    for (uint32_t k = 0; k < kSize; ++k) bytes[k] = uint8_t(k * 7 + (k >> 8));
+    if (std::FILE* f = open_file(path, "wb")) std::fwrite(bytes.data(), 1, kSize, f), std::fclose(f);
+    std::FILE* const f = open_file(path, "rb");
+    CHECK(f != nullptr);
+    if (!f) return;
+    const auto holds = [&](uint32_t at, uint32_t from) {
+        return at && std::memcmp(g_c.mem + at, bytes.data() + from, kSize - from) == 0 &&
+               g_c.mem[at + kSize - from] == 0 && guest_readable(at, kSize - from);
+    };
+    std::array<uint32_t, 3> at{};
+    for (int round = 0; round < 2; ++round) {
+        for (uint32_t& a : at) a = map_guest_file(f, 0, kSize);
+        if (!at[0]) break;  // (a Windows without them)
+        CHECK(at[0] == kViewsLo && at[1] == kViewsLo + 0x30000 && at[2] == kViewsLo + 0x60000);
+        for (const uint32_t a : at) CHECK(holds(a, 0));
+        CHECK(unmap_guest_file(at[1]) && !unmap_guest_file(at[1]) && !guest_readable(at[1], 1));
+        const uint32_t part = map_guest_file(f, 0x10000, kSize - 0x10000);
+        CHECK(part == at[1] && holds(part, 0x10000) && holds(at[0], 0) && holds(at[2], 0));
+        CHECK(unmap_guest_file(at[0]) && unmap_guest_file(at[2]) && unmap_guest_file(part));
+    }
+    CHECK(map_guest_file(f, 0x1000, 0x1000) == 0);
+    std::fclose(f);
+}
+
+int main(int argc, char** argv) {
+    clock::use_virtual();  // the same run every time, however busy the computer is
+    std::string error;
+    g_c.mem = map_guest_ram(&error);
+    g_c.mem_size = uint64_t(1) << 32;
+    if (!g_c.mem) {
+        std::printf("%s\n", error.c_str());
+        return 2;
+    }
+    vm().init(g_c.mem, kUserLo, kUserHi, true);
+    set_current(&g_c);
+    g_folder = std::filesystem::temp_directory_path() /
+               ("winhost_tests_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(g_folder / "game" / "Assets");
+    std::filesystem::create_directories(g_folder / "user");
+    if (std::FILE* f = open_file(g_folder / "game" / "Assets" / "large.bin", "wb")) {
+        const std::vector<char> bytes(700000, 'a');
+        std::fwrite(bytes.data(), 1, bytes.size(), f);
+        std::fclose(f);
+    }
+    if (std::FILE* f = open_file(g_folder / "game" / "Assets" / "tone.wav", "wb")) {
+        const std::vector<uint8_t> tone = tone_file();
+        std::fwrite(tone.data(), 1, tone.size(), f);
+        std::fclose(f);
+    }
+    if (std::FILE* f = open_file(g_folder / "game" / "Assets" / "song.mp3", "wb"))
+        std::fwrite(kMonoFile, 1, sizeof kMonoFile, f), std::fclose(f);
+    if (std::FILE* f = open_file(g_folder / "game" / "Assets" / "hello.txt", "wb"))
+        std::fputs("hello", f), std::fclose(f);
+    win::Config config;
+    config.game = g_folder / "game";
+    config.user = g_folder / "user";
+    win::register_all(config);
+    sched::init_thread_block(g_c, 0x200000, 0);
+    sched::init_main(g_c);
+    if (argc == 3 && std::string_view(argv[1]) == "--cases") {
+        std::FILE* f = std::fopen(argv[2], "wb");
+        if (!f) return 2;
+        CaseApi api{f};
+        cases::run(api);
+        std::fclose(f);
+    } else {
+        test_pages();
+        test_mapped_files();
+        test_text();
+        test_heap();
+        test_read_ahead();
+        test_files();
+#if defined(_WIN32)
+        test_failed_copies();
+#endif
+        test_saves();
+        test_pause();
+        test_registry();
+        test_threads();
+        test_windows();
+        test_names();
+        test_exceptions();
+        test_miles();
+        test_miles_laws();
+        test_direct_sound();
+        test_system();
+        test_mixer();
+        test_mp3();
+        test_recording();
+        test_player_settings();
+        std::printf("%d checks, %d failed\n", g_checked, g_failed);
+    }
+    win::finish();
+    std::error_code ec;
+    std::filesystem::remove_all(g_folder, ec);
+    std::fflush(nullptr);
+    std::_Exit(g_failed != 0);
+}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "d3d9_host.hpp"
 #include "host_window_message.hpp"
 #include "pe32_image.hpp"
 #include "win32_clock.hpp"
@@ -24,23 +25,10 @@ struct X86MemoryRegion {
     bool writable = true;
 };
 
-enum class X86MemoryAccess { read, write, execute, string };
-
-struct X86FaultAccess {
-    X86MemoryAccess operation;
-    std::uint32_t address;
-    std::size_t size;
-};
-
-class X86MemoryFault : public std::out_of_range {
-public:
-    using std::out_of_range::out_of_range;
-    X86MemoryFault(const char* message, X86FaultAccess access) : std::out_of_range(message), access_(access) {}
-    [[nodiscard]] const std::optional<X86FaultAccess>& access() const noexcept { return access_; }
-
-private:
-    std::optional<X86FaultAccess> access_;
-};
+// The D3D9 front end shares these (recomp/runtime/gfx/d3d9).
+using X86MemoryAccess = d3d9::GuestAccess;
+using X86FaultAccess = d3d9::GuestFaultAccess;
+using X86MemoryFault = d3d9::GuestFault;
 
 class X86Memory {
 public:
@@ -49,7 +37,9 @@ public:
     X86Memory(std::span<const X86MemoryRegion> regions, const std::vector<X86MemoryRegion>& file_views);
     [[nodiscard]] std::span<const std::byte> read(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::span<std::byte> write(std::uint32_t address, std::size_t size) const;
+    // Win32 strings stay below 32768 bytes. text() is bounded only by its memory region, like a CRT string.
     [[nodiscard]] std::string_view string(std::uint32_t address) const;
+    [[nodiscard]] std::string_view text(std::uint32_t address) const;
     [[nodiscard]] std::wstring wide_string(std::uint32_t address) const;
 
 private:
@@ -109,6 +99,30 @@ public:
     // Routes presenter input to the primary top-level guest window. A host close queues thread quit.
     void post_primary_host_window_message(const HostWindowMessage& message);
 
+    // A synthetic keyboard needs the primary window's place, a queue check, and TranslateMessage's character
+    // ahead of the messages that are already queued. These use the calling thread's queue.
+    struct PrimaryWindow {
+        std::uint32_t window;
+        std::int32_t client_x;
+        std::int32_t client_y;
+    };
+    [[nodiscard]] std::optional<PrimaryWindow> primary_window() const;
+    [[nodiscard]] bool thread_message_pending() const;
+    void post_translated_message(const X86WindowMessage& message);
+
+    // Window visibility only changes the value that a later call returns. Nothing for an unknown window.
+    [[nodiscard]] std::optional<bool> exchange_window_visibility(std::uint32_t guest_window, bool visible);
+    [[nodiscard]] bool has_live_window() const;
+
+    struct WindowDispatch {
+        std::uint32_t procedure;
+        X86WindowMessage message;
+    };
+    // Plans a DispatchMessageA call whose window has a registered guest procedure. The caller runs the procedure
+    // and completes the call. Any other call returns nullopt and belongs to invoke().
+    [[nodiscard]] std::optional<WindowDispatch> plan_window_dispatch(const X86ThreadState& thread,
+                                                                     const X86Memory& memory);
+
     using MessageHandler = std::function<std::int32_t(const X86WindowMessage&)>;
 
     explicit Win32Thunks(const std::filesystem::path& data_directory, MessageHandler handler = {},
@@ -136,6 +150,8 @@ public:
     [[nodiscard]] static std::span<const Pe32ImportThunk> main_module_imports() noexcept;
     // Headless diagnostics may supply an absolute launch path for an image directly in the data root.
     void configure_main_module(std::uint32_t guest_base, std::wstring name);
+    // Registers a DLL that the caller mapped next to the main image, for GetModuleHandleA.
+    void add_guest_module(std::uint32_t guest_base, std::wstring basename);
     struct WaitTimeout {
         std::span<const std::uint32_t> handles;
         std::uint32_t milliseconds;
@@ -168,6 +184,29 @@ public:
     // Scopes select identity, TLS, CRT random state, cursor and COM depth during Win32 calls.
     [[nodiscard]] std::unique_ptr<GuestThreadContext> create_guest_thread_context();
     void with_guest_thread_context(GuestThreadContext& context, const std::function<void()>& execute);
+
+    // The active guest thread context, or the main guest thread outside one.
+    [[nodiscard]] std::uint32_t current_guest_thread_id() const noexcept;
+    // The absolute ANSI path that GetCurrentDirectoryA reports.
+    [[nodiscard]] std::string guest_current_directory() const;
+
+    struct CooperativeWaitPoll {
+        std::uint32_t result;
+        std::uint32_t error{};
+        bool supported{true};
+    };
+
+    // Probe a headless wait without sleeping. A successful poll consumes a signal exactly once.
+    // The scheduler can retry WAIT_TIMEOUT. Mutex ownership follows the active guest thread context.
+    [[nodiscard]] CooperativeWaitPoll poll_cooperative_wait(std::span<const std::uint32_t> handles, bool wait_all);
+    // True while another guest thread holds the section, so entering it now would block the host thread.
+    [[nodiscard]] bool critical_section_would_block(std::uint32_t address) const;
+
+    // A cooperative thread's handle joins the ordinary table for headless waits and CloseHandle.
+    // Completion signals it and abandons mutexes the thread still owns.
+    [[nodiscard]] std::uint32_t create_guest_thread_handle(GuestThreadContext& context);
+    [[nodiscard]] bool is_guest_thread_handle(const GuestThreadContext& context, std::uint32_t handle) const;
+    void complete_guest_thread(GuestThreadContext& context);
 
     // Bind only when an executor is configured before dispatch. The executor owns guest
     // stack/CPU setup, is safe to invoke concurrently and must return on shutdown.

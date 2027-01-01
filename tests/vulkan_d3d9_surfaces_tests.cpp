@@ -1201,7 +1201,7 @@ std::optional<VulkanD3d9Blit> guest_blits(const vk::raii::PhysicalDevice& physic
             stage(D3DTSS_COLOROP, D3DTOP_MODULATE);
             draw_frame(&fully_modulated);
             const auto adapter = physical.getProperties();
-            // The native threshold bytes were measured on this GTX 1080 Ti with NVIDIA 581.80.
+            // The native threshold bytes were measured on a GTX 1080 Ti with NVIDIA 581.80.
             if (adapter.vendorID == 0x10deu && adapter.deviceID == 0x1b06u && adapter.driverVersion == 0x91540000u) {
                 constexpr std::array modulated_half_edge{0x054d8e02u, 0x0f31204fu, 0x1805a323u, 0x223b2120u};
                 constexpr std::array second_half_edge{0x1fa32404u, 0x5868088du, 0x8c0c2a3fu, 0xc57b083bu};

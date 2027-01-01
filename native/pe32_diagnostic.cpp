@@ -1,5 +1,10 @@
+#include "pe32_diagnostic_capture.hpp"
 #include "pe32_diagnostic_cpu.hpp"
+#include "pe32_diagnostic_crt.hpp"
+#include "pe32_diagnostic_input.hpp"
+#include "pe32_diagnostic_modules.hpp"
 #include "guest_heap.hpp"
+#include "vulkan_d3d9_full.hpp"
 #include "vulkan_d3d9_surfaces.hpp"
 #include "vulkan_debug.hpp"
 #include "win32_media.hpp"
@@ -20,6 +25,7 @@
 #include <charconv>
 #include <chrono>
 #include <clocale>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -27,12 +33,16 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <sstream>
+#include <stop_token>
+#include <streambuf>
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -64,16 +74,26 @@ struct Options {
     fs::path report = L"pe32-stubs.hpp";
     std::vector<std::wstring> guest_arguments;
     std::vector<std::wstring> guest_environment;
+    std::vector<std::wstring> guest_modules;
     std::vector<std::uint32_t> trace_addresses;
     std::optional<pirates::Win32D3d9DisplayMode> fullscreen_mode;
     std::uint64_t instruction_limit = 1'000'000;
     std::uint32_t crt_heap_capacity = DiagnosticCpu::crt_heap_size;
     bool strict{};
     bool vulkan_d3d9{};
+    bool full_d3d9{};
     bool trace_thunk_entry{};
     bool instruction_budget_only{};
+    bool cooperative_threads{};
     bool trace_d3d9_return{};
+    bool trace_guest_exports{};
     bool help{};
+    fs::path input_script;
+    pirates::DiagnosticCaptureOptions capture;
+    bool capture_option{};
+    std::uint64_t stop_after_frames{};
+    std::uint64_t virtual_mips{};
+    bool list_imports{};
 };
 
 std::uint32_t parse_trace_address(std::wstring_view text) {
@@ -104,10 +124,44 @@ Options parse_args(int argc, wchar_t** argv) {
             }
             return argv[index];
         };
+        const auto positive = [&] {
+            const auto value = next();
+            if (value.empty() || value.size() > 18 ||
+                !std::ranges::all_of(value, [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+                throw std::invalid_argument("Frame counts and rates must be positive decimal numbers");
+            }
+            const auto parsed = std::stoull(std::wstring(value));
+            if (!parsed) { throw std::invalid_argument("Frame counts and rates must be positive decimal numbers"); }
+            return parsed;
+        };
         if (argument == L"--strict-stubs") {
             options.strict = true;
+        } else if (argument == L"--input-script") {
+            options.input_script = next();
+            if (options.input_script.empty()) { throw std::invalid_argument("The input script needs a path"); }
+        } else if (argument == L"--capture-frames") {
+            options.capture.directory = next();
+            if (options.capture.directory.empty()) {
+                throw std::invalid_argument("The capture directory needs a path");
+            }
+        } else if (argument == L"--capture-every") {
+            options.capture.every = positive();
+            options.capture_option = true;
+        } else if (argument == L"--capture-limit") {
+            options.capture.limit = positive();
+            options.capture_option = true;
+        } else if (argument == L"--stop-after-frames") {
+            options.stop_after_frames = positive();
+        } else if (argument == L"--virtual-mips") {
+            options.virtual_mips = positive();
+        } else if (argument == L"--list-imports") {
+            options.list_imports = true;
+            options.vulkan_d3d9 = true;
+            options.cooperative_threads = true;
         } else if (argument == L"--vulkan-d3d9") {
             options.vulkan_d3d9 = true;
+        } else if (argument == L"--d3d9-full") {
+            options.full_d3d9 = true;
         } else if (argument == L"--vulkan-d3d9-headless-fullscreen") {
             if (options.fullscreen_mode) {
                 throw std::invalid_argument("Specify the headless fullscreen mode once");
@@ -137,8 +191,14 @@ Options parse_args(int argc, wchar_t** argv) {
             options.trace_addresses.push_back(parse_trace_address(next()));
         } else if (argument == L"--instruction-budget-only") {
             options.instruction_budget_only = true;
+        } else if (argument == L"--cooperative-threads") {
+            options.cooperative_threads = true;
         } else if (argument == L"--trace-d3d9-return") {
             options.trace_d3d9_return = true;
+        } else if (argument == L"--guest-module") {
+            options.guest_modules.emplace_back(next());
+        } else if (argument == L"--trace-guest-exports") {
+            options.trace_guest_exports = true;
         } else if (argument == L"--report") {
             options.report = next();
         } else if (argument == L"--stub-abi") {
@@ -183,6 +243,15 @@ Options parse_args(int argc, wchar_t** argv) {
             options.target = argument;
         }
     }
+    if (options.full_d3d9 && !options.fullscreen_mode && !options.help) {
+        throw std::invalid_argument("--d3d9-full requires --vulkan-d3d9-headless-fullscreen");
+    }
+    if (options.capture_option && options.capture.directory.empty()) {
+        throw std::invalid_argument("Capture intervals and limits require --capture-frames");
+    }
+    if ((!options.capture.directory.empty() || options.stop_after_frames) && !options.fullscreen_mode) {
+        throw std::invalid_argument("Frame capture and frame limits require --vulkan-d3d9-headless-fullscreen");
+    }
     return options;
 }
 
@@ -206,9 +275,166 @@ private:
     std::shared_ptr<pirates::ManualWin32Clock> clock_;
 };
 
-void print_trace(const Json& event) {
+// Executed instructions advance the virtual clock, so that a guest can wait by polling it. Runs stay reproducible.
+struct ClockedStep {
+    DiagnosticCpu& cpu;
+    pirates::ManualWin32Clock& clock;
+    std::uint64_t mips;
+    pirates::GuestExecutor inner;
+    void* context;
+    std::uint64_t counted{};
+
+    static pirates::GuestStep step(void* opaque, X86ThreadState& thread, const X86Memory& memory) {
+        auto& self = *static_cast<ClockedStep*>(opaque);
+        const auto result = self.inner(self.context, thread, memory);
+        const auto microseconds = (self.cpu.instructions_executed() - self.counted) / self.mips;
+        if (microseconds) {
+            self.counted += microseconds * self.mips;
+            self.clock.advance(std::chrono::microseconds(microseconds));
+        }
+        return result;
+    }
+};
+
+std::string trace_line(const Json& event) {
     auto line = event.dump(-1, ' ', true, Json::error_handler_t::replace);
     line.push_back('\n');
+    return line;
+}
+
+// Writes per-import tracing from a helper thread, so that a slow disk does not stall the guest. Any other output
+// to stderr waits until it and everything before it is written. An aborted process loses at most the last
+// tenth of a second of per-import lines, or what the disk has not accepted yet.
+class TraceBuffer final : public std::streambuf {
+public:
+    TraceBuffer() : target_(std::cerr.rdbuf(this)), writer_([this](std::stop_token stop) { write_pending(stop); }) {
+        active_ = this;
+    }
+    ~TraceBuffer() override {
+        active_ = nullptr;
+        sync();
+        writer_.request_stop();
+        writer_.join();
+        std::cerr.rdbuf(target_);
+    }
+    TraceBuffer(const TraceBuffer&) = delete;
+    TraceBuffer& operator=(const TraceBuffer&) = delete;
+
+    // Unlike std::cerr, this does not wait for the output.
+    static void write_bulk(std::string_view text) {
+        auto* const target = active_ ? static_cast<std::streambuf*>(active_) : std::cerr.rdbuf();
+        target->sputn(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+
+private:
+    static constexpr std::size_t batch = 256 * 1024;
+    static constexpr std::size_t limit = 16 * 1024 * 1024;
+
+    std::streamsize xsputn(const char* text, std::streamsize size) override {
+        std::unique_lock lock(mutex_);
+        drained_.wait(lock, [this] { return pending_.size() < limit; });
+        pending_.append(text, static_cast<std::size_t>(size));
+        if (pending_.size() >= batch && !requested_) {
+            requested_ = true;
+            wake_.notify_one();
+        }
+        return size;
+    }
+    int_type overflow(int_type value) override {
+        if (!traits_type::eq_int_type(value, traits_type::eof())) {
+            const auto character = traits_type::to_char_type(value);
+            xsputn(&character, 1);
+        }
+        return traits_type::not_eof(value);
+    }
+    int sync() override {
+        std::unique_lock lock(mutex_);
+        requested_ = true;
+        wake_.notify_one();
+        drained_.wait(lock, [this] { return pending_.empty() && !writing_; });
+        return 0;
+    }
+
+    void write_pending(std::stop_token stop) {
+        std::string text;
+        std::string lines;
+        std::unique_lock lock(mutex_);
+        while (!stop.stop_requested()) {
+            wake_.wait_for(lock, stop, std::chrono::milliseconds(100), [this] { return requested_; });
+            requested_ = false;
+            if (!pending_.empty()) {
+                text.swap(pending_);
+                writing_ = true;
+                lock.unlock();
+                write_lines(text, lines);
+                text.clear();
+                lock.lock();
+                writing_ = false;
+            }
+            drained_.notify_all();
+        }
+    }
+
+    // The CRT splits large writes to its unbuffered stderr into many small ones, so this writes the handle itself,
+    // with the line ends that stream would use.
+    static void write_lines(std::string_view text, std::string& lines) {
+        const auto handle = GetStdHandle(STD_ERROR_HANDLE);
+        if (!handle || handle == INVALID_HANDLE_VALUE) { return; }
+        lines.clear();
+        for (const auto character : text) {
+            if (character == '\n') { lines.push_back('\r'); }
+            lines.push_back(character);
+        }
+        for (std::size_t written = 0; written < lines.size();) {
+            DWORD count{};
+            const auto size = static_cast<DWORD>(std::min<std::size_t>(lines.size() - written, 1024 * 1024));
+            if (!WriteFile(handle, lines.data() + written, size, &count, nullptr) || !count) { return; }
+            written += count;
+        }
+    }
+
+    static inline TraceBuffer* active_{};
+    std::mutex mutex_;
+    std::condition_variable_any wake_;
+    std::condition_variable_any drained_;
+    std::string pending_;
+    bool requested_{};
+    bool writing_{};
+    std::streambuf* target_;
+    std::jthread writer_;
+};
+
+// Import calls repeat a few thousand distinct records that differ only in the return address.
+class ImportTraceLines {
+public:
+    template<class MakeEvent>
+    void write(std::uint64_t key, std::optional<std::uint32_t> guest_return, MakeEvent&& make_event) {
+        if (!guest_return) {
+            TraceBuffer::write_bulk(trace_line(make_event()));
+            return;
+        }
+        auto found = lines_.find(key);
+        if (found == lines_.end()) {
+            constexpr std::string_view field = "\"guest_return\":\"";
+            Json event = make_event();
+            event["guest_return"] = "";
+            const auto line = trace_line(event);
+            const auto split = line.find(field) + field.size();
+            found = lines_.emplace(key, std::pair(line.substr(0, split), line.substr(split))).first;
+        }
+        line_.assign(found->second.first);
+        std::format_to(std::back_inserter(line_), "0x{:08x}", *guest_return);
+        line_.append(found->second.second);
+        TraceBuffer::write_bulk(line_);
+    }
+
+private:
+    std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> lines_;
+    std::string line_;
+};
+
+void print_trace(const Json& event) {
+    const auto line = trace_line(event);
     // stderr flushes after each output operation. Emit the complete record in one write.
     std::cerr.write(line.data(), static_cast<std::streamsize>(line.size()));
 }
@@ -297,9 +523,29 @@ public:
     }
 
     static bool requests_provider(const X86ThreadState& thread, const X86Memory& memory) {
+        return requests_class(thread, memory, provider_class);
+    }
+
+    // The sandbox never writes shortcuts, so the shell link class stays unregistered.
+    static bool requests_shell_link(const X86ThreadState& thread, const X86Memory& memory) {
+        constexpr GUID shell_link{0x00021401, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+        return requests_class(thread, memory, shell_link);
+    }
+
+    void refuse_class(X86ThreadState& thread, const X86Memory& memory, bool com_initialized) {
+        pirates::x86_abi::stdcall(thread, memory, 5, [&](auto args) -> std::uint32_t {
+            if (!args[4]) {
+                return static_cast<std::uint32_t>(E_INVALIDARG);
+            }
+            pirates::x86_abi::write32(checked_output(memory, args[4]), 0, 0);
+            return static_cast<std::uint32_t>(com_initialized ? REGDB_E_CLASSNOTREG : CO_E_NOTINITIALIZED);
+        });
+    }
+
+    static bool requests_class(const X86ThreadState& thread, const X86Memory& memory, const GUID& class_id) {
         try {
             const auto frame = memory.read(thread.esp, 2 * sizeof(std::uint32_t));
-            return read_guid(memory, pirates::x86_abi::read32(frame, 4)) == provider_class;
+            return read_guid(memory, pirates::x86_abi::read32(frame, 4)) == class_id;
         } catch (const X86MemoryFault&) {
             return false;
         }
@@ -743,7 +989,7 @@ std::optional<std::uint32_t> checked_image_return(const Pe32Image& image, const 
     } catch (const X86MemoryFault&) {
         return std::nullopt;
     }
-    if (continuation < image.base() || continuation - image.base() >= image.size()) {
+    if (continuation - image.base() >= image.size()) {
         return std::nullopt;
     }
     MEMORY_BASIC_INFORMATION page{};
@@ -772,6 +1018,7 @@ struct ThunkEntryTrace {
     bool trace_entry;
     bool trace_d3d9_return;
     std::span<const std::uint32_t> entry_addresses;
+    const pirates::DiagnosticGuestModules& guest_modules;
 
     struct D3d9Inputs {
         const char* field;
@@ -786,6 +1033,7 @@ struct ThunkEntryTrace {
         std::uint32_t caps_address{};
     };
     std::optional<D3d9Return> pending{};
+    ImportTraceLines lines{};
 
     static pirates::GuestStep step(void* context, X86ThreadState& thread, const X86Memory& memory) {
         auto& trace = *static_cast<ThunkEntryTrace*>(context);
@@ -932,6 +1180,14 @@ private:
                 {"primitive_count", read32(stack, 16)},
             }};
         }
+        if (symbol == "DrawIndexedPrimitive") {
+            const auto stack = memory.read(thread.esp, 8 * sizeof(std::uint32_t));
+            return D3d9Inputs{"draw_indexed_primitive_inputs", {
+                {"primitive_type", read32(stack, 8)}, {"base_vertex", static_cast<std::int32_t>(read32(stack, 12))},
+                {"min_index", read32(stack, 16)}, {"vertex_count", read32(stack, 20)},
+                {"start_index", read32(stack, 24)}, {"primitive_count", read32(stack, 28)},
+            }};
+        }
         if (symbol == "SetTexture") {
             const auto stack = memory.read(thread.esp, 4 * sizeof(std::uint32_t));
             return D3d9Inputs{"set_texture_inputs",
@@ -1070,52 +1326,65 @@ private:
                     // Preserve the call return independently of optional output metadata.
                 }
             }
-            print_trace(event);
+            TraceBuffer::write_bulk(trace_line(event));
         } catch (...) {
             // The trace sink must not change guest dispatch.
         }
     }
 
-    void emit(const X86ThreadState& thread, const X86Memory& memory) const noexcept {
+    void emit(const X86ThreadState& thread, const X86Memory& memory) noexcept {
         try {
-            Json event{{"event", "iat_call_enter"}, {"eip", hex32(thread.eip)}};
-            auto identity = thunks.describe(thread.eip);
-            if (!identity) {
-                identity = DiagnosticDxDiag::describe(thread.eip);
-            }
-            if (!identity) {
-                const auto imported = std::ranges::find(imports, thread.eip, &Pe32ImportThunk::guest_address);
-                if (imported != imports.end()) {
-                    identity = pirates::Win32ThunkDescription{imported->module, imported->symbol};
-                } else {
-                    const auto missing = std::ranges::find(unresolved, thread.eip,
-                                                           &Pe32UnimplementedImport::guest_address);
-                    if (missing != unresolved.end()) {
-                        identity = pirates::Win32ThunkDescription{missing->module, std::string_view(missing->symbol)};
-                    }
-                }
-            }
-            if (identity) {
-                event["module"] = identity->module;
-                if (!identity->interface_name.empty()) {
-                    event["interface"] = identity->interface_name;
-                }
-                if (const auto* name = std::get_if<std::string_view>(&identity->symbol)) {
-                    event["symbol"] = *name;
-                } else {
-                    event[identity->interface_name.empty() ? "ordinal" : "slot"] =
-                        std::get<std::uint16_t>(identity->symbol);
-                }
-            }
+            std::optional<std::uint32_t> guest_return;
+            std::string_view module; // Of a calling guest DLL.
             try {
-                event["guest_return"] = hex32(pirates::x86_abi::read32(memory.read(thread.esp, sizeof(std::uint32_t))));
+                guest_return = pirates::x86_abi::read32(memory.read(thread.esp, sizeof(std::uint32_t)));
+                if (const auto* caller = guest_modules.find_containing(*guest_return)) { module = caller->name; }
             } catch (const X86MemoryFault&) {
                 // Leave invalid frames to the ordinary thunk dispatcher.
             }
-            print_trace(event);
+            const auto key = (std::uint64_t{module.empty() ? 0 : static_cast<std::uint32_t>(
+                std::hash<std::string_view>{}(module)) | 1u} << 32) | thread.eip;
+            lines.write(key, guest_return, [&] {
+                auto event = describe_call(thread.eip);
+                if (!module.empty()) { event["caller"] = module; }
+                return event;
+            });
         } catch (...) {
             // The trace sink must not change guest dispatch.
         }
+    }
+
+    Json describe_call(std::uint32_t address) const {
+        Json event{{"event", "iat_call_enter"}, {"eip", hex32(address)}};
+        auto identity = thunks.describe(address);
+        if (!identity) {
+            identity = DiagnosticDxDiag::describe(address);
+        }
+        if (!identity) {
+            const auto imported = std::ranges::find(imports, address, &Pe32ImportThunk::guest_address);
+            if (imported != imports.end()) {
+                identity = pirates::Win32ThunkDescription{imported->module, imported->symbol};
+            } else {
+                const auto missing = std::ranges::find(unresolved, address,
+                                                       &Pe32UnimplementedImport::guest_address);
+                if (missing != unresolved.end()) {
+                    identity = pirates::Win32ThunkDescription{missing->module, std::string_view(missing->symbol)};
+                }
+            }
+        }
+        if (identity) {
+            event["module"] = identity->module;
+            if (!identity->interface_name.empty()) {
+                event["interface"] = identity->interface_name;
+            }
+            if (const auto* name = std::get_if<std::string_view>(&identity->symbol)) {
+                event["symbol"] = *name;
+            } else {
+                event[identity->interface_name.empty() ? "ordinal" : "slot"] =
+                    std::get<std::uint16_t>(identity->symbol);
+            }
+        }
+        return event;
     }
 };
 
@@ -1162,10 +1431,17 @@ std::uint32_t convert_guest_acp(X86ThreadState& thread, const X86Memory& memory,
         thread.last_error = ERROR_INVALID_PARAMETER;
         return 0;
     }
-    const auto input = memory.wide_string(args[2]);
+    auto input = args[3] == UINT32_MAX ? memory.wide_string(args[2]) : std::wstring(args[3], L'\0');
+    if (args[3] == UINT32_MAX) {
+        input.push_back(L'\0');
+    } else {
+        const auto source = memory.read(args[2], 2 * input.size());
+        std::memcpy(input.data(), source.data(), source.size());
+    }
     const auto convert = [&](char* output, int size) {
         const auto saved_error = GetLastError();
-        const auto written = ::WideCharToMultiByte(CP_ACP, 0, input.c_str(), -1, output, size, nullptr, nullptr);
+        const auto written = ::WideCharToMultiByte(CP_ACP, 0, input.data(), static_cast<int>(input.size()), output, size,
+                                                   nullptr, nullptr);
         const auto error = GetLastError();
         SetLastError(saved_error);
         return std::pair{written, error};
@@ -1261,6 +1537,8 @@ public:
         categories_ = selection;
         return address_;
     }
+
+    bool c_ctype() const noexcept { return !categories_[LC_CTYPE - 1]; }
 
     int compare_case_insensitive(std::string_view left, std::string_view right) {
         const auto* native = categories_[LC_CTYPE - 1] ? &native_case(Case::lower) : nullptr;
@@ -1651,6 +1929,7 @@ constexpr Pe32ImportThunk set_crt_app_type{"msvcr71.dll", std::string_view("__se
 constexpr Pe32ImportThunk get_crt_fmode{"msvcr71.dll", std::string_view("__p__fmode"), 0xf1100030};
 constexpr Pe32ImportThunk get_crt_commode{"msvcr71.dll", std::string_view("__p__commode"), 0xf1100040};
 constexpr Pe32ImportThunk set_crt_control_fp{"msvcr71.dll", std::string_view("_controlfp"), 0xf1100050};
+constexpr Pe32ImportThunk set_crt_control87{"msvcr71.dll", std::string_view("_control87"), 0xf1100740};
 constexpr Pe32ImportThunk run_crt_initializers{"msvcr71.dll", std::string_view("_initterm"), 0xf1100060};
 constexpr Pe32ImportThunk register_crt_exit{"msvcr71.dll", std::string_view("_onexit"), 0xf1100080};
 constexpr Pe32ImportThunk run_crt_exit{"msvcr71.dll", std::string_view("_cexit"), 0xf1100090};
@@ -2904,11 +3183,16 @@ private:
 
 class DiagnosticModules {
 public:
-    DiagnosticModules(std::span<const Pe32ImportThunk> exports, bool d3d9)
-        : exports_(exports), modules_{{{"wtsapi32.dll", 0xf2e00000, 0xf2e01000, true},
+    DiagnosticModules(std::span<const Pe32ImportThunk> exports, bool d3d9,
+                      const pirates::DiagnosticGuestModules& guest_modules)
+        : exports_(exports), guest_modules_(guest_modules), modules_{{{"wtsapi32.dll", 0xf2e00000, 0xf2e01000, true},
                                       {"d3d9.dll", 0xf2e01000, 0xf2e02000, d3d9}}} {}
 
     std::uint32_t load(std::string_view filename, X86ThreadState& thread) {
+        // The target's loader keeps every guest module referenced, so its handle stays valid.
+        if (const auto* guest_module = guest_modules_.find(filename)) {
+            return guest_module->image.base();
+        }
         const auto name = normalized_module(std::string(filename));
         const auto module = std::ranges::find(modules_, std::string_view(name), &Module::name);
         if (module == modules_.end() || !module->enabled) {
@@ -2928,21 +3212,47 @@ public:
 
     std::uint32_t lookup(std::uint32_t module, std::uint32_t name, X86ThreadState& thread,
                          const X86Memory& memory) const {
+        const auto read_symbol = [&] {
+            return name <= UINT16_MAX ? pirates::Pe32ImportSymbol{static_cast<std::uint16_t>(name)}
+                                      : pirates::Pe32ImportSymbol{memory.string(name)};
+        };
+        if (const auto* guest_module = guest_modules_.find(module)) {
+            const auto symbol = read_symbol();
+            const auto address = pirates::DiagnosticGuestModules::find_export(*guest_module, symbol);
+            return address ? *address : missing(guest_module->name, symbol, thread);
+        }
         const auto loaded = std::ranges::find(modules_, module, &Module::handle);
         if (loaded == modules_.end() || !loaded->references) {
             thread.last_error = module ? ERROR_MOD_NOT_FOUND : ERROR_PROC_NOT_FOUND;
             return 0;
         }
-        const auto symbol = name <= UINT16_MAX
-            ? pirates::Pe32ImportSymbol{static_cast<std::uint16_t>(name)}
-            : pirates::Pe32ImportSymbol{memory.string(name)};
+        const auto symbol = read_symbol();
         const auto entry = std::ranges::find_if(exports_, [&](const Pe32ImportThunk& thunk) {
             return thunk.module == loaded->name && thunk.symbol == symbol;
         });
         if (entry != exports_.end()) {
             return entry->guest_address;
         }
-        Json event{{"event", "missing_dynamic_export"}, {"module", loaded->name}};
+        return missing(loaded->name, symbol, thread);
+    }
+
+    std::uint32_t release(std::uint32_t module, X86ThreadState& thread) {
+        if (guest_modules_.find(module)) {
+            return TRUE;
+        }
+        const auto loaded = std::ranges::find(modules_, module, &Module::handle);
+        if (loaded == modules_.end() || !loaded->references) {
+            thread.last_error = ERROR_MOD_NOT_FOUND;
+            return FALSE;
+        }
+        --loaded->references;
+        return TRUE;
+    }
+
+private:
+    static std::uint32_t missing(std::string_view module, const pirates::Pe32ImportSymbol& symbol,
+                                 X86ThreadState& thread) {
+        Json event{{"event", "missing_dynamic_export"}, {"module", module}};
         if (const auto* ordinal = std::get_if<std::uint16_t>(&symbol)) {
             event["ordinal"] = *ordinal;
             thread.last_error = ERROR_INVALID_ORDINAL;
@@ -2954,17 +3264,6 @@ public:
         return 0;
     }
 
-    std::uint32_t release(std::uint32_t module, X86ThreadState& thread) {
-        const auto loaded = std::ranges::find(modules_, module, &Module::handle);
-        if (loaded == modules_.end() || !loaded->references) {
-            thread.last_error = ERROR_MOD_NOT_FOUND;
-            return FALSE;
-        }
-        --loaded->references;
-        return TRUE;
-    }
-
-private:
     struct Module {
         std::string_view name;
         std::uint32_t next_handle;
@@ -2975,6 +3274,7 @@ private:
     };
 
     std::span<const Pe32ImportThunk> exports_;
+    const pirates::DiagnosticGuestModules& guest_modules_;
     std::array<Module, 2> modules_;
 };
 
@@ -3128,29 +3428,512 @@ void write_report(const fs::path& target, std::string_view report) {
     }
 }
 
+// Runs guest threads in turn on the diagnostic's one emulated CPU. A blocked thread keeps its import frame
+// until the wait completes, and virtual time moves to the next deadline once every thread is blocked.
+class DiagnosticCooperativeThreads {
+public:
+    static constexpr std::uint32_t capacity = 16;
+    using ImportHandler = std::function<bool(X86ThreadState&, const X86Memory&)>;
+
+    static std::span<const Pe32ImportThunk> imports() noexcept { return thread_imports; }
+
+    DiagnosticCooperativeThreads(DiagnosticCpu& cpu, Win32Thunks& win32, pirates::ManualWin32Clock& clock,
+                                 pirates::GuestExecutor execute, void* context, const ImportHandler& diagnostic_import,
+                                 std::span<const Pe32ImportThunk> known, std::span<const Pe32UnimplementedImport> unresolved,
+                                 bool trace)
+        : cpu_(cpu), win32_(win32), clock_(clock), execute_(execute), context_(context),
+          diagnostic_import_(diagnostic_import), known_(known), unresolved_(unresolved), trace_(trace),
+          create_(find_import(Win32Thunks::guest_thread_imports(), "CreateThread")),
+          resume_(find_import(Win32Thunks::guest_thread_imports(), "ResumeThread")),
+          exit_code_(find_import(Win32Thunks::guest_thread_imports(), "GetExitCodeThread")),
+          wait_one_(find_import(Win32Thunks::imports(), "WaitForSingleObject")),
+          wait_many_(find_import(Win32Thunks::imports(), "WaitForMultipleObjects")),
+          sleep_(find_import(Win32Thunks::imports(), "Sleep")),
+          enter_section_(find_import(Win32Thunks::imports(), "EnterCriticalSection")),
+          get_message_(find_import(Win32Thunks::imports(), "GetMessageA")) {}
+
+    [[nodiscard]] bool failed() const noexcept { return failed_; }
+
+    static pirates::GuestStep step(void* context, X86ThreadState& thread, const X86Memory& memory) {
+        auto& self = *static_cast<DiagnosticCooperativeThreads*>(context);
+        try {
+            self.advance_next_worker(memory);
+            const auto next = self.execute_(self.context_, thread, memory);
+            if (next.kind != pirates::GuestStepKind::import_call) { return next; }
+            if (self.control(thread, memory, 0)) { return {pirates::GuestStepKind::advance}; }
+            if (auto wait = self.begin_wait(thread, memory)) {
+                self.block_main(*wait, thread, memory);
+                return {pirates::GuestStepKind::advance};
+            }
+            return next;
+        } catch (const Failure& error) {
+            print_trace(error.event);
+            self.failed_ = true;
+            return {pirates::GuestStepKind::halt};
+        }
+    }
+
+private:
+    struct Failure {
+        Json event;
+    };
+    struct Wait {
+        std::string_view symbol;
+        std::size_t arity;
+        std::vector<std::uint32_t> handles{};
+        bool wait_all{};
+        std::uint32_t critical_section{};
+        std::optional<std::chrono::nanoseconds> deadline{};
+    };
+    struct Job {
+        DiagnosticCpu::WorkerStart registers{};
+        std::unique_ptr<Win32Thunks::GuestThreadContext> scope;
+        std::uint32_t suspensions{};
+        std::optional<Wait> wait{};
+        bool exited{};
+        std::uint32_t exit_code{};
+    };
+
+    static constexpr Pe32ImportThunk begin_thread{"msvcr71.dll", std::string_view{"_beginthreadex"}, 0xf1f00000};
+    static constexpr Pe32ImportThunk exit_thread{"kernel32.dll", std::string_view{"ExitThread"}, 0xf1f00010};
+    static constexpr Pe32ImportThunk suspend_thread{"kernel32.dll", std::string_view{"SuspendThread"}, 0xf1f00020};
+    static constexpr Pe32ImportThunk thread_priority{"kernel32.dll", std::string_view{"SetThreadPriority"}, 0xf1f00030};
+    static constexpr Pe32ImportThunk sleep_ex{"kernel32.dll", std::string_view{"SleepEx"}, 0xf1f00040};
+    static constexpr std::array thread_imports{begin_thread, exit_thread, suspend_thread, thread_priority, sleep_ex};
+
+    static std::uint32_t find_import(std::span<const Pe32ImportThunk> imports, std::string_view expected) {
+        const auto found = std::ranges::find_if(imports, [&](const auto& import) {
+            const auto* symbol = std::get_if<std::string_view>(&import.symbol);
+            return symbol && *symbol == expected;
+        });
+        if (found == imports.end()) { throw std::logic_error("A cooperative thread thunk is missing"); }
+        return found->guest_address;
+    }
+
+    static Json failure(std::string_view event, const X86ThreadState& thread, std::uint32_t guest_id) {
+        return Json{{"event", event}, {"severity", "fatal"}, {"guest_thread_id", guest_id},
+                    {"eip", hex32(thread.eip)}, {"esp", hex32(thread.esp)}};
+    }
+
+    void name_import(Json& event, std::uint32_t address) const {
+        if (const auto known = std::ranges::find(known_, address, &Pe32ImportThunk::guest_address); known != known_.end()) {
+            event["module"] = known->module;
+            if (const auto* symbol = std::get_if<std::string_view>(&known->symbol)) { event["symbol"] = *symbol; }
+        } else if (const auto missing = std::ranges::find(unresolved_, address, &Pe32UnimplementedImport::guest_address);
+                   missing != unresolved_.end()) {
+            event["module"] = normalized_module(missing->module);
+            event["symbol"] = missing->symbol;
+        }
+    }
+
+    [[noreturn]] void reject_import(std::string_view reason, const X86ThreadState& thread, std::uint32_t guest_id) const {
+        auto event = failure("unsupported_cooperative_worker_import", thread, guest_id);
+        name_import(event, thread.eip);
+        event["reason"] = reason;
+        throw Failure{std::move(event)};
+    }
+
+    Job* find_job(std::uint32_t handle) {
+        const auto found = std::ranges::find_if(jobs_, [&](const auto& job) {
+            return win32_.is_guest_thread_handle(*job->scope, handle);
+        });
+        return found == jobs_.end() ? nullptr : found->get();
+    }
+
+    // Thread lifecycle calls never block. Handles, waits and CloseHandle use the ordinary Win32 table.
+    bool control(X86ThreadState& thread, const X86Memory& memory, std::uint32_t guest_id) {
+        const auto with_job = [&](std::size_t arity, std::uint32_t error_result, auto&& action) {
+            pirates::x86_abi::stdcall(thread, memory, arity, [&](auto args) -> std::uint32_t {
+                auto* job = find_job(args[0]);
+                if (!job) {
+                    thread.last_error = ERROR_INVALID_HANDLE;
+                    return error_result;
+                }
+                return action(*job, args);
+            });
+            return true;
+        };
+        const auto create = [&](auto args) { return create_thread(args, thread, memory, guest_id); };
+        if (thread.eip == begin_thread.guest_address) {
+            pirates::x86_abi::cdecl_call(thread, memory, 6, create);
+            return true;
+        }
+        if (thread.eip == create_) {
+            pirates::x86_abi::stdcall(thread, memory, 6, create);
+            return true;
+        }
+        if (thread.eip == resume_) {
+            return with_job(1, UINT32_MAX, [](Job& job, auto) {
+                return job.exited || !job.suspensions ? 0u : job.suspensions--;
+            });
+        }
+        if (thread.eip == suspend_thread.guest_address) {
+            return with_job(1, UINT32_MAX, [&](Job& job, auto) {
+                if (job.exited) {
+                    thread.last_error = ERROR_ACCESS_DENIED;
+                    return UINT32_MAX;
+                }
+                return job.suspensions++;
+            });
+        }
+        if (thread.eip == thread_priority.guest_address) {
+            // Cooperative turns ignore priority, which Windows only offers as a scheduling preference.
+            return with_job(2, FALSE, [&](Job&, auto args) -> std::uint32_t {
+                const auto priority = std::bit_cast<std::int32_t>(args[1]);
+                if ((priority < THREAD_PRIORITY_LOWEST || priority > THREAD_PRIORITY_HIGHEST) &&
+                    priority != THREAD_PRIORITY_IDLE && priority != THREAD_PRIORITY_TIME_CRITICAL) {
+                    thread.last_error = ERROR_INVALID_PARAMETER;
+                    return FALSE;
+                }
+                return TRUE;
+            });
+        }
+        if (thread.eip == exit_code_) {
+            return with_job(2, FALSE, [&](Job& job, auto args) -> std::uint32_t {
+                pirates::x86_abi::write32(memory.write(args[1], sizeof(std::uint32_t)), 0,
+                                          job.exited ? job.exit_code : STILL_ACTIVE);
+                return TRUE;
+            });
+        }
+        return false;
+    }
+
+    std::uint32_t create_thread(std::span<const std::uint32_t> args, const X86ThreadState& thread,
+                                const X86Memory& memory, std::uint32_t guest_id) {
+        constexpr std::uint32_t stack_limit = 256 * 1024;
+        const auto active = static_cast<std::size_t>(std::ranges::count(jobs_, false, [](const auto& job) { return job->exited; }));
+        if (guest_id || args[0] || args[1] > stack_limit || !args[2] ||
+            (args[4] & ~static_cast<std::uint32_t>(CREATE_SUSPENDED)) || active == capacity) {
+            auto event = failure("unsupported_cooperative_thread", thread, guest_id);
+            name_import(event, thread.eip);
+            event["security"] = hex32(args[0]);
+            event["stack_size"] = args[1];
+            event["entry"] = hex32(args[2]);
+            event["flags"] = args[4];
+            event["active"] = active;
+            event["capacity"] = capacity;
+            throw Failure{std::move(event)};
+        }
+        const auto id_output = args[5] ? memory.write(args[5], sizeof(std::uint32_t)) : std::span<std::byte>{};
+        auto job = std::make_unique<Job>();
+        job->scope = win32_.create_guest_thread_context();
+        job->registers = cpu_.create_worker(args[2], args[3], job->scope->id());
+        job->suspensions = args[4] ? 1 : 0;
+        const auto handle = win32_.create_guest_thread_handle(*job->scope);
+        if (!id_output.empty()) { pirates::x86_abi::write32(id_output, 0, job->scope->id()); }
+        if (trace_) {
+            print_trace(Json{{"event", "cooperative_thread_created"}, {"guest_thread_id", job->scope->id()},
+                             {"entry", hex32(args[2])}, {"argument", hex32(args[3])}, {"handle", hex32(handle)},
+                             {"suspended", args[4] != 0}});
+        }
+        jobs_.push_back(std::move(job));
+        return handle;
+    }
+
+    std::optional<Wait> begin_wait(const X86ThreadState& thread, const X86Memory& memory) const {
+        using pirates::x86_abi::read32;
+        const auto argument = [&](std::size_t index) {
+            return read32(memory.read(thread.esp + static_cast<std::uint32_t>(4 * (index + 1)), 4));
+        };
+        const auto deadline = [&](std::uint32_t timeout) {
+            return timeout == INFINITE ? std::nullopt :
+                std::optional(clock_.elapsed() + std::chrono::milliseconds(timeout));
+        };
+        if (thread.eip == wait_one_) {
+            return Wait{.symbol = "WaitForSingleObject", .arity = 2, .handles = {argument(0)}, .deadline = deadline(argument(1))};
+        }
+        if (thread.eip == wait_many_) {
+            const auto count = argument(0);
+            if (!count || count > MAXIMUM_WAIT_OBJECTS) { return std::nullopt; }
+            Wait wait{.symbol = "WaitForMultipleObjects", .arity = 4, .handles = std::vector<std::uint32_t>(count),
+                      .wait_all = argument(2) != 0, .deadline = deadline(argument(3))};
+            try {
+                const auto input = memory.read(argument(1), count * sizeof(std::uint32_t));
+                for (std::size_t index = 0; index < count; ++index) {
+                    wait.handles[index] = read32(input, index * sizeof(std::uint32_t));
+                }
+            } catch (const X86MemoryFault&) {
+                return std::nullopt; // The ordinary thunk reports the fault through LastError.
+            }
+            return wait;
+        }
+        if (thread.eip == sleep_) {
+            return Wait{.symbol = "Sleep", .arity = 1, .deadline = deadline(argument(0))};
+        }
+        if (thread.eip == sleep_ex.guest_address) {
+            return Wait{.symbol = "SleepEx", .arity = 2, .deadline = deadline(argument(0))};
+        }
+        if (thread.eip == enter_section_) {
+            return Wait{.symbol = "EnterCriticalSection", .arity = 1, .critical_section = argument(0)};
+        }
+        return std::nullopt;
+    }
+
+    // Runs inside the waiting thread's Win32 scope. Returns false while the thread must stay blocked.
+    bool try_complete(const Wait& wait, X86ThreadState& thread, const X86Memory& memory) {
+        if (wait.symbol == "EnterCriticalSection") {
+            return !win32_.critical_section_would_block(wait.critical_section) && win32_.invoke(thread, memory);
+        }
+        auto outcome = Win32Thunks::CooperativeWaitPoll{WAIT_TIMEOUT};
+        if (!wait.handles.empty()) {
+            outcome = win32_.poll_cooperative_wait(wait.handles, wait.wait_all);
+        }
+        if (outcome.result == WAIT_TIMEOUT) {
+            if (!wait.deadline || clock_.elapsed() < *wait.deadline) { return false; }
+            if (wait.handles.empty()) { outcome.result = 0; } // Sleep and SleepEx return zero after the full delay.
+        }
+        pirates::x86_abi::stdcall(thread, memory, wait.arity, [&](auto) {
+            if (outcome.result == WAIT_FAILED) { thread.last_error = outcome.error; }
+            return outcome.result;
+        });
+        return true;
+    }
+
+    void block_main(const Wait& wait, X86ThreadState& thread, const X86Memory& memory) {
+        while (!try_complete(wait, thread, memory)) {
+            if (!jobs_.empty() && !cpu_.worker_slice_available()) {
+                auto event = failure("unsupported_cooperative_wait", thread, 0);
+                event["symbol"] = wait.symbol;
+                event["reason"] = "guest_callback";
+                throw Failure{std::move(event)};
+            }
+            bool progressed = false;
+            for (const auto& job : jobs_) { progressed |= advance(*job, memory); }
+            if (!progressed) { advance_clock(wait, thread); }
+        }
+    }
+
+    void advance_clock(const Wait& main_wait, const X86ThreadState& main_thread) {
+        auto next = main_wait.deadline;
+        for (const auto& job : jobs_) {
+            if (!job->exited && !job->suspensions && job->wait && job->wait->deadline) {
+                next = next ? std::min(*next, *job->wait->deadline) : *job->wait->deadline;
+            }
+        }
+        if (next) {
+            clock_.advance(std::max(*next - clock_.elapsed(), std::chrono::nanoseconds::zero()));
+            return;
+        }
+        const auto describe = [](const Wait& wait, std::uint32_t guest_id) {
+            Json entry{{"guest_thread_id", guest_id}, {"symbol", wait.symbol}, {"handles", Json::array()}};
+            for (const auto handle : wait.handles) { entry["handles"].push_back(hex32(handle)); }
+            if (wait.critical_section) { entry["critical_section"] = hex32(wait.critical_section); }
+            return entry;
+        };
+        auto event = failure("cooperative_deadlock", main_thread, 0);
+        event["waits"] = Json::array({describe(main_wait, 0)});
+        for (const auto& job : jobs_) {
+            if (job->exited) { continue; }
+            auto entry = job->wait ? describe(*job->wait, job->scope->id()) : Json{{"guest_thread_id", job->scope->id()}};
+            entry["suspended"] = job->suspensions != 0;
+            event["waits"].push_back(std::move(entry));
+        }
+        throw Failure{std::move(event)};
+    }
+
+    void advance_next_worker(const X86Memory& memory) {
+        if (!cpu_.worker_slice_available()) { return; }
+        for (std::size_t remaining = jobs_.size(); remaining; --remaining) {
+            if (advance(*jobs_[next_job_++ % jobs_.size()], memory)) { return; }
+        }
+    }
+
+    // Returns true when the worker ran or its wait completed.
+    bool advance(Job& job, const X86Memory& memory) {
+        if (job.exited || job.suspensions) { return false; }
+        bool progressed = true;
+        win32_.with_guest_thread_context(*job.scope, [&] {
+            if (job.wait) {
+                progressed = try_complete(*job.wait, job.registers.thread, memory);
+                if (progressed) { job.wait.reset(); }
+            } else {
+                run_worker(job);
+            }
+        });
+        return progressed;
+    }
+
+    DiagnosticCpu::WorkerImportResult dispatch(Job& job, X86ThreadState& thread, const X86Memory& memory) {
+        using Result = DiagnosticCpu::WorkerImportResult;
+        const auto guest_id = job.scope->id();
+        if (trace_) {
+            const auto guest_return = pirates::x86_abi::read32(memory.read(thread.esp, 4));
+            lines_.write((std::uint64_t{guest_id} << 32) | thread.eip, guest_return, [&] {
+                Json event{{"event", "iat_call_enter"}, {"guest_thread_id", guest_id}, {"eip", hex32(thread.eip)}};
+                name_import(event, thread.eip);
+                return event;
+            });
+        }
+        if (thread.eip == exit_thread.guest_address) {
+            thread.eax = pirates::x86_abi::read32(memory.read(thread.esp, 8), 4);
+            return Result::exited;
+        }
+        if (control(thread, memory, guest_id)) { return Result::completed; }
+        if (auto wait = begin_wait(thread, memory)) {
+            if (try_complete(*wait, thread, memory)) { return Result::completed; }
+            job.wait = std::move(wait);
+            return Result::pending;
+        }
+        if (thread.eip == get_message_) { reject_import("blocking_message_queue", thread, guest_id); }
+        if (Win32Media::is_input_enumeration(thread.eip) || Win32Media::is_input_object_enumeration(thread.eip)) {
+            reject_import("guest_callback", thread, guest_id);
+        }
+        if (win32_.invoke(thread, memory) || diagnostic_import_(thread, memory)) { return Result::completed; }
+        reject_import("unimplemented", thread, guest_id);
+    }
+
+    void run_worker(Job& job) {
+        const auto guest_id = job.scope->id();
+        const auto& state = job.registers.thread;
+        try {
+            const auto slice = cpu_.step_worker(job.registers, [&](auto& thread, const auto& memory) {
+                return dispatch(job, thread, memory);
+            });
+            if (slice.stop) {
+                auto event = failure("cooperative_worker_execution_stopped", state, guest_id);
+                event["reason"] = slice.stop->reason == DiagnosticCpu::ExecutionStop::Reason::instruction_budget
+                    ? "instruction_budget" : "slice_timeout";
+                event["last_executed_eip"] = hex32(slice.stop->last_executed_eip);
+                throw Failure{std::move(event)};
+            }
+            if (slice.step.kind == pirates::GuestStepKind::halt) {
+                job.exited = true;
+                job.exit_code = slice.exit_code;
+                win32_.complete_guest_thread(*job.scope);
+                if (trace_) {
+                    print_trace(Json{{"event", "cooperative_thread_exited"}, {"guest_thread_id", guest_id},
+                                     {"exit_code", hex32(slice.exit_code)}});
+                }
+            } else if (slice.step.kind == pirates::GuestStepKind::unsupported_instruction) {
+                auto event = failure("unsupported_cooperative_worker_instruction", state, guest_id);
+                event["detail"] = slice.step.instruction;
+                throw Failure{std::move(event)};
+            }
+        } catch (const X86MemoryFault& error) {
+            auto event = failure("cooperative_worker_memory_fault", state, guest_id);
+            event["detail"] = error.what();
+            if (const auto& access = error.access()) {
+                event["guest_address"] = hex32(access->address);
+                event["size"] = access->size;
+            }
+            throw Failure{std::move(event)};
+        } catch (const std::exception& error) {
+            auto event = failure("cooperative_worker_runtime_error", state, guest_id);
+            name_import(event, state.eip);
+            event["detail"] = error.what();
+            throw Failure{std::move(event)};
+        }
+    }
+
+    DiagnosticCpu& cpu_;
+    Win32Thunks& win32_;
+    pirates::ManualWin32Clock& clock_;
+    pirates::GuestExecutor execute_;
+    void* context_;
+    const ImportHandler& diagnostic_import_;
+    const std::span<const Pe32ImportThunk> known_;
+    const std::span<const Pe32UnimplementedImport> unresolved_;
+    const bool trace_;
+    const std::uint32_t create_;
+    const std::uint32_t resume_;
+    const std::uint32_t exit_code_;
+    const std::uint32_t wait_one_;
+    const std::uint32_t wait_many_;
+    const std::uint32_t sleep_;
+    const std::uint32_t enter_section_;
+    const std::uint32_t get_message_;
+    std::vector<std::unique_ptr<Job>> jobs_;
+    std::size_t next_job_{};
+    bool failed_{};
+    ImportTraceLines lines_;
+};
+
+// Loads the requested DLLs and reports what each one is and which of its imports stay unimplemented.
+pirates::DiagnosticGuestModules load_guest_modules(const Options& options, const fs::path& target,
+                                                   std::span<const Pe32ImportThunk> imports) {
+    pirates::DiagnosticGuestModules loaded(options.guest_modules, target.parent_path(), imports);
+    for (const auto& module : loaded.modules()) {
+        const auto& image = module->image;
+        Json event{{"event", "guest_module_loaded"}, {"module", module->name}, {"sha256", module->sha256},
+                   {"guest_base", hex32(image.base())}, {"preferred_base", hex32(image.preferred_base())},
+                   {"image_size", image.size()},
+                   {"entry", hex32(image.entry_rva() ? image.base() + image.entry_rva() : 0)},
+                   {"exports", image.exports().size()}, {"unimplemented_imports", Json::array()}};
+        for (const auto& missing : image.unimplemented_imports()) {
+            event["unimplemented_imports"].push_back(normalized_module(missing.module) + "!" + missing.symbol);
+        }
+        print_trace(event);
+    }
+    return loaded;
+}
+
+void trace_guest_exports(DiagnosticCpu& cpu, const pirates::DiagnosticGuestModules& modules) {
+    std::vector<std::uint32_t> targets;
+    for (const auto& module : modules.modules()) {
+        for (const auto& entry : module->image.exports()) {
+            if (entry.guest_address) { targets.push_back(entry.guest_address); }
+        }
+    }
+    cpu.trace_module_calls(std::move(targets), [&modules](const DiagnosticCpu::ExportCall& call) {
+        for (const auto& module : modules.modules()) {
+            const auto exports = module->image.exports();
+            const auto entry = std::ranges::find(exports, call.target, &pirates::Pe32Export::guest_address);
+            if (entry == exports.end()) { continue; }
+            Json event{{"event", "guest_export_return"}, {"module", module->name}, {"ordinal", entry->ordinal},
+                       {"guest_return", hex32(call.return_address)}, {"result_eax", hex32(call.result)},
+                       {"instructions", call.instructions}};
+            if (!entry->name.empty()) { event["symbol"] = entry->name; }
+            if (const auto abi = decorated_abi(entry->name)) {
+                auto& arguments = event["arguments"] = Json::array();
+                const auto count = std::min<std::size_t>(abi->stack_bytes / 4, call.arguments.size());
+                for (const auto value : std::span(call.arguments).first(count)) { arguments.push_back(hex32(value)); }
+            }
+            print_trace(event);
+            return;
+        }
+    });
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    TraceBuffer trace_buffer;
     try {
         const auto options = parse_args(argc, argv);
-        if (options.help || options.target.empty()) {
+        if (options.help || (options.target.empty() && !options.list_imports)) {
             std::cout << "Usage: PiratesPe32Diagnostic [--strict-stubs] [--stub-abi FILE] [--report FILE]\n"
                          "                            [--data-dir DIR] [--max-instructions N] [--crt-heap-mib 4-64]\n"
                          "                            [--guest-arg TEXT] [--guest-env NAME=VALUE]\n"
                          "                            [--instruction-budget-only] [--vulkan-d3d9]\n"
+                         "                            [--cooperative-threads]\n"
+                         "                            [--guest-module DLL]... [--trace-guest-exports]\n"
                          "                            [--vulkan-d3d9-headless-fullscreen WIDTH HEIGHT HZ]\n"
+                         "                            [--d3d9-full]\n"
                          "                            [--trace-thunk-entry] [--trace-thunk-address ADDRESS]\n"
-                         "                            [--trace-d3d9-return] TARGET\n";
+                         "                            [--trace-d3d9-return]\n"
+                         "                            [--input-script FILE] [--stop-after-frames N] [--virtual-mips N]\n"
+                         "                            [--capture-frames DIR] [--capture-every N] [--capture-limit M]\n"
+                         "                            TARGET\n"
+                         "       PiratesPe32Diagnostic --list-imports\n";
             return options.help ? 0 : 2;
         }
-        if (options.report.empty() || (fs::exists(options.report) &&
+        if (!options.list_imports && (options.report.empty() || (fs::exists(options.report) &&
             (fs::equivalent(options.target, options.report) ||
-             (!options.abi_file.empty() && fs::equivalent(options.abi_file, options.report))))) {
+             (!options.abi_file.empty() && fs::equivalent(options.abi_file, options.report)))))) {
             throw std::invalid_argument("Report path must differ from the target and ABI file");
         }
         const auto abi = read_abi(options.abi_file);
         const auto target = fs::absolute(options.target);
-        const auto bytes = read_target(target);
+        const auto bytes = options.list_imports ? std::vector<std::byte>{} : read_target(target);
+        const auto data_directory = options.data_directory.empty() ? target.parent_path() : options.data_directory;
+        auto input_events = options.input_script.empty() ? std::vector<pirates::DiagnosticInputEvent>{} :
+                                                           pirates::read_input_script(options.input_script);
+        if (!options.fullscreen_mode &&
+            std::ranges::contains(input_events, true, &pirates::DiagnosticInputEvent::due_frame)) {
+            throw std::invalid_argument("Input events timed by frame require --vulkan-d3d9-headless-fullscreen");
+        }
+        std::optional<pirates::DiagnosticCapture> capture;
+        if (!options.capture.directory.empty()) { capture.emplace(options.capture, data_directory); }
         const auto runtime_imports = Win32Thunks::imports();
         std::vector<Pe32ImportThunk> imports(runtime_imports.begin(), runtime_imports.end());
         const auto heap_imports = pirates::Win32ProcessHeap::imports();
@@ -3165,6 +3948,7 @@ int wmain(int argc, wchar_t** argv) {
             get_crt_fmode,
             get_crt_commode,
             set_crt_control_fp,
+            set_crt_control87,
             run_crt_initializers,
             register_crt_exit,
             run_crt_exit,
@@ -3242,21 +4026,53 @@ int wmain(int argc, wchar_t** argv) {
             message_box,
         };
         imports.insert(imports.end(), diagnostic_imports.begin(), diagnostic_imports.end());
+        const auto crt_imports = pirates::DiagnosticCrt::imports();
+        imports.insert(imports.end(), crt_imports.begin(), crt_imports.end());
         if (options.vulkan_d3d9) {
             const auto d3d9_imports = Win32D3d9::imports();
             imports.insert(imports.end(), d3d9_imports.begin(), d3d9_imports.end());
         }
+        if (options.cooperative_threads) {
+            const auto thread_imports = Win32Thunks::guest_thread_imports();
+            imports.insert(imports.end(), thread_imports.begin(), thread_imports.end());
+            const auto scheduler_imports = DiagnosticCooperativeThreads::imports();
+            imports.insert(imports.end(), scheduler_imports.begin(), scheduler_imports.end());
+        }
+        if (options.list_imports) {
+            auto listed = Json::array();
+            const auto add = [&](const Pe32ImportThunk& entry, bool partial) {
+                Json item{{"module", entry.module}, {"partial", partial}};
+                if (const auto* name = std::get_if<std::string_view>(&entry.symbol)) { item["symbol"] = *name; }
+                else { item["ordinal"] = std::get<std::uint16_t>(entry.symbol); }
+                listed.push_back(std::move(item));
+            };
+            for (const auto& entry : imports) { add(entry, false); }
+            add({"msvcr71.dll", std::string_view("_acmdln"), 0}, false);
+            add({"ole32.dll", std::string_view("CoCreateInstance"), 0}, true); // Only the classes the game asks for.
+            std::cout << listed.dump() << '\n';
+            return 0;
+        }
         const auto callable_import_count = imports.size();
         imports.push_back({"msvcr71.dll", std::string_view("_acmdln"), pirates::diagnostic_crt_data_exports});
-        const auto image = Pe32Image::load(bytes, imports, Pe32MissingImports::trap);
+        const auto guest_modules = load_guest_modules(options, target, imports);
+        const auto image = Pe32Image::load(bytes, guest_modules.binding(), Pe32MissingImports::trap);
+        std::vector<Pe32UnimplementedImport> unresolved(image.unimplemented_imports().begin(),
+                                                        image.unimplemented_imports().end());
+        for (const auto& module : guest_modules.modules()) {
+            unresolved.append_range(module->image.unimplemented_imports());
+        }
+        // A DLL allocates from the process heap what the game itself takes from its CRT heap.
+        constexpr std::uint32_t module_process_heap = 32 * 1024 * 1024;
         DiagnosticCpu cpu(image, std::span(imports).first(callable_import_count), options.instruction_limit,
-                          options.vulkan_d3d9, options.instruction_budget_only, options.crt_heap_capacity);
+                          options.vulkan_d3d9, options.instruction_budget_only, options.crt_heap_capacity,
+                          options.cooperative_threads ? DiagnosticCooperativeThreads::capacity : 0,
+                          guest_modules.images(),
+                          options.guest_modules.empty() ? DiagnosticCpu::heap_size : module_process_heap, options.full_d3d9);
         DiagnosticResources resources(image);
-        DiagnosticModules modules(std::span(imports).first(callable_import_count), options.vulkan_d3d9);
+        DiagnosticModules modules(std::span(imports).first(callable_import_count), options.vulkan_d3d9, guest_modules);
         auto thread = cpu.initial_state();
         const auto memory = cpu.memory();
         DiagnosticDxDiag dxdiag(cpu.com_address(), memory);
-        const auto unresolved = image.unimplemented_imports();
         const auto create_com_instance = std::ranges::find_if(unresolved, [](const auto& entry) {
             return entry.symbol == "CoCreateInstance" && normalized_module(entry.module) == "ole32.dll";
         });
@@ -3274,53 +4090,108 @@ int wmain(int argc, wchar_t** argv) {
         const auto clock = std::make_shared<pirates::ManualWin32Clock>();
         const auto validation = options.vulkan_d3d9 ? std::make_shared<pirates::smoke::VulkanValidationLog>() : nullptr;
         std::uint64_t fullscreen_frames{};
+        std::exception_ptr capture_failure;
         std::optional<Win32Thunks> thunks;
         std::shared_ptr<Win32D3d9> d3d9;
         if (const auto mode = options.fullscreen_mode) {
-            d3d9 = pirates::smoke::make_vulkan_d3d9_headless_fullscreen(cpu.graphics_address(), DiagnosticCpu::graphics_size,
-                validation,
-                pirates::Win32D3d9HeadlessFullscreen{
-                    .mode = *mode, .scheduler = std::make_shared<DiagnosticRefreshScheduler>(clock),
-                    .guest_window_is_live = [&](std::uint32_t window) {
-                        return thunks && thunks->owns_live_top_level_window(window);
-                    }},
-                [mode = *mode, &fullscreen_frames](const pirates::Win32D3d9Frame& frame) {
-                    if (frame.width != mode.width || frame.height != mode.height || frame.guest_format != mode.format) {
-                        return false;
+            pirates::Win32D3d9HeadlessFullscreen fullscreen{
+                .mode = *mode, .scheduler = std::make_shared<DiagnosticRefreshScheduler>(clock),
+                .guest_window_is_live = [&](std::uint32_t window) {
+                    return thunks && thunks->owns_live_top_level_window(window);
+                }};
+            auto count_frame = [&, mode = *mode](const pirates::Win32D3d9Frame& frame) {
+                if (frame.width != mode.width || frame.height != mode.height || frame.guest_format != mode.format) {
+                    return false;
+                }
+                ++fullscreen_frames;
+                try {
+                    if (const auto written = capture ? capture->frame(fullscreen_frames, frame) : std::nullopt) {
+                        const auto name = written->file.u8string();
+                        print_trace(Json{{"event", "frame_captured"}, {"frame", fullscreen_frames},
+                                         {"virtual_elapsed_ns", clock->elapsed().count()}, {"width", frame.width},
+                                         {"height", frame.height},
+                                         {"fnv1a64", std::format("{:016x}", written->hash)},
+                                         {"file", std::string(name.begin(), name.end())}});
                     }
-                    ++fullscreen_frames;
-                    return true;
-                });
+                } catch (...) {
+                    // Presentation must not report a host file error to the guest.
+                    capture_failure = std::current_exception();
+                    cpu.request_halt();
+                }
+                if (fullscreen_frames == options.stop_after_frames) { cpu.request_halt(); }
+                return true;
+            };
+            if (options.full_d3d9) {
+                d3d9 = pirates::smoke::make_vulkan_d3d9_full(
+                    cpu.graphics_address(), DiagnosticCpu::full_graphics_size, validation, std::move(fullscreen),
+                    std::move(count_frame), [](std::string_view detail) {
+                        print_trace(Json{{"event", "d3d9_report"}, {"severity", "error"}, {"detail", detail}});
+                    });
+            } else {
+                d3d9 = pirates::smoke::make_vulkan_d3d9_headless_fullscreen(
+                    cpu.graphics_address(), DiagnosticCpu::graphics_size, validation, std::move(fullscreen),
+                    std::move(count_frame));
+            }
         } else if (validation) {
             d3d9 = pirates::smoke::make_vulkan_d3d9_bridge(cpu.graphics_address(), DiagnosticCpu::graphics_size, validation);
         }
         thunks.emplace(
-            options.data_directory.empty() ? target.parent_path() : options.data_directory, Win32Thunks::MessageHandler{},
+            data_directory, Win32Thunks::MessageHandler{},
             media, pirates::Win32ThunkOptions{.clock = clock, .headless_diagnostics = true, .d3d9 = std::move(d3d9)});
-        thunks->configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), DiagnosticCpu::heap_size));
+        thunks->configure_process_heap(cpu.heap_address(), memory.write(cpu.heap_address(), cpu.heap_capacity()));
         thunks->configure_file_mappings(
             [&](std::span<const std::byte> contents) { return cpu.map_read_only_file(contents); },
             [&](std::uint32_t address) { return cpu.unmap_file_view(address); });
         thunks->configure_main_module(image.base(), target.native());
+        for (const auto& module : guest_modules.modules()) {
+            thunks->add_guest_module(module->image.base(), module->path.filename().native());
+        }
         pirates::GuestHeap crt_heap(memory.write(cpu.crt_heap_address(), cpu.crt_heap_capacity()),
                                     cpu.crt_heap_address());
         std::map<std::uint32_t, CrtStringStorage> crt_string_storage;
+        pirates::DiagnosticInput input(std::move(input_events), *thunks, *clock, fullscreen_frames);
+        pirates::DiagnosticCrt crt(cpu, crt_heap, *thunks,
+                                   {[&](auto left, auto right) { return locale.compare_case_insensitive(left, right); },
+                                    [&] { return locale.c_ctype(); }},
+                                   [](std::string_view text) {
+                                       print_trace(Json{{"event", "guest_debug_output"}, {"text", text}});
+                                   }, input);
+        crt.configure_environment(options.guest_environment);
         DiagnosticMilesLifecycle miles(cpu, *media, *thunks);
-        ImportTrace trace(cpu, image.unimplemented_imports(), abi, options.strict);
+        ImportTrace trace(cpu, unresolved, abi, options.strict);
         ThunkEntryTrace thunk_entry{cpu, *thunks, image, std::span(imports).first(callable_import_count),
-                                    image.unimplemented_imports(), options.trace_thunk_entry, options.trace_d3d9_return,
-                                    options.trace_addresses};
+                                    unresolved, options.trace_thunk_entry, options.trace_d3d9_return,
+                                    options.trace_addresses, guest_modules};
         const bool trace_thunks = options.trace_thunk_entry || options.trace_d3d9_return || !options.trace_addresses.empty();
-        const auto executor = trace_thunks ? ThunkEntryTrace::step : DiagnosticCpu::step;
-        void* context = trace_thunks ? static_cast<void*>(&thunk_entry) : static_cast<void*>(&cpu);
-        std::uint32_t num_lock_state = 0;
-        const auto result = GuestHarness(*thunks, std::cerr, GuestTraceOptions{
+        ClockedStep clocked{cpu, *clock, options.virtual_mips, trace_thunks ? ThunkEntryTrace::step : DiagnosticCpu::step,
+                            trace_thunks ? static_cast<void*>(&thunk_entry) : static_cast<void*>(&cpu)};
+        const auto executor = options.virtual_mips ? ClockedStep::step : clocked.inner;
+        void* context = options.virtual_mips ? static_cast<void*>(&clocked) : clocked.context;
+        auto& num_lock_state = input.key_state(VK_NUMLOCK);
+        const auto message_imports = [&] {
+            std::array<std::uint32_t, 3> addresses{}; // PeekMessageA, GetMessageA and GetCursorPos.
+            constexpr std::array<std::string_view, 3> names{"PeekMessageA", "GetMessageA", "GetCursorPos"};
+            for (const auto& entry : runtime_imports) {
+                const auto* name = std::get_if<std::string_view>(&entry.symbol);
+                const auto found = name ? std::ranges::find(names, *name) : names.end();
+                if (found != names.end()) {
+                    addresses[static_cast<std::size_t>(found - names.begin())] = entry.guest_address;
+                }
+            }
+            return addresses;
+        }();
+        const GuestTraceOptions harness_options{
             .extra_symbols = diagnostic_imports,
-            .unimplemented_imports = image.unimplemented_imports(),
+            .unimplemented_imports = unresolved,
             .handle_unimplemented_import = [&](X86ThreadState& current, const X86Memory& guest) {
                 if (create_com_instance != unresolved.end() && current.eip == create_com_instance->guest_address &&
                     DiagnosticDxDiag::requests_provider(current, guest)) {
                     dxdiag.create(current, guest, thunks->com_initialized());
+                    return true;
+                }
+                if (create_com_instance != unresolved.end() && current.eip == create_com_instance->guest_address &&
+                    DiagnosticDxDiag::requests_shell_link(current, guest)) {
+                    dxdiag.refuse_class(current, guest, thunks->com_initialized());
                     return true;
                 }
                 if (const auto handled = dxdiag.invoke(current, guest)) {
@@ -3342,7 +4213,11 @@ int wmain(int argc, wchar_t** argv) {
                     });
                     return true;
                 }
-                if (current.eip == set_crt_control_fp.guest_address) {
+                if (crt.invoke(current, guest)) {
+                    return true;
+                }
+                // Only _control87 can change the denormal mask, and the shared model rejects that request.
+                if (current.eip == set_crt_control_fp.guest_address || current.eip == set_crt_control87.guest_address) {
                     pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
                         return cpu.control_fp(args[0], args[1]);
                     });
@@ -3453,7 +4328,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (current.eip == crt_strchr.guest_address || current.eip == crt_strrchr.guest_address) {
                     const bool reverse = current.eip == crt_strrchr.guest_address;
                     pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
-                        const auto text = guest.string(args[0]);
+                        const auto text = guest.text(args[0]);
                         const auto byte = static_cast<unsigned char>(args[1]);
                         if (!byte) {
                             return args[0] + static_cast<std::uint32_t>(text.size());
@@ -3466,8 +4341,8 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == crt_strstr.guest_address) {
                     pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
-                        const auto text = guest.string(args[0]);
-                        const auto needle = guest.string(args[1]);
+                        const auto text = guest.text(args[0]);
+                        const auto needle = guest.text(args[1]);
                         const auto offset = text.find(needle);
                         return offset == std::string_view::npos ? 0u : args[0] + static_cast<std::uint32_t>(offset);
                     });
@@ -3475,8 +4350,8 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (current.eip == crt_stricmp.guest_address) {
                     pirates::x86_abi::cdecl_call(current, guest, 2, [&](auto args) {
-                        const auto left = guest.string(args[0]);
-                        const auto right = guest.string(args[1]);
+                        const auto left = guest.text(args[0]);
+                        const auto right = guest.text(args[1]);
                         return static_cast<std::uint32_t>(locale.compare_case_insensitive(left, right));
                     });
                     return true;
@@ -3631,8 +4506,8 @@ int wmain(int argc, wchar_t** argv) {
                     auto result = current;
                     bool unsupported = false;
                     pirates::x86_abi::stdcall(result, guest, 8, [&](auto args) {
-                        unsupported = args[0] != CP_ACP || args[1] || (args[3] != UINT32_MAX && args[3] != 0) ||
-                                      args[6] || args[7];
+                        unsupported = (args[0] != CP_ACP && args[0] != GetACP()) || args[1] ||
+                                      (args[3] != UINT32_MAX && args[3] > INT32_MAX) || args[6] || args[7];
                         return unsupported ? 0u : convert_guest_acp(result, guest, args);
                     });
                     if (unsupported) {
@@ -3758,12 +4633,10 @@ int wmain(int argc, wchar_t** argv) {
                     bool unsupported = false;
                     pirates::x86_abi::cdecl_call(result, guest, via_argument_list ? 3u : 2u, [&](auto args) {
                         const auto format = guest.string(args[1]);
-                        const bool version_path = format == "\\StringFileInfo\\%04x%04x\\FileVersion";
-                        const bool script_id = !via_argument_list && format == "Script%d ID";
-                        const bool script_type = !via_argument_list && format == "Script%d Type";
-                        const bool script_record = script_id || script_type;
-                        const bool audio_suffix = !via_argument_list && format == "-%03d%s";
-                        if (!version_path && !script_record && !audio_suffix && format != "%d.%d.%d.%d") {
+                        // The cdecl frame check covers the return address and both fixed sprintf arguments.
+                        const auto first_word = via_argument_list ? args[2] : current.esp + 12;
+                        const auto text = pirates::format_legacy_text(format, first_word, guest);
+                        if (!text) {
                             unsupported = true;
                             Json event{{"event", "unsupported_crt_format"},
                                        {"severity", fatal_unsupported ? "fatal" : "warning"},
@@ -3777,32 +4650,9 @@ int wmain(int argc, wchar_t** argv) {
                             print_trace(event);
                             return UINT32_MAX;
                         }
-                        constexpr std::uint32_t word_size = sizeof(std::uint32_t);
-                        // The cdecl frame check covers the return address and both fixed sprintf arguments.
-                        const auto first_word = via_argument_list ? args[2] : current.esp + 3 * word_size;
-                        const auto count = script_record ? 1u : (version_path || audio_suffix ? 2u : 4u);
-                        const auto values = guest.read(first_word, count * word_size);
-                        const auto word = [&](std::size_t index) {
-                            return pirates::x86_abi::read32(values, index * word_size);
-                        };
-                        const auto signed_word = [&](std::size_t index) {
-                            return std::bit_cast<std::int32_t>(word(index));
-                        };
-                        std::string text;
-                        if (script_record) {
-                            text = std::format("Script{} {}", signed_word(0), script_id ? "ID" : "Type");
-                        } else if (audio_suffix) {
-                            const auto suffix_address = word(1);
-                            const auto suffix = suffix_address ? guest.string(suffix_address) : std::string_view{"(null)"};
-                            text = std::format("-{:03d}{}", signed_word(0), suffix);
-                        } else if (version_path) {
-                            text = std::format("\\StringFileInfo\\{:04x}{:04x}\\FileVersion", word(0), word(1));
-                        } else {
-                            text = std::format("{}.{}.{}.{}", signed_word(0), signed_word(1), signed_word(2), signed_word(3));
-                        }
-                        const auto output = guest.write(args[0], text.size() + 1);
-                        std::memcpy(output.data(), text.c_str(), output.size());
-                        return static_cast<std::uint32_t>(text.size());
+                        const auto output = guest.write(args[0], text->size() + 1);
+                        std::memcpy(output.data(), text->c_str(), output.size());
+                        return static_cast<std::uint32_t>(text->size());
                     });
                     if (unsupported && fatal_unsupported) {
                         return false;
@@ -3814,8 +4664,8 @@ int wmain(int argc, wchar_t** argv) {
                     auto result = current;
                     bool unsupported = false;
                     pirates::x86_abi::cdecl_call(result, guest, 4, [&](auto args) {
-                        const auto literal = guest.string(args[2]);
-                        if (literal.find('%') != std::string_view::npos) {
+                        const auto formatted = pirates::format_legacy_text(guest.string(args[2]), args[3], guest);
+                        if (!formatted) {
                             unsupported = true;
                             Json event{{"event", "unsupported_crt_format"},
                                        {"severity", "fatal"},
@@ -3829,9 +4679,10 @@ int wmain(int argc, wchar_t** argv) {
                             print_trace(event);
                             return UINT32_MAX;
                         }
+                        const std::string_view literal = *formatted;
                         const std::size_t capacity = args[1];
                         const auto copied = std::min(literal.size(), capacity);
-                        // MSVCR71 includes the NUL only when the literal is shorter than the buffer.
+                        // MSVCR71 includes the NUL only when the text is shorter than the buffer.
                         const auto write_size = copied + (literal.size() < capacity ? 1u : 0u);
                         if (write_size != 0) {
                             const auto output = guest.write(args[0], write_size);
@@ -3919,11 +4770,12 @@ int wmain(int argc, wchar_t** argv) {
                             current.last_error = ERROR_INSUFFICIENT_BUFFER;
                             return std::uint32_t{0};
                         }
-                        if (args[0] && args[0] != image.base()) {
+                        const auto* module = guest_modules.find(args[0]);
+                        if (args[0] && args[0] != image.base() && !module) {
                             current.last_error = ERROR_MOD_NOT_FOUND;
                             return std::uint32_t{0};
                         }
-                        const auto& path = main_arguments.argv.front();
+                        const auto& path = module ? module->guest_path : main_arguments.argv.front();
                         const auto length = std::min(path.size(), std::size_t{capacity - 1});
                         const auto output = guest.write(args[1], length + 1);
                         std::memcpy(output.data(), path.data(), length);
@@ -4055,7 +4907,7 @@ int wmain(int argc, wchar_t** argv) {
                         if (args[0] > 0xffu) {
                             current.last_error = ERROR_INVALID_PARAMETER;
                         }
-                        return args[0] == VK_NUMLOCK ? num_lock_state : 0u;
+                        return args[0] <= 0xffu ? input.key_state(static_cast<std::uint8_t>(args[0])) : 0u;
                     });
                     return true;
                 }
@@ -4245,7 +5097,8 @@ int wmain(int argc, wchar_t** argv) {
                     return true;
                 }
                 if (options.vulkan_d3d9) {
-                    const auto method = Win32D3d9::describe(current.eip);
+                    const auto method = options.full_d3d9 ? Win32D3d9::describe_full(current.eip)
+                                                          : Win32D3d9::describe(current.eip);
                     if (method && !method->interface_name.empty()) {
                         Json event{{"event", "unsupported_d3d9_method"}, {"severity", "fatal"},
                                    {"module", method->module}, {"interface", method->interface_name},
@@ -4284,13 +5137,72 @@ int wmain(int argc, wchar_t** argv) {
                     return begin_input_enumeration(cpu, current, guest,
                                                    media->plan_input_object_enumeration(current, guest));
                 }
+                if (input.scripted() && std::ranges::contains(message_imports, current.eip)) {
+                    const bool wait = current.eip == message_imports[1];
+                    input.update();
+                    if (current.eip == message_imports[2]) { return false; }
+                    const auto frame = guest.read(current.esp, (wait ? 5 : 6) * sizeof(std::uint32_t));
+                    const auto record = pirates::x86_abi::read32(frame, 4);
+                    const bool remove = wait || (pirates::x86_abi::read32(frame, 20) & PM_REMOVE);
+                    if (wait) {
+                        if (pirates::x86_abi::read32(frame, 8) || pirates::x86_abi::read32(frame, 12) ||
+                            pirates::x86_abi::read32(frame, 16)) {
+                            throw std::runtime_error("GetMessageA filters are not supported with an input script");
+                        }
+                        input.wait_for_message("GetMessageA");
+                    }
+                    if (!thunks->invoke(current, guest)) { return false; }
+                    if (remove && current.eax == TRUE) {
+                        const auto message = guest.read(record, 12);
+                        input.message_removed(pirates::x86_abi::read32(message, 4),
+                                              pirates::x86_abi::read32(message, 8));
+                    }
+                    return true;
+                }
+                if (const auto dispatch = thunks->plan_window_dispatch(current, guest)) {
+                    const auto& message = dispatch->message;
+                    const std::array arguments{message.window, message.message, message.wparam,
+                                               std::bit_cast<std::uint32_t>(message.lparam)};
+                    cpu.begin_stdcall_callback(current, guest, dispatch->procedure, std::span(arguments),
+                        [](X86ThreadState& completed, const X86Memory& completed_guest) {
+                            const auto result = completed.eax;
+                            pirates::x86_abi::stdcall(completed, completed_guest, 1, [&](auto) { return result; });
+                        });
+                    return true;
+                }
                 return false;
             },
-        }).run(thread, memory, executor, context);
+        };
+        std::optional<DiagnosticCooperativeThreads> workers;
+        if (options.cooperative_threads) {
+            workers.emplace(cpu, *thunks, *clock, executor, context, harness_options.handle_unimplemented_import,
+                            std::span(imports).first(callable_import_count), unresolved,
+                            options.trace_thunk_entry);
+        }
+        if (options.trace_guest_exports) { trace_guest_exports(cpu, guest_modules); }
+        cpu.begin_module_startup(thread, memory);
+        const auto result = GuestHarness(*thunks, std::cerr, harness_options).run(
+            thread, memory, workers ? DiagnosticCooperativeThreads::step : executor,
+            workers ? static_cast<void*>(&*workers) : context);
+        const bool cooperative_failed = workers && workers->failed();
+        workers.reset();
+        const auto print_summary = [&] {
+            if (!input.scripted() && !capture && !options.stop_after_frames) { return; }
+            print_trace(Json{{"event", "run_summary"}, {"frames_delivered", fullscreen_frames},
+                             {"frames_captured", capture ? capture->captured() : 0},
+                             {"virtual_elapsed_ns", clock->elapsed().count()},
+                             {"instructions_executed", cpu.instructions_executed()},
+                             {"input_events_delivered", input.delivered()}, {"input_events_total", input.total()}});
+        };
         thunks.reset();
         write_report(options.report, trace.cpp_report());
         if (validation) {
             validation->require_clean();
+        }
+        if (capture_failure) { std::rethrow_exception(capture_failure); }
+        if (cooperative_failed) {
+            print_summary();
+            return static_cast<int>(GuestRunResult::fault);
         }
         if (const auto stop = cpu.execution_stop()) {
             const auto budget = stop->reason == DiagnosticCpu::ExecutionStop::Reason::instruction_budget;
@@ -4303,16 +5215,27 @@ int wmain(int argc, wchar_t** argv) {
             if (stop->last_executed_eip) {
                 event["last_executed_eip"] = hex32(stop->last_executed_eip);
             }
+            if (options.fullscreen_mode) {
+                event["frames_delivered"] = fullscreen_frames;
+                event["virtual_elapsed_ns"] = clock->elapsed().count();
+            }
             print_trace(event);
+            print_summary();
             return static_cast<int>(GuestRunResult::fault);
         }
-        if (result == GuestRunResult::completed) {
+        if (result == GuestRunResult::completed && cpu.halt_requested()) {
+            print_trace(Json{{"event", "execution_stopped"}, {"severity", "info"}, {"reason", "frame_limit"},
+                             {"eip", hex32(thread.eip)}, {"frames_delivered", fullscreen_frames},
+                             {"virtual_elapsed_ns", clock->elapsed().count()},
+                             {"instructions_executed", cpu.instructions_executed()}});
+        } else if (result == GuestRunResult::completed) {
             if (options.fullscreen_mode) {
                 print_trace(Json{{"event", "headless_fullscreen_complete"}, {"frames_delivered", fullscreen_frames},
                                  {"virtual_elapsed_ns", clock->elapsed().count()}});
             }
             print_trace(Json{{"event", "execution_complete"}, {"guest_exit_code", cpu.exit_code()}});
         }
+        print_summary();
         return static_cast<int>(result);
     } catch (const std::exception& error) {
         print_trace(Json{{"event", "diagnostic_error"}, {"severity", "fatal"}, {"detail", error.what()}});

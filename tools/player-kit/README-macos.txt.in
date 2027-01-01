@@ -1,0 +1,190 @@
+@FULL_TITLE@ QilinRecomp for macOS (Apple silicon and Intel)
+=======================================================================
+
+@FULL_TITLE@ (@STUDIO@), recompiled to run natively: the game's own program
+translated into C++ and compiled for your Mac, drawn with Vulkan (through
+MoltenVK, which comes with the app).
+
+No game data is included. Use your own copy: @RELEASE@,
+installed (the folder that holds @BOOT@ and the folders Assets and
+miles). Other releases of the game have another program, which this version
+doesn't know; the launcher names them and doesn't build from them.
+
+Changes: CHANGELOG.md on the project's page.
+
+
+Playing
+-------
+1. Drag @TITLE@.app onto Applications (in this disk image's window).
+   Building the game needs about 2 GB free. (Opened from the disk image, or where it was downloaded
+   to, macOS runs a read-only copy of it that can't be updated; the app says
+   so.)
+2. Open @TITLE@ from Applications. The first time, macOS stops it
+   (the app isn't signed by an Apple developer account, see below): click
+   Done, not Move to Trash, open System Settings, Privacy & Security, scroll
+   down to "@TITLE@ was blocked", click Open Anyway and confirm with your
+   password. macOS asks only once.
+3. Click "Choose your game folder" and pick the folder the game is installed
+   in, copied from a Windows PC or installed here with GOG's
+   installer. You can also drag the folder, or its @BOOT@, onto the
+   window. It tells you straight away if it's another release.
+4. The game is compiled with Apple's own compiler, free from Apple (its
+   licence doesn't let it come with this download). If your Mac doesn't have
+   it yet, the app says so: click "Install Apple's command line tools",
+   follow Apple's installer (a few minutes), then click "Check again".
+5. Wait for the first build: a few minutes. Your game files never leave your
+   Mac.
+6. Click Play. The window hides while the game runs.
+
+After that, the app remembers your game folder, and Play starts the game
+straight away. After an update it builds the game again first, recompiling
+only what changed.
+
+"Play on iPad" builds the game for your iPad or iPhone (iOS 16 or newer) and
+installs it there, your game's files with it. It needs Xcode (free, from the
+App Store) and an Apple ID, and says what is missing. With a free Apple ID the
+game opens for seven days; then connect the device and install it again.
+
+The game's output is in run.log and run-errors.log, and the build's in
+build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in
+Finder: Go, Go to Folder). Send them when reporting a problem.
+
+About "Open Anyway": the app is signed only by itself ("ad hoc"), not by an
+Apple developer account, so Gatekeeper can't name who made it. Check that you
+downloaded it from the project's GitHub releases page (below) before you
+open it. Nothing in it changes that check or works around it.
+
+Needs: macOS 14.5 (Sonoma) or newer, on an Apple silicon or Intel Mac, and
+Apple's command line tools from Xcode 16 or newer, which need that macOS
+(the app checks; older tools are updated with System Settings, General,
+Software Update), and 2 GB of memory or more. Graphics go through
+MoltenVK, Vulkan over Apple's Metal.
+
+
+Controls
+--------
+The keyboard and the mouse play as in the original game, with the keys of
+its own KeyMap.ini: the numeric keypad above all.
+
+A controller SDL knows (Xbox, PlayStation, Switch, generic) presses those
+keys and moves the pointer:
+
+  Controller              Presses
+  left stick, D-pad       keypad 8 2 4 6 (up, down, left, right)
+  right stick             the mouse pointer
+  A, B                    keypad 5 and F, Escape
+  X, Y                    keypad 7, keypad 9
+  shoulder buttons        keypad 1 (left), keypad 3 (right)
+  right, left trigger     left and right mouse button
+  Start, Back             Enter, Tab
+  stick clicks            left Shift (left), V (right)
+
+Each of them can press something else: settings menu, Controls.
+
+F1, or Back and Start together on a controller: the settings menu, in
+English, German, French, Spanish or Italian: the display, the controls, the
+sound, the game and Find, which looks for a setting by a word. What is grey
+there and says it is not connected to the game yet has no effect in this
+version. Esc belongs to the game while the menu is shut, and shuts it while
+it is open. Option+Return, F11, or the window's green button: full screen.
+F3: the frame times. F12: a screenshot, in the data folder's screenshots
+folder. A controller's shoulder buttons turn the menu's pages. Back and
+Start are View and Menu on newer Xbox controllers, Create (or Share) and
+Options on PlayStation's, - and + on Nintendo's. A controller the menu lists
+as not known: put a gamecontrollerdb.txt with its mapping (SDL's community
+list on GitHub has thousands) in the folder of the settings, below, and
+press "Read gamecontrollerdb.txt again" there.
+
+F1, F3, F9, F11 and F12 are this version's own: with Shift they reach the
+game (Shift+F11 is its Quest Log). At sea, Shift+S saves the game and
+Shift+L loads that save.
+
+Saves and settings are kept in ~/Library/Application
+Support/qilin/@GAME@ (the settings in pirates.ini), with the game folder
+you chose, the build (work) and its cache of compiled files (build-cache;
+"Play on iPad" has its own, build-cache-ios).
+
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (another drive's, say).
+That moves build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. So does the built game (work).
+
+
+What's in the app
+-----------------
+Right-click @TITLE@.app, Show Package Contents:
+
+Contents/MacOS/Play @TITLE@
+                                  chooses your game folder, builds the game
+                                  (once) and starts it
+Contents/Resources/kit/qilin      the recompiler: turns the game's @BOOT@
+                                  into C++
+Contents/Resources/kit/lib, include
+                                  the prebuilt rest of the game: its
+                                  runtime, what it uses of Windows, Direct3D 9
+                                  and Miles replaced natively, the
+                                  renderer, the window, controls and sound
+                                  (SDL3), the settings menu (Dear ImGui)
+Contents/Resources/kit/files.txt  every file this release holds (see below)
+Contents/Frameworks/libMoltenVK.dylib
+                                  MoltenVK: Vulkan over Metal (Khronos)
+Contents/Resources/LICENSES       the licences of everything included
+
+The game itself (@EXE@), built from your copy, is in the work folder above,
+not in the app: the app is never changed by building.
+
+Source, changes and issues: https://github.com/@REPO@
+
+
+Moving, going back and removing
+-------------------------------
+The app can be moved: the game folder, the saves and the compiled files are found
+again.
+
+"More" in the launcher has, among others:
+- The language, text size and high contrast (Command and + or - change the
+  text anywhere).
+- "Read this window aloud" (F2 anywhere in the launcher): the system's voice
+  reads what is new and the button you are on. The keyboard's arrows, Enter
+  and Esc, or a controller's D-pad, A and B, reach everything the mouse does.
+- How the game starts: full screen or in a window, without sound, with the
+  default settings, or any option of its own.
+- The saves folder, a copy of the saves in your Documents (a .zip), taking
+  saves in from such a copy, and going back to older ones.
+- Looking for a newer version each time this opens (off unless you tick it).
+- The room taken on the disk, and buttons to free it.
+- "Repair this download", when files are missing or damaged (an antivirus
+  may take some), and "Go back to the version before".
+- "Remove the game": the built game goes; saves and
+  settings stay.
+
+To remove everything: "Remove the game", then delete this app and
+~/Library/Application Support/qilin/@GAME@ (your saves).
+
+
+Updates and recovery
+--------------------
+"Check for updates" in the app asks GitHub for a newer release (it sends
+nothing about you or your Mac). If there is one, it downloads the disk
+image, copies the new app beside this one and swaps it in, then starts
+again and builds the game for the new version. If anything fails on the
+way, the old version is left as it was. The app must be somewhere you can
+write to for that (Applications is, for an administrator): run from the
+disk image itself, it can't update. You can also drag a new download's app
+over this one in Applications: it finds your game folder and the cache by
+itself. Your saves and settings are never in the app, so nothing of yours
+is touched.
+
+The game is compiled for this Mac's processor; on another Mac, it is built
+again. Compiled files come from the cache when nothing they're made from has
+changed. A failed build leaves the working game as it was; the one before a
+new build is kept as work/@EXE@.previous until the new one has run and
+closed normally. "Build again from scratch" compiles everything anew.
+
+The game's saves are ordinary files: documents in the data folder is what the
+game sees as your Documents folder. What the game would write beside its own
+program is kept in files there, and its registry entries in registry.txt: the
+folder the game is installed in is only read. To take your saves to another
+computer, press "Back up the saves" in the launcher (More) here and "Take in
+saves..." there.

@@ -330,6 +330,23 @@ TextureArgument decode_texture_argument(std::uint32_t value) {
     return {static_cast<TextureSource>(source), (value & complement) != 0, (value & alpha_replicate) != 0};
 }
 
+CombinerInputs combiner_inputs(const TextureCombiner& combiner) {
+    CombinerInputs result{.arguments = operation(combiner.operation).args};
+    for (unsigned index = 0; index < combiner.args.size(); ++index) {
+        if ((result.arguments & (1u << index)) != 0) {
+            result.sources |= 1u << static_cast<unsigned>(combiner.args[index].source);
+        }
+    }
+    const auto add = [&](TextureSource source) { result.sources |= 1u << static_cast<unsigned>(source); };
+    if (samples_texture(combiner)) add(TextureSource::texture);
+    if (uses_factor(combiner)) add(TextureSource::factor);
+    if (combiner.operation == TextureOp::blend_diffuse_alpha) add(TextureSource::diffuse);
+    if (combiner.operation == TextureOp::blend_current_alpha) add(TextureSource::current);
+    return result;
+}
+
+std::string combiner_expression(const TextureCombiner& combiner) { return combine(combiner); }
+
 ShaderSource translate_fixed_function(const FixedFunctionState& state) {
     if (state.stages.size() > stage_limit) {
         throw std::invalid_argument("D3D fixed-function translation supports up to eight texture stages");

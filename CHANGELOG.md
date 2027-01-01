@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). A minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. Past entries are never rewritten.
+
+## [Unreleased]
+
+To be 0.1.0, the first version of the recompiled game.
+
+- Sid Meier's Pirates! (Windows, 2004) runs as a native 64-bit program: your own computer translates the game's program into C++ and compiles it. GOG's release is supported; any other is named and refused.
+- Downloads for Windows, Linux (x86-64, and ARM64 for the Raspberry Pi), macOS and Android, and for the iPad and iPhone from the Mac. Each has a launcher that asks for your game's folder, builds the game once, and starts it. They bring or fetch the compiler they need.
+- Vulkan 1.3 graphics, and the game's own films, sound and music.
+- A settings menu in the game (F1, or Back and Start on a controller), in five languages.
+- Wide and ultrawide pictures that show more at the sides, with the HUD at the edges, in the middle or stretched.
+- Higher resolutions, anisotropic filtering, SMAA, AMD FSR 1, and FSR 3 with frame generation.
+- Frame rates above the original's: in the parts of the game that go by steps, pictures are drawn between them, and the game's speed stays as it was.
+- Texture packs, and the game's textures saved out to make them.
+- Controllers, which the original doesn't support: they press the game's own keys and move the pointer. Every control can be given other keys. Phones and tablets have a controller on the screen, and their own keyboard when the game asks for a name; with a controller, or where there is none, the port draws one.
+- Full screen and back at any time, screenshots, frame times, a night mode, and a pause when you leave the window.
+- Saves, settings and the game's registry are kept in a folder of their own; the folder the game is installed in is only read. Saves are backed up by themselves, and the original game's saves can be copied in.
+
+The compatibility launcher, which starts the original 32-bit program, is an older and separate tool and stays as it was: [docs/compatibility-launcher.md](docs/compatibility-launcher.md).
+
+[Unreleased]: https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/commits/main

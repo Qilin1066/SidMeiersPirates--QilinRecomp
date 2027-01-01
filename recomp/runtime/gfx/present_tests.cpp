@@ -1,0 +1,157 @@
+// The present layer without a window: the test card through each of the
+// picture's options and read back. 77: no Vulkan device here (skipped).
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "log.hpp"
+#include "present.hpp"
+#include "test_card.hpp"
+
+using namespace qilin;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) ++failures, qilin::log_error("FAIL: %s\n", what);
+}
+
+// The largest difference of a colour between two pictures of one size, or the mean of them.
+struct Apart {
+    int most = 255;
+    double mean = 255;
+};
+Apart apart(const gfx::Image& a, const gfx::Image& b) {
+    if (a.width != b.width || a.height != b.height || a.rgba.size() != b.rgba.size() || a.rgba.empty()) return {};
+    Apart d{0, 0};
+    for (size_t k = 0; k < a.rgba.size(); ++k) {
+        if (k % 4 == 3) continue;
+        const int one = std::abs(int(a.rgba[k]) - int(b.rgba[k]));
+        d.most = std::max(d.most, one), d.mean += one;
+    }
+    d.mean /= double(a.rgba.size() / 4 * 3);
+    return d;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string folder = argc > 1 ? std::string(argv[1]) + "/" : "";  // the pictures, to look at
+    std::string why;
+    const auto presenter = gfx::Presenter::create({}, &why);
+    if (!presenter) return qilin::log_error("qilin_present_tests: skipped: %s\n", why.c_str()), 77;
+    gfx::Presenter& p = *presenter;
+    qilin::log_out("qilin_present_tests: %s\n", p.device_name().c_str());
+    constexpr uint32_t kW = gfx::TestCard::kWidth, kH = gfx::TestCard::kHeight;
+    gfx::TestCard card(p);
+    const auto shown = [&](const char* name, uint32_t w, uint32_t h) {
+        gfx::Image im = p.read_presented(w, h);
+        check(im.width == w && im.height == h, name);
+        if (!folder.empty()) check(gfx::write_png(folder + name + ".png", im), "the picture written");
+        return im;
+    };
+    gfx::Picture plain;
+    plain.vsync = false;
+    p.set_picture(plain);
+
+    // As it came: read back, and shown at its own size.
+    p.present(card.draw(0));
+    const gfx::Image want = gfx::TestCard::picture(0);
+    check(apart(p.read_frame(), want).most == 0, "the frame read back is the card");
+    check(apart(shown("plain", kW, kH), want).most <= 1, "the frame shown at its size is the card");
+
+    // Bars beside a picture of another shape; nothing of it outside.
+    const gfx::Image wide = shown("wide", 960, 480);
+    check(wide.rgba[0] == 0 && wide.rgba[4 * 159] == 0 && wide.rgba[4 * 160] == 255, "black bars beside 4:3 in 2:1");
+
+    // The colours and the gamma ramp.
+    gfx::Picture grey = plain;
+    grey.saturation = 0;
+    p.set_picture(grey);
+    const gfx::Image bw = shown("grey", kW, kH);
+    bool is_grey = true;
+    for (size_t k = 0; k < bw.rgba.size(); k += 4) is_grey &= std::abs(bw.rgba[k] - bw.rgba[k + 1]) <= 1 && std::abs(bw.rgba[k] - bw.rgba[k + 2]) <= 1;
+    check(is_grey, "saturation 0 is black and white");
+    p.set_picture(plain);
+    uint8_t ramp[3][256];
+    for (auto& channel : ramp)
+        for (int k = 0; k < 256; ++k) channel[k] = uint8_t(255 - k);
+    p.set_gamma_ramp(ramp);
+    gfx::Image turned = want;
+    for (size_t k = 0; k < turned.rgba.size(); ++k)
+        if (k % 4 != 3) turned.rgba[k] = uint8_t(255 - turned.rgba[k]);
+    check(apart(shown("ramp", kW, kH), turned).most <= 1, "the gamma ramp turned round");
+    for (auto& channel : ramp)
+        for (int k = 0; k < 256; ++k) channel[k] = uint8_t(k);
+    p.set_gamma_ramp(ramp);
+
+    // SMAA, FSR 1 and the CRT look: each runs, changes the picture, and not into another one.
+    const gfx::Image big = shown("fit", 1000, 750);
+    const auto option = [&](const char* name, auto change) {
+        gfx::Picture q = plain;
+        change(q);
+        p.set_picture(q);
+        const Apart d = apart(shown(name, 1000, 750), big);
+        check(d.mean > 0.0005 && d.mean < 60, name);
+        qilin::log_out("%s: %.3f apart from the plain picture\n", name, d.mean);
+    };
+    option("smaa", [](gfx::Picture& q) { q.smaa = true; });
+    option("fsr1", [](gfx::Picture& q) { q.fsr = true; });
+    option("crt", [](gfx::Picture& q) { q.look = gfx::Picture::Look::Crt; });
+
+    // FSR 3: the scene asked for small and jittered, then made whole again.
+    gfx::Picture temporal = plain;
+    temporal.fsr3 = true, temporal.fsr3_ratio = 1.5f;
+    p.set_picture(temporal);
+    bool small = false;
+    for (int k = 0; k < 24; ++k) {
+        const gfx::Frame f = card.draw(0);
+        const gfx::Presenter::Scene s = p.scene();
+        small |= s.active && s.width < kW && s.width >= kW / 2;
+        p.end_scene(f, {});
+        p.present(f);
+    }
+    if (p.refusals().fsr3 != gfx::Presenter::Refusals::Why::No) qilin::log_out("fsr3: this device can't\n");
+    else {
+        check(small, "FSR 3 asks for a smaller scene");
+        const Apart d = apart(shown("fsr3", kW, kH), want);
+        qilin::log_out("fsr3: %.3f apart from the card\n", d.mean);
+        check(d.mean < 20, "FSR 3's picture is the card's");
+    }
+    p.set_picture(plain);
+
+    // At twice the resolution the frame read back is the game's size.
+    card.let_go();
+    {
+        gfx::TestCard twice(p, 2);
+        p.finish();
+        for (int k = 0; k < 3; ++k) p.present(twice.draw(0));
+        check(p.resolution_scale_x() == 2 && apart(p.read_frame(), want).most <= 1, "a frame at twice the size");
+        check(p.read_frame(true).width == 2 * kW, "the same as rendered");
+    }
+
+    // What can't be shown is refused, and the picture stays.
+    gfx::Frame nothing;
+    p.present(nothing);
+    check(apart(p.read_frame(), want).most <= 1, "a frame of nothing leaves the picture");
+
+    // A lost device and another in its place, with the settings there were.
+    const uint32_t made = p.device().made;
+    p.lose("told so by the test");
+    check(p.lost() && p.read_frame().rgba.empty() && !p.device().device, "lost: nothing is drawn");
+    check(p.renew(false, &why), "another device on the same card");
+    check(!p.lost() && p.device().made == made + 1, "and it is another one");
+    if (!p.lost()) {
+        p.present(card.draw(7));
+        check(apart(p.read_frame(), gfx::TestCard::picture(7)).most == 0, "the card on the new device");
+    }
+    card.let_go();
+    p.finish();
+    check(p.validation_errors() == 0, "nothing for the validation layer to say");
+    if (failures) return qilin::log_error("%d failed\n", failures), 1;
+    qilin::log_out("all passed\n");
+    return 0;
+}

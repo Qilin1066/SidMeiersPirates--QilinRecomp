@@ -1,0 +1,87 @@
+// Where the supported build keeps what the runtime reads and changes of it
+// (docs/graphics.md, docs/timing.md): the part of game.hpp that needs no tool
+// headers. Addresses of the program at its own base, 0x400000.
+#pragma once
+
+#include <cstdint>
+
+namespace qilin::game::at {
+
+// ---- Its picture
+inline constexpr uint32_t kWidth = 0x8CAC18, kHeight = 0x8CAC1C;  // of its picture, in pixels
+inline constexpr uint32_t kRenderer = 0x8EA08C;                   // the engine's renderer
+inline constexpr uint32_t kRendererTarget = 0x5A4;                // in it: what it draws into, whose
+inline constexpr uint32_t kTargetWidth = 4, kTargetHeight = 8;    // size is there
+inline constexpr float kLayoutWidth = 640, kLayoutHeight = 480;   // what its 2D is laid out in
+
+// ---- Cameras: a frustum is six floats, left, right, top, bottom, near and far at a distance of 1, and a byte for a parallel one
+inline constexpr uint32_t kMainCamera = 0x8E9FD8, kPlaneCamera = 0x8E9FE0;  // what points at them
+inline constexpr uint32_t kInterface = 0x8CAC40;                            // at the windows, whose camera comes first
+inline constexpr uint32_t kCameraFrustum = 0x128;
+inline constexpr uint32_t kFrustumParallel = 0x18;
+// (camera in ecx): a camera's planes and the matrix from the world to its picture, from its frustum
+inline constexpr uint32_t kCameraUpdate = 0x5366D0;
+// (camera in ecx; x, y in pixels): the ray a place in the picture stands for
+inline constexpr uint32_t kCameraRay = 0x536EC0;
+// (camera, matrix): Direct3DX's projection for a camera
+inline constexpr uint32_t kCameraProjection = 0x4FF9A0;
+// (renderer in ecx; position, direction, up, right, frustum, port): Direct3D's view, projection and viewport
+inline constexpr uint32_t kSetCamera = 0x5C6C70;
+// (its camera and texture): what the water mirrors, drawn into a texture that is laid over the picture
+inline constexpr uint32_t kReflection = 0x4D4FE0;
+
+// ---- The pointer and the 2D layout
+// (message in eax, wParam in edi; lParam): the mouse and the keys
+inline constexpr uint32_t kWindowInput = 0x42C170;
+inline constexpr uint32_t kPointerX = 0x8DC30C, kPointerY = 0x8DC310;  // in the 2D's units
+inline constexpr uint32_t kClickX = 0x86C33C, kClickY = 0x86C340;
+inline constexpr uint32_t kWorldToLayout = 0x4AE7D0;  // (x, y, z, &x, &y): where a place of the world is in the 2D
+inline constexpr uint32_t kLayoutToWorld = 0x4AE900;  // (x, y, &x, &y): and the ground under a place in the 2D
+
+// ---- Its clock
+inline constexpr uint32_t kLandWait = 0x4E79FB;  // behind the Sleep of a loop that waits for a map's land (0x4E7950)
+inline constexpr uint32_t kClock = 0x4AAFD0;      // a frame's time taken
+inline constexpr uint32_t kFrameSeconds = 0x8C8498, kFrameMilliseconds = 0x8C8490;  // a double; the same in whole ms
+
+// ---- Where the player types. All of the game's input goes through one function (0x42E1D0), which looks for messages:
+// where it goes on after that, and how far above the place it then returns to lies its own caller's. The two loops that
+// take a name ask it for a key and go on here; the name stands at left, top, width and height of the 2D's layout.
+// (Saves have no names to type: they go into numbered slots.)
+inline constexpr uint32_t kInputLooked = 0x42E20C, kInputCaller = 0x50;
+inline constexpr uint32_t kInputName = 0x1C;  // above the caller's place, in both: the name's first character (its length lies before it)
+struct NameField {
+    uint32_t asked;
+    float left, top, width, height;
+};
+inline constexpr NameField kNameFields[] = {
+    {0x470E55, 237, 68, 300, 36},   // the captain's, 0x470B90
+    {0x47156A, 140, 150, 360, 36},  // a ship's, 0x471120
+};
+
+// ---- Loops that wait for a step's time: where each goes on after it asked for the time and after its Sleep, and the
+// step in milliseconds
+struct StepWait {
+    uint32_t asked;
+    uint32_t slept;
+    uint32_t step;
+};
+inline constexpr StepWait kStepWaits[] = {
+    {0x472888, 0x47289D, 31},  // sailing, 0x471E00
+    {0x424389, 0x4243AC, 31},  // the duel, 0x41B1D0
+    {0x439B58, 0x439B6D, 30},  // the battle on land, 0x438E30
+    {0x48E5A9, 0x48E5BE, 31},  // a town to walk in, 0x48C160
+};
+
+// ---- The engine's objects, by their tables of functions
+inline constexpr uint32_t kTriShape = 0x6C2478, kTriStrips = 0x6C1A00, kParticles = 0x6C5A90;
+
+// ---- What points at the engine's store of effects. Its two words from kEffectsLost on are the number of device resets
+// its effects last let go for, and took up again after; its constructor leaves both unset
+inline constexpr uint32_t kEffects = 0x72909C, kEffectsLost = 8;
+
+// ---- The Piracopedia: a flag of one byte, whether its page came from a link. Where the link last pointed at isn't on a
+// new page, the whole word there is taken for a string's pointer (0x4CCAB0). kNoString is such a pointer, its first byte
+// the flag's: a word of the program's own constants whose length, before it, is negative, which copies as nothing
+inline constexpr uint32_t kPiracopediaFlag = 0x8E96C8, kNoString = 0x6C0201;
+
+}  // namespace qilin::game::at

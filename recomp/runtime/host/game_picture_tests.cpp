@@ -1,0 +1,422 @@
+// The settings menu's picture options without the game: the 2D's layout, the cameras and the pointer around the game's
+// functions, the picture renderer's calls and its drawing (where there is a Vulkan device), textures as pixels.
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <numbers>
+#include <vector>
+
+#include "aspect.hpp"
+#include "d3d9_picture_renderer.hpp"
+#include "game_addresses.hpp"
+#include "game_repairs.hpp"
+#include "host.hpp"
+#include "hud_layout.hpp"
+#include "scene_motion.hpp"
+#include "texture_decode.hpp"
+
+using namespace qilin;
+using namespace qilin::host;
+namespace at = qilin::game::at;
+namespace d3d9 = pirates::d3d9;
+
+namespace {
+int g_updates = 0;
+void updated(rt::Context& c) {  // the game's function: what a hook sees of it
+    game_view().before(c, at::kCameraUpdate);
+    ++g_updates;
+    c.ret_to = ld32(c, c.esp), c.esp += 4;
+    game_view().after(c, at::kCameraUpdate);
+}
+const gen::Entry kUpdate{at::kCameraUpdate, updated};
+}  // namespace
+namespace qilin::gen {
+const Entry* lookup(uint32_t address) { return address == kUpdate.addr ? &kUpdate : nullptr; }
+}  // namespace qilin::gen
+
+namespace {
+
+int g_failed = 0;
+void check(bool good, const char* what, int line) {
+    if (!good) ++g_failed, std::printf("line %d: %s\n", line, what);
+}
+#define CHECK(...) check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
+bool near(float a, float b, float slack = 1e-4f) { return std::fabs(a - b) <= slack; }
+
+void layout() {
+    HudLayout l;
+    const Box corner{0.02f, 0.03f, 0.2f, 0.1f}, in_it{0.03f, 0.04f, 0.1f, 0.09f}, centre{0.4f, 0.8f, 0.6f, 0.9f}, right{0.8f, 0.9f, 0.98f, 0.97f};
+    const auto frame = [&] {
+        for (const Box& b : {corner, in_it, centre, right}) (void)l.place(b, Piece::Part);
+        l.next_frame();
+    };
+    frame();
+    CHECK(l.place(corner, Piece::Part) == View{});  // 4:3: nothing moves
+    HudOptions o;
+    o.widen = 1.5f;
+    l.set(o);
+    frame();
+    const float w = 1 / 1.5f, side = 0.5f - 0.5f * w;
+    View v = *l.place(corner, Piece::Part);
+    CHECK(near(v.x, 0) && near(v.width, w) && near(v.height, 1) && near(v.y, 0));
+    CHECK(*l.place(in_it, Piece::Part) == v);  // with the panel it is on
+    CHECK(near(l.place(right, Piece::Part)->x, 2 * side));
+    CHECK(near(l.place(centre, Piece::Part)->x, side));
+    CHECK(*l.place(Box{0, 0, 1, 1}, Piece::Cover) == View{});
+    // The pointer finds a piece where it is seen, and its place in the game's plane.
+    const auto [x, y] = l.to_plane(0.1f * w, 0.05f);
+    CHECK(near(x, 0.1f) && near(y, 0.05f));
+    const auto [cx, cy] = l.to_plane(0.5f, 0.85f);
+    CHECK(near(cx, 0.5f) && near(cy, 0.85f));
+    CHECK(l.to_plane(0.0f, 0.5f).first < 0);
+    // Parked beside the plane: not seen, unless the world has it there.
+    CHECK(!l.place(Box{1.02f, 0.4f, 1.1f, 0.5f}, Piece::Part));
+    l.label(1.05f, 0.45f);
+    CHECK(l.place(Box{1.02f, 0.4f, 1.1f, 0.5f}, Piece::Part).has_value());
+    l.next_frame();
+    // What stands at a place of the world doesn't go to the side.
+    l.label(0.1f, 0.06f);
+    frame();
+    CHECK(near(l.place(corner, Piece::Part)->x, side));
+    frame();
+    // A panel in a corner goes to its side without the middle's pieces that reach it, whatever of the world is near.
+    const Box keys{0.8f, 0.72f, 0.99f, 0.99f}, key{0.82f, 0.74f, 0.87f, 0.8f}, crew{0.25f, 0.85f, 0.81f, 0.95f};
+    for (const Box& b : {crew, key, keys}) (void)l.place(b, Piece::Part);
+    l.label(0.9f, 0.8f);
+    l.next_frame();
+    CHECK(near(l.place(keys, Piece::Part)->x, 2 * side) && near(l.place(key, Piece::Part)->x, 2 * side));
+    CHECK(near(l.place(crew, Piece::Part)->x, side));
+    l.next_frame();
+    frame();
+    // A page that covers the plane keeps what is on it.
+    CHECK(near(l.place(Box{0, 0, 1, 1}, Piece::Part)->x, side) && near(l.place(corner, Piece::Part)->x, side));
+    l.next_frame();
+    CHECK(near(l.place(Box{0, 0.1f, 1, 0.9f}, Piece::Film)->width, w));
+    l.next_frame();
+    // So does one of many pieces, from its second frame on, and it has black beside it.
+    frame();
+    CHECK(!l.sides());
+    for (int k = 0; k < 2; ++k) {
+        if (k) l.next_frame();
+        for (int part = 0; part < 4; ++part) (void)l.place(Box{0.25f * float(part), 0, 0.25f * float(part + 1), 1}, Piece::Part);
+        v = *l.place(corner, Piece::Part);
+        CHECK(l.sides() && near(v.x, k ? side : 0));
+    }
+    l.next_frame();
+    frame();
+    CHECK(!l.sides());
+    // The corners' distance from the edges.
+    o.custom = true, o.inset_x = 0.05f, o.inset_y = 0.1f;
+    l.set(o);
+    frame();
+    v = *l.place(corner, Piece::Part);
+    CHECK(near(v.x + corner.left * v.width, 0.05f) && near(v.y + corner.top, 0.1f));
+    v = *l.place(right, Piece::Part);
+    CHECK(near(v.x + right.right * v.width, 0.95f) && near(v.y + right.bottom, 0.9f));
+    o.side = HudOptions::Side::Middle;
+    l.set(o);
+    frame();
+    CHECK(near(l.place(corner, Piece::Part)->x + corner.left * w, 0.05f));
+    o = {.side = HudOptions::Side::Stretched, .widen = 1.5f};
+    l.set(o);
+    frame();
+    CHECK(*l.place(corner, Piece::Part) == View{} && near(l.film().width, w) && !l.sides());
+    // A painted backdrop of the original's shape: even then its page keeps to it, and the pointer with it.
+    l.over_page();
+    CHECK(!l.sides());
+    (void)l.place(Box{0, 0, 1, 1}, Piece::Part);
+    l.over_page();
+    CHECK(near(l.place(corner, Piece::Part)->x, side) && l.sides());
+    l.next_frame();
+    CHECK(near(l.to_plane(side, 0.5f).first, 0));
+    // ... and so it stays with the next frames.
+    for (int k = 0; k < 2; ++k) {
+        CHECK(near(l.place(Box{0, 0, 1, 1}, Piece::Part)->x, side));
+        l.over_page();
+        CHECK(l.sides());
+        l.next_frame();
+    }
+}
+
+float ldf(const rt::Context& c, uint32_t a) { return std::bit_cast<float>(ld32(c, a)); }
+void stf(rt::Context& c, uint32_t a, float v) { st32(c, a, std::bit_cast<uint32_t>(v)); }
+void frustum(rt::Context& c, uint32_t a, float right, float top) {
+    const std::array<float, 6> f{-right, right, top, -top, 1, 1000};
+    for (uint32_t k = 0; k < 6; ++k) stf(c, a + 4 * k, f[k]);
+    st32(c, a + 24, 0);
+}
+
+// What the game leaves undone: the resets its effects know of, once they are there, and the Piracopedia's flag.
+void repairs(rt::Context& c) {
+    CHECK(vm().reserve(0x720000, 0x10000, 4, false) && vm().commit(0x720000, 0x10000, 4));
+    const uint32_t effects = guest_alloc(16);
+    st32(c, at::kEffects, 0);
+    CHECK(!settle_effects(c));
+    st32(c, at::kEffects, effects);
+    st32(c, effects + at::kEffectsLost, 0), st32(c, effects + at::kEffectsLost + 4, 3);
+    CHECK(settle_effects(c) && ld32(c, effects + at::kEffectsLost) == 0xFFFFFFFFu && ld32(c, effects + at::kEffectsLost + 4) == 3);
+    for (const uint32_t flag : {0u, 1u}) {
+        st32(c, at::kPiracopediaFlag, flag);
+        settle_piracopedia(c);
+        const uint32_t word = ld32(c, at::kPiracopediaFlag);
+        CHECK((word & 0xFF) == flag && (word | 1) == at::kNoString);
+        settle_piracopedia(c);
+        CHECK(ld32(c, at::kPiracopediaFlag) == word);
+    }
+}
+
+void cameras() {
+    rt::Context c{};
+    std::string why;
+    c.mem = map_guest_ram(&why), c.mem_size = uint64_t(1) << 32;
+    CHECK(c.mem != nullptr);
+    if (!c.mem) return;
+    vm().init(c.mem, kUserLo, kUserHi, true);
+    CHECK(vm().reserve(0x860000, 0x90000, 4, false) && vm().commit(0x860000, 0x90000, 4));
+    const uint32_t room = guest_alloc(0x10000), camera = room, plane = room + 0x400, target = room + 0x800, renderer = room + 0x1000, lens = room + 0x2000;
+    c.esp = room + 0xF000;
+    st32(c, at::kWidth, 800), st32(c, at::kHeight, 600);
+    st32(c, at::kMainCamera, camera), st32(c, at::kPlaneCamera, plane), st32(c, at::kInterface, 0);
+    st32(c, renderer + at::kRendererTarget, target), st32(c, target + at::kTargetWidth, 800), st32(c, target + at::kTargetHeight, 600);
+    frustum(c, camera + at::kCameraFrustum, 0.8f, 0.6f);
+    frustum(c, plane + at::kCameraFrustum, 0.5f, 0.375f);
+    frustum(c, lens, 0.8f, 0.6f);
+    GameView& g = game_view();
+    const auto set_camera = [&](uint32_t f) {
+        st32(c, c.esp + 4 + 16, f);
+        c.ecx = renderer;
+        g.before(c, at::kSetCamera);
+    };
+    set_camera(lens);
+    CHECK(ldf(c, lens + 4) == 0.8f && g.camera().kind == DrawingCamera::Kind::Scene);
+    g.after(c, at::kSetCamera);
+    g.set_shape(2.0f);
+    set_camera(lens);
+    CHECK(near(ldf(c, lens + 4), 1.2f) && near(ldf(c, lens), -1.2f) && ldf(c, lens + 8) == 0.6f);
+    g.after(c, at::kSetCamera);
+    CHECK(ldf(c, lens + 4) == 0.8f && ldf(c, lens) == -0.8f);
+    // The 2D's cameras see what they saw, a texture's too.
+    set_camera(plane + at::kCameraFrustum);
+    CHECK(g.camera().kind == DrawingCamera::Kind::Plane && ldf(c, plane + at::kCameraFrustum + 4) == 0.5f);
+    g.after(c, at::kSetCamera);
+    st32(c, target + at::kTargetWidth, 256);
+    set_camera(lens);
+    CHECK(g.camera().kind == DrawingCamera::Kind::Other && ldf(c, lens + 4) == 0.8f);
+    g.after(c, at::kSetCamera);
+    g.before(c, at::kReflection);
+    set_camera(lens);
+    CHECK(near(ldf(c, lens + 4), 1.2f));
+    g.after(c, at::kSetCamera), g.after(c, at::kReflection);
+    // A new shape: the cameras' planes are made anew with the next frame's clock.
+    c.ecx = 7;
+    g.after(c, at::kClock);
+    CHECK(g_updates == 2 && c.ecx == 7 && ldf(c, camera + at::kCameraFrustum + 4) == 0.8f);
+
+    // The pointer, in the middle and past the plane's side, and a click.
+    const auto message = [&](uint32_t what, uint32_t x, uint32_t y, bool click) {
+        c.eax = what;
+        st32(c, c.esp + 4, x | y << 16);
+        g.before(c, at::kWindowInput);
+        const uint32_t seen = ld32(c, c.esp + 4);
+        if (what == 0x200) st32(c, at::kPointerX, 640 * (seen & 0xFFFF) / 800), st32(c, at::kPointerY, 480 * (seen >> 16) / 600);
+        if (click) st32(c, at::kClickX, 640 * (seen & 0xFFFF) / 800), st32(c, at::kClickY, 480 * (seen >> 16) / 600);
+        g.after(c, at::kWindowInput);
+        CHECK(ld32(c, c.esp + 4) == (x | y << 16));
+        return seen;
+    };
+    st32(c, at::kClickX, 11), st32(c, at::kClickY, 12);
+    (void)message(0x200, 400, 300, false);
+    CHECK(ld32(c, at::kPointerX) == 320 && ld32(c, at::kPointerY) == 240 && ld32(c, at::kClickX) == 11 && ld32(c, at::kClickY) == 12);
+    CHECK((message(0x200, 0, 300, false) & 0xFFFF) == 0x7FFF && int32_t(ld32(c, at::kPointerX)) < -150);
+    (void)message(0x201, 600, 300, true);
+    CHECK(near(float(ld32(c, at::kClickX)), 560, 1.1f) && ld32(c, at::kClickY) == 240);
+    CHECK(message(0x100, 5, 5, false) == (5u | 5u << 16));
+    // The right button, double clicks and a side button as the left one; the wheel, whose place is the screen's (the
+    // window is at 100, 50 here), by as much as the last of them.
+    const uint32_t seen = message(0x201, 600, 300, true);
+    CHECK((seen & 0xFFFF) != 600);
+    for (const uint32_t what : {0x203u, 0x204u, 0x206u, 0x207u, 0x209u, 0x20Bu, 0x20Du})
+        CHECK(message(what, 600, 300, false) == seen);
+    CHECK(message(0x20A, 700, 350, false) == seen + (100u | 50u << 16));
+    CHECK(near(float(ld32(c, at::kClickX)), 560, 1.1f));
+
+    // Between the world and the 2D, there and back.
+    const uint32_t x = room + 0x3000, y = x + 4;
+    st32(c, x, 600), st32(c, y, 200);
+    st32(c, c.esp + 12, x), st32(c, c.esp + 16, y);
+    g.after(c, at::kWorldToLayout);
+    CHECK(ld32(c, x) == 740 && ld32(c, y) == 200);
+    st32(c, c.esp + 4, 740);
+    g.before(c, at::kLayoutToWorld);
+    CHECK(ld32(c, c.esp + 4) == 600);
+    g.after(c, at::kLayoutToWorld);
+    CHECK(ld32(c, c.esp + 4) == 740);
+
+    // A frame's whole milliseconds, without loss.
+    g.set_even_clock(true);
+    uint32_t sum = 0;
+    const std::array<uint32_t, 2> dt = std::bit_cast<std::array<uint32_t, 2>>(0.0005);
+    for (int k = 0; k < 1000; ++k) {
+        st32(c, at::kFrameSeconds, dt[0]), st32(c, at::kFrameSeconds + 4, dt[1]), st32(c, at::kFrameMilliseconds, 0);
+        g.after(c, at::kClock);
+        sum += ld32(c, at::kFrameMilliseconds);
+    }
+    CHECK(sum >= 499 && sum <= 500);
+    g.set_shape(4.0f / 3.0f);
+    set_camera(lens);
+    CHECK(ldf(c, lens + 4) == 0.8f && g.widen() == 1);
+    g.after(c, at::kSetCamera);
+    repairs(c);
+}
+
+void motion() {
+    using namespace scene_motion;
+    std::array<float, 16> view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, projection{};
+    const float n = 1, f = 1000;
+    projection[0] = 1.25f, projection[5] = 1.6667f, projection[10] = f / (f - n), projection[11] = 1, projection[14] = -n * f / (f - n);
+    const Mat clip = clip_matrix(view, projection), now = screen_matrix(clip, 800, 600);
+    const Camera still = find_camera(now, now, clip, 800, 600);
+    double x = 0, y = 0;
+    CHECK(still.found && !still.cut && carry(still.reproject, 123, 456, 0.7, &x, &y) && std::fabs(x - 123) < 1e-6 && std::fabs(y - 456) < 1e-6);
+    CHECK(near(still.near_plane, n, 0.01f) && near(still.far_plane, f, 5) && near(still.fov_y, 2 * std::atan(1 / 1.6667f)));
+    view[12] = 0.1f;  // the camera went to the left: what it saw stood further left before
+    const Mat moved = screen_matrix(clip_matrix(view, projection), 800, 600);
+    const Camera cam = find_camera(now, moved, clip, 800, 600);
+    CHECK(cam.found && carry(cam.reproject, 400, 300, 0.9, &x, &y) && x < 400 && std::fabs(y - 300) < 1e-6);
+}
+
+void pixels() {
+    const std::array<uint8_t, 8> bgra{1, 2, 3, 4, 5, 6, 7, 8};
+    auto out = decode_texture(21, 2, 1, std::as_bytes(std::span(bgra)));
+    CHECK(out && (*out)[0] == 0x04010203u && (*out)[1] == 0x08050607u);
+    const std::array<uint8_t, 2> red{0x00, 0xF8};
+    out = decode_texture(23, 1, 1, std::as_bytes(std::span(red)));
+    CHECK(out && (*out)[0] == 0xFF0000FFu);
+    // DXT1: red and black, the second row's texels the second colour; DXT5: alpha from 255 to 0.
+    const std::array<uint8_t, 8> block{0x00, 0xF8, 0x00, 0x00, 0x00, 0x55, 0x00, 0x00};
+    out = decode_texture(dxt('1'), 4, 4, std::as_bytes(std::span(block)));
+    CHECK(out && (*out)[0] == 0xFF0000FFu && (*out)[4] == 0xFF000000u && (*out)[8] == 0xFF0000FFu);
+    std::array<uint8_t, 16> with_alpha{255, 0, 0x08};
+    std::memcpy(with_alpha.data() + 8, block.data(), 8);
+    out = decode_texture(dxt('5'), 2, 2, std::as_bytes(std::span(with_alpha)));
+    CHECK(out && out->size() == 4 && (*out)[0] == 0xFF0000FFu && (*out)[1] == 0x000000FFu);
+    CHECK(!decode_texture(21, 64, 64, std::as_bytes(std::span(bgra))) && !decode_texture(77, 1, 1, std::as_bytes(std::span(bgra))));
+}
+
+// What reaches the renderer behind the picture's.
+struct Recorder final : d3d9::Renderer {
+    struct Made final : d3d9::Image {
+        d3d9::ImageDesc d;
+        const d3d9::ImageDesc& description() const noexcept override { return d; }
+    };
+    d3d9::DrawCall last;
+    d3d9::ImageDesc made;
+    std::vector<d3d9::Rect> cleared;
+    std::array<d3d9::Rect, 2> copied{};
+    int draws = 0, copies = 0;
+    bool full = false;
+    bool supports_image(const d3d9::ImageDesc&) const override { return true; }
+    std::shared_ptr<d3d9::Image> create_image(const d3d9::ImageDesc& d) override {
+        if (full) return nullptr;
+        auto image = std::make_shared<Made>();
+        image->d = made = d;
+        return image;
+    }
+    uint32_t write_image(const d3d9::ImageView&, const d3d9::ImageRegion&, std::span<const std::byte>, uint32_t, uint32_t) override { return 0; }
+    uint32_t read_image(const d3d9::ImageView&, std::span<std::byte>) override { return 0; }
+    uint32_t copy_image(const d3d9::ImageView&, const d3d9::Rect& a, const d3d9::ImageView&, const d3d9::Rect& b, d3d9::CopyFilter) override {
+        return copied = {a, b}, ++copies, 0;
+    }
+    uint32_t clear(const d3d9::Targets&, std::span<const d3d9::Rect> r, uint32_t, uint32_t, float, uint32_t) override { return cleared.assign(r.begin(), r.end()), 0; }
+    uint32_t draw(const d3d9::DrawCall& c) override { return last = c, ++draws, 0; }
+    void forget_buffer(uint64_t) noexcept override {}
+    std::vector<std::byte> save_pipelines() const override { return std::vector<std::byte>(3); }
+    void prepare_pipelines(std::span<const std::byte> saved, const std::function<d3d9::ProgramRef(uint64_t)>&) override { prepared = saved.size(); }
+    size_t prepared = 0;
+    void flush() override {}
+};
+
+void renderer() {
+    Recorder inner;
+    d3d9::PictureRenderer r(inner);
+    r.set_picture(800, 600);
+    // What a session's pipelines are kept by goes through.
+    r.prepare_pipelines(r.save_pipelines(), {});
+    CHECK(inner.prepared == 3);
+    const auto color = r.create_image({.width = 800, .height = 600, .format = 22, .render_target = true});
+    const auto depth = r.create_image({.width = 800, .height = 600, .format = 75, .depth_stencil = true});
+    const auto texture = r.create_image({.width = 8, .height = 8, .levels = 4, .format = 21});
+    const std::vector<std::byte> texels(256);
+    CHECK(r.write_image({texture}, {.width = 8, .height = 8}, texels, 32, 256) == 0 && d3d9::PictureRenderer::writes(texture) == 1);
+    auto pixel = std::make_shared<d3d9::Program>();
+    pixel->sampler_mask = 1;
+    d3d9::DrawCall c;
+    c.targets.color[0] = {color}, c.targets.depth = {depth};
+    c.viewport = {.width = 800, .height = 600};
+    c.pixel_program = pixel;
+    c.textures[0] = texture;
+    c.samplers[0].minify = 2, c.samplers[0].mip = 2;
+    c.vertex_count = 3;
+    // Nothing asked for: as it came.
+    CHECK(r.draws_picture(c) && r.draw(c) == 0 && !inner.last.placement && !inner.last.scissor && inner.last.viewport == c.viewport);
+    CHECK(inner.last.samplers[0] == c.samplers[0] && inner.last.textures[0] == d3d9::PictureRenderer::inner(texture));
+    r.set_anisotropy(8);
+    r.plan({.refine = true});
+    CHECK(r.draw(c) == 0 && inner.last.samplers[0].minify == 3 && inner.last.samplers[0].max_anisotropy == 8);
+    CHECK(r.draw(c) == 0 && inner.last.samplers[0].minify == 2);  // (a plan is one draw's)
+    r.plan({.skip = true});
+    const int draws = inner.draws;
+    CHECK(r.draw(c) == 0 && inner.draws == draws);
+
+    // Twice as wide, three times as high.
+    inner.copies = 0;
+    CHECK(r.set_scale(2, 3) && inner.copies == 1 && inner.made.width == 1600 && inner.made.height == 1800);
+    CHECK(color->description().width == 800);
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0, 0, 1600, 1800} && inner.last.scissor == d3d9::Rect{0, 0, 1600, 1800});
+    c.scissor = d3d9::Rect{10, 20, 110, 120};
+    CHECK(r.draw(c) == 0 && inner.last.scissor == d3d9::Rect{20, 60, 220, 360});
+    c.scissor.reset();
+    r.plan({.view = {0.25f, 0, 0.5f, 1}, .spills = true});
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{400, 0, 800, 1800} && inner.last.scissor == d3d9::Rect{0, 0, 1600, 1800});
+    const d3d9::Rect whole{0, 0, 800, 600}, part{0, 0, 400, 300};
+    CHECK(r.clear(c.targets, std::array{whole, part}, 7, 0, 1, 0) == 0 && inner.cleared[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.cleared[1] == d3d9::Rect{0, 0, 800, 900});
+    const auto other = r.create_image({.width = 256, .height = 256, .format = 22, .render_target = true});
+    CHECK(inner.made.width == 256);
+    CHECK(r.copy_image({color}, whole, {other}, {0, 0, 256, 256}, d3d9::CopyFilter::linear) == 0 && inner.copied[0] == d3d9::Rect{0, 0, 1600, 1800} && inner.copied[1].right == 256);
+    // FSR 3's scene, small, into the corner; then whole again.
+    r.set_scene(d3d9::SceneTarget{400, 300, 0.25f, -0.5f, -1});
+    r.plan({.refine = true});
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0.25f, -0.5f, 400, 300} && inner.last.samplers[0].lod_bias == -1);
+    r.set_scene(std::nullopt);
+    CHECK(r.draw(c) == 0 && inner.last.placement == d3d9::Placement{0, 0, 1600, 1800} && inner.last.samplers[0].lod_bias == 0);
+    // No memory for more: as it was.
+    inner.full = true;
+    CHECK(!r.set_scale(4, 4) && r.scale_x() == 2 && r.scale_y() == 3);
+    inner.full = false;
+    CHECK(r.set_scale(1, 1) && r.draw(c) == 0 && !inner.last.placement);
+    // A texture in another's place, asked for until it is settled, and its own again.
+    const auto fine = inner.create_image({.width = 64, .height = 64, .format = 21});
+    int asked = 0;
+    r.set_textures([&](d3d9::Renderer&, const d3d9::TextureFacts& facts, const d3d9::ImageView&) {
+        CHECK(facts.hash && facts.description.width == 8);
+        return ++asked == 1 ? d3d9::TextureChange{nullptr, false} : d3d9::TextureChange{fine, true};
+    });
+    CHECK(r.draw(c) == 0 && inner.last.textures[0] != fine && r.draw(c) == 0 && inner.last.textures[0] == fine && r.draw(c) == 0 && asked == 2);
+    r.set_textures(nullptr);
+    CHECK(r.draw(c) == 0 && inner.last.textures[0] == d3d9::PictureRenderer::inner(texture));
+}
+
+}  // namespace
+
+int main() {
+    layout();
+    motion();
+    pixels();
+    renderer();
+    cameras();
+    if (g_failed) return std::printf("%d failed\n", g_failed), 1;
+    std::printf("all passed\n");
+    return 0;
+}

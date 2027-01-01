@@ -1,0 +1,94 @@
+// The game's cameras and its pointer on a picture of another shape than 4:3
+// (docs/graphics.md, "The picture's shape").
+//
+// The game goes on drawing a 4:3 picture of its own size, which is shown
+// wider: so its cameras see as much more at the sides as the picture is wider
+// (Hor+), while nothing of the game's own data says so. Each camera's frustum
+// is widened around the few functions that read it, and put back after. The
+// 2D is laid out as ever, and drawn narrower (hud_layout.hpp); the pointer
+// and what the game asks about places between its world and its 2D go through
+// the same layout. At 4:3 nothing is touched.
+//
+// Everything here runs on the thread that draws.
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+#include "clock.hpp"
+#include "guest.hpp"
+#include "hud_layout.hpp"
+
+namespace qilin::host {
+
+// The camera Direct3D was given last.
+struct DrawingCamera {
+    enum class Kind : uint8_t {
+        None,      // none yet
+        Scene,     // it fills the picture, whatever its shape
+        Plane,     // the 2D's: it sees the 640x480 plane
+        Other,     // a shape of its own: a portrait, a shadow, a parallel one
+    } kind = Kind::None;
+    float fov_y = 1, near_plane = 1, far_plane = 1000;
+};
+
+class GameView {
+public:
+    // The picture's shape and where the 2D goes, from the next frame on.
+    void set_shape(float aspect);  // width over height; 4:3: as the game has it
+    void set_hud(HudOptions::Side side);
+    void set_insets(bool custom, float x, float y);
+    void set_even_clock(bool even) { even_clock_ = even; }
+
+    float widen() const { return widen_; }
+    HudLayout& layout() { return layout_; }
+    const DrawingCamera& camera() const { return camera_; }
+    // When the game last took a frame's time.
+    clock::Clock::time_point clocked() const { return clocked_; }
+
+    // rt::before_entry and rt::after_return for the functions game_addresses.hpp names.
+    void before(rt::Context& c, uint32_t function);
+    void after(rt::Context& c, uint32_t function);
+
+private:
+    using Frustum = std::array<float, 6>;
+    // Words of the game's put back when the function returns.
+    struct Kept {
+        uint32_t function = 0, address = 0;
+        std::array<uint32_t, 2> words{};
+        uint32_t count = 0;
+    };
+    void keep(rt::Context& c, uint32_t function, uint32_t address, uint32_t count);
+    void put_back(rt::Context& c, uint32_t function);
+    void widen_frustum(rt::Context& c, uint32_t function, uint32_t frustum);
+    void set_camera(rt::Context& c);
+    void input(rt::Context& c);
+    void input_done(rt::Context& c);
+    void clock(rt::Context& c);
+    void refresh_cameras(rt::Context& c);
+
+    float widen_ = 1;
+    HudOptions options_;
+    HudLayout layout_;
+    DrawingCamera camera_;
+    std::array<Kept, 16> kept_{};
+    size_t kept_count_ = 0;
+    int mirrors_ = 0;       // inside kReflection
+    bool moved_ = false;    // this message's place was changed: the game's copies are set to the exact one
+    bool pointer_ = false;  // and it moves the pointer
+    int32_t plane_x_ = 0, plane_y_ = 0;
+    uint32_t shift_x_ = 0, shift_y_ = 0;  // how far the last one was moved, for the wheel
+    uint32_t clicks_x_ = 0, clicks_y_ = 0;
+    bool stale_ = false;    // the cameras' planes are of another shape
+    bool even_clock_ = false;
+    double left_over_ = 0;  // of a millisecond
+    clock::Clock::time_point clocked_{};
+};
+
+GameView& game_view();
+
+// What a frustum is the camera of, and its left and right for a wider picture.
+bool plane_frustum(const std::array<float, 6>& frustum, bool parallel);
+bool picture_frustum(const std::array<float, 6>& frustum, bool parallel);
+
+}  // namespace qilin::host

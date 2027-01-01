@@ -1570,6 +1570,87 @@ void cooperative_guest_thread_contexts(const std::filesystem::path& root) {
     std::puts("PASS: cooperative guest scopes preserve TLS, identity and nested restoration");
 }
 
+void cooperative_guest_waits(const std::filesystem::path& root) {
+    Win32Thunks runtime(root, {}, {}, {.headless_diagnostics = true});
+    Guest guest;
+    const auto event = guest.call(runtime, "CreateEventA", {0, FALSE, FALSE, 0});
+    const auto semaphore = guest.call(runtime, "CreateSemaphoreA", {0, 1, 1, 0});
+    const auto mutex = guest.call(runtime, "CreateMutexA", {0, FALSE, 0});
+    check(event && semaphore && mutex, "Could not create cooperative wait handles");
+    const std::array handles{event, semaphore};
+    const auto timed_out = runtime.poll_cooperative_wait(handles, true);
+    check(timed_out.supported && timed_out.result == WAIT_TIMEOUT && !timed_out.error,
+          "Cooperative wait-all did not defer an unsignaled event");
+    check(guest.call(runtime, "SetEvent", {event}) == TRUE, "Could not signal the cooperative event");
+    const auto completed = runtime.poll_cooperative_wait(handles, true);
+    check(completed.supported && completed.result == WAIT_OBJECT_0 && !completed.error &&
+          runtime.poll_cooperative_wait(handles, false).result == WAIT_TIMEOUT,
+          "Cooperative wait-all partially consumed a signal or consumed one twice");
+    check(guest.call(runtime, "ReleaseSemaphore", {semaphore, 1, 0}) == TRUE &&
+          runtime.poll_cooperative_wait(handles, false).result == WAIT_OBJECT_0 + 1,
+          "Cooperative wait-any lost the signaled handle index");
+
+    check(guest.call(runtime, "SetEvent", {event}) == TRUE, "Could not resignal the cooperative event");
+    auto worker = runtime.create_guest_thread_context();
+    const auto as_worker = [&](const auto& action) { runtime.with_guest_thread_context(*worker, action); };
+    const std::array mutex_only{mutex};
+    check(runtime.poll_cooperative_wait(mutex_only, false).result == WAIT_OBJECT_0 &&
+          runtime.poll_cooperative_wait(std::array{mutex, event}, false).result == WAIT_OBJECT_0,
+          "A guest thread could not acquire its mutex recursively");
+    as_worker([&] {
+        check(runtime.poll_cooperative_wait(mutex_only, false).result == WAIT_TIMEOUT &&
+              runtime.poll_cooperative_wait(std::array{mutex, event}, true).result == WAIT_TIMEOUT &&
+              guest.call(runtime, "ReleaseMutex", {mutex}) == FALSE && guest.cpu.last_error == ERROR_NOT_OWNER,
+              "A second guest thread shared mutex ownership with the first");
+    });
+    check(guest.call(runtime, "ReleaseMutex", {mutex}) == TRUE, "Could not release the recursive mutex level");
+    as_worker([&] {
+        check(runtime.poll_cooperative_wait(mutex_only, false).result == WAIT_TIMEOUT,
+              "A mutex changed owner before its final release");
+    });
+    check(guest.call(runtime, "ReleaseMutex", {mutex}) == TRUE && guest.call(runtime, "ReleaseMutex", {mutex}) == FALSE &&
+          guest.cpu.last_error == ERROR_NOT_OWNER, "A released mutex kept an owner");
+    const auto worker_handle = runtime.create_guest_thread_handle(*worker);
+    constexpr auto section = Guest::data;
+    guest.call(runtime, "InitializeCriticalSection", {section});
+    as_worker([&] {
+        check(runtime.poll_cooperative_wait(mutex_only, false).result == WAIT_OBJECT_0,
+              "A released mutex stayed unavailable to another guest thread");
+        guest.call(runtime, "EnterCriticalSection", {section});
+        check(!runtime.critical_section_would_block(section), "A critical section blocked its owner");
+    });
+    check(runtime.critical_section_would_block(section), "A critical section ignored its guest owner");
+    guest.call(runtime, "LeaveCriticalSection", {section});
+    check(guest.cpu.last_error == ERROR_NOT_OWNER, "Another guest thread released a critical section");
+    as_worker([&] { guest.call(runtime, "LeaveCriticalSection", {section}); });
+    check(!runtime.critical_section_would_block(section), "A released critical section still blocked");
+    guest.call(runtime, "DeleteCriticalSection", {section});
+
+    // Ending the worker signals its handle and abandons the mutex, which the next owner sees once.
+    check(runtime.is_guest_thread_handle(*worker, worker_handle) && !runtime.is_guest_thread_handle(*worker, event) &&
+          runtime.poll_cooperative_wait(std::array{worker_handle}, false).result == WAIT_TIMEOUT,
+          "A live cooperative thread handle was signaled or misidentified");
+    runtime.complete_guest_thread(*worker);
+    check(runtime.poll_cooperative_wait(std::array{worker_handle, mutex}, true).result == WAIT_ABANDONED_0 &&
+          runtime.poll_cooperative_wait(std::array{worker_handle}, false).result == WAIT_OBJECT_0 &&
+          runtime.poll_cooperative_wait(mutex_only, false).result == WAIT_OBJECT_0,
+          "Thread completion did not signal its handle or abandon its mutex once");
+    check(guest.call(runtime, "ReleaseMutex", {mutex}) == TRUE && guest.call(runtime, "ReleaseMutex", {mutex}) == TRUE &&
+          guest.call(runtime, "CloseHandle", {worker_handle}) == TRUE &&
+          !runtime.is_guest_thread_handle(*worker, worker_handle), "Cooperative thread handle cleanup failed");
+    const auto duplicate = runtime.poll_cooperative_wait(std::array{event, event}, false);
+    check(duplicate.supported && duplicate.result == WAIT_FAILED && duplicate.error == ERROR_INVALID_PARAMETER &&
+          runtime.poll_cooperative_wait(std::array{event}, false).result == WAIT_OBJECT_0,
+          "Invalid cooperative waits consumed an unrelated event signal");
+    check(guest.call(runtime, "CloseHandle", {event}) == TRUE, "Could not close the cooperative event");
+    const auto closed = runtime.poll_cooperative_wait(std::array{event}, false);
+    check(closed.supported && closed.result == WAIT_FAILED && closed.error == ERROR_INVALID_HANDLE,
+          "Cooperative wait accepted a closed handle");
+    check(guest.call(runtime, "CloseHandle", {mutex}) == TRUE && guest.call(runtime, "CloseHandle", {semaphore}) == TRUE,
+          "Could not close remaining cooperative wait handles");
+    std::puts("PASS: cooperative wait polls consume event and semaphore signals once and track guest mutex owners");
+}
+
 void interlocked_decrement_calls(Win32Thunks& runtime) {
     constexpr std::string_view api = "InterlockedDecrement";
     constexpr auto target = Guest::data;
@@ -2589,6 +2670,15 @@ void registry_calls(const std::filesystem::path& root) {
               "Persisted registry key did not reopen");
         const auto read_key = guest.get(handle_out);
         guest.string(path, "software");
+        // The legacy call grants every supported right, so the same handle can write and enumerate.
+        check(guest.call(runtime, "RegOpenKeyA", {hkcu, path, handle_out}) == ERROR_SUCCESS &&
+              guest.call(runtime, "RegSetValueExA", {guest.get(handle_out), value_name, 0, REG_DWORD, bytes, 4}) ==
+                  ERROR_SUCCESS && guest.call(runtime, "RegCloseKey", {guest.get(handle_out)}) == ERROR_SUCCESS,
+              "RegOpenKeyA did not grant the maximum access");
+        guest.string(name, "software\\missing");
+        check(guest.call(runtime, "RegOpenKeyA", {hkcu, name, handle_out}) == ERROR_FILE_NOT_FOUND &&
+              guest.call(runtime, "RegOpenKeyA", {hkcu, path, 0}) == ERROR_NOACCESS,
+              "RegOpenKeyA accepted a missing key or an invalid output");
         check(guest.call(runtime, "RegOpenKeyExA", {hkcu, path, 0, GENERIC_READ, handle_out}) == ERROR_SUCCESS,
               "Persisted parent could not reopen for enumeration");
         guest.put(count, 6);
@@ -3154,6 +3244,13 @@ void local_time_calls(const std::filesystem::path& root) {
         check(std::ranges::all_of(bytes, unchanged) && std::ranges::all_of(guest.ro, unchanged),
               "GetLocalTime partially wrote a rejected output");
     };
+    Win32Thunks utc(root, {}, {}, {.clock = std::make_shared<pirates::ManualWin32Clock>(elapsed)});
+    SYSTEMTIME universal{};
+    check(guest.call(utc, "GetSystemTime", {output}) == 0, "GetSystemTime rejected a writable record");
+    std::memcpy(&universal, guest.memory.read(output, sizeof(universal)).data(), sizeof(universal));
+    check(std::memcmp(&universal, &utc_times.front(), sizeof(universal)) == 0 &&
+          guest.call(utc, "GetSystemTime", {short_buffer}) == ERROR_NOACCESS,
+          "GetSystemTime differed from the manual UTC clock or accepted a short output");
     InMemoryTrace trace;
     const auto clock = std::make_shared<pirates::ManualWin32Clock>(elapsed);
     Win32Thunks record(root, {}, {}, {.clock = clock, .trace = &trace});
@@ -3508,6 +3605,7 @@ int main(int argc, char** argv) {
         dynamic_tls_calls(data.path);
         guest_thread_calls(data.path);
         cooperative_guest_thread_contexts(data.path);
+        cooperative_guest_waits(data.path);
         interlocked_decrement_calls(runtime);
         user_language_calls(runtime);
         com_lifetime_calls(runtime, data.path);

@@ -5,10 +5,13 @@ import ctypes
 import json
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+
+from pe32_diagnostic_input_test import decode_png
 
 
 IMAGE_BASE = 0x42000000
@@ -282,7 +285,7 @@ def crt_app_type_fixture(path, *, invalid_control=False):
         code.extend(bytes.fromhex("74020f0b"))
 
     control_fp(0, 0, 0x0008001F)
-    control_fp(0x00010000, 0x00030000 if not invalid_control else 0x0300, 0x0009001F)
+    control_fp(0x00010000, 0x00030000 if not invalid_control else 0x0003001F, 0x0009001F)
     control_fp(0, 0, 0x0009001F)
     code.extend(bytes.fromhex("83ec04d93c2466813c247f0274020f0b"))  # sub esp,4 / fnstcw / expect 0x027f
     code.extend(bytes.fromhex("0fae1c24813c24801f000074020f0b"))  # stmxcsr [esp] / expect 0x1f80
@@ -2087,7 +2090,7 @@ def crt_format_fixture(path, mode, *, via_argument_list=True, zero_ansi=None):
     for offset, value in ((0xD0, b"\0\0" + symbol + b"\0"), (0x140, format_text)):
         image[IDATA_RAW + offset:IDATA_RAW + offset + len(value)] = value
     if mode == "unsupported":
-        image[IDATA_RAW + 0x150:IDATA_RAW + 0x153] = b"%s\0"
+        image[IDATA_RAW + 0x150:IDATA_RAW + 0x153] = b"%n\0"
     for table in (0x40, 0x80):
         struct.pack_into("<3I", image, IDATA_RAW + table, IDATA_RVA + 0xD0, 0, 0)
     if version_path:
@@ -4961,7 +4964,15 @@ def test_com_creation_metadata(exe, root):
                 relocations.append(0x3000 | len(code))
             code.extend(struct.pack("<I", value))
 
-        if mode in ("short-frame", "unmapped-frame"):
+        if mode == "shell-link":
+            struct.pack_into("<IHH8B", image, IDATA_RAW + 0x140, 0x00021401, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46)
+            code.extend(bytes.fromhex("6aff89e050"))  # Push a canary and pass its address as ppv.
+            push(IMAGE_BASE + interface_rva, relocated=True)
+            push(1)
+            push(0)
+            push(IMAGE_BASE + class_rva, relocated=True)
+            code.extend(bytes.fromhex("ff15"))
+        elif mode in ("short-frame", "unmapped-frame"):
             if mode == "unmapped-frame":
                 code.extend(bytes.fromhex("bc00000100"))  # Put ESP at an unmapped guest address.
             code.extend(bytes.fromhex("ff25"))  # Jump without pushing a new return slot.
@@ -4979,9 +4990,15 @@ def test_com_creation_metadata(exe, root):
         relocations.append(0x3000 | len(code))
         code.extend(struct.pack("<I", IMAGE_BASE + KERNEL_IAT))
         continuation = len(code)
+        if mode == "shell-link":  # Expect CO_E_NOTINITIALIZED and a cleared result pointer.
+            code.extend(bytes.fromhex("3df001048074020f0b5985c974020f0b"))
         code.extend(bytes.fromhex("31c0c3"))
         write_kernel_fixture(target, image, code, relocations)
         return continuation
+
+    write_fixture("shell-link")
+    result = invoke(exe, target, report, "--strict-stubs")
+    assert result.returncode == 0 and report_rows(report) == [], result.stderr
 
     for mode in ("valid", "bad-class", "split-interface", "short-frame", "unmapped-frame"):
         continuation = write_fixture(mode)
@@ -5863,12 +5880,12 @@ def widechar_acp_fixture(path, mode):
 
     result = 0
     error = 87
-    if mode in ("ordinary", "boundary", "short", "accent", "sizing"):
-        result, error = {"ordinary": (2, 6), "boundary": (2, 6), "short": (0, 122),
+    if mode in ("ordinary", "boundary", "short", "accent", "sizing", "fixed-count"):
+        result, error = {"ordinary": (2, 6), "fixed-count": (1, 6), "boundary": (2, 6), "short": (0, 122),
                          "accent": (4, 6), "sizing": (2, 6)}[mode]
         if mode == "ordinary":
             canaries[4:6] = b" \0"
-        elif mode == "short":
+        elif mode in ("short", "fixed-count"):
             canaries[4] = 32
         elif mode == "accent":
             canaries[4:8] = b"A\xe9Z\0"
@@ -5891,7 +5908,7 @@ def test_widechar_acp(exe, root):
     target = root / "widechar-acp.exe"
     report = root / "widechar-acp-stubs.hpp"
     modes = ["ordinary", "short", "sizing", "boundary", "null-in", "null-out",
-             "zero-count", "negative-capacity", "in-place"]
+             "zero-count", "negative-capacity", "in-place", "fixed-count"]
     if ctypes.windll.kernel32.GetACP() == 1252:
         modes.append("accent")
     for mode in modes:
@@ -5908,7 +5925,7 @@ def test_widechar_acp(exe, root):
         if address is None:
             address = int(event["esp"], 16) + 68 + (2 if mode == "unterminated-in" else 3)
         assert int(event["guest_address"], 16) == address, event
-    for mode in ("code-page", "flags", "fixed-count", "other-negative-count", "default-char", "used-default"):
+    for mode in ("code-page", "flags", "other-negative-count", "default-char", "used-default"):
         continuation = widechar_acp_fixture(target, mode)
         result = invoke(exe, target, report, "--strict-stubs")
         event, = map(json.loads, result.stderr.splitlines())
@@ -6599,6 +6616,38 @@ def no_vulkan_d3d9_adapter(result, events):
             events[0]["detail"] == "No Vulkan 1.3 graphics device supports D3D9 color surface transfers")
 
 
+def check_frame_capture(exe, target, report, profile, captures):
+    def run(*options):
+        result = invoke(exe, target, report, "--strict-stubs", *profile, *options)
+        return result.returncode, list(map(json.loads, result.stderr.splitlines()))
+
+    status, events = run("--capture-frames", captures)
+    frames, summary = [event for event in events if event["event"] == "frame_captured"], events[-1]
+    assert status == 0 and [event["frame"] for event in frames] == [1, 2], events
+    assert [event["virtual_elapsed_ns"] for event in frames] == sorted(event["virtual_elapsed_ns"] for event in frames)
+    assert summary["event"] == "run_summary" and summary["frames_captured"] == summary["frames_delivered"] == 2, events
+    for event, color in zip(frames, (0x112233, 0x445566)):
+        width, height, rows = decode_png(Path(event["file"]).read_bytes())
+        assert (width, height) == (event["width"], event["height"]) == (800, 600), event
+        assert rows[0][:3] == color.to_bytes(3, "big"), (event, rows[0][:3].hex())
+    assert frames[0]["fnv1a64"] != frames[1]["fnv1a64"], frames
+
+    status, events = run("--capture-frames", captures, "--capture-every", 2)
+    repeated, = [event for event in events if event["event"] == "frame_captured"]
+    assert status == 0 and repeated == frames[0], (repeated, frames)
+    status, events = run("--capture-frames", captures, "--capture-limit", 1, "--stop-after-frames", 2)
+    assert status == 0 and [event["event"] for event in events] == [
+        "frame_captured", "execution_stopped", "run_summary"], events
+    assert events[1]["reason"] == "frame_limit" and events[1]["frames_delivered"] == 2, events
+    status, events = run("--stop-after-frames", 1)
+    assert status == 0 and events[-1]["frames_delivered"] == 1, events
+
+    for inside in (target.parent, target.parent / "new" / "frames"):
+        status, events = run("--capture-frames", inside)
+        assert status == 2 and "outside the guest data directory" in events[0]["detail"], events
+    assert not (target.parent / "new").exists()
+
+
 def test_vulkan_d3d9_headless_fullscreen(exe):
     with tempfile.TemporaryDirectory(prefix="pirates-pe32-diagnostic-vulkan-fullscreen-") as folder:
         root = Path(folder)
@@ -6638,6 +6687,12 @@ def test_vulkan_d3d9_headless_fullscreen(exe):
                 expected.insert(0, {"event": "headless_fullscreen_complete", "frames_delivered": 2 if mode == "live" else 0,
                                     "virtual_elapsed_ns": 33_333_334 if mode == "live" else 0})
             assert events == expected, (mode, events)
+            if mode == "live":
+                captures = root.parent / f"{root.name}-frames"
+                try:
+                    check_frame_capture(exe, target, report, profile, captures)
+                finally:
+                    shutil.rmtree(captures, ignore_errors=True)
         print("PASS: virtual fullscreen, guest HWND lifecycle and cooperative level, two lockable buffers, paced frames and shared QPC")
         return 0
 
@@ -7543,7 +7598,7 @@ def test_diagnostic_crt(exe):
             ("bad-suffix", 0x1000C, "read_string", None),
             ("bad-output", 0x10008, "write", 11),
             ("short-output", 0x7003FFF6, "write", 11),
-            ("truncated-suffix", 0x7003FFFC, "read", 8),
+            ("truncated-suffix", 0x70040000, "read", 4),
         ):
             crt_format_fixture(sprintf_target, mode, via_argument_list=False, zero_ansi=(9, b"suffix", b"-009suffix"))
             result = invoke(exe, sprintf_target, sprintf_report, "--strict-stubs")
@@ -7567,7 +7622,7 @@ def test_diagnostic_crt(exe):
             vsnprintf_fixture(vsnprintf_target, literal, capacity, expected_return, output, mode=mode)
             result = invoke(exe, vsnprintf_target, vsnprintf_report, "--strict-stubs")
             assert result.returncode == 0 and report_rows(vsnprintf_report) == [], (literal, capacity, mode, result.stderr)
-        vsnprintf_fixture(vsnprintf_target, b"%s", 8, mode="unsupported")
+        vsnprintf_fixture(vsnprintf_target, b"%n", 8, mode="unsupported")
         for options in (("--strict-stubs",), ()):
             result = invoke(exe, vsnprintf_target, vsnprintf_report, *options)
             event, = map(json.loads, result.stderr.splitlines())

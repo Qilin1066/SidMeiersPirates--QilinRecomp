@@ -1,0 +1,120 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Sid Meier's Pirates!",
+  "repo": "Qilin1066/SidMeiersPirates--QilinRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Sid Meier's Pirates! for Windows (GOG)",
+      "help": "Choose the folder the game is installed in, or its Pirates!.exe. The folder holds Pirates!.exe and the folders Assets and miles.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "exe"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "label": "Folder for the big files (optional)",
+      "help": "Where the compiled files go (a few gigabytes), for example on another drive. Left empty, they stay where they are. What is there already is moved; saves and settings are not.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Pirates.exe",
+      "Play Pirates",
+      "Pirates.app"
+    ],
+    "args": [
+      "--recomplauncher-play"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Pirates.exe",
+      "Play Pirates",
+      "Pirates.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--disc=game:{input:game}",
+      "--files-folder={input:files}"
+    ],
+    "label": "Build the recomp from your game files",
+    "done": [
+      "{data}/work/built-with.txt",
+      "{data}/launcher-disc.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/pirates.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "in": "main",
+      "defaults": {
+        "display/fullscreen": "off"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "off"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "display/fullscreen": "on"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "in": "main",
+      "slider": {
+        "key": "sound/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "saves": [
+    "{data}/documents"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ]
+  }
+}

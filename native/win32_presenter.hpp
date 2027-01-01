@@ -9,7 +9,8 @@
 #include <memory>
 #include <string>
 
-namespace pirates { struct Win32D3d9Frame; }
+namespace pirates::d3d9 { struct Frame; }
+namespace pirates { using Win32D3d9Frame = d3d9::Frame; }
 
 namespace pirates::smoke {
 

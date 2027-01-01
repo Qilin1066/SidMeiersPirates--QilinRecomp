@@ -3,6 +3,7 @@
 #include "guest_heap.hpp"
 #include "win32_thunks.hpp"
 
+#include <list>
 #include <mutex>
 #include <unordered_map>
 
@@ -20,15 +21,26 @@ public:
 private:
     enum class Reservation { private_heap, global_fixed, local_fixed };
 
-    struct PrivateHeap {
-        PrivateHeap(std::span<std::byte> arena, std::uint32_t address)
-            : backing_address(address), heap(arena, address) {}
+    struct Segment {
+        Segment(std::span<std::byte> arena, std::uint32_t address)
+            : backing_address(address), capacity(static_cast<std::uint32_t>(arena.size())), heap(arena, address) {}
 
         std::uint32_t backing_address;
+        std::uint32_t capacity;
         GuestHeap heap;
+    };
+    // A heap without a maximum size gains segments from the arena when its current ones are full.
+    struct PrivateHeap {
+        std::list<Segment> segments;
+        bool growable;
     };
 
     [[nodiscard]] GuestHeap* select_heap(std::uint32_t handle, std::uint32_t address);
+    [[nodiscard]] std::uint32_t default_segment_size() const noexcept;
+    bool add_segment(PrivateHeap& heap, std::uint32_t capacity);
+    [[nodiscard]] GuestHeapResult allocate(std::uint32_t handle, std::uint32_t bytes, bool zero);
+    [[nodiscard]] GuestHeapResult relocate(std::uint32_t handle, GuestHeap& source, std::uint32_t address,
+                                           std::uint32_t bytes, bool zero);
     [[nodiscard]] GuestHeapResult reserve(std::uint32_t bytes, bool zero, Reservation kind);
     std::uint32_t create_private(std::span<const std::uint32_t> args, X86ThreadState& thread);
     std::uint32_t destroy_private(std::uint32_t handle, X86ThreadState& thread);

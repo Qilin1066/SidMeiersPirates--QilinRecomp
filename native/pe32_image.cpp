@@ -174,18 +174,22 @@ std::byte* reserve_at(std::uint64_t address, std::uint32_t size) {
                                                 size, MEM_RESERVE, PAGE_NOACCESS));
 }
 
-std::byte* reserve_image(const Layout& layout, const SYSTEM_INFO& system) {
+std::byte* reserve_image(const Layout& layout, const SYSTEM_INFO& system, const Pe32AddressWindow* window) {
     const auto& opt = layout.optional;
-    if (auto* mapping = reserve_at(opt.ImageBase, opt.SizeOfImage)) {
-        return mapping;
+    const auto limit = window ? std::uint64_t{window->end} : guest_limit;
+    if (!window || (opt.ImageBase >= window->begin && std::uint64_t{opt.ImageBase} + opt.SizeOfImage <= limit)) {
+        if (auto* mapping = reserve_at(opt.ImageBase, opt.SizeOfImage)) {
+            return mapping;
+        }
     }
     if (layout.characteristics & IMAGE_FILE_RELOCS_STRIPPED ||
         !opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size) {
         fail("PE32 preferred base is unavailable and the image has no base relocations");
     }
     const auto granularity = system.dwAllocationGranularity;
-    auto address = align_up(reinterpret_cast<std::uintptr_t>(system.lpMinimumApplicationAddress), granularity);
-    while (address + opt.SizeOfImage <= guest_limit) {
+    const auto first = window ? window->begin : reinterpret_cast<std::uintptr_t>(system.lpMinimumApplicationAddress);
+    auto address = align_up(first, granularity);
+    while (address + opt.SizeOfImage <= limit) {
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) {
             break;
@@ -230,6 +234,7 @@ public:
     void apply_relocations(std::uint32_t delta) const;
     void bind_imports(std::span<const Pe32ImportThunk> thunks, Pe32MissingImports missing,
                       std::vector<Pe32UnimplementedImport>& unresolved) const;
+    [[nodiscard]] std::vector<Pe32Export> read_exports() const;
 
 private:
     std::span<const std::byte> directory(std::size_t index) const;
@@ -320,7 +325,7 @@ std::string_view Fixups::string_at(std::uint64_t rva) const {
     const auto* start = reinterpret_cast<const char*>(bytes.data());
     const auto* end = static_cast<const char*>(std::memchr(start, '\0', bytes.size()));
     if (!end || end == start) {
-        fail("Missing or unterminated PE32 import name");
+        fail("Missing or unterminated PE32 symbol name");
     }
     return {start, static_cast<std::size_t>(end - start)};
 }
@@ -437,6 +442,54 @@ void Fixups::bind_imports(std::span<const Pe32ImportThunk> thunks, Pe32MissingIm
     fail("Unterminated PE32 import descriptor table");
 }
 
+std::vector<Pe32Export> Fixups::read_exports() const {
+    const auto table = directory(IMAGE_DIRECTORY_ENTRY_EXPORT);
+    if (table.empty()) {
+        return {};
+    }
+    const auto header = read<IMAGE_EXPORT_DIRECTORY>(table, 0);
+    constexpr std::uint32_t ordinal_limit = 0x10000;
+    if (header.NumberOfFunctions > ordinal_limit || header.Base > ordinal_limit - header.NumberOfFunctions ||
+        header.NumberOfNames > ordinal_limit) {
+        fail("Invalid PE32 export directory");
+    }
+    const auto base = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(base_));
+    const auto table_rva = layout_.optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    const auto word = [this](std::uint32_t array, std::uint32_t index, auto type) {
+        return load_at<decltype(type)>(std::uint64_t{array} + std::uint64_t{index} * sizeof(type));
+    };
+    const auto make_export = [&](std::uint32_t index, std::string_view name) {
+        const auto rva = word(header.AddressOfFunctions, index, std::uint32_t{});
+        Pe32Export entry{std::string(name), static_cast<std::uint16_t>(header.Base + index), base + rva, {}};
+        // An address inside the export directory is a forwarder string.
+        if (rva >= table_rva && rva - table_rva < table.size()) {
+            entry.forwarder = string_at(rva);
+            entry.guest_address = 0;
+        } else if (rva) {
+            static_cast<void>(region_tail(rva));
+        } else {
+            entry.guest_address = 0;
+        }
+        return entry;
+    };
+    std::vector<Pe32Export> exports;
+    std::vector<bool> named(header.NumberOfFunctions);
+    for (std::uint32_t slot = 0; slot < header.NumberOfNames; ++slot) {
+        const auto index = word(header.AddressOfNameOrdinals, slot, std::uint16_t{});
+        if (index >= header.NumberOfFunctions) {
+            fail("PE32 export name has an invalid ordinal");
+        }
+        named[index] = true;
+        exports.push_back(make_export(index, string_at(word(header.AddressOfNames, slot, std::uint32_t{}))));
+    }
+    for (std::uint32_t index = 0; index < header.NumberOfFunctions; ++index) {
+        if (!named[index] && word(header.AddressOfFunctions, index, std::uint32_t{})) {
+            exports.push_back(make_export(index, {}));
+        }
+    }
+    return exports;
+}
+
 } // namespace
 
 Pe32Image::Pe32Image(Mapping memory, std::uint32_t size, std::uint32_t entry_rva, bool is_dll,
@@ -454,11 +507,27 @@ std::uint32_t Pe32Image::base() const noexcept {
 
 Pe32Image Pe32Image::load(std::span<const std::byte> file, std::span<const Pe32ImportThunk> thunks,
                           Pe32MissingImports missing) {
+    return load_image(file, thunks, missing, nullptr);
+}
+
+Pe32Image Pe32Image::load_module(std::span<const std::byte> file, std::span<const Pe32ImportThunk> thunks,
+                                 Pe32MissingImports missing, Pe32AddressWindow window) {
+    return load_image(file, thunks, missing, &window);
+}
+
+Pe32Image Pe32Image::load_image(std::span<const std::byte> file, std::span<const Pe32ImportThunk> thunks,
+                                Pe32MissingImports missing, const Pe32AddressWindow* window) {
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const auto layout = parse_layout(file, system);
     const auto& opt = layout.optional;
-    Mapping memory(reserve_image(layout, system));
+    if (window && !(layout.characteristics & IMAGE_FILE_DLL)) {
+        fail("A guest module must be a PE32 DLL");
+    }
+    if (window && opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress) {
+        fail("PE32 static thread-local storage is unsupported in a guest module");
+    }
+    Mapping memory(reserve_image(layout, system, window));
     auto* base = memory.get();
     copy_region(base, opt.SizeOfHeaders, file.first(opt.SizeOfHeaders));
     for (const auto& section : layout.sections) {
@@ -475,15 +544,19 @@ Pe32Image Pe32Image::load(std::span<const std::byte> file, std::span<const Pe32I
     }
     std::vector<Pe32UnimplementedImport> unresolved;
     fixups.bind_imports(thunks, missing, unresolved);
+    auto exports = window ? fixups.read_exports() : std::vector<Pe32Export>{};
 
     protect_region(base, opt.SizeOfHeaders, PAGE_READONLY);
     for (const auto& section : layout.sections) {
         protect_region(base + section.header.VirtualAddress, section.size, section.protection);
     }
     const auto resources = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE];
-    return Pe32Image(std::move(memory), opt.SizeOfImage, opt.AddressOfEntryPoint,
-                     (layout.characteristics & IMAGE_FILE_DLL) != 0,
-                     {resources.VirtualAddress, resources.Size}, std::move(unresolved));
+    Pe32Image image(std::move(memory), opt.SizeOfImage, opt.AddressOfEntryPoint,
+                    (layout.characteristics & IMAGE_FILE_DLL) != 0,
+                    {resources.VirtualAddress, resources.Size}, std::move(unresolved));
+    image.preferred_base_ = opt.ImageBase;
+    image.exports_ = std::move(exports);
+    return image;
 }
 
 } // namespace pirates

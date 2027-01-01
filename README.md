@@ -1,59 +1,159 @@
-# Sid Meier’s Pirates! PC Compatibility Launcher
+# SidMeiersPirates--QilinRecomp
 
-A C++23 launcher for the original 32-bit Windows release of Sid Meier’s Pirates! (2004). It starts a copy you supply and provides display settings, Vulkan translation through DXVK, and optional AMD FidelityFX Super Resolution through Magpie.
+A static recompilation of **Sid Meier's Pirates!** (Firaxis Games, Windows, 2004): the game's own 32-bit program, translated into C++23 and compiled for your computer, with Windows, Direct3D 9 and the Miles sound library replaced by native code and a Vulkan 1.3 renderer. There is no emulator, interpreter or JIT in it.
 
-## Native runtime work
+It has the same requirements and scope as its sister projects, down to the same settings menu and launcher: [GBTGhoulies--QilinRecomp](https://github.com/Qilin1066/GBTGhoulies--QilinRecomp), [SimsponsRoadRage--QilinRecomp](https://github.com/Qilin1066/SimsponsRoadRage--QilinRecomp), [ToyCommander--QilinRecomp](https://github.com/Qilin1066/ToyCommander--QilinRecomp) (whose launcher the downloads share) and the other QilinRecomp projects.
 
-The 64-bit C++23 and Vulkan 1.3 build currently provides GPU smoke tests for headless readback and Windows presentation, plus a synthetic x86-to-x64 parity fixture. See the [native runtime scope and build instructions](native/README.md).
+> **No game data is included, and none ever will be.** You need your own copy of the game. The game's code is made from it on your own computer and is never distributed. `.gitignore` and a check in CI keep game files and generated code out of the repository.
 
-## Download
+**Version 0.1.0 is being prepared and has not been released.** What works and what hasn't been seen yet is under [Status](#status).
 
-Open a successful run of the [Windows launcher workflow](https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/actions/workflows/windows-launcher.yml) for `main` and download **PiratesLauncher-Windows-x86** under **Artifacts**. Extract the archive and run `PiratesLauncher.exe`.
+## Your copy of the game
 
-## Build
+One release is supported: **GOG's**, for Windows, installed. What counts is the SHA-256 of its `Pirates!.exe`:
 
-Use Visual Studio 2022 Build Tools with the Desktop development with C++ workload and a recent CMake. Build the launcher for Win32 so the Vulkan check uses the same 32-bit driver as the game. CMake uses installed Vulkan headers when available and fetches a pinned Khronos revision otherwise.
+| Release | `Pirates!.exe`, SHA-256 | This port |
+|---|---|---|
+| GOG | `6e88b90e4e2e30248d9e4de747b521cc03822b7ffeb214fd272b8ad1817447c9` | supported |
+| Steam, the original disc (any language, patched or not), the Xbox, PSP, Wii and phone versions | other programs | refused |
 
-    cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
-    cmake --build build --config Release
+Every other `Pirates!.exe` is refused with its name and the reason, before anything is built, and so is a GOG one that has been changed: the translated code and every address the runtime uses are this one program's.
 
-Run build\Release\PiratesLauncher.exe. The recommended hosts are Windows 10 and 11.
+Choose the folder the game is installed in, or the `Pirates!.exe` in it. The folder holds `Pirates!.exe`, `binkw32.dll` and the folders `Assets` and `miles`. It is only read: saves, settings and everything else go to a folder of this port's own. An installer (`setup_*.exe`) has to be installed first; on a computer without Windows, copy the installed folder from a PC.
 
-## Select your copy
+## Playing
 
-- **Steam or GOG.** Choose **Find installed game** to locate app 3920 across registered Steam libraries, or a GOG copy (registered by GOG's installer or GOG Galaxy, or in their default folders); the launcher also looks at its first start. You can also choose the game’s folder, its executable, or the Steam library root. Keep the Steam client available if your game needs it. [Steam app configuration](https://steamdb.info/app/3920/config/).
-- **GOG or an installed PC disc copy.** Paste, browse to, or drop the folder containing Pirates!.exe or the executable itself. A quoted path on the command line also preselects the source.
-- **PC release media.** Choose an ISO or ZIP and select **Open ISO or ZIP**. Windows mounts the ISO or opens the ZIP. Install from the mounted disc or extract the archive and use the installer it contains, then select the installed game folder. [Windows ISO mounting](https://devblogs.microsoft.com/scripting/use-powershell-to-work-with-windows-explorer/).
+### Downloads
 
-Select **Play Pirates!**. F1 opens the separate launcher settings window while the game launched by this launcher has focus. **Return to game** restores the game window. Display and Vulkan changes apply after the game exits and is launched again.
+Each release will have a download for each system on the [Releases page](https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/releases):
 
-## Display
+| System | Download | Then |
+|---|---|---|
+| Windows 10 (1803 or later) or 11, x64 | `SidMeiersPirates--QilinRecomp-<version>-windows-x64.zip` | unzip it, double-click **Play Pirates.exe** |
+| Linux x86-64 (glibc 2.35 or later), Steam Deck | `SidMeiersPirates--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack it, double-click **Play Pirates** |
+| Linux ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS, Trixie or later) | `SidMeiersPirates--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
+| macOS 14.5 or later, Apple silicon or Intel | `SidMeiersPirates--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
+| iPad and iPhone (iOS 16 or later) | from the Mac app | **Play on iPad** in its launcher; needs Xcode ([how](docs/platforms.md#the-ipad-and-iphone-from-the-mac)) |
+| Android 13 or later, ARM64 | `SidMeiersPirates--QilinRecomp-<version>-android.apk` | install it, choose the game's folder copied to the device, then **Play** |
 
-The preset list offers the nearest monitor’s reported native resolution, the current desktop mode when it differs, 4:3 options, and other reported modes. Enter both dimensions for a custom size. Select **Windowed** or **Fullscreen** and choose **Save display settings**. You can use **Browse** to point to a different Config.ini. The launcher edits the game’s display keys and preserves other settings. Some widescreen sizes can stretch or clip the game’s interface. [GOG support](https://support.gog.com/hc/en-us/articles/213530669-Sid-Meier-s-Pirates), [widescreen behavior](https://www.wsgf.org/dr/sid-meiers-pirates-2004).
+Everywhere a graphics driver with **Vulkan 1.3** is needed (on Macs, iPads and iPhones MoltenVK, which the download brings).
 
-## Vulkan 1.3
+The launcher asks for the game's folder, says at once if it is another release, and builds the game: a few minutes on a desktop PC, longer on a Raspberry Pi or a phone. After that, **Play** starts it. An update compiles only what changed. Windows, Linux and Android bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. The build needs about 2 GB of free disk space.
 
-Download [DXVK 2.6.2](https://github.com/doitsujin/dxvk/releases/tag/v2.6.2), extract it, and select its x32\d3d9.dll. Choose **Install DXVK** to enable Vulkan for that installed copy. This copies the selected DLL beside Pirates!.exe and preserves any pre-existing wrapper. The game folder must be writable and on a volume that supports named file streams, such as NTFS. Keep the original DLL from the package for **Remove DXVK**, which checks the launcher’s ownership marker and verifies the DLL against the selected source before removal. The launcher checks for a 32-bit Vulkan 1.3 GPU. DXVK also has driver feature requirements. [DXVK on Windows](https://github.com/doitsujin/dxvk/wiki/Windows), [DXVK driver support](https://github.com/doitsujin/dxvk/wiki/Driver-support).
+Without the window: `"Play Pirates" --setup <the game's folder>` builds it from a terminal. Each download's `README.txt` has the details, and [`docs/platforms.md`](docs/platforms.md) describes how the downloads are made.
 
-## Vulkan graphics options
+### Controls
 
-Open **F1 → Graphics options** to set vertical sync, the frame-rate limit, anisotropic filtering, swapchain MSAA, or an FPS overlay. The options apply at the next game launch through DXVK. **Restore defaults** clears the launcher's overrides and leaves DXVK's own configuration in effect. [DXVK options](https://github.com/doitsujin/dxvk/blob/v2.6.2/dxvk.conf).
+The keyboard and the mouse play as in the original, with the keys of its own `KeyMap.ini`: the number pad above all, with Num Lock on or off. The original knows no controller; here one presses those keys and moves the pointer:
 
-## Ultrawide
+| Controller | Presses |
+|---|---|
+| Left stick, D-pad | keypad 8, 2, 4, 6: steering, sails, walking |
+| Right stick; right and left trigger | the mouse pointer; its left and right button |
+| A, B | keypad 5 and F; Escape |
+| X, Y, left and right shoulder | keypad 7, 9, 1, 3 |
+| Start, Back | Return, Tab |
+| Left and right stick pressed | left Shift, V |
 
-Choose your monitor's native mode or one of the explicit ultrawide presets and save the display settings. Original Pirates! menus and HUD have a 4:3 layout, and some widescreen settings can stretch or clip them. Use a 4:3 window with aspect-preserving scaling in Magpie for the original layout on an ultrawide monitor. [Widescreen behavior](https://www.wsgf.org/dr/sid-meiers-pirates-2004).
+On a phone or tablet without a controller, one is drawn on the screen. What each button does in each part of the game is in [`docs/controls.md`](docs/controls.md).
 
-## Linux with Wine or Proton
+| Key | Does |
+|---|---|
+| F1, or Back and Start together | opens and closes the settings menu; the game stands still under it |
+| F3 | the frame times |
+| F11, Alt+Enter | full screen |
+| F12 | a screenshot, in `screenshots` in the data folder |
 
-For a standalone PC installation under Wine, copy the built Windows launcher to Linux and use the same Wine prefix you used to install the game. The helper accepts the installed game folder or executable and the built Windows launcher.
+With Shift, F1, F3, F9, F11 and F12 reach the game (Shift+F11 is its Quest Log).
 
-    WINEPREFIX="$HOME/.wine-pirates" sh linux/run-pirates.sh \
-        "/path/to/Pirates!/Pirates!.exe" "/path/to/PiratesLauncher.exe"
+### Settings
 
-Configure the Wine prefix for DXVK to use Vulkan and the launcher graphics options. Use a DXVK build appropriate for your 32-bit Vulkan driver. For the Steam edition, use Steam's compatibility settings to select Proton, which manages its own DXVK and prefix. [DXVK setup for Wine](https://github.com/doitsujin/dxvk/tree/v2.6.2), [Valve Proton](https://github.com/ValveSoftware/Proton).
+All in the F1 menu, in English, German, French, Spanish or Italian, and kept in `pirates.ini`. Everything is at the original's values until you change it, and **Compare with the original picture** shows the difference.
 
-## AMD FSR
+- **Display:** full screen or a window; 4:3, 16:10, 16:9, 21:9, 32:9 or the window's own shape, with the cameras seeing more at the sides; where the HUD goes on a wide picture; the resolution the game is drawn at; anisotropic filtering; SMAA, AMD FSR 1 and FSR 3 with frame generation; scanlines; vsync, low latency and the frame rate; texture packs.
+- **Controls:** other keys for each control, rumble, dead zone, sensitivity and pointer speed, the controls on a touch screen.
+- **Game:** the volume and balance, mono, a night mode, muting and pausing by itself.
 
-Extract a [Magpie release](https://github.com/Blinue/Magpie/releases/latest), select Magpie.exe, and choose **Open Magpie**. Use a game profile with the **FSR** scaling mode or select it in Magpie’s default profile. Save the game in windowed mode at a resolution below the target display resolution, launch, then use Magpie’s configured scaling shortcut. In Magpie 0.13, Alt+Shift+Q toggles windowed scaling and Alt+Shift+A toggles fullscreen scaling. Magpie performs spatial FSR on the game window, including the interface. [Magpie documentation](https://github.com/Blinue/Magpie).
+In sailing, the duel, the battles on land and walking in a town the game makes about 32 steps a second with every setting, because its work there goes by frames. With a higher frame rate chosen, the port draws pictures between those steps ([`docs/timing.md`](docs/timing.md)).
 
-Game files, installer archives, third-party executables, and build output are kept local.
+### Saves
+
+Saves and settings are kept apart from the game and from the download, and an update doesn't touch them:
+
+| System | The data folder |
+|---|---|
+| Windows | `%LOCALAPPDATA%\qilin\pirates` |
+| Linux | `~/.local/share/qilin/pirates` (or under `$XDG_DATA_HOME`) |
+| macOS | `~/Library/Application Support/qilin/pirates` |
+| iPad, iPhone | `qilin/pirates` in the app's folder in the Files app |
+| Android | the app's own storage; **Back up saves and settings** in the app writes them to a `.zip` |
+
+`documents` in it is what the game sees as your Documents folder, with its saves in `My Games`. At sea, Shift+S saves and Shift+L loads that save. The port keeps backups (`save-backups`); the launcher's **More** page copies all saves to one file, takes them in again, and brings in the saves of the original game on this computer. These are copied, never moved or changed.
+
+## Status
+
+| Part | State |
+|---|---|
+| The recompiler | all 10,898 functions of `Pirates!.exe` and 645 of `binkw32.dll` that the game can reach on this port's processor are translated; 85 for other processors are left out, each with its reason; no byte of code unaccounted for ([`docs/code-analysis.md`](docs/code-analysis.md)) |
+| Against the original's code | no mismatch in the differential test's trials, which ran 909,490 of the program's 909,496 translated instructions and all 60,860 of the video library's, each in three trials or more; the other six can never run ([`docs/code-analysis.md`](docs/code-analysis.md)) |
+| The game | seen in pictures, started from a script: the films and the main menu, sailing, the map, a town's pages, the governor's house, the tavern, the battles at sea and on land, the duel, the dance and sneaking into a town ([`docs/graphics.md`](docs/graphics.md)) |
+| Not seen yet | a whole career played by hand; the films' own subtitles |
+| Windows x64 download | tried from the zip on Windows 11, with the launcher's command line: it takes the game's folder, builds the game and runs it to the main menu. Not tried: the launcher's window, and other PCs |
+| Linux, Raspberry Pi, macOS, iPad, Android downloads | the same source and packaging as the sister projects'; not yet tried with this game |
+
+What the runtime doesn't provide stops the game with a message that names it, in the log as well (`work/run.log` and `work/run-errors.log` in the download). Please send both with a report.
+
+## Building from the source
+
+On Windows with Visual Studio 2022 (17.10 or later) and its "Desktop development with C++", double-click **`Play Pirates.bat`** in a clone: it builds the game from your copy and starts it. **`Update Pirates.bat`** gets the latest code first. On Linux and macOS:
+
+```sh
+sh tools/build-pirates.sh "<the game's folder>" --play
+```
+
+The project is **C++23** and needs CMake 3.25 and one of GCC 14, Clang 19, Xcode 16 or Visual Studio 2022 17.10. CMake uses an installed SDL3 (3.4 or later), or else downloads SDL 3.4.20, checks its SHA-256 and builds it in. The Vulkan C++ headers and 7-Zip's LZMA decoder (for the launcher) are downloaded too, pinned. On Linux, SDL needs these packages (Debian, Ubuntu, Raspberry Pi OS):
+
+```sh
+sudo apt install libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+    libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev \
+    libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev
+```
+
+Step by step, and for the tests, none of which needs the game:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPIRATES_NATIVE=OFF
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+build/qilin lift "<the game's folder>" --out gen        # never commit gen/
+cmake -B build -DQILIN_GEN_DIR=$PWD/gen && cmake --build build --target qilin_run
+build/qilin_run "<the game's folder>"
+```
+
+CI builds and tests it with warnings as errors on Linux x64 (GCC 14, Clang 19), Linux ARM64 (GCC 14), macOS (Apple silicon and Intel) and Windows x64 (MSVC), and makes every download. No game data is there, so CI runs everything but the game itself.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `recomp/src/` | the recompiler, `qilin`; `game.hpp` and `game_addresses.hpp` hold all that is known of this one program |
+| `recomp/runtime/` | the runtime: `host/` (Windows, the C runtime, Miles, threads), `gfx/` (Direct3D 9, Vulkan, the presenter), `audio/`, `platform/` (SDL3), `ui/` (the settings menu) |
+| `recomp/tests/` | the recompiler's tests; the runtime's are beside their parts |
+| `tools/player-kit/` | the downloads and the launcher |
+| `tools/check/`, `tools/difftest/` | the decoder's and the x87's checks, and the differential test against the original |
+| `docs/` | [the recompiler and runtime](docs/recompiler-core.md), [the program's code](docs/code-analysis.md), [graphics](docs/graphics.md), [time](docs/timing.md), [controls](docs/controls.md), [the downloads](docs/platforms.md) |
+| `third_party/` | vendored code with its own licences ([list](third_party/README.md)) |
+| `src/`, `linux/` | the older [compatibility launcher](docs/compatibility-launcher.md), a separate tool: it starts the original program and isn't the recompiled game |
+| `native/`, `tests/` | the earlier x64 foundation and its tests, a development reference ([README](native/README.md)); not in any download |
+
+## Versions and changes
+
+Releases are numbered `vX.Y.Z` and recorded in [`CHANGELOG.md`](CHANGELOG.md). The number lives in one place, `project(... VERSION ...)` in `CMakeLists.txt`.
+
+## Licence
+
+All rights reserved. No licence is granted for this project's own code or documentation: nobody may use, copy, change or distribute it without the owner's explicit written permission. Vendored code in `third_party/` keeps its own licences, and SDL3 its zlib licence.
+
+The game itself belongs to its owners and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
+
+This is an unofficial fan project. It is not affiliated with, authorised or endorsed by Firaxis Games, Take-Two Interactive, 2K, Atari or GOG. Sid Meier's Pirates! and the other names here are trademarks of their owners, used only to say which game and systems this project works with.

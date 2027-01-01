@@ -319,6 +319,67 @@ def check_shared_tail_cfg(tool, path):
     assert cfg["unclaimed_text_ranges"] == [{"rva": SHARED_TAIL_TRAP, "end_rva": SHARED_TAIL_TRAP + 2}], cfg
 
 
+def analyze_code(tool, path, pieces, data=b""):
+    """Author .text from RVA-addressed pieces over INT3 padding, with optional data words at TABLE_RVA."""
+    make_cfg_fixture(path)
+    image = bytearray(path.read_bytes())
+    nt, = struct.unpack_from("<I", image, 0x3C)
+    struct.pack_into("<II", image, nt + 24 + 96, 0, 0)
+    image[TEXT_RAW:TEXT_RAW + 0x200] = b"\xcc" * 0x200
+    image[RELOC_RAW:RELOC_RAW + 0x200] = data.ljust(0x200, b"\0")
+    section = nt + 24 + 224
+    for index in range(struct.unpack_from("<H", image, nt + 6)[0]):
+        if image[section + 40 * index:section + 40 * index + 6] == b".reloc":
+            image[section + 40 * index:section + 40 * index + 8] = b".rdata\0\0"
+    for rva, code in pieces.items():
+        raw = TEXT_RAW + rva - TEXT_RVA
+        image[raw:raw + len(code)] = code
+    path.write_bytes(image)
+    return analyze(tool, path)
+
+
+def words(*rvas):
+    return struct.pack(f"<{len(rvas)}I", *(IMAGE_BASE + rva for rva in rvas))
+
+
+def check_scheduled_tables(tool, path):
+    cases = [ENTRY + 0x40, ENTRY + 0x48]
+    default, table, selectors = ENTRY + 0x50, ENTRY + 0x60, ENTRY + 0x70
+    pieces = {cases[0]: b"\x31\xc0\xc3", cases[1]: b"\x31\xc9\xc3", default: b"\xc3", table: words(*cases)}
+
+    # CMP EAX,3 / PUSH ESI / JA default / MOVZX ECX,byte [EAX+selectors] / PUSH EDI / JMP [ECX*4+table]
+    pieces[ENTRY] = (b"\x83\xf8\x03\x56\x77" + bytes([default - ENTRY - 6]) + b"\x0f\xb6\x88" + words(selectors) +
+                     b"\x57\xff\x24\x8d" + words(table))
+    pieces[selectors] = bytes([0, 1, 0, 1])
+    cfg = analyze_code(tool, path, pieces)
+    assert cfg["jump_tables"] == [{"site_rva": ENTRY + 14, "table_rva": table, "targets": cases,
+                                   "byte_table": {"rva": selectors, "size": 4}}], cfg["jump_tables"]
+    assert cfg["unresolved_indirect"] == [], cfg["unresolved_indirect"]
+
+    # An instruction that changes the flags between CMP and JA leaves only the inferred bound.
+    pieces[ENTRY] = b"\x83\xf8\x01\x46\x77" + bytes([default - ENTRY - 6]) + b"\xff\x24\x85" + words(table)
+    del pieces[selectors]
+    cfg = analyze_code(tool, path, pieces)
+    assert cfg["jump_tables"] == [{"site_rva": ENTRY + 6, "table_rva": table, "targets": cases,
+                                   "inferred": True}], cfg["jump_tables"]
+
+    pieces[ENTRY] = b"\x83\xe0\x01\xff\x24\x85" + words(table)  # AND EAX,1 bounds the selector.
+    cfg = analyze_code(tool, path, pieces)
+    assert cfg["jump_tables"] == [{"site_rva": ENTRY + 3, "table_rva": table, "targets": cases}], cfg["jump_tables"]
+
+
+def check_pointer_roots(tool, path):
+    virtual, callback, nested, junk = (ENTRY + offset for offset in (0x40, 0x50, 0x60, 0x80))
+    pieces = {ENTRY: b"\x68" + words(callback) + b"\x58\x31\xc0\xc3",
+              virtual: b"\x8b\x01\xff\x60\x04",  # MOV EAX,[ECX] / JMP [EAX+4]
+              callback: b"\xb8" + words(nested) + b"\xc3", nested: b"\xc2\x04\x00",
+              junk: b"\x31\xc0\xf4\xc3"}  # HLT marks data rather than user code.
+    cfg = analyze_code(tool, path, pieces, words(virtual, ENTRY + 6, junk, callback + 1))
+    origins = {function["rva"]: function["origins"] for function in cfg["functions"]}
+    assert origins == {ENTRY: ["entry"], virtual: ["data_pointer"], callback: ["code_pointer"],
+                       nested: ["code_pointer"]}, {hex(rva): origin for rva, origin in origins.items()}
+
+
 def main():
     tool = Path(sys.argv[1]).resolve()
     if len(sys.argv) > 2:
@@ -329,6 +390,8 @@ def main():
         check_relative_cfg(tool, Path(folder) / "relative-table.exe")
         check_bad_relative_tables(tool, Path(folder) / "bad-relative-table.exe")
         check_shared_tail_cfg(tool, Path(folder) / "shared-tail.exe")
+        check_scheduled_tables(tool, Path(folder) / "scheduled-table.exe")
+        check_pointer_roots(tool, Path(folder) / "pointer-roots.exe")
 
 
 if __name__ == "__main__":

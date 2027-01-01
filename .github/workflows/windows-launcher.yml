@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+# The earlier tools: the 32-bit compatibility launcher (src/), which starts the
+# original program, and the x64 foundation with its own tests (native/). The
+# recompiled game's own checks and downloads are ci.yml and player-kit*.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-2022
@@ -19,7 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Configure Win32
-        run: cmake -S . -B build -G 'Visual Studio 17 2022' -A Win32
+        run: cmake -S . -B build -G 'Visual Studio 17 2022' -A Win32 -DPIRATES_COMPATIBILITY_LAUNCHER=ON
 
       - name: Build Release
         run: cmake --build build --config Release --parallel
@@ -36,7 +43,7 @@ jobs:
 
   native:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -46,10 +53,10 @@ jobs:
         run: |
           cmake --preset windows-x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build --preset windows-x64 --parallel 2
+          cmake --build --preset windows-x64 --target pirates_native --parallel 2
 
       - name: Test the Windows x64 runtime and launcher
-        run: ctest --preset windows-x64
+        run: ctest --test-dir out/native-x64/native -C Release --no-tests=error --output-on-failure
 
       - name: Compare the x86 and x64 parity fixtures
         run: |
@@ -129,7 +136,7 @@ jobs:
 
   linux-x64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -138,12 +145,14 @@ jobs:
       - name: Install Ninja and the software Vulkan driver
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y g++-14 ninja-build libvulkan1 mesa-vulkan-drivers
 
       - name: Build Linux x64 targets
         run: |
-          cmake --preset linux-x64 -DPIRATES_ENABLE_GPU_TEST=ON
-          cmake --build --preset linux-x64 --parallel 2
+          # (SDL, which native/ doesn't use, without X11's and Wayland's headers.)
+          cmake --preset linux-x64 -DPIRATES_ENABLE_GPU_TEST=ON -DSDL_UNIX_CONSOLE_BUILD=ON \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+          cmake --build --preset linux-x64 --target pirates_native --parallel "$(nproc)"
 
       - name: Test the Linux x64 build and offscreen Vulkan capture
-        run: ctest --preset linux-x64 -E '^pirates-(vulkan-smoke|legacy-shader-gpu)$'
+        run: ctest --test-dir out/linux-x64/native --no-tests=error --output-on-failure -E '^pirates-(vulkan-smoke|legacy-shader-gpu)$'

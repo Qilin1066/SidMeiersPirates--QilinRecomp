@@ -1,0 +1,106 @@
+// What the settings menu needs the game for, in one place: the host gives a
+// function for each thing it can do, as it learns to. Until then the menu
+// shows the setting greyed out, with a word that the game isn't connected to
+// it: nothing here seems to work that doesn't.
+//
+// The host fills in a GameHooks before it makes the menu, and calls
+// apply_settings from the menu's `apply` (and once at the start, and when the
+// window's size or screen changes). Everything runs on the game's thread,
+// between two frames. What needs no game (the window, scaling, SMAA, FSR 1,
+// the CRT look, the colours, vsync, the sound) goes by picture_of and the
+// platform's own classes.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+#include "gfx.hpp"
+#include "settings.hpp"
+
+namespace qilin::ui {
+
+struct GameHooks {
+    // The size of the game's picture at 1x, as the game has chosen it (its own options' resolution).
+    uint32_t width = 640, height = 480;
+
+    // The picture's shape, width over height: the cameras see as much more at the sides (4:3: the original).
+    std::function<void(float aspect)> aspect;
+    // The render resolution in multiples of width and height. What the card refuses goes to Presenter::refuse_scale.
+    std::function<void(uint32_t x, uint32_t y)> resolution;
+    // The HUD on a picture wider than 4:3.
+    std::function<void(platform::Settings::Hud)> hud;
+    // The HUD's corners moved: inset_x and inset_y percent of the picture from its edges; not custom: where the game puts them.
+    std::function<void(bool custom, uint32_t inset_x, uint32_t inset_y)> hud_placement;
+    // Pictures a second, the game's own speed unchanged: 0 as the game paces itself, below 0 as many as can be.
+    std::function<void(float rate)> frame_rate;
+    bool eased_rate = false, eased_size = false;  // lowered for a slow graphics card (card_ease.hpp): the menu says so
+    // The samplers' anisotropy, 1 (the game's own) to 16.
+    std::function<void(uint32_t most)> anisotropy;
+    // The 3D scene drawn for FSR 3 (Presenter::scene and end_scene): its size, jitter, depth and the camera's motion.
+    std::function<void(platform::Settings::Fsr3)> scene;
+    // PNG files in the textures' place, and the textures drawn saved; and the folder read again.
+    std::function<void(bool use, bool save)> textures;
+    std::function<void()> reload_textures;
+    // F9: the next frames captured for a report.
+    std::function<void()> capture;
+    // The languages this copy of the game has (1 + their place in platform::kMenuLanguages). Two or more, and the menu
+    // offers them; the host reads Settings::language at the next start.
+    std::vector<uint32_t> languages;
+    // The game drives a controller's motors (the original knows none).
+    bool rumble = false;
+};
+
+// Settings that wait for the game are left as the original has them while it isn't connected.
+inline gfx::Picture picture_of(const platform::Settings& s, const GameHooks& hooks, float screen_aspect) {
+    gfx::Picture p;
+    p.scaling = gfx::Picture::Scaling(uint8_t(s.scaling));
+    p.smooth = s.smooth;
+    p.fsr = s.fsr;
+    p.sharpness = float(s.sharpness) / 100.0f;
+    p.smaa = s.smaa;
+    p.fsr3 = hooks.scene && s.fsr3 != platform::Settings::Fsr3::Off;
+    p.fsr3_ratio = platform::fsr3_ratio(s.fsr3);
+    p.fsr3_fg = p.fsr3 && s.fsr3_fg;
+    p.look = gfx::Picture::Look(uint8_t(s.look));
+    p.scanlines = float(s.scanlines) / 100.0f;
+    p.mask = float(s.mask) / 100.0f;
+    p.vsync = s.vsync;
+    p.low_latency = s.low_latency;
+    p.brightness = float(s.brightness) / 100.0f;
+    p.contrast = float(s.contrast) / 100.0f;
+    p.gamma = float(s.gamma) / 100.0f;
+    p.saturation = float(s.saturation) / 100.0f;
+    p.colour_aid = gfx::Picture::ColourAid(uint8_t(s.colour_aid));
+    const float own = float(std::max(hooks.width, 1u)) / float(std::max(hooks.height, 1u));
+    p.aspect = hooks.aspect ? std::clamp(platform::aspect_ratio(s, screen_aspect > 0 ? screen_aspect : own), 4.0f / 3.0f, 4.0f) : own;
+    return p;
+}
+
+// Everything connected told what the settings ask of it. `shown_lines`: how high the picture is in the window, in
+// pixels; `refresh`: the display's, in Hz (0: not known); `saving`: a phone saves its battery or has to cool down.
+inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, gfx::Presenter& presenter, float screen_aspect,
+                           uint32_t shown_lines, float refresh, bool saving = false) {
+    const gfx::Picture picture = picture_of(s, hooks, screen_aspect);
+    presenter.set_picture(picture);
+    if (hooks.aspect) hooks.aspect(picture.aspect);
+    if (hooks.resolution) {
+        uint32_t x = 1, y = 1;
+        platform::resolution_scale(s, picture.aspect, shown_lines, &x, &y, hooks.height);
+        hooks.resolution(x, y);
+    }
+    if (hooks.hud) hooks.hud(s.hud);
+    if (hooks.hud_placement) hooks.hud_placement(s.hud_placement == platform::Settings::HudPlacement::Custom, s.hud_inset_x, s.hud_inset_y);
+    if (hooks.frame_rate) {
+        using Rate = platform::Settings::FrameRate;
+        const Rate rate = saving ? platform::Settings::saving_rate(s.frame_rate, s.frame_rate_limit) : s.frame_rate;
+        hooks.frame_rate(rate == Rate::Original ? 0.0f : rate == Rate::Sixty ? 60.0f : rate == Rate::Limit ? float(s.frame_rate_limit)
+                         : rate == Rate::Display && refresh > 0 ? refresh : -1.0f);
+    }
+    if (hooks.anisotropy) hooks.anisotropy(std::min(s.anisotropy, presenter.max_anisotropy()));
+    if (hooks.scene) hooks.scene(s.fsr3);
+    if (hooks.textures) hooks.textures(s.texture_packs, s.dump_textures);
+}
+
+}  // namespace qilin::ui

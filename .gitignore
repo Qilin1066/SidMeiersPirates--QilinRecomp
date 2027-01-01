@@ -5,3 +5,9 @@
 /out/
 CMakeUserPresets.json
 __pycache__/
+/build-game/
+/analysis-out/
+/gen/
+/work/
+/recomp/gen/
+*.bin

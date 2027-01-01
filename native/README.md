@@ -117,7 +117,7 @@ Each frame slot has an image-acquire semaphore and a submission fence. A render-
 
 #### Cursor confinement lab check
 
-Use a linked presenter that supports `--host-cursor-clip` and a guest program that calls `ClipCursor`. The isolated D25 checkpoint listed in [the engineering status](../RECOMP_STATUS.md) provides this option. Run the presenter with `--vulkan --host-cursor-clip` and start the watcher with the linked program's process ID. Arrange the lab session so the presenter has foreground focus when the watcher begins sampling.
+Use a linked presenter that supports `--host-cursor-clip` and a guest program that calls `ClipCursor`. It was made for ticket D25 of [the backlog](../RECOMP_BACKLOG.md) and is not in the present tree. Run the presenter with `--vulkan --host-cursor-clip` and start the watcher with the linked program's process ID. Arrange the lab session so the presenter has foreground focus when the watcher begins sampling.
 
 ```powershell
 python -B tools/watch_cursor_confinement.py --pid $presenterProcessId --seconds 60 --require-negative --require-dpi-change

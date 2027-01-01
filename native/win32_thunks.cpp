@@ -86,7 +86,8 @@ enum class Api : std::uint32_t {
     GetCurrentDirectoryAnsi, LoadCursorAnsi, GetStockObject, RegisterClassExAnsi, AdjustWindowRectEx,
     RegisterSessionNotification, UnregisterSessionNotification, Rand71, Srand71, GetFileSize,
     CreateFileMappingAnsi, MapFileView, UnmapFileView, LoadCursorFromFileAnsi, GetCursor, SetCursor,
-    InterlockedDecrement, GetUserDefaultLangId, GetLocalTime, CoInitialize, CoUninitialize
+    InterlockedDecrement, GetUserDefaultLangId, GetLocalTime, CoInitialize, CoUninitialize,
+    RegOpenKeyAnsi, GetSystemTime, SetClassLongAnsi
 };
 
 struct Definition {
@@ -190,10 +191,13 @@ constexpr std::array definitions{
     Definition{"kernel32.dll", "GetLocalTime", 1, ERROR_NOACCESS},
     Definition{"ole32.dll", "CoInitialize", 1, static_cast<std::uint32_t>(E_INVALIDARG)},
     Definition{"ole32.dll", "CoUninitialize", 0, 0},
+    Definition{"advapi32.dll", "RegOpenKeyA", 3, ERROR_NOACCESS},
+    Definition{"kernel32.dll", "GetSystemTime", 1, ERROR_NOACCESS},
+    Definition{"user32.dll", "SetClassLongA", 3, 0},
 };
 constexpr auto first_mapping_api = static_cast<std::size_t>(Api::CreateFileMappingAnsi);
 constexpr auto end_mapping_api = static_cast<std::size_t>(Api::UnmapFileView) + 1;
-static_assert(definitions.size() == static_cast<std::size_t>(Api::CoUninitialize) + 1);
+static_assert(definitions.size() == static_cast<std::size_t>(Api::SetClassLongAnsi) + 1);
 
 bool is_mapping_api(std::size_t index) noexcept {
     return index >= first_mapping_api && index < end_mapping_api;
@@ -245,6 +249,7 @@ std::string_view trace_api(Api api) {
     case Api::QueryPerformanceFrequency: return "kernel32.dll!QueryPerformanceFrequency";
     case Api::GetSystemTimeAsFileTime: return "kernel32.dll!GetSystemTimeAsFileTime";
     case Api::GetLocalTime: return "kernel32.dll!GetLocalTime";
+    case Api::GetSystemTime: return "kernel32.dll!GetSystemTime";
     case Api::GetTickCount: return "kernel32.dll!GetTickCount";
     case Api::GetVersionExAnsi: return "kernel32.dll!GetVersionExA";
     case Api::SystemParametersInfoAnsi: return "user32.dll!SystemParametersInfoA";
@@ -292,7 +297,7 @@ std::optional<x86_abi::TraceOutput> trace_output(Api api, std::span<const std::u
     if (api == Api::GetSystemTimeAsFileTime && eax == 0) {
         return x86_abi::TraceOutput{args[0], sizeof(std::uint64_t)};
     }
-    if (api == Api::GetLocalTime && eax == 0) {
+    if ((api == Api::GetLocalTime || api == Api::GetSystemTime) && eax == 0) {
         return x86_abi::TraceOutput{args[0], sizeof(SYSTEMTIME)};
     }
     if (eax == TRUE) {
@@ -651,6 +656,10 @@ struct Object {
     std::uint64_t mapping_size{};
     bool file_read_only{};
     std::shared_ptr<SuspendedThreadStart> suspended_start{};
+    // Headless guest threads share one host thread, so their mutex ownership lives here.
+    std::uint32_t mutex_owner{};
+    std::uint32_t mutex_depth{};
+    bool mutex_abandoned{};
 };
 
 struct GuestTlsValue {
@@ -707,8 +716,14 @@ unsigned __stdcall run_guest_thread(void* context) noexcept {
 }
 
 struct CriticalSection {
+    // Cooperative guest threads share a host thread. Hosted workers each have their own.
+    struct Owner {
+        std::thread::id host;
+        std::uint32_t guest{};
+        bool operator==(const Owner&) const = default;
+    };
     std::condition_variable available;
-    std::thread::id owner;
+    Owner owner;
     std::uint32_t depth{};
     std::size_t waiters{};
 };
@@ -786,17 +801,23 @@ std::span<std::byte> X86Memory::write(std::uint32_t address, std::size_t size) c
     return region.bytes.subspan(offset, size);
 }
 
-std::string_view X86Memory::string(std::uint32_t address) const {
-    const X86FaultAccess access{X86MemoryAccess::string, address, 1};
-    const auto& region = region_at(access);
+static std::string_view terminated_text(const X86MemoryRegion& region, std::uint32_t address, std::size_t maximum) {
     const auto bytes = region.bytes.subspan(address - region.address);
     const auto* first = reinterpret_cast<const char*>(bytes.data());
-    const auto limit = std::min(bytes.size(), max_ansi_string);
+    const auto limit = std::min(bytes.size(), maximum);
     const auto* last = static_cast<const char*>(std::memchr(first, 0, limit));
     if (!last) {
-        throw X86MemoryFault("Unterminated or oversized guest ANSI string", {access.operation, address, limit});
+        throw X86MemoryFault("Unterminated or oversized guest ANSI string", {X86MemoryAccess::string, address, limit});
     }
     return {first, static_cast<std::size_t>(last - first)};
+}
+
+std::string_view X86Memory::string(std::uint32_t address) const {
+    return terminated_text(region_at({X86MemoryAccess::string, address, 1}), address, max_ansi_string);
+}
+
+std::string_view X86Memory::text(std::uint32_t address) const {
+    return terminated_text(region_at({X86MemoryAccess::string, address, 1}), address, SIZE_MAX);
 }
 
 std::wstring X86Memory::wide_string(std::uint32_t address) const {
@@ -840,6 +861,12 @@ public:
     bool post_host_window_message(std::uint32_t guest_window, const HostWindowMessage& message);
     bool owns_live_top_level_window(std::uint32_t guest_window);
     void post_primary_host_window_message(const HostWindowMessage& message);
+    std::optional<PrimaryWindow> primary_window();
+    bool thread_message_pending();
+    void post_translated_message(const X86WindowMessage& message);
+    std::optional<bool> exchange_window_visibility(std::uint32_t guest_window, bool visible);
+    bool has_live_window();
+    std::optional<WindowDispatch> plan_window_dispatch(std::uint32_t message_address, const X86Memory& memory);
 
     Win32Trace* trace() const noexcept { return trace_; }
 
@@ -891,12 +918,47 @@ public:
         main_module_ = MainModule{guest_base, std::move(basename), std::move(launch_path)};
     }
 
+    void add_guest_module(std::uint32_t guest_base, std::wstring basename) {
+        if (!main_module_ || !guest_base || basename.empty() || find_guest_module(basename)) {
+            throw std::invalid_argument("A guest DLL requires a main module, a base and a unique basename");
+        }
+        guest_modules_.emplace_back(std::move(basename), guest_base);
+    }
+
+    // As in Windows, a name without an extension refers to a DLL.
+    std::uint32_t find_guest_module(std::wstring name) const {
+        if (name.find(L'.') == std::wstring::npos) { name += L".dll"; }
+        const auto found = std::ranges::find_if(guest_modules_, [&](const auto& entry) {
+            return equal_ordinal(entry.first, name);
+        });
+        return found == guest_modules_.end() ? 0 : found->second;
+    }
+
     void configure_wait_timeout_reporter(WaitTimeoutReporter reporter) {
         wait_timeout_reporter_ = std::move(reporter);
     }
     void configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers);
     void shutdown_guest_threads() noexcept;
     std::uint32_t next_guest_thread_context_id();
+    CooperativeWaitPoll poll_cooperative_wait(std::span<const std::uint32_t> handles, bool wait_all);
+    bool critical_section_would_block(std::uint32_t address);
+    std::uint32_t create_thread_handle(std::shared_ptr<Object>& completion);
+    bool is_thread_handle(const std::shared_ptr<Object>& completion, std::uint32_t token);
+    void complete_thread(Object* completion, std::uint32_t guest_id);
+
+    std::string guest_current_directory() {
+        const std::lock_guard paths_lock(paths_);
+        const auto path = L"C:\\" + current_directory_;
+        std::string text(static_cast<std::size_t>(WideCharToMultiByte(
+                             CP_ACP, 0, path.data(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr)), '\0');
+        WideCharToMultiByte(CP_ACP, 0, path.data(), static_cast<int>(path.size()), text.data(),
+                            static_cast<int>(text.size()), nullptr, nullptr);
+        return text;
+    }
+
+    std::uint32_t current_guest_thread_id() const noexcept {
+        return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
+    }
 
     std::optional<Win32ThunkDescription> describe_extension(std::uint32_t address) const noexcept {
         if (thread_executor_) {
@@ -920,7 +982,7 @@ public:
                 return heap_description;
             }
         }
-        return d3d9_ ? d3d9_->describe(address) : std::nullopt;
+        return d3d9_ ? d3d9_->describe_thunk(address) : std::nullopt;
     }
 
     bool invoke_extension(X86ThreadState& thread, const X86Memory& memory, bool* unimplemented) {
@@ -955,6 +1017,9 @@ public:
                 try {
                     if (!args[0] || equal_ordinal(widen(memory.string(args[0])), main_module_->basename)) {
                         return main_module_->base;
+                    }
+                    if (const auto base = find_guest_module(widen(memory.string(args[0])))) {
+                        return base;
                     }
                     thread.last_error = ERROR_MOD_NOT_FOUND;
                 } catch (const X86MemoryFault& fault) {
@@ -996,6 +1061,9 @@ private:
     std::uint32_t find_next(std::uint32_t token, std::uint32_t output, const X86Memory& memory);
     std::uint32_t create_waitable(Api api, std::span<const std::uint32_t> args, X86ThreadState& thread,
                                   const X86Memory& memory);
+    DWORD poll_headless_wait(std::span<const std::shared_ptr<Object>> objects, std::span<const HANDLE> handles,
+                             bool wait_all);
+    DWORD wait_for_handles(std::span<const std::uint32_t> tokens, bool wait_all, DWORD milliseconds);
     void report_wait_timeout(DWORD status, const WaitTimeout& timeout) const noexcept;
     std::uint32_t wait_for_multiple(std::span<const std::uint32_t> args, const X86Memory& memory);
     std::uint32_t create_guest_thread(std::span<const std::uint32_t> args, const X86Memory& memory);
@@ -1032,6 +1100,7 @@ private:
         std::wstring launch_path;
     };
     std::optional<MainModule> main_module_;
+    std::vector<std::pair<std::wstring, std::uint32_t>> guest_modules_;
     std::shared_ptr<const GuestThreadExecutor> thread_executor_;
     std::stop_source thread_stop_{std::nostopstate};
     std::vector<std::shared_ptr<Object>> active_threads_;
@@ -1062,6 +1131,13 @@ private:
     std::unordered_map<std::uint32_t, DirectorySearch> file_searches_;
     std::unordered_map<std::wstring, std::weak_ptr<Object>> named_waitables_;
     std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSection>> critical_sections_;
+    bool cursor_issued(std::uint32_t token) const {
+        const auto ordinal = std::ranges::find(stock_cursors, token - stock_cursor_token_base);
+        return !token || (token >= first_file_cursor && token < next_file_cursor_) ||
+               (ordinal != stock_cursors.end() &&
+                issued_stock_cursors_[static_cast<std::size_t>(ordinal - stock_cursors.begin())]);
+    }
+
     struct WindowClass {
         std::uint32_t instance;
         std::uint16_t atom;
@@ -1080,6 +1156,9 @@ private:
         bool destroying = false;
         std::uint32_t session_registrations{};
         bool all_sessions{};
+        std::uint32_t procedure{};
+        bool visible{};
+        std::uint16_t class_atom{};
     };
     std::unordered_map<std::uint32_t, Window> windows_;
     std::uint32_t primary_window_{};
@@ -1454,12 +1533,17 @@ std::uint32_t Win32Thunks::Impl::create_waitable(Api api, std::span<const std::u
         handle = CreateSemaphoreW(security, std::bit_cast<LONG>(args[1]), std::bit_cast<LONG>(args[2]), nullptr);
         break;
     case HandleType::mutex:
-        handle = CreateMutexW(security, args[1] != 0, nullptr);
+        handle = headless_diagnostics_ ? CreateEventW(security, FALSE, args[1] == 0, nullptr) :
+                                         CreateMutexW(security, args[1] != 0, nullptr);
         break;
     default:
         throw std::logic_error("Unsupported native waitable type");
     }
     auto waitable = std::make_shared<Object>(Object{type, checked_handle(handle)});
+    if (headless_diagnostics_ && type == HandleType::mutex && args[1]) {
+        waitable->mutex_owner = current_guest_thread_id();
+        waitable->mutex_depth = 1;
+    }
     if (!name.empty()) {
         named_waitables_.emplace(name, waitable);
     }
@@ -1487,18 +1571,30 @@ std::uint32_t Win32Thunks::Impl::wait_for_multiple(std::span<const std::uint32_t
     }
     const auto input = memory.read(args[1], count * sizeof(std::uint32_t));
     std::array<std::uint32_t, MAXIMUM_WAIT_OBJECTS> tokens{};
+    for (std::size_t index = 0; index < count; ++index) {
+        tokens[index] = read32(input, index * sizeof(std::uint32_t));
+    }
+    const auto wait_all = args[2] != 0;
+    const auto selected = std::span(tokens).first(count);
+    const auto status = wait_for_handles(selected, wait_all, headless_diagnostics_ ? 0 : args[3]);
+    report_wait_timeout(status, {selected, args[3], wait_all});
+    return status;
+}
+
+DWORD Win32Thunks::Impl::wait_for_handles(std::span<const std::uint32_t> tokens, bool wait_all,
+                                         DWORD milliseconds) {
     std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles{};
     std::array<std::shared_ptr<Object>, MAXIMUM_WAIT_OBJECTS> objects;
     std::array<NativeHandle, MAXIMUM_WAIT_OBJECTS> aliases;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto token = read32(input, index * sizeof(std::uint32_t));
-        const auto previous_tokens = std::span(tokens).first(index);
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+        const auto token = tokens[index];
+        const auto previous_tokens = tokens.first(index);
         if (std::ranges::find(previous_tokens, token) != previous_tokens.end()) {
             api_error(ERROR_INVALID_PARAMETER);
         }
-        tokens[index] = token;
         objects[index] = object(token);
-        if (objects[index]->type == HandleType::file || objects[index]->type == HandleType::file_mapping) {
+        const auto type = objects[index]->type;
+        if (type == HandleType::file || type == HandleType::file_mapping) {
             api_error(ERROR_INVALID_HANDLE);
         }
         auto handle = objects[index]->handle.get();
@@ -1516,13 +1612,117 @@ std::uint32_t Win32Thunks::Impl::wait_for_multiple(std::span<const std::uint32_t
         }
         handles[index] = handle;
     }
-    const auto status = WaitForMultipleObjects(count, handles.data(), args[2] != 0,
-                                               headless_diagnostics_ ? 0 : args[3]);
-    report_wait_timeout(status, {std::span(tokens).first(count), args[3], args[2] != 0});
+    if (headless_diagnostics_) {
+        return poll_headless_wait(std::span(objects).first(tokens.size()), std::span(handles).first(tokens.size()), wait_all);
+    }
+    const auto status = WaitForMultipleObjects(static_cast<DWORD>(tokens.size()), handles.data(), wait_all, milliseconds);
     if (status == WAIT_FAILED) {
         api_error(GetLastError());
     }
     return status;
+}
+
+DWORD Win32Thunks::Impl::poll_headless_wait(std::span<const std::shared_ptr<Object>> objects,
+                                           std::span<const HANDLE> handles, bool wait_all) {
+    const std::lock_guard lock(mutex_);
+    const auto caller = current_guest_thread_id();
+    std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> pending{};
+    std::array<DWORD, MAXIMUM_WAIT_OBJECTS> indices{};
+    DWORD count = 0;
+    std::optional<DWORD> recursive;
+    for (DWORD index = 0; index < objects.size(); ++index) {
+        const auto& entry = *objects[index];
+        if (entry.type == HandleType::mutex && entry.mutex_depth && entry.mutex_owner == caller) {
+            if (!recursive) { recursive = index; }
+            if (wait_all) { continue; }
+            break; // Wait-any prefers the lowest signaled index.
+        }
+        pending[count] = handles[index];
+        indices[count++] = index;
+    }
+
+    DWORD selected = 0;
+    const auto status = count ? WaitForMultipleObjects(count, pending.data(), wait_all, 0) : WAIT_OBJECT_0;
+    if (status == WAIT_FAILED) {
+        api_error(GetLastError());
+    }
+    if (!wait_all) {
+        if (count && status != WAIT_TIMEOUT) {
+            selected = indices[status - WAIT_OBJECT_0];
+        } else if (recursive) {
+            selected = *recursive;
+        } else {
+            return WAIT_TIMEOUT;
+        }
+    } else if (status == WAIT_TIMEOUT) {
+        return WAIT_TIMEOUT;
+    }
+
+    bool abandoned = false;
+    const auto acquire = [&](Object& entry) {
+        if (entry.type != HandleType::mutex) { return; }
+        entry.mutex_owner = caller;
+        ++entry.mutex_depth;
+        abandoned |= std::exchange(entry.mutex_abandoned, false);
+    };
+    if (wait_all) {
+        for (const auto& entry : objects) { acquire(*entry); }
+    } else {
+        acquire(*objects[selected]);
+    }
+    return (abandoned ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) + selected;
+}
+
+Win32Thunks::CooperativeWaitPoll Win32Thunks::Impl::poll_cooperative_wait(std::span<const std::uint32_t> handles,
+                                                                         bool wait_all) {
+    if (!headless_diagnostics_) {
+        return {WAIT_FAILED, ERROR_NOT_SUPPORTED, false};
+    }
+    if (handles.empty() || handles.size() > MAXIMUM_WAIT_OBJECTS) {
+        return {WAIT_FAILED, ERROR_INVALID_PARAMETER};
+    }
+    try {
+        return {wait_for_handles(handles, wait_all, 0)};
+    } catch (const ApiError& error) {
+        return {WAIT_FAILED, error.code};
+    }
+}
+
+bool Win32Thunks::Impl::critical_section_would_block(std::uint32_t address) {
+    const std::lock_guard lock(mutex_);
+    const auto found = critical_sections_.find(address);
+    return found != critical_sections_.end() && found->second->depth &&
+           found->second->owner != CriticalSection::Owner{std::this_thread::get_id(), current_guest_thread_id()};
+}
+
+std::uint32_t Win32Thunks::Impl::create_thread_handle(std::shared_ptr<Object>& completion) {
+    if (!headless_diagnostics_ || completion) {
+        throw std::logic_error("A cooperative guest thread needs one handle in a headless runtime");
+    }
+    auto worker = std::make_shared<Object>(
+        Object{HandleType::thread, checked_handle(CreateEventW(nullptr, TRUE, FALSE, nullptr))});
+    const std::lock_guard lock(mutex_);
+    const auto token = insert(worker);
+    completion = std::move(worker);
+    return token;
+}
+
+bool Win32Thunks::Impl::is_thread_handle(const std::shared_ptr<Object>& completion, std::uint32_t token) {
+    const std::lock_guard lock(mutex_);
+    const auto found = handles_.find(token);
+    return completion && found != handles_.end() && found->second == completion;
+}
+
+void Win32Thunks::Impl::complete_thread(Object* completion, std::uint32_t guest_id) {
+    const std::lock_guard lock(mutex_);
+    for (const auto& [token, entry] : handles_) {
+        if (entry->type == HandleType::mutex && entry->mutex_depth && entry->mutex_owner == guest_id) {
+            entry->mutex_owner = entry->mutex_depth = 0;
+            entry->mutex_abandoned = true;
+            SetEvent(entry->handle.get());
+        }
+    }
+    if (completion) { SetEvent(completion->handle.get()); }
 }
 
 std::uint32_t Win32Thunks::Impl::critical_section(Api api, std::uint32_t address, const X86Memory& memory) {
@@ -1547,7 +1747,7 @@ std::uint32_t Win32Thunks::Impl::critical_section(Api api, std::uint32_t address
     }
 
     const auto section = found->second;
-    const auto caller = std::this_thread::get_id();
+    const CriticalSection::Owner caller{std::this_thread::get_id(), current_guest_thread_id()};
     if (api == Api::EnterCriticalSection) {
         ++section->waiters;
         section->available.wait(lock, [&] { return section->depth == 0 || section->owner == caller; });
@@ -1653,6 +1853,58 @@ void Win32Thunks::Impl::post_primary_host_window_message(const HostWindowMessage
     }
     if (!primary_window_) { return; }
     enqueue_primary_host_window_message(message);
+}
+
+std::optional<Win32Thunks::PrimaryWindow> Win32Thunks::Impl::primary_window() {
+    const std::lock_guard lock(mutex_);
+    const auto window = windows_.find(primary_window_);
+    if (window == windows_.end() || window->second.destroying) {
+        return std::nullopt;
+    }
+    return PrimaryWindow{primary_window_, window->second.client_origin.x, window->second.client_origin.y};
+}
+
+bool Win32Thunks::Impl::thread_message_pending() {
+    const auto caller = std::this_thread::get_id();
+    const std::lock_guard lock(mutex_);
+    return pending_quits_.contains(caller) ||
+           std::ranges::any_of(messages_, [&](const QueuedMessage& entry) { return entry.owner == caller; });
+}
+
+void Win32Thunks::Impl::post_translated_message(const X86WindowMessage& message) {
+    const std::lock_guard lock(mutex_);
+    messages_.push_front({std::this_thread::get_id(), message});
+}
+
+std::optional<bool> Win32Thunks::Impl::exchange_window_visibility(std::uint32_t guest_window, bool visible) {
+    const std::lock_guard lock(mutex_);
+    const auto window = windows_.find(guest_window);
+    if (window == windows_.end() || window->second.destroying) {
+        return std::nullopt;
+    }
+    return std::exchange(window->second.visible, visible);
+}
+
+bool Win32Thunks::Impl::has_live_window() {
+    const std::lock_guard lock(mutex_);
+    return std::ranges::any_of(windows_, [](const auto& entry) { return !entry.second.destroying; });
+}
+
+std::optional<Win32Thunks::WindowDispatch> Win32Thunks::Impl::plan_window_dispatch(std::uint32_t message_address,
+                                                                                  const X86Memory& memory) {
+    const auto message = deserialize_message(memory.read(message_address, guest_msg_size));
+    std::uint32_t procedure{};
+    {
+        const std::lock_guard lock(mutex_);
+        const auto window = windows_.find(message.window);
+        if (message.message == WM_QUIT || window == windows_.end() || !window->second.procedure ||
+            window->second.owner != std::this_thread::get_id()) {
+            return std::nullopt;
+        }
+        procedure = window->second.procedure;
+    }
+    if (media_) { media_->on_message(message); }
+    return WindowDispatch{procedure, message};
 }
 
 void Win32Thunks::Impl::enqueue_primary_host_window_message(const HostWindowMessage& message) {
@@ -1876,6 +2128,7 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         if (args[2]) {
             static_cast<void>(memory.string(args[2]));
         }
+        const auto class_name = args[1] > UINT16_MAX ? widen(memory.string(args[1])) : std::wstring{};
         const std::lock_guard lock(mutex_);
         const auto parent = args[8];
         if (parent && (!windows_.contains(parent) || windows_.at(parent).destroying)) {
@@ -1889,8 +2142,16 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
         const auto initial_size = [](std::uint32_t value) {
             return static_cast<std::uint32_t>(std::max(0, std::bit_cast<std::int32_t>(value)));
         };
+        const auto instance = !args[10] && main_module_ ? main_module_->base : args[10];
+        const auto registered = std::ranges::find_if(window_classes_, [&](const WindowClass& entry) {
+            return (entry.instance == instance || (read32(entry.record, 4) & CS_GLOBALCLASS)) &&
+                   (class_name.empty() ? entry.atom == args[1] : equal_ordinal(entry.name, class_name));
+        });
+        const auto procedure = registered == window_classes_.end() ? 0 : read32(registered->record, 8);
         windows_.emplace(token, Window{caller, {initial_position(args[4]), initial_position(args[5])},
-                                       initial_size(args[6]), initial_size(args[7]), parent});
+                                       initial_size(args[6]), initial_size(args[7]), parent, {}, false, 0, false,
+                                       procedure, (args[3] & WS_VISIBLE) != 0,
+                                       registered == window_classes_.end() ? std::uint16_t{} : registered->atom});
         if (parent) {
             try {
                 windows_.at(parent).children.push_back(token);
@@ -1903,6 +2164,13 @@ std::uint32_t Win32Thunks::Impl::window_call(Api api, std::span<const std::uint3
             primary_window_ = token;
             for (const auto& event : primary_host_state_) {
                 enqueue_primary_host_window_message(event);
+            }
+            // No presenter reports focus in a headless run. Windows activates a new visible main window.
+            if (headless_diagnostics_ && procedure && primary_host_state_.empty() && (args[3] & WS_VISIBLE)) {
+                const auto time = static_cast<std::uint32_t>(timing_.counter() / 1'000'000);
+                enqueue_primary_host_window_message({WM_ACTIVATEAPP, TRUE, 0, time, 0, 0});
+                enqueue_primary_host_window_message({WM_ACTIVATE, WA_ACTIVE, 0, time, 0, 0});
+                enqueue_primary_host_window_message({WM_SETFOCUS, 0, 0, time, 0, 0});
             }
         }
         return token;
@@ -2307,6 +2575,17 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         return create_waitable(api, args, thread, memory);
     case Api::ReleaseMutex: {
         const auto mutex = object(args[0], HandleType::mutex);
+        if (headless_diagnostics_) {
+            const std::lock_guard lock(mutex_);
+            if (!mutex->mutex_depth || mutex->mutex_owner != current_guest_thread_id()) {
+                api_error(ERROR_NOT_OWNER);
+            }
+            if (--mutex->mutex_depth == 0) {
+                mutex->mutex_owner = 0;
+                SetEvent(mutex->handle.get());
+            }
+            return TRUE;
+        }
         if (!ReleaseMutex(mutex->handle.get())) {
             api_error(GetLastError());
         }
@@ -2484,14 +2763,29 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
             return current;
         }
         const auto token = args[0];
-        const auto ordinal = std::ranges::find(stock_cursors, token - stock_cursor_token_base);
-        const bool issued_stock = ordinal != stock_cursors.end() &&
-            issued_stock_cursors_[static_cast<std::size_t>(ordinal - stock_cursors.begin())];
-        const bool issued_file = token >= first_file_cursor && token < next_file_cursor_;
-        if (token && !issued_stock && !issued_file) {
+        if (!cursor_issued(token)) {
             api_error(ERROR_INVALID_CURSOR_HANDLE);
         }
         return std::exchange(current, token);
+    }
+    case Api::SetClassLongAnsi: {
+        const std::lock_guard lock(mutex_);
+        const auto window = windows_.find(args[0]);
+        if (window == windows_.end()) {
+            api_error(ERROR_INVALID_WINDOW_HANDLE);
+        }
+        const auto registered = std::ranges::find(window_classes_, window->second.class_atom, &WindowClass::atom);
+        if (std::bit_cast<std::int32_t>(args[1]) != GCLP_HCURSOR || registered == window_classes_.end()) {
+            api_error(ERROR_NOT_SUPPORTED);
+        }
+        if (!cursor_issued(args[2])) {
+            api_error(ERROR_INVALID_CURSOR_HANDLE);
+        }
+        constexpr std::size_t cursor_offset = 28; // WNDCLASSEXA::hCursor on x86.
+        const auto previous = read32(registered->record, cursor_offset);
+        write32(registered->record, cursor_offset, args[2]);
+        thread.last_error = ERROR_SUCCESS;
+        return previous;
     }
     case Api::GetStockObject: {
         const auto index = std::bit_cast<std::int32_t>(args[0]);
@@ -2526,6 +2820,15 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
             trace_guest_memory_fault(thread, fault);
             return ERROR_NOACCESS;
         }
+    case Api::RegOpenKeyAnsi:
+        try {
+            // The Windows 3.1 form is RegOpenKeyExA with no options and the maximum access.
+            const std::array<std::uint32_t, 5> expanded{args[0], args[1], 0, MAXIMUM_ALLOWED, args[2]};
+            return registry_.call(RegistryCall::open, expanded, memory);
+        } catch (const X86MemoryFault& fault) {
+            trace_guest_memory_fault(thread, fault);
+            return ERROR_NOACCESS;
+        }
     case Api::QueryPerformanceCounter:
     case Api::QueryPerformanceFrequency: {
         const auto output = memory.write(args[0], 8);
@@ -2541,6 +2844,17 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
         write32(output, 4, static_cast<std::uint32_t>(value >> 32));
         return 0;
     }
+    case Api::GetSystemTime: {
+        const auto output = memory.write(args[0], sizeof(SYSTEMTIME));
+        const auto ticks = timing_.system_file_time();
+        const FILETIME time{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+        SYSTEMTIME utc{};
+        if (!::FileTimeToSystemTime(&time, &utc)) {
+            throw std::runtime_error("The guest clock is outside the SYSTEMTIME range");
+        }
+        std::memcpy(output.data(), &utc, sizeof(utc));
+        return 0;
+    }
     case Api::GetLocalTime: {
         static_assert(sizeof(SYSTEMTIME) == 16);
         const auto output = memory.write(args[0], sizeof(SYSTEMTIME));
@@ -2551,7 +2865,7 @@ std::uint32_t Win32Thunks::Impl::call(Api api, std::span<const std::uint32_t> ar
     case Api::GetCurrentProcessId:
         return guest_process_id;
     case Api::GetCurrentThreadId:
-        return active_guest_thread && active_guest_thread->owner == this ? active_guest_thread->id : guest_main_thread_id;
+        return current_guest_thread_id();
     case Api::GetUserDefaultLangId:
         return static_cast<std::uint32_t>(::GetUserDefaultLangID());
     case Api::CoInitialize:
@@ -2743,6 +3057,10 @@ void Win32Thunks::configure_main_module(std::uint32_t guest_base, std::wstring n
     impl_->configure_main_module(guest_base, std::move(name));
 }
 
+void Win32Thunks::add_guest_module(std::uint32_t guest_base, std::wstring basename) {
+    impl_->add_guest_module(guest_base, std::move(basename));
+}
+
 std::span<const Pe32ImportThunk> Win32Thunks::guest_thread_imports() noexcept {
     return thread_imports;
 }
@@ -2756,6 +3074,7 @@ public:
     Impl(const void* owner, std::uint32_t id) : state{owner, id} {}
 
     GuestThreadLocalState state;
+    std::shared_ptr<Object> completion;
 };
 
 Win32Thunks::GuestThreadContext::GuestThreadContext(const void* owner, std::uint32_t id)
@@ -2779,6 +3098,31 @@ void Win32Thunks::with_guest_thread_context(GuestThreadContext& context, const s
     execute();
 }
 
+std::uint32_t Win32Thunks::current_guest_thread_id() const noexcept { return impl_->current_guest_thread_id(); }
+
+std::string Win32Thunks::guest_current_directory() const { return impl_->guest_current_directory(); }
+
+std::uint32_t Win32Thunks::create_guest_thread_handle(GuestThreadContext& context) {
+    return impl_->create_thread_handle(context.impl_->completion);
+}
+
+bool Win32Thunks::is_guest_thread_handle(const GuestThreadContext& context, std::uint32_t handle) const {
+    return impl_->is_thread_handle(context.impl_->completion, handle);
+}
+
+void Win32Thunks::complete_guest_thread(GuestThreadContext& context) {
+    impl_->complete_thread(context.impl_->completion.get(), context.id());
+}
+
+bool Win32Thunks::critical_section_would_block(std::uint32_t address) const {
+    return impl_->critical_section_would_block(address);
+}
+
+Win32Thunks::CooperativeWaitPoll Win32Thunks::poll_cooperative_wait(std::span<const std::uint32_t> handles,
+                                                                  bool wait_all) {
+    return impl_->poll_cooperative_wait(handles, wait_all);
+}
+
 void Win32Thunks::configure_guest_thread_executor(GuestThreadExecutor executor, std::size_t max_workers) {
     impl_->configure_guest_thread_executor(std::move(executor), max_workers);
 }
@@ -2797,6 +3141,26 @@ bool Win32Thunks::owns_live_top_level_window(std::uint32_t guest_window) const {
 
 void Win32Thunks::post_primary_host_window_message(const HostWindowMessage& message) {
     impl_->post_primary_host_window_message(message);
+}
+
+std::optional<Win32Thunks::PrimaryWindow> Win32Thunks::primary_window() const { return impl_->primary_window(); }
+
+bool Win32Thunks::thread_message_pending() const { return impl_->thread_message_pending(); }
+
+void Win32Thunks::post_translated_message(const X86WindowMessage& message) { impl_->post_translated_message(message); }
+
+std::optional<bool> Win32Thunks::exchange_window_visibility(std::uint32_t guest_window, bool visible) {
+    return impl_->exchange_window_visibility(guest_window, visible);
+}
+
+bool Win32Thunks::has_live_window() const { return impl_->has_live_window(); }
+
+std::optional<Win32Thunks::WindowDispatch> Win32Thunks::plan_window_dispatch(const X86ThreadState& thread,
+                                                                            const X86Memory& memory) {
+    if (thread.eip != import_table[static_cast<std::size_t>(Api::DispatchMessage)].guest_address) {
+        return std::nullopt;
+    }
+    return impl_->plan_window_dispatch(read32(memory.read(thread.esp, 8), 4), memory);
 }
 
 std::span<const Pe32ImportThunk> Win32Thunks::imports() noexcept {

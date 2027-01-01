@@ -1,0 +1,273 @@
+// The game's 2D on a picture of another shape (docs/graphics.md, "The HUD").
+//
+// The game lays all its 2D out on a 4:3 plane of 640x480 and draws it with
+// cameras that see exactly that plane. On a wider picture each piece keeps its
+// shape: the plane stands in the middle, `widen` times as wide as it is
+// drawn, and with Hud::Edges a group of pieces near a side goes to the
+// picture's own side. Places are fractions of the game's plane (0 to 1, x to
+// the right, y down; outside it for what lies past its sides), and a View says
+// where in the picture, in fractions of that, the whole plane goes.
+//
+// The groups are of the last frame's pieces: a piece goes with everything it
+// touches, so a panel, its frame and its text move as one; a panel in a corner
+// stays apart from what only reaches it. Nothing here knows
+// the game or Direct3D.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace qilin::host {
+
+struct Box {
+    float left = 0, top = 0, right = 0, bottom = 0;
+    bool operator==(const Box&) const = default;
+    float width() const { return right - left; }
+    float height() const { return bottom - top; }
+    bool holds(float x, float y) const { return x >= left && x <= right && y >= top && y <= bottom; }
+};
+
+struct View {
+    float x = 0, y = 0, width = 1, height = 1;
+    bool operator==(const View&) const = default;
+};
+
+struct HudOptions {
+    enum class Side { Edges, Middle, Stretched } side = Side::Edges;
+    float widen = 1;  // the picture's shape over 4:3
+    bool custom = false;
+    float inset_x = 0, inset_y = 0;  // custom: the corners' distance from the picture's edges, fractions of it
+    bool operator==(const HudOptions&) const = default;
+    bool stretched() const { return side == Side::Stretched || widen <= 1; }
+    bool plain() const { return stretched() && !custom; }
+};
+
+// What is drawn: a part of the 2D, something that covers the picture in one colour, or a film (or a page) with a shape to keep.
+enum class Piece { Part, Cover, Film };
+
+class HudLayout {
+public:
+    void set(const HudOptions& o) { options_ = o; }
+    const HudOptions& options() const { return options_; }
+
+    // The plane where no group moves.
+    View middle() const {
+        if (options_.stretched()) return {};
+        return film();
+    }
+    View film() const {
+        const float w = 1 / std::max(options_.widen, 1.0f);
+        return {0.5f - 0.5f * w, 0, w, 1};
+    }
+
+    // A frame ended: its pieces are what the next one's are grouped by.
+    void next_frame() {
+        pages_ = page(), films_ = film_;
+        groups_ = options_.plain() || pages_ ? std::vector<Group>{} : grouped(pieces_, labels_);
+        place_groups();
+        pieces_.clear();
+        last_labels_.swap(labels_);
+        labels_.clear();
+        page_ = false, film_ = false;
+        covered_ = {};
+    }
+    // The world's camera drew a picture that fills just the plane: what is on that keeps to it, as on a film.
+    void painted() { page_ = film_ = true; }
+    // The world is drawn over the plane's page: a room's backdrop, which has to fit what stands in it.
+    void over_page() {
+        if (!film_ && page()) painted();
+    }
+    // A page, a backdrop or a film covers the plane in this frame: nothing of the picture is beside it.
+    bool page() const {
+        size_t covered = 0;
+        for (const uint32_t row : covered_) covered += size_t(std::popcount(row));
+        return page_ || covered * 100 >= kColumns * kRows * 95;
+    }
+    // ... and has to have black beside it.
+    bool sides() const { return options_.widen > 1 && (film_ || (!options_.stretched() && page())); }
+    // A place of the world the game asked its 2D place of: what stands there belongs to it and not to a side.
+    void label(float x, float y) {
+        if (labels_.size() < kMost) labels_.push_back({x, y});
+    }
+
+    // Where the plane goes for this piece; nothing: it isn't to be seen (the game had it parked beside its picture).
+    std::optional<View> place(const std::optional<Box>& bounds, Piece piece) {
+        if (piece == Piece::Cover) return View{};
+        if (piece == Piece::Film) {
+            page_ = film_ = true;
+            return film();
+        }
+        const View plane = film_ || films_ ? film() : middle();
+        if (!bounds) return plane;
+        if (bounds->right <= 0 || bounds->left >= 1) {
+            if (!options_.stretched() && !labelled(*bounds)) return std::nullopt;
+            return plane;
+        }
+        cover(*bounds);
+        if (backdrop(*bounds)) page_ = true;
+        else if (pieces_.size() < kMost && !options_.plain()) pieces_.push_back(*bounds);
+        if (page_ || pages_ || options_.plain()) return plane;
+        if (const Group* g = group_of(*bounds)) return moved(*g);
+        return moved(alone(*bounds));
+    }
+
+    // The plane is narrower than the picture, as the last frame had it.
+    bool narrower() const { return options_.widen > 1 && (films_ || !options_.stretched()); }
+
+    // The place in the game's plane that a place in the picture shows.
+    std::pair<float, float> to_plane(float x, float y) const {
+        for (const Group& g : groups_) {
+            if (!g.dx && !g.dy) continue;
+            const View v = moved(g);
+            const float px = (x - v.x) / v.width, py = (y - v.y) / v.height;
+            if (g.box.holds(px, py)) return {px, py};
+        }
+        const View v = films_ ? film() : middle();
+        return {(x - v.x) / v.width, (y - v.y) / v.height};
+    }
+
+    struct Group {
+        Box box;
+        float dx = 0, dy = 0;  // of the picture
+        bool stays = false;
+    };
+    const std::vector<Group>& groups() const { return groups_; }
+
+private:
+    static constexpr size_t kMost = 1024;
+    static constexpr size_t kColumns = 32, kRows = 24;     // the plane's cells, for what pieces cover together
+    static constexpr float kGapX = 0.01f, kGapY = 0.013f;  // pieces this near are of one group
+
+    static bool backdrop(const Box& b) { return b.width() >= 0.8f && b.height() >= 0.8f; }
+    void cover(const Box& b) {
+        const auto cell = [](float at, size_t count) { return size_t(std::clamp(at, 0.0f, 1.0f) * float(count) + 0.5f); };
+        const size_t left = cell(b.left, kColumns), right = cell(b.right, kColumns);
+        if (left >= right) return;
+        const uint32_t cells = uint32_t((uint64_t(1) << right) - (uint64_t(1) << left));
+        for (size_t row = cell(b.top, kRows); row < cell(b.bottom, kRows); ++row) covered_[row] |= cells;
+    }
+    static bool touch(const Box& a, const Box& b) {
+        return a.left <= b.right + kGapX && b.left <= a.right + kGapX && a.top <= b.bottom + kGapY && b.top <= a.bottom + kGapY;
+    }
+    static Box joined(const Box& a, const Box& b) {
+        return {std::min(a.left, b.left), std::min(a.top, b.top), std::max(a.right, b.right), std::max(a.bottom, b.bottom)};
+    }
+    static bool near_label(const Box& b, const std::vector<std::pair<float, float>>& labels) {
+        return std::any_of(labels.begin(), labels.end(), [&](const auto& l) {
+            return l.first > b.left - 0.05f && l.first < b.right + 0.05f && l.second > b.top - 0.1f && l.second < b.bottom + 0.1f;
+        });
+    }
+    bool labelled(const Box& b) const { return near_label(b, labels_) || near_label(b, last_labels_); }
+
+    static std::vector<Group> grouped(const std::vector<Box>& pieces, const std::vector<std::pair<float, float>>& labels) {
+        // A panel in a corner is a group with what lies on it, also where a piece from the middle reaches it (the duel's
+        // crews and its keys). These come first, as group_of() takes the first that holds a place.
+        std::vector<Group> groups;
+        for (const Box& piece : pieces)
+            if (corner_panel(piece) && !std::ranges::any_of(groups, [&](const Group& g) { return g.box == piece; }))
+                groups.push_back({piece});
+        const size_t panels = groups.size();
+        const auto on_panel = [&](const Box& b) {
+            const float x = 0.5f * (b.left + b.right), y = 0.5f * (b.top + b.bottom);
+            return std::any_of(groups.begin(), groups.begin() + ptrdiff_t(panels), [&](const Group& g) { return g.box.holds(x, y); });
+        };
+        for (const Box& piece : pieces) {
+            if (on_panel(piece)) continue;
+            Group next{piece};
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (size_t k = panels; k < groups.size(); ++k)
+                    if (touch(groups[k].box, next.box)) {
+                        next.box = joined(groups[k].box, next.box);
+                        groups[k] = groups.back();
+                        groups.pop_back();
+                        grew = true;
+                        break;
+                    }
+            }
+            groups.push_back(next);
+        }
+        for (size_t k = panels; k < groups.size(); ++k) groups[k].stays = near_label(groups[k].box, labels);
+        return groups;
+    }
+
+    // -1 the left or upper side, 1 the right or lower one, 0 neither. A piece that reaches across the middle has none.
+    static int side(float from, float to) {
+        const float centre = 0.5f * (from + to);
+        if (centre < 1.0f / 3 && to < 0.5f) return -1;
+        return centre > 2.0f / 3 && from > 0.5f ? 1 : 0;
+    }
+
+    static bool corner_panel(const Box& b) {
+        return b.width() >= 0.1f && b.height() >= 0.12f && side(b.left, b.right) && side(b.top, b.bottom) &&
+               std::min(b.left, 1 - b.right) <= 0.03f && std::min(b.top, 1 - b.bottom) <= 0.03f;
+    }
+
+    void place_groups() {
+        float nearest[2][2][2];  // each corner's margins, across and down
+        for (auto& a : nearest)
+            for (auto& b : a) b[0] = b[1] = 1;
+        for (const Group& g : groups_) {
+            const int x = side(g.box.left, g.box.right), y = side(g.box.top, g.box.bottom);
+            if (g.stays || !x || !y) continue;
+            float* const m = nearest[x > 0][y > 0];
+            m[0] = std::min(m[0], std::max(0.0f, x < 0 ? g.box.left : 1 - g.box.right));
+            m[1] = std::min(m[1], std::max(0.0f, y < 0 ? g.box.top : 1 - g.box.bottom));
+        }
+        for (auto& a : corner_)
+            for (auto& b : a) b[0] = b[1] = 0;
+        for (int x = 0; x < 2; ++x)
+            for (int y = 0; y < 2; ++y) corner_[x][y][0] = nearest[x][y][0], corner_[x][y][1] = nearest[x][y][1];
+        for (Group& g : groups_) shift(g);
+    }
+    // How far a group goes. To its side: the margin it has there stays. Custom: a corner's nearest piece ends up `inset`
+    // from the edges, the corner's others with it.
+    void shift(Group& g) const {
+        g.dx = g.dy = 0;
+        if (g.stays) return;
+        const int x = side(g.box.left, g.box.right), y = side(g.box.top, g.box.bottom);
+        const bool anchored = options_.side == HudOptions::Side::Edges && !options_.stretched();
+        const View plane = middle();
+        if (x && anchored) g.dx = float(x) * plane.x;
+        if (!options_.custom || !x || !y) return;
+        const float* const nearest = corner_[x > 0][y > 0];
+        const float margin = (anchored ? 0 : plane.x) + nearest[0] * plane.width;
+        g.dx += float(x) * (margin - options_.inset_x);
+        g.dy += float(y) * (nearest[1] - options_.inset_y);
+    }
+    Group alone(const Box& b) const {
+        Group g{b};
+        g.stays = labelled(b);
+        shift(g);
+        return g;
+    }
+    const Group* group_of(const Box& b) const {
+        const float x = 0.5f * (b.left + b.right), y = 0.5f * (b.top + b.bottom);
+        for (const Group& g : groups_)
+            if (g.box.holds(x, y)) return &g;
+        return nullptr;
+    }
+    View moved(const Group& g) const {
+        View v = middle();
+        v.x += g.dx, v.y += g.dy;
+        return v;
+    }
+
+    HudOptions options_;
+    std::vector<Box> pieces_;
+    std::vector<Group> groups_;
+    std::vector<std::pair<float, float>> labels_, last_labels_;
+    float corner_[2][2][2] = {};
+    std::array<uint32_t, kRows> covered_{};
+    bool page_ = false, film_ = false;  // a page or a film covers the plane: what is on it stays on it
+    bool pages_ = false, films_ = false;  // ... or did in the last frame, the page as one piece or many
+};
+
+}  // namespace qilin::host

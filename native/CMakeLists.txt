@@ -14,12 +14,12 @@ target_compile_features(PiratesVulkanSmoke PRIVATE cxx_std_23)
 set_target_properties(PiratesVulkanSmoke PROPERTIES CXX_EXTENSIONS OFF)
 add_library(PiratesVulkanHost STATIC vulkan_device.cpp vulkan_wsi.cpp vulkan_replay_capture.cpp vulkan_histogram.cpp
     vulkan_geometry_staging.cpp vulkan_graphics_pipeline_cache.cpp vulkan_sampler_cache.cpp vulkan_display_overlay.cpp
-    vulkan_surface_store.cpp)
+    vulkan_surface_store.cpp d3d9_headless.cpp)
 target_compile_features(PiratesVulkanHost PUBLIC cxx_std_23)
 set_target_properties(PiratesVulkanHost PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(PiratesVulkanHost PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(PiratesVulkanHost PUBLIC VULKAN_HPP_NO_CONSTRUCTORS)
-target_link_libraries(PiratesVulkanHost PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(PiratesVulkanHost PUBLIC Vulkan::Headers PiratesD3d9Vulkan PRIVATE ${CMAKE_DL_LIBS})
 target_link_libraries(PiratesVulkanSmoke PRIVATE PiratesVulkanHost)
 if(MINGW)
     target_link_options(PiratesVulkanSmoke PRIVATE -municode)
@@ -44,6 +44,7 @@ target_compile_features(PiratesPcm PUBLIC cxx_std_23)
 target_include_directories(PiratesPcm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(PiratesPcm PROPERTIES CXX_EXTENSIONS OFF)
 pirates_strict_warnings(PiratesPcm)
+
 
 option(PIRATES_ENABLE_GPU_TEST "Run the Vulkan smoke test through CTest" OFF)
 option(PIRATES_ENABLE_VALIDATION_TEST "Run GPU tests with Khronos Vulkan and synchronization validation" OFF)
@@ -150,6 +151,19 @@ if(BUILD_TESTING)
     pirates_strict_warnings(PiratesPcmTests)
     add_test(NAME pirates-pcm-resampling COMMAND PiratesPcmTests)
     set_tests_properties(pirates-pcm-resampling PROPERTIES TIMEOUT 30)
+
+    foreach(suite IN ITEMS State Caps)
+        if(suite STREQUAL "State" OR WIN32)
+            string(TOLOWER ${suite} name)
+            add_executable(PiratesD3d9${suite}Tests ../tests/d3d9_${name}_tests.cpp)
+            target_compile_definitions(PiratesD3d9${suite}Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_link_libraries(PiratesD3d9${suite}Tests PRIVATE PiratesD3d9State)
+            set_target_properties(PiratesD3d9${suite}Tests PROPERTIES CXX_EXTENSIONS OFF)
+            pirates_strict_warnings(PiratesD3d9${suite}Tests)
+            add_test(NAME pirates-d3d9-${name} COMMAND PiratesD3d9${suite}Tests)
+            set_tests_properties(pirates-d3d9-${name} PROPERTIES TIMEOUT 30)
+        endif()
+    endforeach()
 
     add_executable(PiratesWasapiStreamRecoveryTests ../tests/wasapi_stream_recovery_tests.cpp)
     target_compile_features(PiratesWasapiStreamRecoveryTests PRIVATE cxx_std_23)
@@ -439,11 +453,12 @@ if(WIN32 OR PIRATES_BUILD_LEGACY_SHADERS)
 endif()
 
 if(WIN32)
-    target_sources(PiratesVulkanHost PRIVATE vulkan_d3d9_surfaces.cpp)
+    target_sources(PiratesVulkanHost PRIVATE vulkan_d3d9_surfaces.cpp vulkan_d3d9_full.cpp)
     add_library(PiratesPe32 STATIC
         pe32_image.cpp win32_thunks.cpp win32_process_heap.cpp win32_d3d9.cpp win32_media.cpp wasapi_output.cpp
-        guest_harness.cpp virtual_registry.cpp win32_timing.cpp win32_resources.cpp)
-    target_link_libraries(PiratesPe32 PRIVATE PiratesGuestHeap PiratesPcm ole32 uuid dxguid winmm user32 nlohmann_json::nlohmann_json)
+        guest_harness.cpp virtual_registry.cpp win32_timing.cpp win32_resources.cpp
+        d3d9_bridge.cpp)
+    target_link_libraries(PiratesPe32 PUBLIC PiratesD3d9Guest PRIVATE PiratesGuestHeap PiratesPcm ole32 uuid dxguid winmm user32 nlohmann_json::nlohmann_json)
     target_compile_features(PiratesPe32 PUBLIC cxx_std_23)
     set_target_properties(PiratesPe32 PROPERTIES CXX_EXTENSIONS OFF)
     target_compile_definitions(PiratesPe32 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTINPUT_VERSION=0x0800)
@@ -494,6 +509,22 @@ if(WIN32)
         add_test(NAME pirates-win32-d3d9 COMMAND PiratesWin32D3d9Tests)
         set_tests_properties(pirates-win32-d3d9 PROPERTIES TIMEOUT 30)
 
+        # Records what the front end asks of the renderer, with a minimal ProgramBuilder.
+        add_executable(PiratesD3d9GuestTests ../tests/d3d9_guest_tests.cpp ../tests/d3d9_programs_standin.cpp)
+        target_compile_definitions(PiratesD3d9GuestTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(PiratesD3d9GuestTests PRIVATE PiratesPe32 PiratesD3d9State)
+        pirates_strict_warnings(PiratesD3d9GuestTests)
+        add_test(NAME pirates-d3d9-guest COMMAND PiratesD3d9GuestTests)
+        set_tests_properties(pirates-d3d9-guest PROPERTIES TIMEOUT 30)
+        if(PIRATES_ENABLE_GPU_TEST AND PIRATES_BUILD_LEGACY_SHADERS)
+            add_executable(PiratesD3d9FullTests ../tests/d3d9_guest_tests.cpp)
+            target_compile_definitions(PiratesD3d9FullTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN PIRATES_TEST_GPU)
+            target_link_libraries(PiratesD3d9FullTests PRIVATE PiratesVulkanHost PiratesPe32 PiratesD3d9Programs PiratesD3d9State)
+            pirates_strict_warnings(PiratesD3d9FullTests)
+            add_test(NAME pirates-d3d9-full COMMAND PiratesD3d9FullTests)
+            set_tests_properties(pirates-d3d9-full PROPERTIES LABELS gpu TIMEOUT 30)
+        endif()
+
         add_executable(PiratesX86RecompCoverageTests ../tests/x86_recomp_coverage_tests.cpp x86_recomp_coverage.cpp)
         target_compile_definitions(PiratesX86RecompCoverageTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(PiratesX86RecompCoverageTests PRIVATE PiratesX86LiftRuntime nlohmann_json::nlohmann_json)
@@ -534,10 +565,17 @@ if(WIN32)
             SYSTEM
         )
         FetchContent_MakeAvailable(unicorn)
-        add_executable(PiratesPe32Diagnostic pe32_diagnostic.cpp pe32_diagnostic_cpu.cpp)
+        add_executable(PiratesPe32Diagnostic pe32_diagnostic.cpp pe32_diagnostic_cpu.cpp
+            pe32_diagnostic_crt.cpp pe32_diagnostic_modules.cpp pe32_diagnostic_input.cpp
+            pe32_diagnostic_capture.cpp)
         set_target_properties(PiratesPe32Diagnostic PROPERTIES CXX_EXTENSIONS OFF)
         target_compile_definitions(PiratesPe32Diagnostic PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(PiratesPe32Diagnostic PRIVATE PiratesPe32 PiratesVulkanHost unicorn nlohmann_json::nlohmann_json)
+        if(NOT PIRATES_BUILD_LEGACY_SHADERS)
+            message(FATAL_ERROR "PiratesPe32Diagnostic needs PIRATES_BUILD_LEGACY_SHADERS for the D3D9 programs")
+        endif()
+        target_link_libraries(PiratesPe32Diagnostic PRIVATE PiratesD3d9Programs)
+        target_link_libraries(PiratesPe32Diagnostic PRIVATE bcrypt)
         pirates_strict_warnings(PiratesPe32Diagnostic)
         if(BUILD_TESTING)
             set(pe32_diagnostic_test "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_test.py")
@@ -547,6 +585,37 @@ if(WIN32)
                 add_test(NAME pirates-pe32-diagnostic-${suite} COMMAND Python3::Interpreter -u
                     "${pe32_diagnostic_test}" $<TARGET_FILE:PiratesPe32Diagnostic> --suite ${suite})
             endforeach()
+            add_test(NAME pirates-pe32-diagnostic-cooperative-threads COMMAND Python3::Interpreter -B -u
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_cooperative_threads_test.py"
+                $<TARGET_FILE:PiratesPe32Diagnostic>)
+            # Set to a legal copy of msvcr71.dll to check the same fixture against the original x86 CRT.
+            set(PIRATES_LEGACY_CRT_DLL "" CACHE FILEPATH "Optional msvcr71.dll for native CRT parity")
+            add_test(NAME pirates-pe32-diagnostic-crt-calls COMMAND Python3::Interpreter -B -u
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_crt_calls_test.py"
+                $<TARGET_FILE:PiratesPe32Diagnostic> "$<$<BOOL:${PIRATES_LEGACY_CRT_DLL}>:--native-crt=${PIRATES_LEGACY_CRT_DLL}>")
+            add_test(NAME pirates-pe32-diagnostic-window-messages COMMAND Python3::Interpreter -B -u
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_window_messages_test.py"
+                $<TARGET_FILE:PiratesPe32Diagnostic>)
+            add_executable(PiratesPe32DiagnosticPngTest ../tests/pe32_diagnostic_png_test.cpp
+                pe32_diagnostic_capture.cpp)
+            target_link_libraries(PiratesPe32DiagnosticPngTest PRIVATE PiratesPe32)
+            pirates_strict_warnings(PiratesPe32DiagnosticPngTest)
+            add_test(NAME pirates-pe32-diagnostic-input COMMAND Python3::Interpreter -B -u
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_input_test.py"
+                $<TARGET_FILE:PiratesPe32Diagnostic> $<TARGET_FILE:PiratesPe32DiagnosticPngTest>)
+            set_tests_properties(pirates-pe32-diagnostic-cooperative-threads pirates-pe32-diagnostic-crt-calls
+                pirates-pe32-diagnostic-window-messages pirates-pe32-diagnostic-input
+                PROPERTIES TIMEOUT 120)
+            # Set to an installed game directory to also decode its videos with its own binkw32.dll.
+            set(PIRATES_BINK_GAME_DIR "" CACHE PATH "Optional game directory for the guest video check")
+            add_test(NAME pirates-pe32-diagnostic-guest-modules COMMAND Python3::Interpreter -B -u
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_guest_modules_test.py"
+                $<TARGET_FILE:PiratesPe32Diagnostic>)
+            add_test(NAME pirates-pe32-diagnostic-guest-bink COMMAND Python3::Interpreter -B -u
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pe32_diagnostic_bink_test.py"
+                $<TARGET_FILE:PiratesPe32Diagnostic> "--game-dir=${PIRATES_BINK_GAME_DIR}")
+            set_tests_properties(pirates-pe32-diagnostic-guest-modules pirates-pe32-diagnostic-guest-bink
+                PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
             # Each diagnostic subprocess still has its own timeout.
             set_tests_properties(pirates-pe32-diagnostic pirates-pe32-diagnostic-crt
                 pirates-pe32-diagnostic-win32 PROPERTIES TIMEOUT 120)

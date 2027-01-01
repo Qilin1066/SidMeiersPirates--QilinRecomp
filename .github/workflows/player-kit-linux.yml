@@ -1,0 +1,144 @@
+name: Linux downloads
+
+# Builds the Linux downloads (tools/player-kit/package-linux.sh), x86-64 and
+# ARM64 (the Raspberry Pi's), each on its own processor, as Toy Commander's
+# (ToyCommander--QilinRecomp, the launcher's master copy): on every push, as
+# artifacts to check; on a version tag (vX.Y.Z), attached to that tag's
+# GitHub Release as SidMeiersPirates--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz and
+# -linux-arm64.tar.gz. Built on Ubuntu 22.04, whose glibc (2.35) is the
+# oldest the downloads run on. No game data is used or included: players
+# lift their own Pirates!.exe with the bundled tools.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', '*.bat', 'tools/build-pirates.*', 'tools/player-kit/android/**', 'tools/player-kit/*android*']   # in no download
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to create the release and attach the downloads
+
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
+env:
+  ZIG_VERSION: "0.17.1"   # the compiler the downloads bundle (MIT), checked against ziglang.org's index
+  ZIG_X86_64_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+  ZIG_AARCH64_SHA256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+  GLIBC_FLOOR: "2.35"     # Ubuntu 22.04's: the smoke test fails anything that needs newer
+  PACKAGE: SidMeiersPirates--QilinRecomp
+  TITLE: Pirates
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
+          - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
+    name: linux-${{ matrix.target.arch }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 90
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the tags, for the version of an untagged build
+      - name: Build tools and SDL3's headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build python3-pip binutils
+          # What SDL3 builds against (it loads them at run time): without X11 or Wayland it refuses to configure.
+          sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libusb-1.0-0-dev
+          # (The last one: Nintendo's Switch 2 controllers, which SDL3 only reads through it.)
+          # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
+          python3 -m pip install --retries 8 --user --quiet cmake==3.31.6
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Get zig (pinned, checked)
+        env:
+          ZIG_ARCH: ${{ matrix.target.zig }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
+          echo "$sum  zig.tar.xz" | sha256sum -c
+          tar xJf zig.tar.xz
+          echo "ZIG_DIR=$PWD/$name" >> "$GITHUB_ENV"
+          "$PWD/$name/zig" version
+          ldd --version | head -1
+      - name: Package
+        env:
+          ARCH: ${{ matrix.target.arch }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # A release's tag is the version CMake builds in (qilin --version), which the launcher's updater compares.
+            cmake_version="$(sed -nE 's/^project\([^ ]+ VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
+          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          tarball="$PACKAGE-$version-linux-$ARCH.tar.gz"
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+          BUILD_DIR="$PWD/build-player-kit-linux" tools/player-kit/package-linux.sh "$version" "$PWD/$tarball"
+      # The launcher's build test and its portable parts, and qilin's own
+      # tests (identify among them), built with the bundled zig.
+      - name: Launcher tests (zig)
+        run: |
+          cmake --build build-player-kit-linux --target qilin_tests qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub --parallel
+          ctest --test-dir build-player-kit-linux -R 'qilin_launcher|qilin_tests' --no-tests=error --output-on-failure
+      # On ARM64, the compiled programs also run under QEMU's Cortex-A53 (no SVE or LSE).
+      - name: Smoke test (the unpacked download)
+        env:
+          QILIN_ARM64_BASELINE_TEST: ${{ matrix.target.arch == 'arm64' && '1' || '0' }}
+        run: |
+          if [ "$QILIN_ARM64_BASELINE_TEST" = 1 ]; then sudo apt-get install -y -qq qemu-user; fi
+          tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
+      # The same on Fedora's newest, as Bazzite and Silverblue have it: a much newer glibc than
+      # the one the download was built on, no compiler and no headers of the system's, /home a
+      # link to /var/home, an account of its own, and a frontend's AppImage around it.
+      - name: Smoke test on Fedora (no compiler, /home a link)
+        run: |
+          image=registry.fedoraproject.org/fedora:latest
+          tools/player-kit/try-again.sh docker pull --quiet "$image"
+          docker run --rm -v "$PWD:/src:ro" -e TARBALL="$TARBALL" -e GLIBC_FLOOR="$GLIBC_FLOOR" "$image" sh -euc '
+            dnf -y -q install binutils diffutils findutils gawk gzip shadow-utils tar util-linux > /dev/null
+            if command -v cc || [ -e /usr/include/stdio.h ]; then echo "this image has a compiler: the test needs one without"; exit 1; fi
+            ldd --version | head -1
+            mkdir -p /var/home && rmdir /home && ln -s var/home /home
+            useradd -m -d /home/player player
+            runuser -u player -- env HOME=/home/player TMPDIR=/home/player APPDIR=/tmp/.mount_QuiverX LD_LIBRARY_PATH=/tmp/.mount_QuiverX/usr/lib \
+              /src/tools/player-kit/smoke-linux.sh "/src/$TARBALL" "$GLIBC_FLOOR"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
+          path: ${{ env.TARBALL }}
+          retention-days: 14
+      # The release may already be there (the Windows or macOS download's
+      # workflow made it), or be made by one of them at the same moment:
+      # upload if it exists, else create it, and once more after a pause if
+      # that lost the race.
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          command -v gh > /dev/null || sudo apt-get install -y -qq gh
+          attach() {
+            if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" "$TARBALL" --clobber
+            else
+              gh release create "$GITHUB_REF_NAME" "$TARBALL" --title "$TITLE QilinRecomp $VERSION" \
+                --notes "You need your own copy of Sid Meier's Pirates!: the GOG release for Windows. Choose the folder it is installed in. The first start builds the game from it."$'\n\n'"- Windows 10 or 11, 64-bit: $PACKAGE-$VERSION-windows-x64.zip: unzip it, open the folder and double-click Play $TITLE.exe. If Windows says it protected your PC (the download isn't signed): More info, Run anyway."$'\n'"- Steam Deck, or Linux x86-64 (glibc 2.35 or later): $PACKAGE-$VERSION-linux-x86_64.tar.gz: unpack it and double-click Play $TITLE."$'\n'"- Linux ARM64, a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS): $PACKAGE-$VERSION-linux-arm64.tar.gz: the same."$'\n'"- Android 13 or newer, ARM64, with Vulkan 1.3: $PACKAGE-$VERSION-android.apk: an app that builds the game on the phone or tablet itself from your own copy of the game. Install it and choose the game's folder, copied to the device; the game is then built by itself. Tap Play, with a game controller or the controls on the screen."$'\n\n'"Changes: CHANGELOG.md."
+            fi
+          }
+          attach || { sleep 20; attach; }

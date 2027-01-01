@@ -1,0 +1,847 @@
+#include "between.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+#include "between_clock.hpp"
+#include "d3d9_one_thread.hpp"
+#include "d3d9_program_keys.hpp"
+#include "mixing.hpp"
+#include "turning.hpp"
+
+namespace qilin::host {
+
+namespace d3d9 = pirates::d3d9;
+using scene_motion::Mat;
+using Kind = DrawingCamera::Kind;
+using d3d9::detail::Slot;
+using draw_copy::element_at;
+
+namespace {
+
+using mixing::kRegister;
+constexpr uint32_t kTries = 400;            // draws looked at for where a program keeps its matrix
+constexpr double kRounding = 4e-6;          // of a sum of products of floats, the numbers in them rounded before
+constexpr double kPlaceRounding = 1e-6;     // of how far away the places are
+constexpr float kFarJump = 0.25f;           // of the way to the camera
+constexpr float kPlaneJump = 40;            // of the 2D's units
+constexpr float kTextureStep = 0.25f;       // further a texture's place doesn't go in a step: it has wrapped
+constexpr uint32_t kFloat2 = 1, kFloat3 = 2, kFloat4 = 3;  // D3DDECLTYPE
+constexpr uint8_t kPosition = 0, kNormal = 3, kTexcoord = 7, kTexcoords = 8;  // attribute_location
+
+float float_at(const std::byte* at) {
+    float v;
+    std::memcpy(&v, at, sizeof v);
+    return v;
+}
+void put_float(std::byte* at, float v) { std::memcpy(at, &v, sizeof v); }
+float mixed(float a, float b, float at) { return a + (b - a) * at; }
+
+// Row vectors, in Direct3D's order.
+Mat wide(const d3d9::Matrix& m) {
+    Mat r{};
+    for (size_t k = 0; k < 16; ++k) r[k] = double(m[k]);
+    return r;
+}
+Mat product(const Mat& a, const Mat& b) {
+    Mat r;
+    d3d9::four::multiply(a.data(), b.data(), r.data());
+    return r;
+}
+Mat between(const Mat& a, const Mat& b, double at) {
+    Mat r;
+    d3d9::four::mix(a.data(), b.data(), at, r.data());
+    return r;
+}
+// Registers as the program builder packs a matrix: each a column.
+void put_columns(std::byte* out, const Mat& m, size_t columns) {
+    for (size_t c = 0; c < columns; ++c)
+        for (size_t r = 0; r < 4; ++r) put_float(out + (c * 4 + r) * 4, float(m[r * 4 + c]));
+}
+
+// Three such columns as a matrix.
+Mat from_columns(const std::byte* from) {
+    Mat m{};
+    m[15] = 1;
+    for (size_t c = 0; c < 3; ++c)
+        for (size_t r = 0; r < 4; ++r) m[r * 4 + c] = double(float_at(from + (c * 4 + r) * 4));
+    return m;
+}
+constexpr size_t kColumns = 3 * kRegister;
+// Slots that hold matrices of three columns each, which keep their size on the way.
+bool turned(const d3d9::ConstantSlot& s) { return Slot(s.slot) == Slot::world || Slot(s.slot) == Slot::normal; }
+
+// A texture's matrix: moved on by whole turns it is the same one.
+void mix_texture_matrix(std::byte* out, const std::byte* old, const std::byte* now, size_t size, float at) {
+    for (size_t k = 0; k + 4 <= size; k += 4) {
+        const float a = float_at(old + k), b = float_at(now + k);
+        const float turns = std::abs(b - a) > 0.5f ? std::round(b - a) : 0.0f;
+        put_float(out + k, mixed(a + turns, b, at));
+    }
+}
+
+bool is_position(const d3d9::VertexElement* e) { return e && (e->type == kFloat3 || e->type == kFloat4); }
+
+std::array<float, 3> place_at(const d3d9::DrawCall& call, const d3d9::VertexElement& e, size_t vertex) {
+    const auto& stream = call.streams[e.stream];
+    std::array<float, 3> v{};
+    std::memcpy(v.data(), stream.bytes.data() + vertex * stream.stride + e.offset, sizeof v);
+    return v;
+}
+bool holds(const d3d9::DrawCall& call, const d3d9::VertexElement& e, size_t vertices, size_t size) {
+    const auto& stream = call.streams[e.stream];
+    return vertices && (vertices - 1) * stream.stride + e.offset + size <= stream.bytes.size();
+}
+float distance(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+    return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+bool same_bytes(std::span<const std::byte> a, std::span<const std::byte> b) {
+    return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size()));
+}
+
+}  // namespace
+
+// ------------------------------------------------------------ memory
+void Between::Op::take(const d3d9::DrawCall& from) {
+    const auto view = [](d3d9::ImageView& to, const d3d9::ImageView& v) {
+        if (to.image != v.image) to.image = v.image;
+        to.level = v.level, to.face = v.face;
+    };
+    for (size_t k = 0; k < d3d9::render_targets; ++k) view(call.targets.color[k], from.targets.color[k]);
+    view(call.targets.depth, from.targets.depth);
+    call.viewport = from.viewport, call.scissor = from.scissor, call.placement = from.placement;
+    call.output = from.output;
+    call.primitive = from.primitive, call.vertex_count = from.vertex_count;
+    call.base_vertex = from.base_vertex, call.first = from.first;
+    call.elements = from.elements;
+    call.indices = from.indices, call.indices_32 = from.indices_32;
+    call.index_identity = from.index_identity, call.index_revision = from.index_revision;
+    if (call.vertex_program != from.vertex_program) call.vertex_program = from.vertex_program;
+    if (call.pixel_program != from.pixel_program) call.pixel_program = from.pixel_program;
+    call.vertex_constants = from.vertex_constants, call.pixel_constants = from.pixel_constants;
+    const uint32_t read = d3d9::streams_of(from.elements);
+    for (uint32_t left = read | streams; left; left &= left - 1) {
+        const size_t k = size_t(std::countr_zero(left));
+        call.streams[k] = read >> k & 1 ? from.streams[k] : d3d9::VertexStream{};
+    }
+    streams = read;
+    const uint32_t sampled = from.pixel_program ? from.pixel_program->sampler_mask & 0xffff : 0;
+    for (uint32_t left = sampled | textures; left; left &= left - 1) {
+        const size_t k = size_t(std::countr_zero(left));
+        if (!(sampled >> k & 1)) {
+            call.textures[k].reset();
+            continue;
+        }
+        if (call.textures[k] != from.textures[k]) call.textures[k] = from.textures[k];
+        call.samplers[k] = from.samplers[k];
+    }
+    textures = sampled;
+}
+void Between::Op::let_go() {
+    call = {};
+    streams = textures = 0;
+}
+
+Between::Op& Between::Step::add() {
+    if (count == ops.size()) ops.emplace_back();
+    Op& op = ops[count++];
+    held = std::max(held, count);
+    keys.push_back(0);
+    op.is_clear = op.copied = op.pixel_moves = op.ways_found = false;
+    op.low = op.count = 0;
+    op.partner = op.camera = -1;
+    op.mix = Mix::Alone, op.vertices = Vertices::Own;
+    op.ways = op.own_way = nullptr;
+    return op;
+}
+void Between::Step::clear() {
+    count = 0, drawn = false;
+    store.clear();
+    cameras.clear(), keys.clear(), readers.clear();
+}
+void Between::Step::trim() {
+    for (size_t k = count; k < held; ++k) ops[k].let_go();
+    held = count;
+}
+void Between::Step::let_go() {
+    clear();
+    trim();
+}
+
+// ------------------------------------------------------------ steps
+Between::Between() { forgotten_.reserve(256); }
+
+void Between::wait() const {
+    aside_.wait();
+    if (!inner_) return forgotten_.clear();
+    for (const uint64_t identity : forgotten_) inner_->forget_buffer(identity);
+    forgotten_.clear();
+}
+
+void Between::start_replay(float at, std::function<void()> then) {
+    wait();
+    spoilt_ = false, error_ = nullptr;
+    d3d9::one_thread::lend();
+    aside_.start([this, at, then = std::move(then)] {
+        const d3d9::one_thread::Loan loan;
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            (void)replay_now(at);
+            if (then) then();
+        } catch (...) {
+            error_ = std::current_exception();
+        }
+        replay_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    });
+    begun_ = true;
+}
+bool Between::end_replay() {
+    wait();
+    const bool begun = std::exchange(begun_, false);
+    if (const auto error = std::exchange(error_, nullptr); begun && error) std::rethrow_exception(error);
+    return begun && !spoilt_;
+}
+
+void Between::stop() {
+    wait();
+    forget_steps();
+    buffers_.clear();
+    keeping_ = settled_ = false;
+    inner_ = nullptr;
+}
+
+void Between::forget_steps() {
+    for (Step& s : kept_) s.let_go();
+    steps_ = 0, cut_ = false, spoilt_ = true;
+}
+
+void Between::keep(bool on) {
+    if (on == keeping_) return;
+    wait();
+    if (!on) {
+        finish_textures();
+        forget_steps();
+        buffers_.clear();
+        inner_->set_part_view(part_view_);
+    }
+    keeping_ = on, settled_ = false;
+}
+
+void Between::set_part_view(const d3d9::PictureView& view) {
+    part_view_ = view;
+    if (!keeping_ || settled_) inner_->set_part_view(view);
+}
+
+// A step that no picture was made of leaves its textures as the game drew them.
+void Between::finish_textures() {
+    if (steps_ && !last().drawn) run(last(), 1, true);
+}
+
+// Something has to be read of what was kept: it is drawn now, and the rest of the step as it comes.
+void Between::settle() {
+    if (!keeping_ || settled_) return;
+    wait();
+    spoilt_ = true;
+    finish_textures();
+    run(filling(), 1);
+    inner_->set_part_view(part_view_);
+    settled_ = true;
+    ++counts_.settled;
+}
+
+bool Between::end_step() {
+    if (!keeping_) return false;
+    wait();
+    ++step_;
+    if (std::exchange(settled_, false)) {
+        forget_steps();
+        return false;
+    }
+    finish_textures();
+    filling().trim();
+    current_ = (current_ + 1) % 3;
+    steps_ = std::min(steps_ + 1, 2);
+    filling().clear();
+    ++counts_.steps;
+    if (steps_ == 2) pair();
+    return true;
+}
+
+// ------------------------------------------------------------ what the front end calls
+uint32_t Between::write_image(const d3d9::ImageView& to, const d3d9::ImageRegion& region,
+                              std::span<const std::byte> bytes, uint32_t row_pitch, uint32_t slice_pitch) {
+    if (to.image && to.image->description().render_target) settle();
+    return idle()->write_image(to, region, bytes, row_pitch, slice_pitch);
+}
+uint32_t Between::read_image(const d3d9::ImageView& from, std::span<std::byte> bytes) {
+    if (from.image && (from.image->description().render_target || from.image->description().depth_stencil)) settle();
+    return idle()->read_image(from, bytes);
+}
+uint32_t Between::copy_image(const d3d9::ImageView& from, const d3d9::Rect& from_rect, const d3d9::ImageView& to,
+                             const d3d9::Rect& to_rect, d3d9::CopyFilter filter) {
+    settle();
+    return idle()->copy_image(from, from_rect, to, to_rect, filter);
+}
+uint64_t Between::begin_occlusion() {
+    settle();
+    return idle()->begin_occlusion();
+}
+
+uint32_t Between::clear(const d3d9::Targets& targets, std::span<const d3d9::Rect> rects, uint32_t flags, uint32_t argb,
+                        float z, uint32_t stencil) {
+    if (!keeping_ || settled_) {
+        if (before_clear_) before_clear_(targets, rects, flags);
+        return inner_->clear(targets, rects, flags, argb, z, stencil);
+    }
+    Op& op = filling().add();
+    op.is_clear = true;
+    if (op.call.vertex_program) op.let_go();
+    op.call.targets = targets;
+    op.rects.assign(rects.begin(), rects.end());
+    op.flags = flags, op.argb = argb, op.z = z, op.stencil = stencil;
+    op.part_view = part_view_;
+    op.facts = {};
+    op.facts.picture = targets.color[0].image && inner_->draws_picture(op.call);
+    return 0;
+}
+
+// The bytes a draw reads, its own from now on.
+void Between::detach(Op& op, Step& step) {
+    const auto range = draw_copy::detach(op.call, step.store);
+    op.low = range.low, op.count = range.count;
+    op.copied = true;
+}
+
+void Between::forget_buffer(uint64_t identity) noexcept {
+    if (buffers_.forget(identity, step_)) {
+        aside_.wait();  // (it may be reading that one)
+        for (Step& s : kept_)
+            for (const Step::Reader& r : s.readers)
+                if (Op& op = s.ops[r.op]; r.buffer == identity && !op.copied) {
+                    detach(op, s);
+                    s.keys[r.op] = key_of(op);
+                }
+    }
+    if (!inner_) return;
+    if (aside_.busy() && forgotten_.size() < forgotten_.capacity()) return forgotten_.push_back(identity);
+    wait();
+    inner_->forget_buffer(identity);
+}
+
+int32_t Between::camera_of(Step& step, const Facts& facts, const d3d9::DrawCall& call) {
+    // (The picture is drawn into one of several images in turn.)
+    const auto* const image = facts.picture ? nullptr
+                              : (call.targets.color[0].image ? call.targets.color[0].image : call.targets.depth.image).get();
+    uint32_t ordinal = 0;
+    for (size_t k = step.cameras.size(); k-- > 0;) {
+        const Camera& c = step.cameras[k];
+        if (c.target != image || c.kind != facts.kind) continue;
+        if (c.view == facts.view && c.projection == facts.projection) return int32_t(k);
+        ordinal = std::max(ordinal, c.ordinal + 1);
+    }
+    Camera c;
+    c.target = image, c.kind = facts.kind, c.ordinal = ordinal;
+    c.view = facts.view, c.projection = facts.projection;
+    c.both = product(wide(facts.view), wide(facts.projection));
+    c.clip = scene_motion::clip_matrix(facts.view, facts.projection);
+    step.cameras.push_back(c);
+    return int32_t(step.cameras.size()) - 1;
+}
+
+uint32_t Between::draw(const d3d9::DrawCall& call) {
+    if (!keeping_) return inner_->draw(call);
+    if (settled_) {
+        if (before_ && facts_.picture)
+            before_(facts_, call, scene_motion::clip_matrix(facts_.view, facts_.projection));
+        inner_->plan(facts_.plan);
+        return inner_->draw(call);
+    }
+    Step& step = filling();
+    Op& op = step.add();
+    op.facts = facts_;
+    op.take(call);
+    draw_copy::keep_numbers(op.call, step.store);
+    const uint32_t index = uint32_t(step.count - 1);
+    if (buffers_.changing(op.call, step_)) {
+        detach(op, step);
+    } else {
+        if (!op.call.indices.empty()) step.readers.push_back({op.call.index_identity, index});
+        for (uint32_t left = op.streams; left; left &= left - 1)
+            if (const auto& stream = op.call.streams[size_t(std::countr_zero(left))]; !stream.bytes.empty())
+                step.readers.push_back({stream.identity, index});
+    }
+    step.keys[index] = key_of(op);
+    if (!op.facts.pretransformed) op.camera = camera_of(step, op.facts, op.call);
+    if (kept_call_) kept_call_();
+    return 0;
+}
+
+// ------------------------------------------------------------ two steps put side by side
+// By the object, then by what is drawn of it and how, in order. Never zero, which a clear has.
+uint64_t Between::key_of(const Op& op) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    const auto add = [&](uint64_t v) { h = (h ^ v) * 0x100000001B3ull, h ^= h >> 29; };
+    add(op.facts.object);
+    add(op.call.vertex_program ? op.call.vertex_program->identity : 0);
+    add(op.facts.particles ? 0 : op.call.vertex_count);
+    add(uint64_t(op.facts.kind)), add(op.facts.picture);
+    // (Without an object it has to be the same buffer.)
+    if (!op.facts.object && !op.copied) add(op.call.streams[0].identity);
+    return h ? h : 1;
+}
+
+void Between::pair() {
+    Step &now = last(), &old = before_last();
+    cut_ = false;
+    bool seen = false, saw = false;
+    for (const Camera& c : old.cameras) saw |= c.kind == Kind::Scene;
+    for (Camera& c : now.cameras) {
+        seen |= c.kind == Kind::Scene;
+        const auto before = std::ranges::find_if(old.cameras, [&](const Camera& o) {
+            return o.target == c.target && o.kind == c.kind && o.ordinal == c.ordinal;
+        });
+        if (before == old.cameras.end()) continue;
+        c.partner = true;
+        c.view_before = before->view, c.projection_before = before->projection;
+        c.clip_before = before->clip;
+        c.moves = c.view != c.view_before || c.projection != c.projection_before;
+        Mat back{};
+        if (!scene_motion::invert(c.clip, &back)) continue;
+        c.back = back;
+        c.invertible = scene_motion::invert(c.clip_before, &c.back_before);
+        c.to_before = scene_motion::mul(before->clip, back);
+        if (c.kind != Kind::Scene || !c.moves) continue;
+        // The middle of the picture, far away: has the camera turned past a quarter of it?
+        const Mat& m = c.to_before;
+        const double z = 0.95, w = m[14] * z + m[15];
+        if (!(w > 1e-9) || std::hypot((m[2] * z + m[3]) / w, (m[6] * z + m[7]) / w) > 0.5) cut_ = true;
+    }
+    if (seen != saw) cut_ = true;
+    if (cut_) {
+        ++counts_.cuts;
+        return;
+    }
+
+    ++round_;
+    if (places_.size() < old.count * 2) places_.assign(std::bit_ceil(std::max<size_t>(old.count * 2, 1024)), {});
+    following_.assign(old.count, -1);
+    const auto place = [&](uint64_t key) -> Place& {
+        for (size_t k = size_t(key ^ key >> 32);; ++k)
+            if (Place& p = places_[k & (places_.size() - 1)]; p.round != round_ || p.key == key) return p;
+    };
+    for (size_t k = 0; k < old.count; ++k) {
+        if (!old.keys[k]) continue;
+        Place& p = place(old.keys[k]);
+        if (p.round != round_) p = {old.keys[k], round_, int32_t(k), int32_t(k)};
+        else p.last = following_[size_t(p.last)] = int32_t(k);
+    }
+    for (size_t k = 0; k < now.count; ++k) {
+        Op& op = now.ops[k];
+        if (op.is_clear) continue;
+        ++counts_.draws;
+        Place& p = place(now.keys[k]);
+        if (p.round != round_ || p.first < 0) {
+            ++counts_.alone;
+            continue;
+        }
+        op.partner = std::exchange(p.first, following_[size_t(p.first)]);
+        const Op& before = old.ops[size_t(op.partner)];
+        compare(op, before, op.camera >= 0 ? &now.cameras[size_t(op.camera)] : nullptr);
+        op.facts.between = op.mix == Mix::Moves && before.facts.world != op.facts.world;
+        ++counts_.matched;
+        counts_.moved += op.mix == Mix::Moves || op.vertices != Vertices::Own;
+        counts_.vertices += op.vertices != Vertices::Own;
+    }
+}
+
+// Where the program keeps what takes a point to the picture: the registers that hold the object's own matrices put
+// together, or that changed as the camera alone moved. Each row has to agree to what floats can hold: other constants
+// next to each other hardly change from step to step and are easily taken for a matrix.
+void Between::learn_clip(const Op& op, const Op& old, const Camera& camera) {
+    if (!op.facts.vertex_shader || !camera.partner || !camera.invertible || !camera.moves) return;
+    Clip& clip = clip_registers_[op.call.vertex_program->identity];
+    if (clip.at >= 0 || clip.tries >= kTries) return;
+    ++clip.tries;
+    const std::byte *a = old.call.vertex_constants.data(), *b = op.call.vertex_constants.data();
+    const size_t registers = op.call.vertex_constants.size() / kRegister;
+    const Mat world = wide(op.facts.world);
+    double far_off = 0;  // the matrices are made from places this far away
+    for (size_t k = 12; k < 15; ++k) far_off = std::max(far_off, std::abs(double(camera.view[k])));
+    for (size_t first = 0; first + 4 <= registers; ++first) {
+        const auto value = [&](const std::byte* from, size_t r, size_t c) {
+            return double(float_at(from + (first + r) * kRegister + c * 4));
+        };
+        bool own = true, carried = true, changed = false;
+        for (size_t r = 0; r < 4 && (own || carried); ++r) {
+            double row = 0;
+            for (size_t c = 0; c < 4; ++c) {
+                double by_world = 0, by_camera = 0, world_size = 0, camera_size = 0;
+                for (size_t k = 0; k < 4; ++k) {
+                    const double w = camera.clip[r * 4 + k] * world[c * 4 + k], m = camera.to_before[r * 4 + k] * value(b, k, c);
+                    by_world += w, by_camera += m;
+                    world_size += std::abs(w), camera_size += std::abs(m);
+                }
+                const double was = value(a, r, c), is = value(b, r, c), rounding = c == 3 ? kPlaceRounding * far_off : 0;
+                row = std::max(row, std::abs(is));
+                own = own && std::abs(is - by_world) <= kRounding * world_size + rounding;
+                const double slack = kRounding * camera_size + rounding;
+                carried = carried && std::abs(was - by_camera) <= slack;
+                changed |= std::abs(was - is) > 8 * slack;
+            }
+            own = own && row > 1e-6, carried = carried && row > 1e-6;
+        }
+        if (own || (carried && changed)) {
+            clip.at = int32_t(first);
+            return;
+        }
+    }
+}
+
+void Between::compare(Op& op, const Op& old, const Camera* camera) {
+    op.mix = Mix::Alone;
+    if (old.call.vertex_constants.size() != op.call.vertex_constants.size()) return;
+    const bool vertex = !same_bytes(old.call.vertex_constants, op.call.vertex_constants);
+    const bool pixel = old.call.pixel_program == op.call.pixel_program &&
+                       !same_bytes(old.call.pixel_constants, op.call.pixel_constants);
+    if (camera) learn_clip(op, old, *camera);
+    const auto &w0 = old.facts.world, &w1 = op.facts.world;
+    bool jumped = false;
+    if (op.facts.kind == Kind::Plane) {
+        jumped = std::hypot(w1[12] - w0[12], w1[13] - w0[13]) > kPlaneJump;
+    } else if (!op.facts.vertex_shader && !op.facts.pretransformed && vertex) {
+        const auto& v = op.facts.view;
+        const auto seen = [&](float x, float y, float z) {
+            return std::array<float, 3>{x * v[0] + y * v[4] + z * v[8] + v[12], x * v[1] + y * v[5] + z * v[9] + v[13],
+                                        x * v[2] + y * v[6] + z * v[10] + v[14]};
+        };
+        const auto at = seen(w1[12], w1[13], w1[14]), was = seen(w0[12], w0[13], w0[14]);
+        // (A sky goes with the camera.)
+        float camera_moved = 0;
+        if (camera && camera->partner)
+            for (size_t k = 12; k < 15; ++k) camera_moved += std::abs(camera->view[k] - camera->view_before[k]);
+        jumped = distance(at, was) > kFarJump * std::hypot(at[0], at[1], at[2]) + 2 * camera_moved;
+    } else if (op.facts.vertex_shader && vertex && camera && camera->partner && camera->invertible) {
+        const auto clip = clip_registers_.find(op.call.vertex_program->identity);
+        if (clip != clip_registers_.end() && clip->second.at >= 0) {
+            const size_t first = size_t(clip->second.at) * kRegister;
+            const std::byte *a = old.call.vertex_constants.data() + first, *b = op.call.vertex_constants.data() + first;
+            const auto off = [&](size_t r) {
+                double expected = 0;
+                for (size_t k = 0; k < 4; ++k)
+                    expected += camera->to_before[r * 4 + k] * double(float_at(b + k * kRegister + 12));
+                return std::abs(double(float_at(a + r * kRegister + 12)) - expected);
+            };
+            const double w = std::abs(double(float_at(b + 3 * kRegister + 12)));
+            jumped = std::max(off(0), off(1)) > 0.5 * w + 1e-3;
+        }
+    }
+    if (jumped) {
+        ++counts_.jumped;
+        return;
+    }
+    op.mix = vertex || pixel ? Mix::Moves : Mix::Still;
+    op.pixel_moves = pixel;
+    op.vertices = compare_vertices(op, old);
+}
+
+// Whether a draw's vertices, where the game writes them anew, are on their way from one place to the next.
+Between::Vertices Between::compare_vertices(const Op& op, const Op& old) {
+    if (!op.copied || !old.copied || !std::ranges::equal(op.call.elements, old.call.elements)) return Vertices::Own;
+    const auto* const place = element_at(op.call, kPosition);
+    if (!is_position(place)) return Vertices::Own;
+    bool same = op.count == old.count;
+    for (uint32_t left = op.streams; left; left &= left - 1) {
+        const size_t k = size_t(std::countr_zero(left));
+        const auto &a = old.call.streams[k], &b = op.call.streams[k];
+        if (a.stride != b.stride || a.bytes.empty() != b.bytes.empty()) return Vertices::Own;
+        same = same && same_bytes(a.bytes, b.bytes);
+    }
+    if (same || (!op.facts.particles && op.count != old.count)) return Vertices::Own;
+    const size_t vertices = std::min(op.count, old.count);
+    if (!holds(op.call, *place, vertices, 12) || !holds(old.call, *place, vertices, 12)) return Vertices::Own;
+    if (op.facts.particles) return Vertices::Quads;
+    std::array<float, 3> least{INFINITY, INFINITY, INFINITY}, most{-INFINITY, -INFINITY, -INFINITY}, first{};
+    float far = 0, apart = 0;
+    for (size_t k = 0; k < vertices; ++k) {
+        const auto a = place_at(old.call, *place, k), b = place_at(op.call, *place, k);
+        const std::array<float, 3> moved{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        if (!k) first = moved;
+        far = std::max(far, distance(a, b)), apart = std::max(apart, distance(moved, first));
+        for (size_t i = 0; i < 3; ++i) least[i] = std::min(least[i], b[i]), most[i] = std::max(most[i], b[i]);
+    }
+    if (!std::isfinite(far)) return Vertices::Own;
+    if (op.facts.kind != Kind::Plane) return far <= 0.3f * distance(least, most) ? Vertices::Between : Vertices::Own;
+    // The same characters or picture, moved as one piece; anything else is another text.
+    if (apart > 0.01f || far > kPlaneJump) return Vertices::Own;
+    for (uint8_t set = 0; set < kTexcoords; ++set) {
+        const auto* const uv = element_at(op.call, uint8_t(kTexcoord + set));
+        if (!uv || uv->type != kFloat2 || !holds(op.call, *uv, vertices, 8) || !holds(old.call, *uv, vertices, 8)) continue;
+        const auto &a = old.call.streams[uv->stream], &b = op.call.streams[uv->stream];
+        for (size_t k = 0; k < vertices; ++k) {
+            const size_t byte = k * a.stride + uv->offset;
+            if (std::memcmp(a.bytes.data() + byte, b.bytes.data() + byte, 8)) return Vertices::Own;
+        }
+    }
+    return Vertices::Between;
+}
+
+// ------------------------------------------------------------ a picture between
+const Mat& Between::clip_at(const Camera& camera, int32_t index, float at) {
+    if (at >= 1 || !camera.partner) return camera.clip;
+    Sight& s = sights_[size_t(index)];
+    if (!std::exchange(s.seen, true)) s.clip = between(camera.clip_before, camera.clip, double(at));
+    return s.clip;
+}
+
+// The view and the lens of a draw with a way of its own, or of one alone, and both in one.
+const Between::Sight& Between::sight(const Op& op, const Op* old, const Camera& camera, float at) {
+    const int32_t from = old ? old->camera : kPartner;
+    Sight& s = from == -1 ? other_sight_ : sights_[size_t(op.camera)];  // (-1: it had none)
+    if (from != -1 && s.looks && s.old == from) return s;
+    const auto& view_before = old ? old->facts.view : camera.view_before;
+    const auto& lens_before = old ? old->facts.projection : camera.projection_before;
+    const Mat view = wide(view_before), lens = wide(lens_before);
+    s.looks = true, s.old = from;
+    s.view = between(view, wide(op.facts.view), double(at)), s.lens = between(lens, wide(op.facts.projection), double(at));
+    s.both = between(product(view, lens), camera.both, double(at));
+    return s;
+}
+
+void Between::find_ways(Op& op, const Op& old, const Camera* camera, Step& step) {
+    const auto now = op.call.vertex_constants, was = old.call.vertex_constants;
+    const auto& layout = op.call.vertex_program->layout;
+    size_t count = 1;
+    for (const auto& s : layout) count += turned(s) ? s.count * kRegister / kColumns : 0;
+    static_assert(std::is_trivially_destructible_v<turning::Way> && alignof(turning::Way) <= 16);
+    auto* next = reinterpret_cast<turning::Way*>(step.store.take(count * sizeof(turning::Way)).data());
+    const auto keep = [&](const Mat& a, const Mat& b) { return ::new (static_cast<void*>(next++)) turning::Way(a, b); };
+    op.ways = next;
+    for (const auto& s : layout) {
+        if (!turned(s)) continue;
+        for (size_t k = 0; k < s.count * kRegister / kColumns; ++k) {
+            const size_t from = s.offset + k * kColumns;
+            keep(from_columns(was.data() + from), from_columns(now.data() + from));
+        }
+    }
+    if (op.facts.pretransformed) return;
+    if (!op.facts.vertex_shader) {
+        if (old.facts.world != op.facts.world) op.own_way = keep(wide(old.facts.world), wide(op.facts.world));
+        return;
+    }
+    if (!camera || !camera->partner || !camera->invertible) return;
+    const auto clip = clip_registers_.find(op.call.vertex_program->identity);
+    if (clip == clip_registers_.end() || clip->second.at < 0) return;
+    // The object's own way, out of the two matrices. (Numbers mixed one by one will do for what hardly turns.)
+    const size_t first = size_t(clip->second.at) * kRegister;
+    const auto world_in = [&](std::span<const std::byte> constants, const Mat& back) {
+        Mat world{};
+        for (size_t r = 0; r < 4; ++r)
+            for (size_t c = 0; c < 4; ++c)
+                for (size_t k = 0; k < 4; ++k)
+                    world[c * 4 + r] += back[r * 4 + k] * double(float_at(constants.data() + first + (k * 4 + c) * 4));
+        return world;
+    };
+    const Mat a = world_in(was, camera->back_before), b = world_in(now, camera->back);
+    if (turning::turns(a, b)) op.own_way = keep(a, b);
+}
+
+// (The pixel program's are mixed by themselves, where they move at all.)
+void Between::mix_constants(Op& op, const Op* old, const Camera* camera, Step& step, float at) {
+    const auto now = op.call.vertex_constants;
+    vertex_constants_.resize(now.size());
+    const auto& layout = op.call.vertex_program->layout;
+    if (old) {
+        if (!op.ways_found) find_ways(op, *old, camera, step), op.ways_found = true;
+        const auto was = old->call.vertex_constants;
+        mixing::registers(vertex_constants_.data(), was.data(), now.data(), now.size(), at);
+        const turning::Way* way = op.ways;
+        for (const auto& s : layout)
+            if (Slot(s.slot) == Slot::texture_matrix) {
+                mix_texture_matrix(vertex_constants_.data() + s.offset, was.data() + s.offset, now.data() + s.offset,
+                                   s.count * kRegister, at);
+            } else if (turned(s)) {
+                for (size_t k = 0; k < s.count * kRegister / kColumns; ++k, ++way) {
+                    const size_t from = s.offset + k * kColumns;
+                    if (std::memcmp(was.data() + from, now.data() + from, kColumns))
+                        put_columns(vertex_constants_.data() + from, way->at(double(at)), 3);
+                }
+            }
+    } else if (!now.empty()) {
+        std::memcpy(vertex_constants_.data(), now.data(), now.size());
+    }
+    const bool lone = !old && camera && camera->partner && camera->moves;
+    if (op.facts.vertex_shader) {
+        if (old) {
+            if (!op.own_way) return;
+            const Mat world = op.own_way->at(double(at));
+            Mat columns;
+            for (size_t r = 0; r < 4; ++r)
+                for (size_t c = 0; c < 4; ++c) columns[r * 4 + c] = world[c * 4 + r];
+            const Mat placed = product(clip_at(*camera, op.camera, at), columns);
+            const size_t first = size_t(clip_registers_.find(op.call.vertex_program->identity)->second.at) * kRegister;
+            for (size_t k = 0; k < 16; ++k) put_float(vertex_constants_.data() + first + k * 4, float(placed[k]));
+            return;
+        }
+        if (!camera || !camera->partner || !camera->invertible || !lone) return;
+        const auto clip = clip_registers_.find(op.call.vertex_program->identity);
+        if (clip == clip_registers_.end() || clip->second.at < 0) return;
+        const size_t first = size_t(clip->second.at) * kRegister;
+        // Seen by the camera between: its place in the picture carried back by a part of the camera's way.
+        for (size_t r = 0; r < 4; ++r)
+            for (size_t c = 0; c < 4; ++c) {
+                double was = 0;
+                for (size_t k = 0; k < 4; ++k)
+                    was += camera->to_before[r * 4 + k] * double(float_at(now.data() + first + k * kRegister + c * 4));
+                const double is = double(float_at(now.data() + first + r * kRegister + c * 4));
+                put_float(vertex_constants_.data() + first + r * kRegister + c * 4, float(was + (is - was) * double(at)));
+            }
+        return;
+    }
+    if (op.facts.pretransformed || (!lone && !op.own_way)) return;
+    // The fixed function's own matrices, from a world that keeps its size and the camera between.
+    const Mat world = op.own_way ? op.own_way->at(double(at)) : wide(op.facts.world);
+    const Sight& seen = sight(op, old, *camera, at);
+    for (const auto& s : layout) {
+        std::byte* const out = vertex_constants_.data() + s.offset;
+        switch (Slot(s.slot)) {
+        case Slot::world_view_projection: put_columns(out, product(world, seen.both), 4); break;
+        case Slot::world_view: put_columns(out, product(world, seen.view), 3); break;
+        case Slot::view: put_columns(out, seen.view, 3); break;
+        case Slot::projection: put_columns(out, seen.lens, 4); break;
+        default: break;
+        }
+    }
+}
+
+// The stream that holds the places; what the game keeps in others stays the last step's.
+void Between::mix_vertices(const Op& op, const Op& old, float at) {
+    const auto* const place = element_at(op.call, kPosition);
+    const auto& stream = op.call.streams[place->stream];
+    const auto& was = old.call.streams[place->stream];
+    mixed_.assign(stream.bytes.begin(), stream.bytes.end());
+    const size_t vertices = std::min(op.count, old.count);
+    const auto floats = [&](const d3d9::VertexElement& e, size_t vertex, size_t count) {
+        for (size_t k = 0; k < count; ++k) {
+            const size_t byte = vertex * stream.stride + e.offset + k * 4;
+            put_float(mixed_.data() + byte, mixed(float_at(was.bytes.data() + byte), float_at(stream.bytes.data() + byte), at));
+        }
+    };
+    if (op.vertices == Vertices::Quads) {
+        const auto middle = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+            return std::array<float, 3>{(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2};
+        };
+        for (size_t quad = 0; quad + 4 <= vertices; quad += 4) {
+            const auto a0 = place_at(old.call, *place, quad), a2 = place_at(old.call, *place, quad + 2);
+            const auto b0 = place_at(op.call, *place, quad), b2 = place_at(op.call, *place, quad + 2);
+            const float size = distance(b0, b2), before = distance(a0, a2);
+            // Another particle has this one's place now: too far away, or of another size.
+            if (!(distance(middle(a0, a2), middle(b0, b2)) <= 2 * size) || before < 0.5f * size || before > 2 * size) continue;
+            // Each corner goes round the middle: a quad that turns doesn't shrink on the way.
+            const auto m0 = middle(a0, a2), m1 = middle(b0, b2);
+            for (size_t k = 0; k < 4; ++k) {
+                const auto p = place_at(old.call, *place, quad + k), q = place_at(op.call, *place, quad + k);
+                std::array<double, 3> from{}, to{}, way{};
+                for (size_t i = 0; i < 3; ++i) {
+                    from[i] = double(p[i]) - double(m0[i]), to[i] = double(q[i]) - double(m1[i]);
+                    way[i] = from[i] + (to[i] - from[i]) * double(at);
+                }
+                const double f = std::sqrt(turning::dot(from.data(), from.data())), t = std::sqrt(turning::dot(to.data(), to.data()));
+                const double has = std::sqrt(turning::dot(way.data(), way.data())), wanted = f + (t - f) * double(at);
+                const bool stands = turning::dot(from.data(), to.data()) < turning::kLargest * f * t || has < 1e-12;
+                for (size_t i = 0; i < 3; ++i) {
+                    const double off = stands ? (t > 0 ? to[i] * (wanted / t) : 0) : way[i] * (wanted / has);
+                    put_float(mixed_.data() + (quad + k) * stream.stride + place->offset + i * 4,
+                              float(double(mixed(m0[i], m1[i], at)) + off));
+                }
+            }
+        }
+        return;
+    }
+    for (const auto& e : op.call.elements) {
+        if (e.stream != place->stream) continue;
+        const bool texture = e.location >= kTexcoord && e.location < kTexcoord + kTexcoords && e.type == kFloat2;
+        const size_t count = e.location == kPosition || (e.location == kNormal && e.type == kFloat3) ? 3 : texture ? 2 : 0;
+        if (!count || !holds(op.call, e, vertices, count * 4) || !holds(old.call, e, vertices, count * 4)) continue;
+        for (size_t k = 0; k < vertices; ++k) {
+            const size_t byte = k * stream.stride + e.offset;
+            const auto step = [&](size_t n) {
+                return std::abs(float_at(stream.bytes.data() + byte + n) - float_at(was.bytes.data() + byte + n));
+            };
+            if (!texture || (step(0) <= kTextureStep && step(4) <= kTextureStep)) floats(e, k, count);
+        }
+    }
+}
+
+uint32_t Between::replay(float at) {
+    wait();
+    return replay_now(at);
+}
+uint32_t Between::replay_now(float at) {
+    if (!steps_) return 0;
+    const uint32_t result = run(last(), steps_ == 2 && !cut_ ? std::clamp(at, -BetweenClock::kBack, 1.0f) : 1.0f);
+    last().drawn = true;
+    return result;
+}
+
+uint32_t Between::run(Step& step, float at, bool textures_only) {
+    uint32_t result = 0;
+    const Step& old = before_last();
+    const bool whole = at >= 1;
+    sights_.resize(step.cameras.size());
+    for (Sight& s : sights_) s.seen = s.looks = false;
+    for (size_t n = 0; n < step.count; ++n) {
+        Op& op = step.ops[n];
+        if (textures_only && op.facts.picture) continue;
+        uint32_t status = 0;
+        if (op.is_clear) {
+            if (before_clear_) before_clear_(op.call.targets, op.rects, op.flags);
+            inner_->set_part_view(op.part_view);
+            status = inner_->clear(op.call.targets, op.rects, op.flags, op.argb, op.z, op.stencil);
+            result = result ? result : status;
+            continue;
+        }
+        const Camera* const camera = op.camera >= 0 ? &step.cameras[size_t(op.camera)] : nullptr;
+        if (before_ && op.facts.picture) {
+            static constexpr Mat kNone{};
+            before_(op.facts, op.call, camera ? clip_at(*camera, op.camera, at) : kNone);
+        }
+        inner_->plan(op.facts.plan);
+        // (Its own again whatever happens: a draw may throw, and the next picture starts from these.)
+        struct Kept {
+            d3d9::DrawCall& call;
+            std::span<const std::byte> vertex = call.vertex_constants, pixel = call.pixel_constants, places = {};
+            d3d9::VertexStream* moved = nullptr;
+            ~Kept() {
+                call.vertex_constants = vertex, call.pixel_constants = pixel;
+                if (moved) moved->bytes = places;
+            }
+        } kept{op.call};
+        const auto pixel = kept.pixel;
+        const Op* const partner = op.partner >= 0 && op.mix == Mix::Moves ? &old.ops[size_t(op.partner)] : nullptr;
+        if (!whole && op.mix != Mix::Still) {
+            mix_constants(op, partner, camera, step, at);
+            op.call.vertex_constants = vertex_constants_;
+            if (partner && op.pixel_moves) {
+                pixel_constants_.resize(pixel.size());
+                mixing::registers(pixel_constants_.data(), partner->call.pixel_constants.data(), pixel.data(), pixel.size(), at);
+                op.call.pixel_constants = pixel_constants_;
+            }
+        }
+        if (!whole && op.vertices != Vertices::Own) {
+            auto& stream = op.call.streams[element_at(op.call, kPosition)->stream];
+            mix_vertices(op, old.ops[size_t(op.partner)], at);
+            kept.places = std::exchange(stream.bytes, std::span<const std::byte>(mixed_)), kept.moved = &stream;
+        }
+        status = inner_->draw(op.call);
+        result = result ? result : status;
+    }
+    return result;
+}
+
+}  // namespace qilin::host

@@ -1,0 +1,74 @@
+#version 450
+// FSR 3's motion vectors from the depth buffer (fsr3_inputs.cpp): each pixel
+// of the scene, at its depth, carried to where the camera saw it in the
+// frame before by one matrix (the game's side makes it from the camera's,
+// in doubles), less where it is now, in render pixels: the last frame's
+// position less this one's, without the jitter, as FSR 3 takes it.
+// What moves by itself, and what isn't in the depth, has its own motion in a
+// second image, which the game's side draws (Frame::motion_view); what it has
+// drawn into a third makes the history count less. Compiled once to SPIR-V by
+// tools/shaders/fsr3_motion_spirv.sh (fsr3_motion_spirv.inc, committed).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depth;  // the depth aspect, point sampled
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D motion;
+layout(set = 0, binding = 2) uniform sampler2D moved;  // x and y, where w is 1
+layout(set = 0, binding = 3) uniform sampler2D cover;
+layout(set = 0, binding = 4, r8) uniform writeonly image2D reactive;
+// The depth of what moved by itself, 1 elsewhere: the last frame's and this one's.
+layout(set = 0, binding = 5, r32f) uniform readonly image2D movers_before;
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D movers;
+
+layout(push_constant) uniform Motion {
+    // Rows of the reprojection: (x, y, depth, 1) in this frame's render
+    // pixels, unjittered, to the homogeneous position in the last frame's.
+    vec4 rows[4];
+    vec2 jitter;  // this frame's, render pixels (the image is moved by it)
+    uvec2 size;   // the render size
+    uint valid;   // 1: a camera is known (else no motion), 2: moved, 4: cover, 8: movers_before
+    uint pad;
+    vec2 last_jitter;
+} pc;
+
+void main() {
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.size.x || id.y >= pc.size.y) return;
+    const float z = texelFetch(depth, ivec2(id), 0).r;
+    vec2 m = vec2(0.0);
+    float z_before = z;
+    if ((pc.valid & 1u) != 0u) {
+        const vec4 here = vec4(vec2(id) + 0.5 - pc.jitter, z, 1.0);
+        const vec4 there = vec4(dot(pc.rows[0], here), dot(pc.rows[1], here), dot(pc.rows[2], here), dot(pc.rows[3], here));
+        if (there.w > 1e-6) m = there.xy / there.w - here.xy, z_before = there.z / there.w;
+    }
+    bool mover = false;
+    if ((pc.valid & 2u) != 0u) {
+        const vec4 own = texelFetch(moved, ivec2(id), 0);
+        if (own.w > 0.5) {
+            mover = distance(m, own.xy) > 2.0;  // (slower, its edges are better off with their history)
+            m = own.xy;
+        }
+    }
+    imageStore(motion, ivec2(id), vec4(m, 0.0, 0.0));
+    if ((pc.valid & 6u) == 0u) return;
+    imageStore(movers, ivec2(id), vec4(mover ? z : 1.0));
+    // (AMD: not above 0.9, or nothing is left of the history.)
+    float less = 0.0;
+    // Something stood in front of this point and has gone: what the history has here is its colour. FSR 3 sees that by
+    // itself for what is large, and a sword's blade left a row of them.
+    if (!mover && (pc.valid & 8u) != 0u) {
+        const ivec2 was = ivec2(floor(vec2(id) + 0.5 - pc.jitter + m + pc.last_jitter));
+        float nearest = 1.0;
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                const ivec2 at = was + ivec2(x, y);
+                if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(pc.size)))) nearest = min(nearest, imageLoad(movers_before, at).r);
+            }
+        if (1.0 - nearest > max(1.0 - z_before, 0.0) * 1.003 + 1e-7) less = 0.9;
+    }
+    if ((pc.valid & 4u) != 0u) {
+        const vec4 c = texelFetch(cover, ivec2(id), 0);
+        less = max(less, min(max(max(c.r, c.g), max(c.b, c.a)), 0.9));
+    }
+    imageStore(reactive, ivec2(id), vec4(less));
+}

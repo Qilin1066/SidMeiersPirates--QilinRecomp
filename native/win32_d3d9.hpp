@@ -10,30 +10,12 @@
 
 namespace pirates {
 
-struct Win32D3d9AdapterIdentity {
-    std::string description = "Pirates Direct3D9 surface bridge";
-    std::uint32_t vendor_id{};
-    std::uint32_t device_id{};
-};
-
-struct Win32D3d9DisplayMode {
-    std::uint32_t width;
-    std::uint32_t height;
-    std::uint32_t refresh_rate;
-    std::uint32_t format;
-    bool operator==(const Win32D3d9DisplayMode&) const = default;
-};
-
-// Optional clock for virtual refresh pacing. All samples use the same
-// monotonic, nonnegative time base. A failed or short wait rejects delivery.
-// Calls run outside the bridge dispatch mutex. The scheduler must not wait
-// for another thread to Present through the same bridge.
-class Win32D3d9RefreshScheduler {
-public:
-    virtual ~Win32D3d9RefreshScheduler() = default;
-    [[nodiscard]] virtual std::chrono::nanoseconds elapsed() const noexcept = 0;
-    virtual bool wait_until(std::chrono::nanoseconds deadline) = 0;
-};
+using Win32D3d9AdapterIdentity = d3d9::AdapterIdentity;
+using Win32D3d9DisplayMode = d3d9::DisplayMode;
+using Win32D3d9RefreshScheduler = d3d9::RefreshScheduler;
+using Win32D3d9Frame = d3d9::Frame;
+using Win32D3d9FrameSink = d3d9::FrameSink;
+using Win32D3d9Engine = d3d9::Engine; // Behind the same guest tokens as the strict bridge.
 
 // Explicit fullscreen emulation for an owned frame sink. A scheduler enables
 // interval ONE on the virtual display clock.
@@ -73,30 +55,6 @@ struct Win32D3d9StretchRect {
     std::optional<Win32D3d9Rect> destination_rect;
     Win32D3d9Filter filter;
 };
-
-struct Win32D3d9Frame {
-    std::uint32_t width{};
-    std::uint32_t height{};
-    std::uint32_t guest_format{};
-    std::vector<std::byte> bgra; // Tightly packed, top-to-bottom rows.
-
-    [[nodiscard]] static constexpr std::optional<std::size_t> bgra_size(std::uint32_t width,
-                                                                        std::uint32_t height) noexcept {
-        constexpr std::uint64_t bytes_per_pixel = 4;
-        constexpr std::uint64_t max_frame_bytes = 128u * 1024u * 1024u;
-        const auto pixels = std::uint64_t{width} * height;
-        if (!pixels || pixels > max_frame_bytes / bytes_per_pixel) {
-            return {};
-        }
-        return static_cast<std::size_t>(pixels * bytes_per_pixel);
-    }
-};
-
-// A sink owns the frame passed to it. Calls are synchronous and serialized for
-// this bridge and run outside its dispatch mutex. Recursive Present on the same
-// bridge fails. A sink can make another COM call using its own guest stack.
-// A sink must not wait for another thread to Present through the same bridge.
-using Win32D3d9FrameSink = std::function<bool(Win32D3d9Frame)>;
 
 class Win32D3d9Surface {
 public:
@@ -241,6 +199,8 @@ public:
               Win32D3d9AdapterIdentity adapter, std::vector<Win32D3d9DisplayMode> display_modes,
               std::optional<Win32D3d9DisplayMode> current_display_mode, Win32D3d9FrameSink frame_sink,
               std::optional<Win32D3d9HeadlessFullscreen> headless_fullscreen);
+    // Opt-in to the full front end. Every vtable slot is then visible and delegated to the engine.
+    explicit Win32D3d9(std::shared_ptr<Win32D3d9Engine> engine);
     ~Win32D3d9();
     Win32D3d9(const Win32D3d9&) = delete;
     Win32D3d9& operator=(const Win32D3d9&) = delete;
@@ -254,11 +214,17 @@ public:
     [[nodiscard]] static std::span<const Pe32ImportThunk> imports() noexcept;
     [[nodiscard]] static std::span<const std::uint32_t> thunk_pages() noexcept;
     [[nodiscard]] static std::optional<Win32ThunkDescription> describe(std::uint32_t address) noexcept;
+    // The same pair for a bridge over a Win32D3d9Engine. Its pages include every page above.
+    [[nodiscard]] static std::span<const std::uint32_t> full_thunk_pages() noexcept;
+    [[nodiscard]] static std::optional<Win32ThunkDescription> describe_full(std::uint32_t address) noexcept;
+    // Describes a token as this bridge publishes it.
+    [[nodiscard]] std::optional<Win32ThunkDescription> describe_thunk(std::uint32_t address) const noexcept;
     bool invoke(X86ThreadState& thread, const X86Memory& memory);
 
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Win32D3d9Engine> engine_;
 };
 
 } // namespace pirates

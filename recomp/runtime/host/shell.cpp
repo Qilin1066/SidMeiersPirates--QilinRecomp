@@ -1,0 +1,981 @@
+// The window, the input and the menu around the game (shell.hpp).
+#include "shell.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "build.hpp"
+#include "clock.hpp"
+#include "data_folder.hpp"
+#include "game_events.hpp"
+#include "host.hpp"
+#include "input_script.hpp"
+#include "kept_report.hpp"
+#include "log.hpp"
+#include "miles.hpp"
+#include "miles_mixer.hpp"
+#include "path.hpp"
+#include "platform/audio_out.hpp"
+#include "platform/game_input.hpp"
+#include "platform/input.hpp"
+#include "platform/file_store.hpp"
+#include "platform/saves.hpp"
+#include "platform/phone.hpp"
+#include "platform/picture_rate.hpp"
+#include "platform/window.hpp"
+#include "questions.hpp"
+#include "sched.hpp"
+#include "scripted_player.hpp"
+#include "start_up.hpp"
+#include "strf.hpp"
+#include "text_field.hpp"
+#include "ui/card_ease.hpp"
+#include "ui/menu.hpp"
+#include "win32_window.hpp"
+#include "winhost.hpp"
+
+namespace qilin::host {
+namespace {
+using namespace std::chrono_literals;
+using Steady = std::chrono::steady_clock;
+using win::CursorImage;
+
+struct Shell {
+    ShellOptions options;
+    platform::Settings settings;
+    std::unique_ptr<platform::Window> window;
+    platform::Input input;
+    platform::GameInput game;
+    ui::GameHooks hooks;
+    std::unique_ptr<ui::Menu> menu;
+    gfx::Presenter* presenter = nullptr;  // Direct3D's (d3d9_game.cpp)
+    InputScript script;
+    std::unique_ptr<ScriptedPlayer> unseen;  // the script as a whole player (--unseen)
+    platform::PadState scripted;             // the controls the script holds
+    std::vector<std::string> scripted_held;  // their names
+    std::vector<std::string> shots;          // pictures to take of the next frame
+    std::string series;                      // and one of each of the next ones
+    uint32_t series_left = 0, series_taken = 0;
+    clock::Clock::time_point began{}, updated{};
+    uint32_t width = 640, height = 480;  // the game's own picture
+    bool pumping = false, in_menu = false, focused = true;
+    // The end asked for: the game is told once, and has until then to end by itself.
+    bool quitting = false;
+    Steady::time_point quit_by{};
+    bool stopped = false;
+    // The pointer: what user32 and Direct3D were last told, and the one on the screen.
+    std::shared_ptr<const CursorImage> system_cursor, direct3d_cursor, shown_cursor;
+    SDL_Cursor* made_cursor = nullptr;
+    uint32_t cursor_scale = 0;
+    bool cursor_set = false;
+    // Frames.
+    Steady::time_point last_shown{}, looked{};
+    std::chrono::system_clock::time_point looked_at{};
+    clock::Clock::time_point next_frame{};
+    float rate = 0;                   // frame_rate's: 0 the game's own, below 0 unlimited
+    uint32_t seen_w = 0, seen_h = 0;  // the window as the settings were last applied to it
+    float seen_refresh = 0;
+    bool saving = false;
+    ui::CardEase ease;
+    double card_ms = 0;  // the graphics card's work as of the last picture
+    win::Size desktop{1920, 1080};
+    bool by_controller = false, tapped = false;  // what the player last used, and whether the picture was just touched
+    uint64_t name_done = 0;                      // until when the name just ended keeps its keyboard away
+    bool back = false;                           // the window has the focus again, or the app is in front again
+    uint64_t menu_rounds = 0;  // of the menu's loop: the script's time goes on there, the game's doesn't
+};
+Shell* g = nullptr;
+// Whether the window's events are a player's: not for a hidden one, but where the script stands for the player whole.
+bool has_player() { return g->window && (!g->options.hidden || g->options.unseen); }
+
+// The game's clock, its sound and the motors standing still while this lives: under the menu, a message, in the
+// background. One in another changes nothing.
+class Pause {
+public:
+    Pause() {
+        if (depth_++) return;
+        win::mixer::pause(true);
+        win::pause_clock(true);
+        g->input.pause_rumble(true);
+    }
+    ~Pause() {
+        if (--depth_) return;
+        g->input.pause_rumble(false);
+        win::pause_clock(false);  // (the mixer's own count of the pause ends with the clock where it stood)
+        win::mixer::pause(false);
+        g->next_frame = {};
+        g->last_shown = {};
+        g->looked = {};
+    }
+    Pause(const Pause&) = delete;
+    Pause& operator=(const Pause&) = delete;
+
+private:
+    static inline int depth_ = 0;
+};
+
+// ------------------------------------------------------------ settings
+void sound_settings(const platform::Settings& s) {
+    const bool silent = s.muted || (s.mute_unfocused && !g->focused);
+    win::mixer::set_volume(silent ? 0.0f : float(s.volume) / 100.0f);
+    win::mixer::set_sides(s.mono, float(s.balance) / 100.0f);
+    win::mixer::set_night_mode(s.night_mode);
+}
+
+// A phone's screen follows the rate of the pictures shown, and is let go while the app isn't in front.
+void follow_rate([[maybe_unused]] bool away = false) {
+#if defined(__ANDROID__)
+    const platform::Settings& s = g->settings;
+    const auto asked = g->hooks.eased_rate ? platform::Settings::FrameRate::Sixty : s.frame_rate;
+    const auto rate = g->saving ? platform::Settings::saving_rate(asked, s.frame_rate_limit) : asked;
+    platform::ask_picture_rate(away ? 0 : platform::Settings::picture_rate(rate, s.frame_rate_limit, g->presenter && g->presenter->picture().fsr3_fg));
+#endif
+}
+
+void apply_settings() {
+    const platform::Settings& s = g->settings;
+    g->game.set_keys(s.keys);
+    g->game.set_pointer_speed(s.pointer_speed);
+    g->input.set_pad(s.pad);
+    g->input.set_rumble(s.rumble);
+    g->input.set_rumble_strength(s.rumble_strength);
+    g->input.set_stick_deadzone(s.stick_deadzone);
+    g->input.set_stick_sensitivity(s.stick_sensitivity);
+    sound_settings(s);
+    platform::AudioOut::set_cushion(s.sound_latency);
+    if (g->options.sound) {
+        static std::string device = s.sound_device;
+        if (std::exchange(device, s.sound_device) != s.sound_device) win::change_sound_device(s.sound_device.c_str());
+    }
+    if (!g->presenter) return;
+    if (!g->window) return ui::apply_settings(s, g->hooks, *g->presenter, 0, 0, 60);
+    g->window->request_even_refresh(s.even_refresh());
+    g->window->pixel_size(&g->seen_w, &g->seen_h);
+    g->seen_refresh = g->window->refresh_rate();
+    const auto shown = g->presenter->shown(g->seen_w, g->seen_h);
+    const uint32_t lines = shown.height ? shown.height : g->seen_h;
+    // What a slow card is spared, of what the player left to the computer.
+    platform::Settings eased = s;
+    g->hooks.eased_rate = g->ease.sixty() && s.frame_rate == platform::Settings::FrameRate::Display && !g->saving;
+    g->hooks.eased_size = g->ease.less() && !s.resolution;
+    if (g->hooks.eased_rate) eased.frame_rate = platform::Settings::FrameRate::Sixty;
+    if (g->hooks.eased_size) {
+        uint32_t x = 1, y = 1;
+        platform::resolution_scale(s, 4.0f / 3.0f, lines, &x, &y, g->hooks.height);
+        eased.resolution = y > g->ease.less() ? y - g->ease.less() : 1;
+    }
+    ui::apply_settings(eased, g->hooks, *g->presenter, g->window->screen_aspect(), lines, g->seen_refresh, g->saving);
+    follow_rate();
+}
+
+// A picture was shown `ms` after the last: whether the card can keep up with what it is asked.
+void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
+    const double card = frame.card_ms + p.card_ms(), spent = card - std::exchange(g->card_ms, card);
+    if (g->options.hidden || spent < 0) return;
+    using Rate = platform::Settings::FrameRate;
+    const platform::Settings& s = g->settings;
+    const double refresh = g->seen_refresh > 0 ? double(g->seen_refresh) : 60;
+    ui::CardEase::Asked asked;
+    asked.target = s.frame_rate == Rate::Display ? refresh : s.frame_rate == Rate::Limit ? double(s.frame_rate_limit)
+                   : s.frame_rate == Rate::Unlimited ? 0.0 : 60.0;
+    if (s.vsync) asked.target = std::min(asked.target, refresh);
+    if (g->saving || (g->ease.sixty() && s.frame_rate == Rate::Display)) asked.target = std::min(asked.target, 60.0);
+    asked.rate = s.frame_rate == Rate::Display && !g->saving;
+    asked.size = !s.resolution;
+    asked.lines = p.resolution_scale_y();
+    if (!g->ease.picture(ms, spent, asked)) return;
+    log_out("qilin_run: the graphics card is too slow for the picture: %s from now on\n",
+            g->ease.less() ? "a lower render resolution" : "60 pictures a second");
+    apply_settings();
+}
+
+// The window's size, its screen or the battery changed: what follows them is set again.
+void follow_window() {
+    if (!g->window || !g->presenter) return;
+    uint32_t w = 0, h = 0;
+    g->window->pixel_size(&w, &h);
+    const bool saving = g->window->saves_power() || g->window->hot();
+    if (w == g->seen_w && h == g->seen_h && saving == g->saving && g->window->refresh_rate() == g->seen_refresh) return;
+    if (g->saving && !saving) g->ease.restart();  // (cooled down, or charged: it may manage again)
+    g->saving = saving;
+    apply_settings();
+}
+
+// ------------------------------------------------------------ the pointer
+SDL_Surface* surface_of(const CursorImage::Frame& f, uint32_t scale) {
+    SDL_Surface* const s = SDL_CreateSurface(int(f.width * scale), int(f.height * scale), SDL_PIXELFORMAT_RGBA32);
+    if (!s) return nullptr;
+    for (uint32_t y = 0; y < f.height * scale; ++y) {
+        uint8_t* const row = static_cast<uint8_t*>(s->pixels) + size_t(y) * size_t(s->pitch);
+        for (uint32_t x = 0; x < f.width * scale; ++x)
+            std::memcpy(row + size_t(x) * 4, f.rgba.data() + (size_t(y / scale) * f.width + x / scale) * 4, 4);
+    }
+    return s;
+}
+
+SDL_Cursor* make_cursor(const CursorImage& image, uint32_t scale) {
+    if (image.frames.empty()) {
+        SDL_SystemCursor which = SDL_SYSTEM_CURSOR_DEFAULT;
+        switch (image.stock) {  // winuser.h's IDC_ numbers
+            case 32513: which = SDL_SYSTEM_CURSOR_TEXT; break;
+            case 32514: which = SDL_SYSTEM_CURSOR_WAIT; break;
+            case 32515: which = SDL_SYSTEM_CURSOR_CROSSHAIR; break;
+            case 32642: which = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
+            case 32643: which = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
+            case 32644: which = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
+            case 32645: which = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
+            case 32646: which = SDL_SYSTEM_CURSOR_MOVE; break;
+            case 32648: which = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
+            case 32649: which = SDL_SYSTEM_CURSOR_POINTER; break;
+            case 32650: which = SDL_SYSTEM_CURSOR_PROGRESS; break;
+            default: break;
+        }
+        return SDL_CreateSystemCursor(which);
+    }
+    std::vector<SDL_Surface*> surfaces;
+    for (const CursorImage::Frame& f : image.frames) surfaces.push_back(surface_of(f, scale));
+    SDL_Cursor* made = nullptr;
+    if (std::ranges::find(surfaces, nullptr) == surfaces.end()) {
+        const CursorImage::Frame& first = image.frames[image.order.empty() ? 0 : image.order[0] % image.frames.size()];
+        const int hot_x = int(first.hot_x * scale), hot_y = int(first.hot_y * scale);
+        if (image.order.size() > 1) {
+            std::vector<SDL_CursorFrameInfo> steps;
+            for (size_t k = 0; k < image.order.size(); ++k) {
+                const uint32_t ticks = k < image.ticks.size() ? image.ticks[k] : 6;
+                steps.push_back({surfaces[image.order[k] % surfaces.size()], std::max(1u, ticks * 1000 / 60)});
+            }
+            made = SDL_CreateAnimatedCursor(steps.data(), int(steps.size()), hot_x, hot_y);
+        }
+        if (!made) {
+            const size_t k = image.order.empty() ? 0 : image.order[0] % surfaces.size();
+            made = SDL_CreateColorCursor(surfaces[k], hot_x, hot_y);
+        }
+    }
+    for (SDL_Surface* const s : surfaces) SDL_DestroySurface(s);
+    return made;
+}
+
+// The game's pointer over its picture, as large there as the game's own would be (whole multiples of it).
+void follow_cursor() {
+    if (!has_player() || g->in_menu) return;
+    const auto& wanted = g->direct3d_cursor ? g->direct3d_cursor : g->system_cursor;
+    g->window->set_game_cursor(wanted ? platform::Window::GameCursor::Shown : platform::Window::GameCursor::Hidden);
+    if (!wanted) return;
+    int w = 0, h = 0;
+    uint32_t scale = 1;
+    if (g->presenter && SDL_GetWindowSize(g->window->sdl(), &w, &h) && w > 0 && h > 0)
+        scale = std::clamp(
+            uint32_t(std::lround(double(g->presenter->shown(uint32_t(w), uint32_t(h)).height) / g->height)), 1u, 8u);
+    if (g->cursor_set && wanted == g->shown_cursor && scale == g->cursor_scale) return;
+    SDL_Cursor* const made = make_cursor(*wanted, scale);
+    if (!made) {
+        static bool said = false;
+        if (!std::exchange(said, true))
+            log_error("qilin_run: a pointer of the game's can't be made (SDL: %s)\n", SDL_GetError());
+    } else {
+        SDL_SetCursor(made);
+        if (g->made_cursor) SDL_DestroyCursor(g->made_cursor);
+        g->made_cursor = made;
+    }
+    g->shown_cursor = wanted, g->cursor_scale = scale, g->cursor_set = true;
+    if (!g->unseen) return;
+    const size_t frames = wanted->frames.size();
+    log_out("qilin_run: pointer: %s %u, %zu pictures, %u times as large\n", frames ? "the game's" : "the system's",
+            unsigned(wanted->stock), frames, unsigned(scale));
+}
+
+// ------------------------------------------------------------ the end
+// From here on the game closes by itself. quit_by is looked at on its first thread, which may wait for another of them
+// for good: nothing was left to see then, and the next start was told that the game is running.
+void game_ends() {
+    static bool begun = false;
+    if (std::exchange(begun, true)) return;
+    expect_end(15s, sched::all_wait, [] {
+        static char text[16384];
+        const size_t n = sched::describe_threads(text, sizeof text);
+        log_error("The game's threads:\n%.*s", int(n), text);
+        run_at_stop("closing");
+    });
+}
+
+void ask_to_quit(const char* who) {
+    if (g->quitting) return;
+    g->quitting = true;
+    g->quit_by = Steady::now() + 3s;
+    log_out("qilin_run: %s after %llu frames\n", who, static_cast<unsigned long long>(frames_shown()));
+    if (g->menu && g->menu->open()) g->menu->close_and_save();
+    if (g->window) g->window->hide();  // (gone at once: what is still to be written follows)
+    win::mixer::set_volume(0);
+    // The game closes as by its window's button, and writes its own settings; one that asks something instead, or is
+    // in the middle of a film, isn't waited for.
+    if (!win::window_exists()) win::end_process(0);
+    game_ends();
+    win::post_close();
+}
+
+void look_at_quit() {
+    if (quit_asked()) ask_to_quit("the system asked the game to end,");
+    if (g->window && g->window->quit_requested()) ask_to_quit("the window was closed");
+    if (g->menu && g->menu->quit_requested()) ask_to_quit("the player quit from the menu");
+    if (g->quitting && Steady::now() > g->quit_by) win::end_process(0);
+}
+
+// ------------------------------------------------------------ the script
+void window_key(const std::string& name, bool down) {
+    if (!g->window) return log_error("qilin_run: the script's window-%s needs a window (--hidden)\n", name.c_str());
+    const bool alt = name.starts_with("Alt+");
+    SDL_Event e;
+    std::memset(&e, 0, sizeof e);
+    e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    e.key.scancode = SDL_Scancode(platform::press_named(alt ? name.substr(4) : name));
+    e.key.key = SDL_GetKeyFromScancode(e.key.scancode, SDL_KMOD_NONE, false);
+    e.key.down = down;
+    e.key.mod = alt ? SDL_KMOD_LALT : SDL_KMOD_NONE;
+    e.key.windowID = SDL_GetWindowID(g->window->sdl());
+    SDL_PushEvent(&e);
+}
+
+// The game's memory, for a script that starts one of its modes or looks at its numbers.
+void touch_memory(const ScriptAct& act) {
+    const rt::Context* c = current_context();
+    const bool write = act.kind == ScriptAct::Kind::poke;
+    const uint32_t size = write ? uint32_t(act.name.size() / 2) : uint32_t(act.x) * 4;
+    if (!c || !guest_readable(act.address, size))
+        return log_error("qilin_run: the script: nothing at %08X\n", act.address);
+    if (write) {
+        for (uint32_t i = 0; i < size; ++i)
+            c->mem[act.address + i] = uint8_t(std::stoul(act.name.substr(i * 2, 2), nullptr, 16));
+        return log_out("script: %08X is %s now\n", act.address, act.name.c_str());
+    }
+    std::string words;
+    for (uint32_t i = 0; i < size; i += 4) words += strf(" %08X", ld32(*c, act.address + i));
+    log_out("script: %08X has%s (esp %08X)\n", act.address, words.c_str(), c->esp);
+}
+
+// The same things done as SDL's events where the script stands for a whole player. True: done.
+bool act_as_player(const ScriptAct& act) {
+    using Kind = ScriptAct::Kind;
+    if (!g->unseen) return false;
+    switch (act.kind) {
+        case Kind::key: return g->unseen->key(platform::press_named(act.name), act.down), true;
+        case Kind::aim: {
+            int w = 0, h = 0;
+            if (!g->presenter || !SDL_GetWindowSize(g->window->sdl(), &w, &h) || w <= 0 || h <= 0) return true;
+            const auto at = g->presenter->shown(uint32_t(w), uint32_t(h));
+            g->unseen->pointer(float(at.x) + (float(act.x) + 0.5f) / float(g->width) * float(at.width),
+                               float(at.y) + (float(act.y) + 0.5f) / float(g->height) * float(at.height));
+            return true;
+        }
+        case Kind::text: return g->unseen->text(act.name), true;
+        case Kind::focus: return g->window->pretend_focus(act.down), g->unseen->focus(act.down), true;
+        case Kind::close: return g->unseen->close(), true;
+        case Kind::pad:
+            if (!g->unseen->plugged()) return false;
+            for (uint32_t c = 0; c < platform::kControlCount; ++c)
+                if (act.name == platform::control_name(platform::Control(c)))
+                    g->unseen->hold(platform::Control(c), act.down);
+            return true;
+        default: return false;
+    }
+}
+
+// What the script does to the window itself.
+void change_window(const ScriptAct& act) {
+    using Kind = ScriptAct::Kind;
+    if (!g->window) return log_error("qilin_run: the script changes a window: --hidden or --unseen has one\n");
+    if (act.kind == Kind::screen) return g->window->pretend_refresh(float(act.x));
+    if (act.kind == Kind::size) {
+        if (!SDL_SetWindowSize(g->window->sdl(), act.x, act.y))
+            log_error("qilin_run: the script: no window of %dx%d (SDL: %s)\n", act.x, act.y, SDL_GetError());
+        return;
+    }
+    g->window->pretend_minimized(act.down);
+    if (g->unseen) g->window->pretend_focus(!act.down), g->unseen->focus(!act.down);
+}
+
+void plug_controller(bool in) {
+    if (!g->unseen) return log_error("qilin_run: the script's controller needs --unseen\n");
+    std::string why;
+    if (!in) return g->unseen->unplug();
+    if (!g->unseen->plug(&why)) log_error("qilin_run: no controller for the script (SDL: %s)\n", why.c_str());
+}
+
+void run_script() {
+    if (g->script.finished()) return;
+    static int64_t ms = 0;  // (the clock stands still under the menu)
+    if (!g->in_menu) ms = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - g->began).count();
+    for (const ScriptAct& act : g->script.due(frames_shown() + g->menu_rounds, uint64_t(ms) + g->menu_rounds * 15)) {
+        if (act_as_player(act)) continue;
+        switch (act.kind) {
+            case ScriptAct::Kind::key: g->game.hold(act.name, act.down); break;
+            case ScriptAct::Kind::aim:
+                g->game.aim((float(act.x) + 0.5f) / float(g->width), (float(act.y) + 0.5f) / float(g->height));
+                break;
+            case ScriptAct::Kind::text:
+                win::post_game_events(g->game.take(), g->width, g->height);
+                win::post_text(act.name.c_str());
+                break;
+            case ScriptAct::Kind::pad:
+                if (act.down)
+                    g->scripted_held.push_back(act.name);
+                else
+                    std::erase(g->scripted_held, act.name);
+                g->scripted = {};
+                for (const std::string& held : g->scripted_held)
+                    for (uint32_t c = 0; c < platform::kControlCount; ++c)
+                        if (held == platform::control_name(platform::Control(c)))
+                            platform::push_control(g->scripted, platform::Control(c));
+                break;
+            case ScriptAct::Kind::window_key: window_key(act.name, act.down); break;
+            case ScriptAct::Kind::shot:
+                if (act.x) g->series = act.name, g->series_left = uint32_t(act.x), g->series_taken = 0;
+                else g->shots.push_back(act.name);
+                break;
+            case ScriptAct::Kind::focus: win::post_active(act.down); break;
+            case ScriptAct::Kind::close: win::post_close(); break;
+            case ScriptAct::Kind::say:
+                log_out("script: %s\n", act.name.c_str());
+                win::mixer::note("say " + act.name);
+                break;
+            case ScriptAct::Kind::poke:
+            case ScriptAct::Kind::peek: touch_memory(act); break;
+            case ScriptAct::Kind::quit: win::end_process(0); break;
+            case ScriptAct::Kind::size:
+            case ScriptAct::Kind::minimize:
+            case ScriptAct::Kind::screen: change_window(act); break;
+            case ScriptAct::Kind::room:
+                platform::leave_room(act.down ? std::optional<uint64_t>(act.x) : std::nullopt);
+                break;
+            case ScriptAct::Kind::plug: plug_controller(act.down); break;
+        }
+    }
+}
+
+void take_shots() {
+    if (g->series_left) {
+        --g->series_left;
+        g->shots.push_back(strf("%s_%03u", g->series.c_str(), unsigned(g->series_taken++)));
+    }
+    if (g->shots.empty() || !g->presenter) return;
+    const auto folder = g->options.shots.empty() ? g->options.data / "shots" : g->options.shots;
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    uint32_t w = g->width, h = g->height;
+    if (g->window) g->window->pixel_size(&w, &h);
+    for (const std::string& name : std::exchange(g->shots, {})) {
+        win::mixer::note("shot " + name);
+        const std::string file =
+            name.empty() ? strf("shot_%06llu", static_cast<unsigned long long>(frames_shown())) : name;
+        gfx::write_png_later(utf8_path(folder / native_path(file + ".png")),
+                             g->window ? g->presenter->read_presented(w, h, true) : g->presenter->read_frame());
+    }
+}
+
+// ------------------------------------------------------------ what user32 asks for
+bool on_event(const SDL_Event& e) {
+    if (has_player() && (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)) {
+        g->focused = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        g->back |= g->focused;
+        win::post_active(g->focused);
+        sound_settings(g->settings);
+    }
+    const bool taken = g->menu && g->menu->handle(e);
+    if (!taken) g->game.on_event(e);
+    return taken;
+}
+
+// What the keyboards on the screen go by (text_field.hpp).
+// A phone's on-screen controls are a controller of SDL's as well (TouchPad.java, touch_controls.hpp): who plays with
+// them has fingers on the screen.
+bool real_controller() {
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    return platform::Input::pads_there() == platform::Input::PadsThere::Real;
+#else
+    return true;
+#endif
+}
+void who_plays(const platform::PadState& pad, const std::vector<platform::GameEvent>& events) {
+    using Kind = platform::GameEvent::Kind;
+    for (const platform::GameEvent& e : events) {
+        if (e.kind == Kind::Button && e.down) g->tapped = true;
+        if (e.keyboard && e.kind != Kind::Pointer && e.kind != Kind::Wheel) g->by_controller = false;
+    }
+    if (controller_used(pad) && real_controller()) g->by_controller = true;
+}
+Typing typing_now() {
+    Typing now;
+    now.window = g->window->sdl();
+    now.in_menu = g->in_menu;
+    if (!now.in_menu) now.field = win::typing_field();
+    now.tapped = std::exchange(g->tapped, false);
+    now.back = std::exchange(g->back, false);
+    now.controller = g->by_controller;
+    now.setting = g->settings.name_keyboard;
+    now.script = g->options.hidden;
+    int w = 0, h = 0;
+    if (!SDL_GetWindowSize(now.window, &w, &h)) return now;
+    now.width = float(w), now.height = float(h);
+    if (!g->presenter || w <= 0 || h <= 0) return now;
+    const auto at = g->presenter->shown(uint32_t(w), uint32_t(h));
+    if (at.width && at.height)
+        now.x = float(at.x), now.y = float(at.y), now.width = float(at.width), now.height = float(at.height);
+    return now;
+}
+
+// The port's own keyboard (ui/name_keys.hpp).
+ui::NameKeys::Pad keys_pad(const platform::PadState& pad) {
+    using namespace platform;
+    constexpr int kPushed = 16000;
+    const auto way = [&](uint16_t less, uint16_t more, int stick) {
+        return (pad.buttons & less) || stick < -kPushed ? -1 : (pad.buttons & more) || stick > kPushed ? 1 : 0;
+    };
+    ui::NameKeys::Pad out;
+    out.across = way(kPadLeft, kPadRight, pad.thumbs[0]);
+    out.down = way(kPadUp, kPadDown, -pad.thumbs[1]);
+    const auto held = [&](PadAnalog a) { return pad.analog[a] > 96; };
+    out.press = held(kPadA), out.erase = held(kPadB), out.space = held(kPadX), out.shift = held(kPadY);
+    out.accents = held(kPadWhite) || held(kPadBlack), out.done = (pad.buttons & kPadStart) != 0;
+    return out;
+}
+void follow_name() {
+    const Typing now = typing_now();
+    const bool wanted = follow_typing(now);
+    if (!g->menu) return;
+    ui::NameKeys& keys = g->menu->name_keys();
+    const bool field = now.field && !now.in_menu;
+    const float foot = field ? now.y + (now.field->top + now.field->height) * now.height : 0;
+    g->menu->name_typed(field, foot);
+    // (The game is seen to have left the name only a moment after it did. An empty one it asks for again.)
+    if (wanted && SDL_GetTicks() >= g->name_done) {
+        keys.show(keys_pad(platform::GameInput::all_ports(g->input)));
+        keys.word_begins(now.field->name.empty() || now.field->name.ends_with(' '));
+    } else if (keys.shown()) {
+        keys.hide();
+        g->input.hold_until_released();  // the press that ended the name isn't also the game's
+    }
+}
+// What was typed on it, as the events a real keyboard makes.
+void type_name(const platform::PadState& pad) {
+    ui::NameKeys& keys = g->menu->name_keys();
+    keys.pad(keys_pad(pad), SDL_GetTicks());
+    for (const ui::NameKeys::Typed& typed : keys.take()) {
+        SDL_Event e;
+        std::memset(&e, 0, sizeof e);
+        if (typed.kind == ui::NameKeys::Typed::Kind::Letter) {
+            char utf8[5] = {};
+            SDL_UCS4ToUTF8(typed.letter, utf8);
+            e.type = SDL_EVENT_TEXT_INPUT, e.text.text = utf8;
+            g->game.on_event(e);
+            continue;
+        }
+        const bool done = typed.kind == ui::NameKeys::Typed::Kind::Done;
+        if (done) g->name_done = SDL_GetTicks() + 600;
+        e.key.scancode = done ? SDL_SCANCODE_RETURN : SDL_SCANCODE_BACKSPACE;
+        for (const bool down : {true, false}) {
+            e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, e.key.down = down;
+            g->game.on_event(e);
+        }
+    }
+    win::post_game_events(g->game.take(), g->width, g->height);
+}
+// A controller's buttons press keys of the game's that are letters (A is F): none of them is meant for a name.
+bool types_by_controller(const platform::GameEvent& e) {
+    if (e.kind != platform::GameEvent::Kind::Key || e.keyboard) return false;
+    const uint32_t key = platform::windows_key(e.press).virtual_key;
+    return e.down && key >= 0x20 && !(key >= 0x21 && key <= 0x2F) && !(key >= 0x70 && key <= 0x87);
+}
+
+void hear_phone() {
+#if defined(__ANDROID__)
+    using platform::phone::Told;
+    const bool pause = platform::phone::take(Told::Pause), call = platform::phone::take(Told::Call),
+               headphones = platform::phone::take(Told::Headphones);
+    if (g->menu && (pause || call || headphones)) g->menu->pause_for_phone();
+#endif
+}
+
+#if defined(QILIN_IOS)
+// iPadOS allows no GPU work in the background. The system's word comes while this thread looks at the window's events, so
+// the drawing is finished there and then, before the system's call returns (Window::set_park_pause).
+void park_drawing() {
+    if (g->presenter) g->presenter->park(true);
+    g->window->set_parked(true);
+}
+// The game stands still from the home screen's coming to its going: drawn on until its next picture, it was ended.
+void wait_in_background() {
+    if (!g->window->in_background()) return;
+    const Pause pause;
+    park_drawing();
+    if (g->menu) g->menu->keep();
+    while (g->window->in_background() && !g->window->quit_requested()) {
+        g->window->pump(&g->input, on_event);
+        std::this_thread::sleep_for(20ms);
+    }
+    if (g->presenter) g->presenter->park(false);
+    g->window->set_parked(false);
+}
+#endif
+
+void pump() {
+    if (!g || g->stopped || g->pumping || !sched::on_main_thread()) return;
+    g->pumping = true;
+    run_script();
+    if (g->window && !g->quitting) {
+        g->window->pump(&g->input, on_event);
+#if defined(QILIN_IOS)
+        wait_in_background();
+#endif
+        int w = 0, h = 0;
+        if (g->presenter && SDL_GetWindowSize(g->window->sdl(), &w, &h) && w > 0 && h > 0) {
+            const auto at = g->presenter->shown(uint32_t(w), uint32_t(h));
+            if (at.width && at.height)
+                g->game.set_picture(
+                    {float(at.x), float(at.y), float(at.width), float(at.height), float(g->width), float(g->height)});
+        }
+        hear_phone();
+        if (has_player()) follow_name();
+    }
+    if (!g->in_menu) {
+        const auto now = clock::now();
+        const float seconds =
+            g->updated == clock::Clock::time_point{} ? 0.0f : std::chrono::duration<float>(now - g->updated).count();
+        g->updated = now;
+        platform::PadState pad = platform::GameInput::all_ports(g->input);
+        if (!g->scripted_held.empty()) pad = g->scripted;
+        // The port's own keyboard has the controller to itself while it is there.
+        const bool keys = has_player() && g->menu && !g->menu->open() && g->menu->name_keys().shown();
+        g->game.update(keys ? platform::PadState{} : pad, seconds);
+        std::vector<platform::GameEvent> events = g->game.take();
+        who_plays(pad, events);
+        if (has_player() && win::typing_field()) std::erase_if(events, types_by_controller);
+        win::post_game_events(events, g->width, g->height);
+        if (keys) type_name(pad);
+        follow_cursor();
+    }
+    look_at_quit();
+    g->pumping = false;
+}
+
+void picture_size(uint32_t width, uint32_t height) {
+    if (!width || !height) return;
+    g->width = width, g->height = height;
+    g->hooks.width = width, g->hooks.height = height;
+    g->game.set_picture(
+        {0, 0, float(width), float(height), float(width), float(height)});  // (until the window's is known)
+    apply_settings();
+}
+
+uint32_t message_box(const std::string& title, const std::string& text, uint32_t type) {
+    // MessageBox's types: the buttons (type & 15), the picture (type & 0xF0), the default button (type & 0xF00).
+    struct Button {
+        int id;
+        const char* label;
+    };
+    static constexpr Button kOk{1, "OK"}, kCancel{2, "Cancel"}, kAbort{3, "Abort"}, kRetry{4, "Retry"},
+        kIgnore{5, "Ignore"}, kYes{6, "Yes"}, kNo{7, "No"};
+    std::vector<Button> shown;
+    switch (type & 15) {
+        case 1: shown = {kOk, kCancel}; break;
+        case 2: shown = {kAbort, kRetry, kIgnore}; break;
+        case 3: shown = {kYes, kNo, kCancel}; break;
+        case 4: shown = {kYes, kNo}; break;
+        case 5: shown = {kRetry, kCancel}; break;
+        default: shown = {kOk}; break;
+    }
+    const size_t first = std::min<size_t>(type >> 8 & 15, shown.size() - 1);
+    log_out("qilin_run: the game asks: %s: %s\n", title.c_str(), text.c_str());
+    if (g->quitting) return uint32_t(shown[0].id);
+    const int refuse = shown.size() == 1 || (type & 15) == 4 ? shown.back().id : shown.back().id == 5 ? 3 : 2;
+    std::vector<SDL_MessageBoxButtonData> buttons;
+    for (size_t k = shown.size(); k-- > 0;) {  // (SDL puts the first one rightmost)
+        SDL_MessageBoxButtonFlags flags = 0;
+        if (k == first) flags |= SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT;
+        if (shown[k].id == refuse) flags |= SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+        buttons.push_back({flags, shown[k].id, shown[k].label});
+    }
+    const uint32_t picture = type >> 4 & 15;
+    const SDL_MessageBoxFlags kind = picture == 1   ? SDL_MESSAGEBOX_ERROR
+                                     : picture == 3 ? SDL_MESSAGEBOX_WARNING
+                                                    : SDL_MESSAGEBOX_INFORMATION;
+    const SDL_MessageBoxData box = {kind,           g->window->sdl(), title.c_str(), text.c_str(), int(buttons.size()),
+                                    buttons.data(), nullptr};
+    int pressed = refuse;
+    {
+        const Pause pause;
+        g->game.let_go();
+        if (!questions::ask(box, &pressed) || pressed < 0) pressed = refuse;
+    }
+    return uint32_t(pressed);
+}
+
+// ------------------------------------------------------------ frames
+// The menu is open: the game stands still under it, its last picture shown again with the menu over it.
+void menu_loop(gfx::Presenter& p) {
+    const Pause pause;
+    g->in_menu = true;
+    platform::phone::say(platform::phone::Say::Menu, 1);
+    g->window->want_cursor(true);
+    g->window->set_waiting(true);
+    g->game.let_go();
+    while (g->menu->open() && !g->quitting && !p.lost()) {
+        pump();
+        if (!g->menu->open() || g->quitting) break;
+        follow_window();
+        if (g->menu->wants_frame() && !g->window->minimized()) {
+            g->menu->tick();
+            p.present_again();
+            take_shots();
+        }
+        std::this_thread::sleep_for(15ms);
+        ++g->menu_rounds;
+    }
+    g->window->set_waiting(false);
+    g->window->want_cursor(false);
+    g->in_menu = false;
+    platform::phone::say(platform::phone::Say::Menu, 0);
+    g->cursor_set = false;
+    g->input.hold_until_released();  // the press that closed the menu isn't also the game's
+    g->menu->restart_frame_times();
+}
+
+#if defined(__ANDROID__)
+// SDL holds the whole game while the app is away; the time is taken off its clocks.
+void app_away(bool away) {
+    static std::unique_ptr<Pause> pause;
+    if (away && g->menu) g->menu->keep();
+    if (away && !pause) pause = std::make_unique<Pause>();
+    if (!away) pause.reset();
+    if (g->presenter) follow_rate(away);
+}
+#endif
+
+// The next frame's time by the rate asked for. At the game's own it is sixty a second at most, as on the screens it
+// was made for; with a clock of its own (virtual time) a frame is a sixtieth of a second, or --virtual-rate's part,
+// however long it took.
+void pace() {
+    if (g->quitting) return;
+    const float rate = clock::virtual_rate() && g->rate != 0 ? float(clock::virtual_rate())
+                       : g->rate == 0 || clock::is_virtual() ? 60.0f
+                                                             : g->rate;
+    if (rate < 0) return;
+    const auto step = std::chrono::nanoseconds(int64_t(1e9 / double(rate)));
+    const auto now = clock::now();
+    // (Behind by more than a frame: counted from now, not caught up.)
+    if (g->next_frame == clock::Clock::time_point{} || now - g->next_frame > step)
+        g->next_frame = now;
+    else
+        g->next_frame += step;
+    if (g->next_frame > now) sched::pace_until(g->next_frame);
+}
+
+// The computer slept since the last frame: its clock went on and the steady one may not have.
+void look_at_sleep() {
+    const auto now = Steady::now();
+    const auto at = std::chrono::system_clock::now();
+    if (g->looked != Steady::time_point{}) {
+        const auto gone = at - g->looked_at;
+        const auto steady = now - g->looked;
+        if (gone > 30s && (gone - steady > 20s || steady > 30s) && g->menu) g->menu->computer_slept();
+    }
+    g->looked = now, g->looked_at = at;
+}
+
+}  // namespace
+
+bool start_shell(const ShellOptions& options, std::string* why) {
+    static Shell& shell = *new Shell;  // (the run ends without destructors)
+    g = &shell;
+    g->options = options;
+    if (!options.script.empty()) {
+        auto script = InputScript::parse(options.script, why);
+        if (!script) return *why = "the input script: " + *why, false;
+        g->script = std::move(*script);
+    }
+    g->settings = platform::load_settings(options.data);
+    log_settings(g->settings);
+    std::string changed;
+    for (const std::string& line : platform::changed_settings(g->settings)) changed += line + "; ";
+    kept_report::fact(kept_report::Fact::Settings, "settings: " + (changed.empty() ? "the defaults" : changed));
+    g->began = clock::now();
+    if (!g->hooks.frame_rate) g->hooks.frame_rate = [](float rate) { g->rate = rate, g->next_frame = {}; };
+
+    gfx::tell_png_failures([](const std::string& path) {
+        platform::saves::tell("The picture " + utf8_path(native_path(path).filename()) +
+                              " couldn't be written: is the disk full?");
+    });
+    win::WindowHooks hooks;
+    hooks.pump = pump;
+    hooks.created = [](const std::string&, uint32_t w, uint32_t h) { picture_size(w, h); };
+    hooks.resized = picture_size;
+    hooks.ending = game_ends;
+    hooks.cursor = [](std::shared_ptr<const CursorImage> image) { g->system_cursor = std::move(image); };
+    if (options.window) {
+        // The window is the runtime's, there from the start; the game's own is made behind it.
+        const bool full = options.fullscreen.value_or(g->settings.fullscreen) ||
+                          (!options.hidden && platform::Window::in_game_mode());
+        const float shape = platform::aspect_ratio(g->settings, platform::Window::main_screen_aspect());
+        constexpr uint32_t kLines = 768;
+        const uint32_t across = opening_width(shape, kLines);
+        g->window =
+            platform::Window::create(std::string(game::kTitle), across, kLines, full && !options.hidden, why, options.hidden,
+                                     options.hidden ? std::filesystem::path() : options.data / "window.txt");
+        if (!g->window) return *why = "The game's window can't be opened (" + *why + ").", false;
+        if (options.hidden && options.unseen) {
+            g->unseen = std::make_unique<ScriptedPlayer>(g->window->sdl());
+            g->window->pretend_focus(true);
+        }
+        if (has_player() && g->input.start()) g->input.add_mappings(options.data / "gamecontrollerdb.txt");
+#if defined(__ANDROID__)
+        g->window->set_away(app_away);
+#elif defined(QILIN_IOS)
+        g->window->set_park_pause(park_drawing);
+#endif
+        if (has_player()) {
+            hooks.message_box = message_box;  // (without one a question stops the run, which nobody would answer)
+            hooks.sends_text = true;
+            if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(g->window->sdl())))
+                g->desktop = {uint32_t(std::lround(float(mode->w) * mode->pixel_density)),
+                              uint32_t(std::lround(float(mode->h) * mode->pixel_density))};
+            win::set_desktop_size(g->desktop);
+        }
+    }
+    if (options.sound) win::use_sound_device(g->settings.sound_device.c_str());
+    win::set_window_hooks(hooks);
+    apply_settings();
+    return true;
+}
+
+platform::Settings& shell_settings() { return g->settings; }
+win::Size desktop_size() { return g->desktop; }
+ui::GameHooks& game_hooks() {
+    if (!g) rt::trap(0, "game_hooks before start_shell");
+    return g->hooks;
+}
+
+void configure_presenter(gfx::Config& config) {
+    config.gpu = g->options.gpu;
+    config.card = g->settings.graphics_card;
+    if (!g->window) return;
+    platform::Window* const w = g->window.get();
+    config.surface.instance_extensions = w->vulkan_instance_extensions();
+    config.surface.loader = w->vulkan_loader();
+    config.surface.create = [w](void* instance, std::string* error) { return w->create_surface(instance, error); };
+    config.surface.size = [w](uint32_t* width, uint32_t* height) {
+        if (w->minimized())
+            *width = *height = 0;
+        else
+            w->pixel_size(width, height);
+    };
+}
+
+void presenter_made(gfx::Presenter& presenter) {
+    g->presenter = &presenter;
+    kept_report::fact(kept_report::Fact::Card, "graphics: " + presenter.device_name());
+    apply_settings();
+}
+
+void presenter_lost() {
+    if (g->menu) g->menu->let_go();
+}
+
+// A picture in the window, with the menu over it.
+void show_picture(gfx::Presenter& p, const gfx::Frame& frame) {
+    static uint64_t shown = 0;
+    if (!g->window || g->quitting) {
+        p.present(frame, !g->quitting);
+        if (!p.lost()) take_shots();
+        if (!shown++) start_done();
+        return;
+    }
+    if (g->menu) g->menu->tick();
+    p.present(frame);
+    if (p.lost()) return;
+    if (!shown++) {
+        start_done();
+        platform::phone::say(platform::phone::Say::Started);
+    }
+    take_shots();
+    const auto now = Steady::now();
+    ease_card(p, frame, g->last_shown == Steady::time_point{} ? 1e9 : std::chrono::duration<double, std::milli>(now - g->last_shown).count());
+    if (g->menu && g->settings.performance_overlay && g->last_shown != Steady::time_point{}) {
+        using Rate = platform::Settings::FrameRate;
+        const Rate r = g->settings.frame_rate;
+        const char* const target = r == Rate::Original  ? "the game's own"
+                                   : r == Rate::Sixty   ? "60"
+                                   : r == Rate::Display ? "the display's"
+                                   : r == Rate::Limit   ? "your own"
+                                                        : "unlimited";
+        g->menu->frame_shown(
+            std::chrono::duration<double, std::milli>(now - g->last_shown).count(),
+            {strf("target: %s  (display %.0f Hz)", target, double(g->window->refresh_rate())),
+             strf("the game draws %ux%u, vsync %s", frame.width, frame.height, g->settings.vsync ? "on" : "off")});
+    }
+    g->last_shown = now;
+}
+
+// What the window and the menu need before a frame, and after it.
+void before_frame(gfx::Presenter& p) {
+    follow_window();
+    for (std::string& note : platform::saves::take_notes())
+        if (g->menu) g->menu->banner(std::move(note));
+    if (g->menu && g->menu->let_go_of() && g->menu->take_up()) g->menu->card_back(p.lost_elsewhere());
+}
+
+void after_frame(gfx::Presenter& p) {
+    g->input.keep_rumbling();
+    // The menu, once the window has shown a frame (it draws with the window's images).
+    if (!g->menu) {
+        auto menu = std::make_unique<ui::Menu>(
+            *g->window, p, g->settings, g->options.data, [](const platform::Settings&) {
+                g->ease.restart();  // (the player's choice is tried as it is)
+                apply_settings();
+            }, g->hooks,
+            &g->input, &g->game, std::string(game::kTitle));
+        if (menu->ok()) {
+            g->menu = std::move(menu);
+            if (!g->options.banner.empty()) g->menu->banner(std::move(g->options.banner));
+        }
+    }
+    look_at_sleep();
+    if (g->window->minimized()) std::this_thread::sleep_for(30ms);
+    if (g->menu && g->menu->open()) menu_loop(p);
+}
+
+void show_frame(gfx::Presenter& p, const gfx::Frame& frame) {
+    const bool seen = g->window && !g->quitting;
+    if (seen) before_frame(p);
+    show_picture(p, frame);
+    if (p.lost() && seen) return;
+    if (seen) after_frame(p);
+    pace();
+}
+
+void show_between(gfx::Presenter& p, const gfx::Frame& frame) { show_picture(p, frame); }
+
+void step_over(gfx::Presenter& p) {
+    if (!g->window || g->quitting) return;
+    before_frame(p);
+    after_frame(p);
+}
+
+void show_direct3d_cursor(std::shared_ptr<const CursorImage> image) { g->direct3d_cursor = std::move(image); }
+
+void stop_shell() {
+    if (!g || std::exchange(g->stopped, true)) return;
+    if (g->menu && g->menu->open()) g->menu->close_and_save();
+    // (From another of the game's threads it would wait for the window's own, which doesn't run.)
+    if (g->window && sched::on_main_thread()) g->window->hide();
+    g->input.stop_rumble();
+}
+
+}  // namespace qilin::host

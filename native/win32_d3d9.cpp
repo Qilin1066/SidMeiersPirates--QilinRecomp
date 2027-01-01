@@ -1,4 +1,5 @@
 #include "win32_d3d9.hpp"
+#include "d3d9_methods.hpp"
 #include "x86_abi.hpp"
 
 #define CINTERFACE
@@ -27,17 +28,18 @@ constexpr std::uint32_t interface_stride = 0x1000;
 constexpr std::uint32_t slot_stride = 16;
 constexpr std::uint32_t invalid_call = static_cast<std::uint32_t>(D3DERR_INVALIDCALL);
 constexpr std::uint32_t bad_pointer = static_cast<std::uint32_t>(E_POINTER);
-enum class Interface : std::uint32_t { exports, factory, device, surface, texture, vertex_buffer };
+enum class Interface : std::uint32_t { exports, factory, device, surface, texture, vertex_buffer, vertex_declaration };
 constexpr std::array interface_names{std::string_view{}, std::string_view{"IDirect3D9"},
                                      std::string_view{"IDirect3DDevice9"}, std::string_view{"IDirect3DSurface9"},
-                                     std::string_view{"IDirect3DTexture9"}, std::string_view{"IDirect3DVertexBuffer9"}};
+                                     std::string_view{"IDirect3DTexture9"}, std::string_view{"IDirect3DVertexBuffer9"},
+                                     std::string_view{"IDirect3DVertexDeclaration9"}};
 constexpr std::array slot_counts{
     std::size_t{1}, sizeof(IDirect3D9Vtbl) / sizeof(void*), sizeof(IDirect3DDevice9Vtbl) / sizeof(void*),
     sizeof(IDirect3DSurface9Vtbl) / sizeof(void*), sizeof(IDirect3DTexture9Vtbl) / sizeof(void*),
-    sizeof(IDirect3DVertexBuffer9Vtbl) / sizeof(void*),
+    sizeof(IDirect3DVertexBuffer9Vtbl) / sizeof(void*), sizeof(IDirect3DVertexDeclaration9Vtbl) / sizeof(void*),
 };
 static_assert(slot_counts[1] == 17 && slot_counts[2] == 119 && slot_counts[3] == 17 && slot_counts[4] == 22 &&
-              slot_counts[5] == 14);
+              slot_counts[5] == 14 && slot_counts[6] == 5);
 constexpr auto dual_backbuffer_arena_overhead =
     (slot_counts[1] + slot_counts[2] + 3 * slot_counts[3] + 5) * sizeof(std::uint32_t);
 static_assert(sizeof(D3DCAPS9) == 304 && offsetof(D3DCAPS9, DeviceType) == 0 && offsetof(D3DCAPS9, AdapterOrdinal) == 4);
@@ -51,14 +53,26 @@ constexpr std::uint32_t token(Interface type, std::uint32_t slot) noexcept {
     return token_base + static_cast<std::uint32_t>(type) * interface_stride + slot * slot_stride;
 }
 
+static_assert(token_base == d3d9::guest_token_base &&
+              token(Interface::vertex_declaration, 4) ==
+                  d3d9::guest_token(d3d9::GuestInterface::vertex_declaration, 4));
+
 constexpr std::array imports_table{
     Pe32ImportThunk{module, std::string_view{"Direct3DCreate9"}, token(Interface::exports, 0)},
 };
 constexpr std::array thunk_pages_table{
     token(Interface::exports, 0), token(Interface::factory, 0),
     token(Interface::device, 0), token(Interface::surface, 0), token(Interface::texture, 0),
-    token(Interface::vertex_buffer, 0),
+    token(Interface::vertex_buffer, 0), token(Interface::vertex_declaration, 0),
 };
+
+constexpr auto full_thunk_pages_table = [] {
+    std::array<std::uint32_t, d3d9::guest_interfaces> pages{};
+    for (std::size_t index = 0; index < pages.size(); ++index) {
+        pages[index] = d3d9::guest_token(static_cast<d3d9::GuestInterface>(index), 0);
+    }
+    return pages;
+}();
 
 // Slots are offsets in the SDK vtable. The guest stores four-byte thunk tokens.
 constexpr auto adapter_count = offsetof(IDirect3D9Vtbl, GetAdapterCount) / sizeof(void*);
@@ -148,6 +162,23 @@ constexpr auto unlock_rect = offsetof(IDirect3DSurface9Vtbl, UnlockRect) / sizeo
 constexpr auto vertex_buffer_lock = offsetof(IDirect3DVertexBuffer9Vtbl, Lock) / sizeof(void*);
 constexpr auto vertex_buffer_unlock = offsetof(IDirect3DVertexBuffer9Vtbl, Unlock) / sizeof(void*);
 constexpr auto vertex_buffer_description = offsetof(IDirect3DVertexBuffer9Vtbl, GetDesc) / sizeof(void*);
+constexpr auto declaration_get = offsetof(IDirect3DVertexDeclaration9Vtbl, GetDeclaration) / sizeof(void*);
+#define PIRATES_DEVICE_SLOT(name) (offsetof(IDirect3DDevice9Vtbl, name) / sizeof(void*))
+constexpr auto create_declaration = PIRATES_DEVICE_SLOT(CreateVertexDeclaration);
+constexpr auto set_declaration = PIRATES_DEVICE_SLOT(SetVertexDeclaration);
+constexpr auto get_declaration = PIRATES_DEVICE_SLOT(GetVertexDeclaration);
+constexpr auto get_fvf = PIRATES_DEVICE_SLOT(GetFVF);
+constexpr auto evict_managed = PIRATES_DEVICE_SLOT(EvictManagedResources);
+constexpr auto create_vertex_shader = PIRATES_DEVICE_SLOT(CreateVertexShader);
+constexpr auto set_vertex_shader = PIRATES_DEVICE_SLOT(SetVertexShader);
+constexpr auto get_vertex_shader = PIRATES_DEVICE_SLOT(GetVertexShader);
+constexpr auto create_pixel_shader = PIRATES_DEVICE_SLOT(CreatePixelShader);
+constexpr auto set_pixel_shader = PIRATES_DEVICE_SLOT(SetPixelShader);
+constexpr auto get_pixel_shader = PIRATES_DEVICE_SLOT(GetPixelShader);
+#undef PIRATES_DEVICE_SLOT
+static_assert(offsetof(IDirect3DVertexDeclaration9Vtbl, GetDevice) / sizeof(void*) == get_device && declaration_get == 4);
+static_assert(create_declaration == 86 && create_vertex_shader == 91 && create_pixel_shader == 106);
+static_assert(sizeof(D3DVERTEXELEMENT9) == 8 && offsetof(D3DVERTEXELEMENT9, Usage) == 6);
 constexpr std::size_t guest_locked_rect_size = 2 * sizeof(std::uint32_t);
 static_assert(get_container == 11 && lock_rect == 13 && unlock_rect == 14);
 static_assert(create_texture_slot == 23 && get_texture_slot == 64 && set_texture_slot == 65 &&
@@ -192,6 +223,7 @@ constexpr std::array factory_methods{Method{adapter_count, 1, "GetAdapterCount"}
                                      Method{create_device, 7, "CreateDevice"}};
 constexpr std::array device_methods{
     Method{test_cooperative_level, 1, "TestCooperativeLevel"},
+    Method{evict_managed, 1, "EvictManagedResources"},
     Method{get_factory, 2, "GetDirect3D"}, Method{device_caps, 2, "GetDeviceCaps"},
     Method{create_target, 9, "CreateRenderTarget"},
     Method{create_depth, 9, "CreateDepthStencilSurface"}, Method{stretch, 6, "StretchRect"},
@@ -202,7 +234,14 @@ constexpr std::array device_methods{
     Method{set_transform, 3, "SetTransform"}, Method{get_transform, 3, "GetTransform"},
     Method{set_viewport, 2, "SetViewport"}, Method{get_viewport, 2, "GetViewport"},
     Method{set_indices, 2, "SetIndices"}, Method{get_indices, 2, "GetIndices"},
+    Method{create_declaration, 3, "CreateVertexDeclaration"}, Method{set_declaration, 2, "SetVertexDeclaration"},
+    Method{get_declaration, 2, "GetVertexDeclaration"}, Method{get_fvf, 2, "GetFVF"},
+    Method{create_vertex_shader, 3, "CreateVertexShader"}, Method{set_vertex_shader, 2, "SetVertexShader"},
+    Method{get_vertex_shader, 2, "GetVertexShader"}, Method{create_pixel_shader, 3, "CreatePixelShader"},
+    Method{set_pixel_shader, 2, "SetPixelShader"}, Method{get_pixel_shader, 2, "GetPixelShader"},
 };
+constexpr std::array declaration_methods{Method{get_device, 2, "GetDevice"},
+                                         Method{declaration_get, 3, "GetDeclaration"}};
 constexpr std::array surface_methods{Method{get_device, 2, "GetDevice"}, Method{get_type, 1, "GetType"},
                                      Method{get_desc, 2, "GetDesc"}, Method{lock_rect, 4, "LockRect"},
                                      Method{unlock_rect, 1, "UnlockRect"}};
@@ -309,6 +348,8 @@ const Method* method(Thunk thunk, bool presents = false, bool draws = false, boo
         methods = texture_methods;
     } else if (thunk.type == Interface::vertex_buffer) {
         methods = vertex_buffer_methods;
+    } else if (thunk.type == Interface::vertex_declaration) {
+        methods = declaration_methods;
     }
     const auto found = std::ranges::find(methods, thunk.slot, &Method::slot);
     return found == methods.end() ? nullptr : &*found;
@@ -320,7 +361,8 @@ bool supports_iid(Interface type, const GUID& iid) noexcept {
            (type == Interface::surface && (iid == IID_IDirect3DSurface9 || iid == IID_IDirect3DResource9)) ||
            (type == Interface::texture &&
                (iid == IID_IDirect3DTexture9 || iid == IID_IDirect3DBaseTexture9 || iid == IID_IDirect3DResource9)) ||
-           (type == Interface::vertex_buffer && (iid == IID_IDirect3DVertexBuffer9 || iid == IID_IDirect3DResource9));
+           (type == Interface::vertex_buffer && (iid == IID_IDirect3DVertexBuffer9 || iid == IID_IDirect3DResource9)) ||
+           (type == Interface::vertex_declaration && iid == IID_IDirect3DVertexDeclaration9);
 }
 
 bool packed_color_format(std::uint32_t format) noexcept {
@@ -581,6 +623,8 @@ struct Object {
         std::uint32_t pool{};
         std::vector<std::byte> bytes{};
     } vertex_buffer{};
+    std::uint32_t declaration{};
+    std::vector<D3DVERTEXELEMENT9> elements{}; // Includes the end marker.
     Win32D3d9DrawState draw_state{};
     PretransformedRenderState pretransformed_state{};
     D3DVIEWPORT9 viewport{};
@@ -676,6 +720,7 @@ constexpr std::size_t footprint(Interface type) noexcept {
     case Interface::device: return 1;
     case Interface::texture: return 2;
     case Interface::vertex_buffer: return 3;
+    case Interface::vertex_declaration: return 4;
     default: return 0;
     }
 }
@@ -775,6 +820,9 @@ private:
     std::uint32_t unlock_vertex_buffer(Object& buffer, std::uint32_t address, const X86Memory& memory);
     std::uint32_t set_stream(Object& device, Args args);
     std::uint32_t get_stream(Object& device, Args args, const X86Memory& memory);
+    std::uint32_t make_declaration(Args args, const X86Memory& memory);
+    std::uint32_t bind_declaration(Object& device, Args args);
+    std::uint32_t read_declaration(const Object& declaration, Args args, const X86Memory& memory) const;
     std::uint32_t stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory);
     std::uint32_t get_parent(const Object& object, std::uint32_t destination, const X86Memory& memory);
     [[nodiscard]] std::optional<std::uint32_t> lock_address(std::size_t size) const noexcept;
@@ -792,7 +840,7 @@ private:
     std::uint32_t arena_begin_;
     std::uint64_t arena_end_;
     std::uint64_t next_;
-    std::array<std::uint32_t, 4> free_{};
+    std::array<std::uint32_t, 5> free_{};
     std::size_t managed_texture_bytes_{};
     std::size_t vertex_buffer_bytes_{};
     std::shared_ptr<Win32D3d9Backend> backend_;
@@ -882,6 +930,7 @@ std::uint32_t Win32D3d9::Impl::release(std::uint32_t address) noexcept {
             unbind_attachment(std::exchange(stage.texture, 0u));
         }
         unbind_attachment(std::exchange(object.stream0.buffer, 0u));
+        unbind_attachment(std::exchange(object.declaration, 0u));
         for (auto& current : object.current) {
             unbind_attachment(std::exchange(current, 0u));
         }
@@ -916,6 +965,7 @@ void Win32D3d9::Impl::retire(std::uint32_t address, Object& object) noexcept {
     vertex_buffer_bytes_ -= object.vertex_buffer.bytes.size();
     std::vector<std::byte>{}.swap(object.managed_bgra);
     std::vector<std::byte>{}.swap(object.vertex_buffer.bytes);
+    std::vector<D3DVERTEXELEMENT9>{}.swap(object.elements);
     object.surface.reset();
     object.discard_spare.reset();
     object.transforms.reset();
@@ -1679,6 +1729,66 @@ std::uint32_t Win32D3d9::Impl::get_stream(Object& device, Args args, const X86Me
     return S_OK;
 }
 
+std::uint32_t Win32D3d9::Impl::make_declaration(Args args, const X86Memory& memory) {
+    if (!args[1] || !args[2]) {
+        return invalid_call;
+    }
+    constexpr std::uint32_t end_stream = 0xff;
+    std::vector<D3DVERTEXELEMENT9> elements;
+    do {
+        // MAXD3DDECLLENGTH excludes the end marker.
+        if (elements.size() > MAXD3DDECLLENGTH) {
+            return invalid_call;
+        }
+        const auto offset = elements.size() * sizeof(D3DVERTEXELEMENT9);
+        const auto bytes = memory.read(args[1] + static_cast<std::uint32_t>(offset), sizeof(D3DVERTEXELEMENT9));
+        auto& element = elements.emplace_back();
+        std::memcpy(&element, bytes.data(), sizeof(element));
+        if (element.Stream != end_stream &&
+            (element.Stream >= 16 || element.Offset % 4 || element.Type >= D3DDECLTYPE_UNUSED ||
+             element.Method > D3DDECLMETHOD_LOOKUPPRESAMPLED || element.Usage > D3DDECLUSAGE_SAMPLE ||
+             element.UsageIndex > 15)) {
+            return invalid_call;
+        }
+    } while (elements.back().Stream != end_stream);
+    const auto result = output(memory, args[2], sizeof(std::uint32_t));
+    const auto address = publish({.type = Interface::vertex_declaration, .parent = args[0],
+                                  .elements = std::move(elements)}, memory);
+    write32(result, 0, address);
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::bind_declaration(Object& device, Args args) {
+    if (args[1]) {
+        const auto entry = objects_.find(args[1]);
+        if (entry == objects_.end() || entry->second.type != Interface::vertex_declaration ||
+            entry->second.parent != args[0] || !entry->second.refs) {
+            return invalid_call;
+        }
+        entry->second.bound_standalone = true;
+    }
+    // A declaration replaces the fixed vertex format.
+    device.fvf = 0;
+    const auto previous = std::exchange(device.declaration, args[1]);
+    if (previous != args[1]) {
+        unbind_attachment(previous);
+    }
+    return S_OK;
+}
+
+std::uint32_t Win32D3d9::Impl::read_declaration(const Object& declaration, Args args, const X86Memory& memory) const {
+    if (!args[2]) {
+        return invalid_call;
+    }
+    const auto count = output(memory, args[2], sizeof(std::uint32_t));
+    if (args[1]) {
+        const auto bytes = std::as_bytes(std::span(declaration.elements));
+        std::ranges::copy(bytes, output(memory, args[1], bytes.size()).begin());
+    }
+    write32(count, 0, static_cast<std::uint32_t>(declaration.elements.size()));
+    return S_OK;
+}
+
 std::uint32_t Win32D3d9::Impl::stretch_rect(std::uint32_t device, bool in_scene, Args args, const X86Memory& memory) {
     const auto source = objects_.find(args[1]);
     const auto destination = objects_.find(args[3]);
@@ -2096,6 +2206,8 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
         case test_cooperative_level:
             return object.fullscreen_window && !accepts_fullscreen_window(object.fullscreen_window)
                 ? static_cast<std::uint32_t>(D3DERR_DEVICELOST) : S_OK;
+        // Managed textures keep a system copy, and the backend owns their video memory.
+        case evict_managed: return S_OK;
         case get_factory: return get_parent(object, args[1], memory);
         case set_gamma_ramp:
         case get_gamma_ramp: return gamma_ramp(object, args, thunk.slot == set_gamma_ramp, memory);
@@ -2172,6 +2284,33 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
                 return invalid_call;
             }
             object.fvf = args[1];
+            unbind_attachment(std::exchange(object.declaration, 0u));
+            return S_OK;
+        case get_fvf:
+            if (!args[1]) {
+                return invalid_call;
+            }
+            write32(output(memory, args[1], sizeof(std::uint32_t)), 0, object.fvf);
+            return S_OK;
+        case create_declaration: return make_declaration(args, memory);
+        case set_declaration: return bind_declaration(object, args);
+        case get_declaration:
+            return args[1] ? get_attachment(object, object.declaration, args[1], memory, S_OK) : invalid_call;
+        // GetDeviceCaps reports shader version zero, so a device refuses every program and keeps null bindings.
+        case create_vertex_shader:
+        case create_pixel_shader:
+            if (args[2]) {
+                write32(output(memory, args[2], sizeof(std::uint32_t)), 0, 0);
+            }
+            return invalid_call;
+        case set_vertex_shader:
+        case set_pixel_shader: return args[1] ? invalid_call : S_OK;
+        case get_vertex_shader:
+        case get_pixel_shader:
+            if (!args[1]) {
+                return invalid_call;
+            }
+            write32(output(memory, args[1], sizeof(std::uint32_t)), 0, 0);
             return S_OK;
         case set_render_state:
         case get_render_state: {
@@ -2233,6 +2372,9 @@ std::uint32_t Win32D3d9::Impl::dispatch(Thunk thunk, Args args, const X86Memory&
     }
     if (thunk.slot == get_device) {
         return get_parent(object, args[1], memory);
+    }
+    if (thunk.type == Interface::vertex_declaration) {
+        return thunk.slot == declaration_get ? read_declaration(object, args, memory) : invalid_call;
     }
     if (thunk.type == Interface::vertex_buffer) {
         const auto& buffer = object.vertex_buffer;
@@ -2316,6 +2458,12 @@ Win32D3d9::Win32D3d9(std::uint32_t arena_address, std::uint32_t arena_size, std:
                                   std::move(display_modes), current_display_mode, std::move(frame_sink),
                                   std::move(headless_fullscreen))) {}
 
+Win32D3d9::Win32D3d9(std::shared_ptr<Win32D3d9Engine> engine) : engine_(std::move(engine)) {
+    if (!engine_) {
+        throw std::invalid_argument("The full D3D9 bridge requires an engine");
+    }
+}
+
 Win32D3d9::~Win32D3d9() = default;
 
 bool Win32D3d9::headless_fullscreen_mode_fits(Win32D3d9DisplayMode mode, std::uint32_t arena_size) noexcept {
@@ -2337,7 +2485,52 @@ std::optional<Win32ThunkDescription> Win32D3d9::describe(std::uint32_t address) 
     return Win32ThunkDescription{module, name, interface_names[static_cast<std::size_t>(thunk->type)]};
 }
 
+std::span<const std::uint32_t> Win32D3d9::full_thunk_pages() noexcept { return full_thunk_pages_table; }
+
+std::optional<Win32ThunkDescription> Win32D3d9::describe_full(std::uint32_t address) noexcept {
+    const auto thunk = d3d9::decode_guest_token(address);
+    if (!thunk) {
+        return std::nullopt;
+    }
+    return Win32ThunkDescription{module, Pe32ImportSymbol{d3d9::guest_method(*thunk).name},
+                                 d3d9::guest_interface_name(thunk->type)};
+}
+
+std::optional<Win32ThunkDescription> Win32D3d9::describe_thunk(std::uint32_t address) const noexcept {
+    return engine_ ? describe_full(address) : describe(address);
+}
+
+namespace {
+
+// The engine's view of the guest.
+struct EngineMemory final : d3d9::GuestMemory {
+    explicit EngineMemory(const X86Memory& regions) : memory(regions) {}
+    [[nodiscard]] std::span<const std::byte> read(std::uint32_t address, std::size_t size) const override {
+        return memory.read(address, size);
+    }
+    [[nodiscard]] std::span<std::byte> write(std::uint32_t address, std::size_t size) const override {
+        return memory.write(address, size);
+    }
+
+    const X86Memory& memory;
+};
+
+} // namespace
+
 bool Win32D3d9::invoke(X86ThreadState& thread, const X86Memory& memory) {
+    if (engine_) {
+        const auto target = d3d9::decode_guest_token(thread.eip);
+        if (!target || d3d9::guest_method(*target).returns_float) {
+            return false;
+        }
+        const auto& selected = d3d9::guest_method(*target);
+        const auto preserved = thread.eax;
+        x86_abi::stdcall(thread, memory, selected.args, [&](Args args) {
+            const auto result = engine_->call(static_cast<std::uint32_t>(target->type), target->slot, args, EngineMemory(memory));
+            return selected.returns_value ? result : preserved;
+        });
+        return true;
+    }
     const auto thunk = decode(thread.eip);
     const auto* entry = thunk
         ? method(*thunk, impl_->has_frame_sink(), impl_->has_draw_backend(), impl_->has_explicit_clear_backend(),

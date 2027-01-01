@@ -3005,6 +3005,62 @@ void verify_virtual_refresh() {
     std::puts("PASS: interval ONE gates real frame delivery, rolls back short waits and sink failures, and rebases after pauses");
 }
 
+void verify_vertex_declaration() {
+    constexpr auto input = Fixture::parameters + 64;
+    constexpr auto result = Fixture::scratch;
+    constexpr std::array<D3DVERTEXELEMENT9, 3> elements{{
+        {0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+        {0, 12, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
+        D3DDECL_END(),
+    }};
+    Fixture guest;
+    const auto factory = guest.factory();
+    const auto device = guest.device(factory);
+    const auto words = std::bit_cast<std::array<std::uint32_t, 6>>(elements);
+    for (std::uint32_t index = 0; index < words.size(); ++index) {
+        guest.put(input + 4 * index, words[index]);
+    }
+    const auto matches = [&] {
+        for (std::uint32_t index = 0; index < words.size(); ++index) {
+            if (guest.get(result + 4 * index) != words[index]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto bound = [&] {
+        check(guest.method(device, 88, {guest.out}) == S_OK, "GetVertexDeclaration failed");
+        return guest.get(guest.out);
+    };
+    check(bound() == 0 && guest.method(device, 86, {0, guest.out}) == invalid_call &&
+              guest.method(device, 86, {input, guest.out}) == S_OK, "CreateVertexDeclaration rejected valid elements");
+    const auto declaration = guest.get(guest.out);
+    guest.put(result + sizeof(elements), 0xa5a5a5a5);
+    check(guest.method(declaration, 4, {0, guest.out}) == S_OK && guest.get(guest.out) == elements.size() &&
+              guest.method(declaration, 4, {result, guest.out}) == S_OK &&
+              matches() &&
+              guest.get(result + sizeof(elements)) == 0xa5a5a5a5, "GetDeclaration changed the elements or their count");
+    check(guest.method(device, 87, {device}) == invalid_call && guest.method(device, 87, {declaration}) == S_OK &&
+              guest.method(declaration, 2, {}) == 0 && bound() == declaration && guest.method(declaration, 2, {}) == 0 &&
+              guest.method(device, 87, {0}) == S_OK && bound() == 0 &&
+              guest.method(declaration, 4, {0, guest.out}) == invalid_call,
+          "A bound declaration did not outlive its last guest reference, or survived the unbind");
+    guest.put(input, 0x00020000); // A misaligned offset in the first element.
+    check(guest.method(device, 86, {input, guest.out}) == invalid_call, "CreateVertexDeclaration accepted a bad offset");
+
+    for (const auto create : {91u, 106u}) {
+        guest.put(result, 0xffff0101);
+        guest.put(guest.out, 1);
+        check(guest.method(device, create, {result, guest.out}) == invalid_call && guest.get(guest.out) == 0 &&
+                  guest.method(device, create + 1, {0}) == S_OK &&
+                  guest.method(device, create + 1, {device}) == invalid_call &&
+                  guest.method(device, create + 2, {guest.out}) == S_OK && guest.get(guest.out) == 0,
+              "A shader-free device created a program or lost its null binding");
+    }
+    check(guest.method(device, 2, {}) == 0 && guest.method(factory, 2, {}) == 0, "Declaration calls leaked a device pin");
+    std::puts("PASS: D3D9 vertex declaration storage, binding and shader refusal under shader-free caps");
+}
+
 void verify_vertex_stream() {
     constexpr Win32D3d9DisplayMode desktop{1366, 768, 60, D3DFMT_X8R8G8B8};
     const std::array<std::uint32_t, 14> params{
@@ -3437,6 +3493,7 @@ int main() {
         verify_draw_primitive_up(D3DFMT_X8R8G8B8);
         verify_transform_state();
         verify_vertex_stream();
+        verify_vertex_declaration();
         verify_standalone_copy_targets(D3DFMT_R5G6B5);
         verify_standalone_copy_targets(D3DFMT_X1R5G5B5);
         verify_standalone_copy_targets(D3DFMT_A8);

@@ -1,1 +1,11 @@
 linux/*.sh text eol=lf
+# What sh reads has LF, what cmd.exe reads CRLF.
+*.sh text eol=lf
+*.bat text eol=crlf
+tools/player-kit/** text eol=lf
+.github/** text eol=lf
+recomp/** text eol=lf
+host/** text eol=lf
+third_party/** -text
+*.ico -text
+*.png -text
