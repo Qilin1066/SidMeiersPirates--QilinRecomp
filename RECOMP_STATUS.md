@@ -25,14 +25,13 @@ Nothing has been released. Version 0.1.0 is being prepared.
 | The game's parts | runs started from a script (`--press`, `--unseen`), without a visible window, and their pictures looked at |
 | The Windows download | made with the cross compiler, unpacked, and the game built from it with the launcher's command line (`--setup`); the built game ran to the main menu |
 | The Android app | its library, its Java code and the app itself are built and checked; its import and build are tested on a PC, with stand-ins for Android |
-| Linux and macOS | the source is checked with Clang for Linux x64 and ARM64 and for macOS, warnings as errors |
+| Linux and macOS | GitHub's machines build the source and the downloads and check, without the game, that their programs start and that a small program builds with them (all green for a2b2734, 1 January 2027) |
 
 ### What hasn't been tried
 
 - A whole career played by hand, and the films' own subtitles.
 - The launcher's window on a desktop, and any graphics card but the one it was developed on.
 - Any run on Linux, a Steam Deck, a Raspberry Pi, macOS, an iPad or an Android device; the on-screen keyboard for names on any of them.
-- The workflows on GitHub's machines with the present source: GCC's own warnings, Apple's linker and signing, and the packaging there are first seen in a real run.
 
 ## History, condensed
 
