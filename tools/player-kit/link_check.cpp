@@ -2,6 +2,9 @@
 // and the one function the start-up calls by name), so the player kit can be
 // linked without it: CI builds this to show that libpirates_kit.a and its
 // system libraries are complete.
+// As in nearly every file of it: guest.hpp then leaves most headers out, and has
+// to compile without them (QILIN_SLIM there).
+#define QILIN_LIFTED_SCALAR 1
 #include "guest.hpp"
 
 namespace qilin::gen {

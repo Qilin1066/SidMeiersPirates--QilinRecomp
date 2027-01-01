@@ -5,6 +5,7 @@
 // Lifted code's indirect calls go through gen::dispatch (guest.hpp), with a
 // cache at each call site. Compiled together with the generated code.
 #include "guest.hpp"
+#include "search_starts.hpp"
 
 namespace qilin::rt {
 
@@ -17,5 +18,15 @@ void call(Context& c, uint32_t target) {
 }
 
 bool is_lifted(uint32_t target) { return gen::lookup(target) != nullptr; }
+
+// (In virtual time, which counts the walk's rounds, from the first; nor under the tests.)
+void skip_cheaper([[maybe_unused]] const Mem& m, [[maybe_unused]] uint32_t& at, [[maybe_unused]] uint32_t list,
+                  [[maybe_unused]] uint32_t place, [[maybe_unused]] uint32_t cost) {
+#if !defined(QILIN_TEST_HOOKS) && !defined(QILIN_CHECKED_MEMORY)
+    static SearchStarts starts;
+    const uint32_t from = starts.start(m, list, at, place, cost);
+    if (!g_preempt.load()) at = from;
+#endif
+}
 
 }  // namespace qilin::rt

@@ -31,6 +31,7 @@
 #include "cfg.hpp"
 #include "decoder.hpp"
 #include "guest.hpp"
+#include "search_starts.hpp"
 #include "identify.hpp"
 #include "json.hpp"
 #include "game.hpp"
