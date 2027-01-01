@@ -152,7 +152,7 @@ jobs:
           # (SDL, which native/ doesn't use, without X11's and Wayland's headers.)
           cmake --preset linux-x64 -DPIRATES_ENABLE_GPU_TEST=ON -DSDL_UNIX_CONSOLE_BUILD=ON \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
-          cmake --build --preset linux-x64 --target pirates_native --parallel "$(nproc)"
+          cmake --build --preset linux-x64 --target pirates_native --parallel "$(nproc)" -- -k 0  # (every error in one run)
 
       - name: Test the Linux x64 build and offscreen Vulkan capture
         run: ctest --test-dir out/linux-x64/native --no-tests=error --output-on-failure -E '^pirates-(vulkan-smoke|legacy-shader-gpu)$'

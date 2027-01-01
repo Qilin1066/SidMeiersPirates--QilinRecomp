@@ -35,13 +35,13 @@ struct VulkanRendererDevice {
 };
 
 struct VulkanRendererOptions {
-    VulkanRendererFeatures features;
+    VulkanRendererFeatures features{};
     // Receives one line for each distinct refused operation. Standard error if empty.
-    std::function<void(std::string_view)> report;
+    std::function<void(std::string_view)> report{};
     // Of the same device, shared with others and kept between runs. The renderer makes its own if null.
-    vk::PipelineCache pipeline_cache;
+    vk::PipelineCache pipeline_cache{};
     // Told after each second of a wait for the graphics card; after thirty the renderer is lost.
-    std::function<void(std::uint32_t)> waiting;
+    std::function<void(std::uint32_t)> waiting{};
 };
 
 // What someone else who works on the same device needs of it.

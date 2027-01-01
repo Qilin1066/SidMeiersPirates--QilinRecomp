@@ -112,14 +112,14 @@ struct ConstantSlot {
 // offset of D3D9 is applied from the viewport constants. Programs emit gl_ClipDistance only if clip_distances.
 struct Program {
     ProgramStage stage{};
-    std::vector<std::uint32_t> spirv;
+    std::vector<std::uint32_t> spirv{};
     std::uint32_t constant_bytes{};     // Size of the uniform block; zero if it is absent.
     std::uint32_t attribute_mask{};     // Vertex: bit n is set if location n is read.
     std::uint32_t sampler_mask{};       // Pixel: bit n is set if sampler n is read.
     std::array<ImageKind, pixel_samplers> sampler_kinds{};
     std::uint32_t clip_distances{};
     std::uint64_t identity{};           // The same in every session for the same program.
-    std::vector<ConstantSlot> layout;   // No part of the identity.
+    std::vector<ConstantSlot> layout{};   // No part of the identity.
 
     // The same program for a motion image, which holds how far back each pixel's point was in the picture before.
     // Vertex: it places a point as this program does, with the block that this one takes, followed by those parts of
@@ -128,7 +128,7 @@ struct Program {
     // the last picture's position. Pixel: it discards what this program discards and, if covering, what it leaves
     // less than half covered; the constants and textures are this one's, or none if constant_bytes is zero.
     // Null where there is none. Made when it is first asked for.
-    std::function<std::shared_ptr<const Program>(bool covering)> motion;
+    std::function<std::shared_ptr<const Program>(bool covering)> motion{};
     std::uint8_t place_before{0xff};
 };
 using ProgramRef = std::shared_ptr<const Program>; // Programs are cached; the pointer is a pipeline key.

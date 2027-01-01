@@ -827,8 +827,8 @@ std::optional<std::vector<Recipe>> detail::recipes(std::span<const std::byte> sa
         at += 2;
         const auto key_words = (recipe.stage == ProgramStage::vertex ? sizeof(VertexKey) : sizeof(PixelKey)) / 4;
         if (words.size() - at < key_words || words.size() - at - key_words < length) return std::nullopt;
-        if (recipe.stage == ProgramStage::vertex) std::memcpy(&recipe.vertex, words.data() + at, sizeof(VertexKey));
-        else std::memcpy(&recipe.pixel, words.data() + at, sizeof(PixelKey));
+        if (recipe.stage == ProgramStage::vertex) std::memcpy(static_cast<void*>(&recipe.vertex), words.data() + at, sizeof(VertexKey));
+        else std::memcpy(static_cast<void*>(&recipe.pixel), words.data() + at, sizeof(PixelKey));
         at += key_words;
         recipe.bytecode.assign(words.begin() + static_cast<std::ptrdiff_t>(at),
                                words.begin() + static_cast<std::ptrdiff_t>(at + length));

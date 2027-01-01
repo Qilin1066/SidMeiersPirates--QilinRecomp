@@ -43,10 +43,10 @@ struct D3dProgramParts {
     Stage stage{};
     unsigned model{};
     unsigned minor{};
-    std::vector<D3dVariable> inputs;
-    std::vector<D3dVariable> outputs;
-    std::string globals; // Registers and helper functions.
-    std::string body;    // d3d_main and subroutines.
+    std::vector<D3dVariable> inputs{};
+    std::vector<D3dVariable> outputs{};
+    std::string globals{}; // Registers and helper functions.
+    std::string body{};    // d3d_main and subroutines.
     unsigned float_constants{};
     unsigned int_constants{};
     bool bool_constants{};

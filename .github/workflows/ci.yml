@@ -92,8 +92,9 @@ jobs:
           sh tools/check/retry.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
         shell: bash
-        # (With a number: without one, make starts every file at once, on 2 processors' memory.)
-        run: cmake --build build --config Release --parallel "$(nproc 2> /dev/null || sysctl -n hw.ncpu)"
+        # (With a number: without one, make starts every file at once, on 2 processors' memory. make goes on
+        # after an error, so that one run shows them all.)
+        run: cmake --build build --config Release --parallel "$(nproc 2> /dev/null || sysctl -n hw.ncpu)" ${{ runner.os != 'Windows' && '-- -k' || '' }}
       - name: Test
         shell: bash
         run: |
