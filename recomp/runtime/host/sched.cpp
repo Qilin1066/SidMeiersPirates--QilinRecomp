@@ -587,7 +587,7 @@ void finish(Thread* me, uint32_t code) {
         m->owner = nullptr;
         m->abandoned = true;
     }
-    vm().release(me->stack);
+    vm().release(me->stack, false);
     me->context = nullptr;
     me->object->state = 1;
     signalled_changed();

@@ -371,10 +371,10 @@ bool VirtualMemory::decommit(uint32_t base, uint32_t size) {
     return true;
 }
 
-bool VirtualMemory::release(uint32_t base) {
+bool VirtualMemory::release(uint32_t base, bool keep) {
     const auto it = regions_.find(base);
     if (it == regions_.end()) return false;
-    if (host_backed_) free_guest_pages(base, it->second.size);
+    if (host_backed_) free_guest_pages(base, it->second.size, keep);
     const uint32_t end = base + it->second.size;
     for (const uint32_t p : it->second.page_protect) committed_ -= p ? kPage : 0;
     mark(base, uint64_t(base) + it->second.size, false);

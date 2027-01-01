@@ -148,7 +148,8 @@ public:
                      uint32_t lowest = 0, uint32_t highest = 0xFFFFFFFFu);
     bool commit(uint32_t base, uint32_t size, uint32_t protect);  // pages of one reservation
     bool decommit(uint32_t base, uint32_t size);
-    bool release(uint32_t base);                         // a whole reservation, by its base
+    // A whole reservation, by its base. keep: its pages stay the process's for a while (free_guest_pages).
+    bool release(uint32_t base, bool keep = true);
     std::optional<Info> query(uint32_t addr) const;      // nullopt outside the managed range
     bool committed(uint32_t addr) const {                // query's state is kMemCommit, without the search
         const uint32_t page = addr / kPage;
@@ -193,7 +194,7 @@ uint32_t map_guest_file(std::FILE* f, uint64_t offset, uint32_t size);
 bool unmap_guest_file(uint32_t at);  // false: nothing is mapped there
 bool guest_page_new(uint32_t at);  // not the process's yet: zeros once committed
 void commit_guest_pages(uint32_t at, uint32_t size);
-void free_guest_pages(uint32_t at, uint32_t size);
+void free_guest_pages(uint32_t at, uint32_t size, bool keep = true);
 // The host pages wholly inside [at, at + size) made read-only: a write there
 // then stops the runtime, naming the address. False with the reason in *error.
 bool protect_guest_pages(uint32_t at, uint32_t size, std::string* error);

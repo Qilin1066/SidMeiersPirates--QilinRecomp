@@ -415,7 +415,8 @@ bool guest_readable(uint32_t at, uint32_t size) {
 // fresh from the host cost a fault and a zeroing each as they're first
 // touched, in the frame that loads the scene: 50 ms of it in one, measured.
 // What the game reads in a page it commits is zeros either way
-// (VirtualMemory::commit clears it).
+// (VirtualMemory::commit clears it). Not a thread's stack (keep false): a megabyte of which a page or two was used, and
+// over a hundred of them for a scene. To clear it all takes far longer than to have those two new.
 namespace {
 constexpr size_t kKeep = size_t(64) << 20;
 size_t g_kept_bytes = 0;
@@ -450,12 +451,12 @@ void commit_guest_pages(uint32_t at, uint32_t size) {
         set_states(first, n, kCommitted);
     });
 }
-void free_guest_pages(uint32_t at, uint32_t size) {
+void free_guest_pages(uint32_t at, uint32_t size, bool keep) {
     if (!g_base || !size) return;
     const size_t page = host_page(), lo = (size_t(at) + page - 1) / page, hi = (size_t(at) + size) / page;
     // The ones in use until now: kept while there's room, else handed back.
     runs(lo, hi, [](size_t k) { return state_of(k) == kCommitted || state_of(k) == kReadOnly; }, [&](size_t first, size_t n) {
-        if (g_kept_bytes + n * page <= kKeep) {
+        if (keep && g_kept_bytes + n * page <= kKeep) {
             host_keep(g_base + first * page, n * page);
             g_kept_bytes += n * page;
             set_states(first, n, kKept);
