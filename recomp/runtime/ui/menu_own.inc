@@ -52,7 +52,7 @@ void Menu::sets_section() {
     if (ImGui::Button("Undo what I changed since opening this menu") && before_) take(*before_);
     ImGui::EndDisabled();
     beside(button_width("All pages back to the defaults"));
-    if (confirmed_button("All pages back to the defaults", "Every setting on the three pages but full screen goes back to its default.", "Reset")) {
+    if (confirmed_button("All pages back to the defaults", "Every setting of this menu but full screen goes back to its default.", "Reset")) {
         platform::Settings all = s_;
         platform::set_original_display(all, false);
         platform::default_all(all);

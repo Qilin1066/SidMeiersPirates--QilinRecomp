@@ -67,7 +67,7 @@ inline ModuleFacts executable_facts() {
     // What the runtime does around the game's own code: wider cameras, the pointer on a wider picture, its clock
     // (host/aspect.cpp, which gets each by rt::before_entry and rt::after_return).
     m.conventions.before_entry = {at::kCameraPlanes, at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
-                                  at::kDissolve, at::kGlow, at::kWindowInput, at::kLayoutToWorld, at::kPlaceOf, at::kText};
+                                  at::kDissolve, at::kGlow, at::kWindowInput, at::kLayoutToWorld, at::kPlaceOf, at::kText, at::kShowText};
     m.conventions.after_return = {at::kCameraPlanes, at::kCameraUpdate, at::kCameraRay, at::kCameraProjection, at::kSetCamera, at::kReflection,
                                   at::kDissolve, at::kGlow, at::kWindowInput, at::kLayoutToWorld, at::kPlaceOf, at::kClock};
     // Direct3DX picks its maths by the processor (0x653CD7 asks cpuid,

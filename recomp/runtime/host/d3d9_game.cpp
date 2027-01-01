@@ -15,6 +15,7 @@
 #include "between_clock.hpp"
 #include "cache_seal.hpp"
 #include "clock.hpp"
+#include "comfort.hpp"
 #include "d3d9_device.hpp"
 #include "d3d9_one_thread.hpp"
 #include "d3d9_guest.hpp"
@@ -311,7 +312,7 @@ void begin_beside(Game& g, clock::Clock::time_point now) {
 
 // Whether the step that begins needs its time for itself. A game's thread with time to spare draws the picture at once:
 // beside it, a picture is shown when the game comes round to it. (Virtual time has no later.)
-bool step_is_long(const Game& g) { return clock::is_virtual() || g.work + g.cost > double(game::at::kStepWaits[0].step) / 4; }
+bool step_is_long(const Game& g) { return clock::is_virtual() || g.work + g.cost > double(comfort::step_ms(game::at::kStepWaits[0].step)) / 4; }
 
 // A picture due while the game draws its next step, if the step has the time.
 void while_drawing() {
@@ -328,7 +329,7 @@ void while_drawing() {
         const double spent = ms_between(g->waited, now);
         const double left = std::max(g->work - (spent - g->pictures_ms), 0.0);
         const double until = beside ? std::max(left, g->cost) + g->showing : left + g->cost;
-        if (spent + until > double(game::at::kStepWaits[0].step) - 2) return;
+        if (spent + until > double(comfort::step_ms(game::at::kStepWaits[0].step)) - 2) return;
     }
     if (!beside) return show_between(*g, g->between.at(g->between.moment(now)));
     begin_beside(*g, now);
@@ -342,6 +343,7 @@ const game::at::StepWait* step_wait(const rt::Context& c, uint32_t game::at::Ste
 
 // Each of those loops asks for the time, also where the step has taken all of it and there is nothing to wait for.
 void step_asked(rt::Context& c) {
+    comfort::time_asked(c);
     if (!step_wait(c, &game::at::StepWait::asked)) return;
     Game& g = *g_game;
     const auto now = clock::now();
@@ -365,7 +367,7 @@ bool wait_for_step(rt::Context& c, uint32_t ms) {
     if (!site && (ms < 2 || ms > 1000 || !game_picture().two_steps())) return false;
     Game& g = *g_game;
     using std::chrono::milliseconds;
-    const auto end = clock::now() + milliseconds(ms), over = site ? g.step_began + milliseconds(site->step) : end;
+    const auto end = clock::now() + milliseconds(ms), over = site ? g.step_began + milliseconds(comfort::step_ms(site->step)) : end;
     const double pictures_ms = g.pictures_ms;
     // (One begun late in the step may take longer than the step: the game goes on then, and doesn't wait for it.)
     while (g.drawing && !clock::is_virtual() && !game_picture().between_drawn()) {
@@ -631,6 +633,7 @@ void method(rt::Context& c) {
         static bool settled = false;
         settled = settled || settle_effects(c);
         settle_piracopedia(c);
+        comfort::picture(c);
     }
     const auto start = g_options.times ? Steady::now() : Steady::time_point{};
     // (What the call itself took: no pictures between steps that were made in it, and no log of the state.)
@@ -674,6 +677,7 @@ void register_d3d9() {
     register_import("d3d9.dll", "Direct3DCreate9", create9);
     set_sleep_hook(wait_for_step);
     set_time_hook(step_asked);
+    set_save_hook(comfort::saving);
     game_picture().set_kept(while_drawing);
 }
 

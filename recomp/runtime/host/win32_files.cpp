@@ -708,6 +708,8 @@ bool damaged_save(const std::string& name) {
     return true;
 }
 
+void (*g_save_hook)(rt::Context&) = nullptr;
+
 void create_file(rt::Context& c, const std::string& name) {
     const uint32_t access = arg(c, 1), how = arg(c, 4), flags = arg(c, 5);
     if (how < 1 || how > 5) return fail(c, kErrorInvalidParameter, 28, kInvalid);
@@ -715,6 +717,7 @@ void create_file(rt::Context& c, const std::string& name) {
     const bool all = (access & kGenericAll) != 0;
     if (how == 3 && !all && !(access & (kGenericWrite | 2 | 4)) && damaged_save(name))
         return fail(c, kErrorFileNotFound, 28, kInvalid);
+    if (g_save_hook && (all || (access & (kGenericWrite | 2 | 4))) && is_save(split(name))) g_save_hook(c);
     uint32_t error = 0;
     bool existed = false;
     const uint32_t h = open_guest_file(name, all || (access & (kGenericRead | 1)),
@@ -1031,6 +1034,7 @@ std::string full_path(std::string_view guest) {
     return out;
 }
 std::string program_path() { return "C:\\" + std::string(kGameFolder) + "\\" + config().program; }
+void set_save_hook(void (*hook)(rt::Context&)) { g_save_hook = hook; }
 std::string documents_path() { return "C:\\" + std::string(kDocuments); }
 std::string temp_path() { return "C:\\" + std::string(kTemp) + "\\"; }
 

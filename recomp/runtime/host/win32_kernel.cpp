@@ -488,9 +488,16 @@ clock::Clock::time_point g_start;
 clock::Clock::time_point g_paused_at;
 Ticks g_paused_for{};
 bool g_paused = false;
-std::chrono::nanoseconds since_start() {
+std::chrono::nanoseconds host_since_start() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>((g_paused ? g_paused_at : clock::now()) - g_start -
                                                                 g_paused_for);
+}
+// The game's own time may go faster or slower than that (set_game_speed): from g_speed_from on, where it was g_speed_at.
+uint32_t g_speed = 100;
+std::chrono::nanoseconds g_speed_from{}, g_speed_at{};
+std::chrono::nanoseconds since_start() {
+    const auto now = host_since_start();
+    return g_speed == 100 ? g_speed_at + (now - g_speed_from) : g_speed_at + (now - g_speed_from) * int64_t(g_speed) / 100;
 }
 
 // Days since 1970-01-01 of a date in the Gregorian calendar, and back.
@@ -823,10 +830,14 @@ uint32_t polled_tick_count(const rt::Context& c) {
     } else if (++polls >= kPolls && !clock::is_virtual()) {
         polls = 0;
         const auto part = since_start() % std::chrono::milliseconds(1);
-        sched::sleep_until(clock::now() + std::chrono::duration_cast<Ticks>(std::chrono::milliseconds(1) - part));
+        sched::sleep_until(clock::now() + std::chrono::duration_cast<Ticks>((std::chrono::milliseconds(1) - part) * 100 / int64_t(g_speed)));
         return last = tick_count();
     }
     return now;
+}
+void set_game_speed(uint32_t percent) {
+    const auto at = since_start();
+    g_speed_from = host_since_start(), g_speed_at = at, g_speed = std::max(percent, 1u);
 }
 void pause_clock(bool paused) {
     if (paused == g_paused) return;

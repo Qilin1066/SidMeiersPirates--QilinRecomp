@@ -64,6 +64,7 @@ bool instead_of(Context&, uint32_t) { return false; }
 }  // namespace qilin::rt
 
 #if defined(QILIN_D3D9)
+#include "comfort.hpp"
 #include "d3d9_game.hpp"
 #include "present.hpp"
 #endif
@@ -299,6 +300,13 @@ int start(const Options& o) {
     host::win::register_d3d9();
     host::game_picture().set_data_dir(config.user);
     host::game_picture().connect(host::game_hooks());
+    host::comfort::set_data_dir(config.user);
+    host::game_hooks().play = host::comfort::choose;
+    host::game_hooks().hurry = host::comfort::hurry;
+    host::game_hooks().status = host::comfort::status;
+    host::game_hooks().crew = host::comfort::crew;
+    host::game_hooks().sea_log = host::comfort::sea_log;
+    host::comfort::choose(host::shell_settings().play);
 #endif
     if (!host::import_address("d3d9.dll", "Direct3DCreate9")) host::register_import("d3d9.dll", "Direct3DCreate9", no_direct3d);
     host::win::at_process_exit(leave);

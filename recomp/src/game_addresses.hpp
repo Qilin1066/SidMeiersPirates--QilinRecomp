@@ -119,7 +119,44 @@ inline constexpr StepWait kStepWaits[] = {
     {0x424389, 0x4243AC, 31},  // the duel, 0x41B1D0
     {0x439B58, 0x439B6D, 30},  // the battle on land, 0x438E30
     {0x48E5A9, 0x48E5BE, 31},  // a town to walk in, 0x48C160
+    {0x47F269, 0x47F295, 31},  // the battle at sea, 0x47A040
 };
+// The dance's loop (0x415860) waits by asking alone, 10 ms: where it goes on after that.
+inline constexpr uint32_t kDanceAsked = 0x418629;
+
+// ---- The career
+inline constexpr uint32_t kDifficulty = 0x85A158;  // 0 (Apprentice) to 4 (Swashbuckler)
+inline constexpr uint32_t kSkill = 0x8CA92C;       // what the captain is best at, 0 to 4
+// The year it begins. While a new one is being chosen (0x471A40) the time's number instead, 0 to 4.
+inline constexpr uint32_t kFirstYear = 0x7253B4;
+inline constexpr uint32_t kCareerTime = 0x85A150, kMonth = 6000;  // a month's steps of it
+inline constexpr uint32_t kCareerFlags = 0x85A164;               // kPausedAtSea, kAshore
+inline constexpr uint32_t kPausedAtSea = 4, kAshore = 0x80;
+inline constexpr uint32_t kCrew = 0x869AB0, kGold = 0x869AB4, kFood = 0x869AB8;
+inline constexpr uint32_t kFoodOver = 0x8CA9EC;   // what is left of a ton that was opened
+inline constexpr uint32_t kDiscontent = 0x869A76;  // (a word) months since the last division count in it
+inline constexpr uint32_t kUndivided = 0x869B1A;   // (a word) months since the plunder was divided
+inline constexpr uint32_t kCheer = 0x869B27;       // (a byte) what the captain has that pleases the crew
+inline constexpr uint32_t kSpecialists = 0x869B34, kCooper = 4, kQuartermaster = 0x80;
+// Sailing: the wind's direction and the flagship's kind (a word) and heading, and the nearest ship (-1: none in sight)
+// and how far it is; the game offers to attack it from 150 on. How well each kind of ship sails at an angle to the
+// wind: 16 bytes for each of nine (0x477450).
+inline constexpr uint32_t kWind = 0x7253BC, kShipKind = 0x8142F8, kHeading = 0x81430C, kWindTable = 0x724238;
+inline constexpr uint32_t kNearestShip = 0x8B9988, kNearestDistance = 0x8B9984;
+// The message on paper at sea: its text, and for how many more steps it is shown (a byte), 100 from its start.
+inline constexpr uint32_t kSeaMessage = 0x876BF8, kSeaMessageSteps = 0x8CA9E8;
+// A month's end (0x460480) writes one of these two (of 3 months and less, and more) with the months of food left, and
+// shows it nowhere: the next text takes its place. kFormat (format, its values; the game's texts in esi) writes into
+// kTextWritten, and kWrap (letters in a line, 0) breaks its lines.
+inline constexpr uint32_t kFoodLow = 0x707C3C, kFoodMonths = 0x707C28;
+// The scene aboard a ship where a governor's daughter is held writes its first sentence into kTextWritten and then starts the
+// text anew; where that returns to from kShowText (0x487E90), which breaks its lines.
+inline constexpr uint32_t kShowText = 0x487E90, kDaughterText = 0x44E32E, kDaughterSentence = 0x703880;
+inline constexpr uint32_t kFormat = 0x4F6090, kTexts = 0x8E9F58, kTextWritten = 0x869B48, kWrap = 0x4879F0;
+// (name, whether to ask before one is replaced, whether to say so): the game saved; whether it was, in al
+inline constexpr uint32_t kSave = 0x401EE0;
+// Flags of a byte from Config.ini: without the makers' films (read once, after the start), without any.
+inline constexpr uint32_t kSkipLogos = 0x8CA929, kSkipFilms = 0x8CAB6E;
 
 // ---- The engine's objects, by their tables of functions
 inline constexpr uint32_t kTriShape = 0x6C2478, kTriStrips = 0x6C1A00, kParticles = 0x6C5A90;

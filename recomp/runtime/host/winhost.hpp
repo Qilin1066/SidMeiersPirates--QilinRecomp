@@ -115,6 +115,8 @@ std::filesystem::path host_file(std::string_view guest);
 std::filesystem::path host_file_for_writing(std::string_view guest, bool keep, uint32_t* error);
 uint32_t delete_guest_file(std::string_view guest);  // 0 or the error
 std::string program_path();                           // "C:\\Pirates\\Pirates!.exe"
+// Told as the game begins to write a save, before anything of it is there.
+void set_save_hook(void (*hook)(rt::Context& c));
 std::string documents_path();                         // the guest's documents folder
 std::string temp_path();                              // with its closing backslash
 bool close_file_handle(uint32_t handle);              // files, mappings; false: not one of these
@@ -129,6 +131,8 @@ void set_sleep_hook(bool (*hook)(rt::Context& c, uint32_t ms));
 void set_time_hook(void (*hook)(rt::Context& c));
 uint64_t system_file_time();       // 100 ns since 1601, UTC
 uint32_t tick_count();             // milliseconds since the start, plus a little
+// How fast the time the game asks for goes on from now, in percent of the clock's; its sleeps stay as long. Its thread.
+void set_game_speed(uint32_t percent);
 // The same for the game's own question. Some of its loops (the tavern's, the
 // dance's) wait for their time by asking and asking, without a Sleep: one
 // that has the same answer 200 times in a row, from the same place in the

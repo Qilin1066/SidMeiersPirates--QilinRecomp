@@ -171,6 +171,22 @@ private:
     bool mute_pressed(const SDL_Event& e) const;
     void mute_settings();
     void quick_choices();
+    // menu_play.inc:
+    static constexpr int kHurryCapture = 1001, kPauseCapture = 1002;  // capture_ as for the mute's key
+    std::string* play_key(int capture);
+    void play_key_row(const char* label, int capture);
+    void speed_slider(const char* label, uint32_t* percent);
+    void level_list(const char* label, int32_t* level);
+    void play_page();
+    void journal_page();
+    void keep_notes();
+    bool pause_pressed(const SDL_Event& e);
+    void draw_status(const std::string& text);
+    static constexpr int kPages = 5;
+    static constexpr size_t kNotes = 16384;
+    std::vector<char> notes_;
+    bool notes_read_ = false, notes_changed_ = false;
+    bool paused_ = false;  // the menu is open in place of a pause, and isn't shown
     // A controller as the controls page shows it: its sticks (x, y positive up, left then right), its triggers from 0 to 1.
     struct PadView {
         std::string name, pressed;

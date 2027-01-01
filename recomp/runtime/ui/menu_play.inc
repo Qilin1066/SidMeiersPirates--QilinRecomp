@@ -1,0 +1,177 @@
+// The Play page: what makes playing easier (Settings::Play, host/comfort.hpp), and the journal under it. Included by
+// menu.cpp, in its namespace.
+
+namespace {
+// What a choice changes, under its row.
+void play_note(const char* text) {
+    ImGui::Indent();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+    ImGui::Unindent();
+}
+}  // namespace
+
+// The keys that hurry and pause the game, caught as the mute's is.
+std::string* Menu::play_key(int capture) {
+    return capture == kHurryCapture ? &s_.play.hurry_key : capture == kPauseCapture ? &s_.play.pause_key : nullptr;
+}
+
+void Menu::play_key_row(const char* label, int capture) {
+    std::string& key = *play_key(capture);
+    ImGui::PushID(capture);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    if (capture_ == capture) {
+        beside(ImGui::CalcTextSize("Press a key (Esc: cancel)").x);
+        warn("Press a key (Esc: cancel)");
+    } else {
+        const std::string shown = (key.empty() ? std::string("Choose") : key_label(key)) + "##key";
+        beside(button_width(shown.c_str()));
+        if (ImGui::Button(shown.c_str())) capture_ = capture, capture_pad_ = false, capture_until_ = SDL_GetTicks() + 5000, note_.clear();
+        if (!key.empty()) {
+            beside(button_width("No key"));
+            if (ImGui::Button("No key")) key.clear(), changed();
+        }
+    }
+    ImGui::PopID();
+}
+
+void Menu::speed_slider(const char* label, uint32_t* percent) {
+    int value = int(*percent);
+    using Play = platform::Settings::Play;
+    if (!ImGui::SliderInt(label, &value, int(Play::kSlowest), int(Play::kFastest), "%d%%", ImGuiSliderFlags_AlwaysClamp)) return;
+    *percent = uint32_t((value + 2) / 5 * 5), changed();
+}
+
+void Menu::level_list(const char* label, int32_t* level) {
+    static const char* const kLevels[] = {"As the career", "Apprentice", "Journeyman", "Adventurer", "Rogue", "Swashbuckler"};
+    int value = *level + 1;
+    if (list(label, &value, kLevels, 6)) *level = value - 1, changed();
+}
+
+void Menu::play_page() {
+    platform::Settings::Play& play = s_.play;
+    waits(bool(hooks_.play));
+    ImGui::SeparatorText("Speed");
+    speed_slider("Sailing", &play.sail_speed);
+    speed_slider("Battles at sea", &play.battle_speed);
+    speed_slider("Duels", &play.duel_speed);
+    speed_slider("Battles on land", &play.land_speed);
+    speed_slider("Sneaking", &play.sneak_speed);
+    if (ImGui::Checkbox("Sail no faster than 100% while a ship is near", &play.slow_near_ships)) changed();
+    play_note("100% is the game's own speed. Everything in that part of the game goes as much faster or slower, your enemies too.");
+#if !defined(QILIN_MENU_HANDHELD)
+    play_key_row("Three times as fast while held:", kHurryCapture);
+    play_note("Scenes and credits too, but not duels and dances. Choose a key the game doesn't use.");
+    play_key_row("Pause with a key:", kPauseCapture);
+    play_note("The game stands still anywhere, without this menu over it.");
+#endif
+    if (!note_.empty()) warn(note_);
+
+    ImGui::SeparatorText("Difficulty");
+    level_list("Battles at sea##level", &play.battle_level);
+    level_list("Duels##level", &play.duel_level);
+    level_list("Battles on land##level", &play.land_level);
+    level_list("Sneaking##level", &play.sneak_level);
+    level_list("Dances##level", &play.dance_level);
+    play_note("For that part alone; the career keeps its own difficulty and its share of the plunder. As an Apprentice the dance shows its steps.");
+
+    ImGui::SeparatorText("Autosave");
+    if (ImGui::Checkbox("When I leave a port", &play.autosave_ports)) changed();
+    static const char* const kEvery[] = {"Off", "5 minutes", "10 minutes", "15 minutes", "30 minutes", "60 minutes"};
+    static constexpr uint32_t kMinutes[] = {0, 5, 10, 15, 30, 60};
+    int every = 0;
+    for (int k = 0; k < 6; ++k)
+        if (play.autosave_minutes >= kMinutes[k]) every = k;
+    if (list("At sea, every", &every, kEvery, 6)) play.autosave_minutes = kMinutes[every], changed();
+    play_note("In slots 13 to 15 of the game's Load page, one after the other. A save of your own there is left alone.");
+
+    ImGui::SeparatorText("At sea");
+    if (ImGui::Checkbox("Show the crew's mood, their gold and how well the wind is used", &play.status)) changed();
+    static const char* const kFood[] = {"Off", "2 months", "3 months", "4 months", "6 months"};
+    static constexpr uint32_t kMonthsLeft[] = {0, 2, 3, 4, 6};
+    int food = 0;
+    for (int k = 0; k < 5; ++k)
+        if (play.warn_food >= kMonthsLeft[k]) food = k;
+    if (list("Warn when the food lasts for less than", &food, kFood, 5)) play.warn_food = kMonthsLeft[food], changed();
+    if (ImGui::Checkbox("The first mate counts the food each month", &play.tell_food)) changed();
+    play_note("A message the original game writes and never shows.");
+    if (ImGui::Checkbox("Warn when the crew is less happy than before", &play.warn_mood)) changed();
+    int shown = int(play.message_time);
+    if (ImGui::SliderInt("How long messages stay", &shown, 100, 250, "%d%%", ImGuiSliderFlags_AlwaysClamp)) play.message_time = uint32_t(shown), changed();
+
+    ImGui::SeparatorText("Starting");
+    static const char* const kFilms[] = {"All of them", "Without the makers' at the start", "None"};
+    int films = int(play.films);
+    if (list("Films", &films, kFilms, 3)) play.films = platform::Settings::Play::Films(films), changed();
+    if (ImGui::Checkbox("A new career starts from my last choices", &play.keep_career)) changed();
+    play_note("The difficulty, the skill and the time you chose last are marked already.");
+    waited(bool(hooks_.play));
+    if (confirmed_button("This page back to the defaults", "Every setting on this page goes back to its default.", "Reset"))
+        platform::default_play(s_), changed();
+}
+
+// What the game said at sea, and the player's own notes, kept in notes.txt beside the settings.
+void Menu::journal_page() {
+    if (!notes_read_) {
+        notes_read_ = true;
+        std::string text;
+        (void)platform::read_file(folder_ / "notes.txt", text);
+        notes_.assign(kNotes, '\0');
+        // (Not cut inside a letter.)
+        size_t size = std::min(text.size(), kNotes - 1);
+        while (size < text.size() && size && (uint8_t(text[size]) & 0xC0) == 0x80) --size;
+        std::copy_n(text.begin(), size, notes_.begin());
+    }
+    if (const auto crew = hooks_.crew ? hooks_.crew() : std::vector<std::string>(); !crew.empty()) {
+        ImGui::SeparatorText("Your crew");
+        for (const std::string& each : crew) ImGui::TextWrapped("%s", each.c_str());
+    }
+    ImGui::SeparatorText("My notes");
+    const float line = ImGui::GetTextLineHeight();
+    if (::ImGui::InputTextMultiline("##notes", notes_.data(), notes_.size(), ImVec2(-FLT_MIN, 10 * line), ImGuiInputTextFlags_WordWrap)) notes_changed_ = true;
+    dim("(kept when the menu closes, for all careers)");
+    ImGui::SeparatorText("Messages at sea");
+    const std::vector<std::string>* const log = hooks_.sea_log ? &hooks_.sea_log() : nullptr;
+    if (!log || log->empty()) return dim("None since the game was started.");
+    for (size_t k = log->size(); k-- > 0;) {
+        ::ImGui::PushTextWrapPos(0);
+        ::ImGui::TextUnformatted((*log)[k].c_str());
+        ::ImGui::PopTextWrapPos();
+    }
+}
+
+void Menu::keep_notes() {
+    if (!std::exchange(notes_changed_, false)) return;
+    if (!platform::atomic_write(folder_ / "notes.txt", std::string_view(notes_.data()))) notes_changed_ = true, banner("Your notes couldn't be saved.");
+}
+
+// A key pressed in play that stops the game, and any press that lets it go on.
+bool Menu::pause_pressed(const SDL_Event& e) {
+    const bool key = e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat;
+    if (paused_) {
+        if (key && e.key.key == SDLK_F1) return paused_ = false, true;  // the menu is there already
+        if (!key && e.type != SDL_EVENT_MOUSE_BUTTON_DOWN && e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.type != SDL_EVENT_FINGER_DOWN) return false;
+        close();
+        return true;
+    }
+    if (!key || open_ || capture_ >= 0 || typing_ || !ok_ || s_.play.pause_key.empty() ||
+        e.key.scancode != SDL_GetScancodeFromName(s_.play.pause_key.c_str()))
+        return false;
+    toggle();
+    paused_ = true;
+    return true;
+}
+
+// At sea: a few lines at the top, in the middle, where the game has nothing of its own.
+void Menu::draw_status(const std::string& text) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + 8), ImGuiCond_Always, ImVec2(0.5f, 0));
+    ImGui::SetNextWindowBgAlpha(0.55f);
+    ImGui::Begin("##status", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::End();
+}

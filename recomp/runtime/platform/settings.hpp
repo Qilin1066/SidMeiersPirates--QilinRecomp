@@ -206,6 +206,27 @@ struct Settings {
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [game]
     uint32_t language = 0;             // the game's own words: 0 as it is installed, else 1 + its place in kMenuLanguages
+    // [play] What makes playing easier on the player. Each at its default leaves the game as it is.
+    struct Play {
+        static constexpr uint32_t kSlowest = 25, kFastest = 400;
+        // How fast the game goes in each of its parts, in percent.
+        uint32_t sail_speed = 100, battle_speed = 100, duel_speed = 100, land_speed = 100, sneak_speed = 100;
+        bool slow_near_ships = false;      // sailing no faster than the game's own speed while another ship is near
+        std::string hurry_key, pause_key;  // held: three times as fast; pressed: the game stands still. By SDL's name; empty: none
+        // The difficulty of each part: -1 the career's, else 0 (Apprentice) to 4 (Swashbuckler).
+        int32_t battle_level = -1, duel_level = -1, land_level = -1, sneak_level = -1, dance_level = -1;
+        enum class Films : uint8_t { All, Story, None } films = Films::All;  // Story: without the makers' at the start
+        bool autosave_ports = false;    // as a port is left
+        uint32_t autosave_minutes = 0;  // and after so many at sea; 0: not
+        bool status = false;            // a line at sea about the crew and the stores
+        uint32_t warn_food = 0;         // months of food left; 0: no warning
+        bool tell_food = false;         // the game's own word about it at each month's end, which it never showed
+        bool warn_mood = false;
+        uint32_t message_time = 100;    // how long a message at sea stays, in percent; to 250
+        bool keep_career = false;       // the last career's choices stand on the next one's page
+        bool operator==(const Play&) const = default;
+    };
+    Play play;
     // Lines this version doesn't know (a setting a newer version wrote, or a
     // section of its own), by their section's name: written back as they
     // were, in their section, so saving here doesn't drop them.
@@ -241,7 +262,8 @@ void default_keys(Settings& s);  // what the controls press and the controllers'
 void default_controls(Settings& s);
 void default_display(Settings& s);
 void default_game(Settings& s);
-void default_all(Settings& s);  // all three
+void default_play(Settings& s);  // [play]
+void default_all(Settings& s);  // all four
 
 // pirates.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);

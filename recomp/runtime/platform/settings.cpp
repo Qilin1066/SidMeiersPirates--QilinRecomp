@@ -220,6 +220,8 @@ bool read_int(std::string_view v, int32_t lo, int32_t hi, int32_t* out) {
     return true;
 }
 const char* on(bool b) { return b ? "on" : "off"; }
+std::string level_text(int32_t level) { return level < 0 ? "career" : std::to_string(level); }
+constexpr std::string_view kFilms[] = {"all", "story", "none"};
 // colour_aid's values, in Settings::ColourAid's order.
 constexpr std::string_view kColourAids[] = {"off", "protanopia", "deuteranopia", "tritanopia"};
 // touch_controls' values, in Settings::Touch's order.
@@ -256,7 +258,7 @@ bool read_touch_moves(const std::string& text, TouchMoves* out) {
 }
 
 bool known_section(std::string_view section) {
-    return section == "display" || section == "controls" || section == "sound" || section == "game";
+    return section == "display" || section == "controls" || section == "sound" || section == "game" || section == "play";
 }
 // "auto" (0:0), or W:H with both 1-10000.
 bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
@@ -385,10 +387,12 @@ void default_game(Settings& s) {
     s.language = d.language;
 }
 
+void default_play(Settings& s) { s.play = {}; }
 void default_all(Settings& s) {
     default_display(s);
     default_controls(s);
     default_game(s);
+    default_play(s);
 }
 
 float aspect_ratio(const Settings& s, float screen) {
@@ -682,6 +686,44 @@ std::string settings_text(const Settings& s) {
          "# spanish or italian, where this copy of the game has it. From the next start.\n"
          "language = " << (s.language >= 1 && s.language <= std::size(kMenuLanguages) ? kMenuLanguages[s.language - 1] : "original") << "\n";
     kept("game");
+    const Settings::Play& play = s.play;
+    o << "\n[play]\n"
+         "# How fast each part of the game goes, in percent: 25 to 400.\n"
+         "sailing_speed = " << play.sail_speed << "\n"
+         "sea_battle_speed = " << play.battle_speed << "\n"
+         "duel_speed = " << play.duel_speed << "\n"
+         "land_battle_speed = " << play.land_speed << "\n"
+         "sneaking_speed = " << play.sneak_speed << "\n"
+         "# Sailing at the game's own speed, if faster, while another ship is near.\n"
+         "slow_near_ships = " << on(play.slow_near_ships) << "\n"
+         "# A key that makes these three times as fast while it is held, and one that pauses\n"
+         "# the game. Empty: none.\n"
+         "hurry_key = " << write_string(play.hurry_key) << "\n"
+         "pause_key = " << write_string(play.pause_key) << "\n"
+         "# The difficulty of each part: career, or 0 (Apprentice) to 4 (Swashbuckler).\n"
+         "sea_battle_level = " << level_text(play.battle_level) << "\n"
+         "duel_level = " << level_text(play.duel_level) << "\n"
+         "land_battle_level = " << level_text(play.land_level) << "\n"
+         "sneaking_level = " << level_text(play.sneak_level) << "\n"
+         "dance_level = " << level_text(play.dance_level) << "\n"
+         "# The films: all, story (without the makers' at the start) or none.\n"
+         "films = " << kFilms[size_t(play.films)] << "\n"
+         "# Saved by itself in slots 13 to 15: as a port is left, and after so many minutes at\n"
+         "# sea (0: not, to 60). Saves of your own there are left alone.\n"
+         "autosave_ports = " << on(play.autosave_ports) << "\n"
+         "autosave_minutes = " << play.autosave_minutes << "\n"
+         "# At sea, the crew's mood, their gold and how well the ship uses the wind.\n"
+         "status_line = " << on(play.status) << "\n"
+         "# Warnings: food for fewer months than this (0: none, to 12), and a crew less happy than before.\n"
+         "warn_food = " << play.warn_food << "\n"
+         "warn_mood = " << on(play.warn_mood) << "\n"
+         "# At each month's end, the game's own message about the food, which it never showed.\n"
+         "tell_food = " << on(play.tell_food) << "\n"
+         "# How long a message at sea stays, in percent: 100 to 250.\n"
+         "message_time = " << play.message_time << "\n"
+         "# The last career's difficulty, skill and time are chosen on a new one's page.\n"
+         "keep_career = " << on(play.keep_career) << "\n";
+    kept("play");
     // Sections this version doesn't have, in the order the file had them.
     std::vector<std::string_view> others;
     for (const auto& [where, line] : s.unknown)
@@ -724,7 +766,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         // Names and words are read whatever their case ("Scaling = Fit", as a
         // hand edit may have it); the keyboard keys and the sound device keep theirs.
         const std::string key = lower(trim(line.substr(0, eq))), written = trim(line.substr(eq + 1));
-        const bool text_value = (section == "sound" && (key == "device" || key == "mute_key")) || (section == "display" && key == "graphics_card") ||
+        const bool text_value = (section == "sound" && (key == "device" || key == "mute_key")) || (section == "play" && (key == "hurry_key" || key == "pause_key")) || (section == "display" && key == "graphics_card") ||
                                 (section == "controls" && std::ranges::any_of(std::views::iota(0u, uint32_t(kControlCount)), [&](uint32_t c) {
                                      return key == control_name(Control(c));
                                  }));
@@ -956,6 +998,40 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 if (ok) s.language = lv == "original" ? 0 : uint32_t(at - std::begin(kMenuLanguages)) + 1;
                 expect = "original, english, german, french, spanish or italian";
             }
+            else ok = known = false;
+        } else if (section == "play") {
+            Settings::Play& play = s.play;
+            const auto speed = [&](uint32_t* out) { return number(Settings::Play::kSlowest, Settings::Play::kFastest, out); };
+            const auto level = [&](int32_t* out) {
+                expect = "career, or 0 to 4";
+                return lv == "career" ? (*out = -1, true) : read_int(v, 0, 4, out);
+            };
+            if (key == "sailing_speed") ok = speed(&play.sail_speed);
+            else if (key == "sea_battle_speed") ok = speed(&play.battle_speed);
+            else if (key == "duel_speed") ok = speed(&play.duel_speed);
+            else if (key == "land_battle_speed") ok = speed(&play.land_speed);
+            else if (key == "sneaking_speed") ok = speed(&play.sneak_speed);
+            else if (key == "slow_near_ships") ok = flag(&play.slow_near_ships);
+            else if (key == "hurry_key") ok = read_string(v, play.hurry_key), expect = "a key's name, any quotes closed";
+            else if (key == "pause_key") ok = read_string(v, play.pause_key), expect = "a key's name, any quotes closed";
+            else if (key == "sea_battle_level") ok = level(&play.battle_level);
+            else if (key == "duel_level") ok = level(&play.duel_level);
+            else if (key == "land_battle_level") ok = level(&play.land_level);
+            else if (key == "sneaking_level") ok = level(&play.sneak_level);
+            else if (key == "dance_level") ok = level(&play.dance_level);
+            else if (key == "films") {
+                const auto at = std::ranges::find(kFilms, std::string_view(lv));
+                if ((ok = at != std::end(kFilms))) play.films = Settings::Play::Films(at - std::begin(kFilms));
+                expect = "all, story or none";
+            }
+            else if (key == "autosave_ports") ok = flag(&play.autosave_ports);
+            else if (key == "autosave_minutes") ok = number(0, 60, &play.autosave_minutes);
+            else if (key == "status_line") ok = flag(&play.status);
+            else if (key == "warn_food") ok = number(0, 12, &play.warn_food);
+            else if (key == "tell_food") ok = flag(&play.tell_food);
+            else if (key == "warn_mood") ok = flag(&play.warn_mood);
+            else if (key == "message_time") ok = number(100, 250, &play.message_time);
+            else if (key == "keep_career") ok = flag(&play.keep_career);
             else ok = known = false;
         } else {
             ok = known = false;

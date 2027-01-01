@@ -13,6 +13,7 @@ To be 0.1.0, the first version of the recompiled game.
 - Wide and ultrawide pictures that show more at the sides, with the HUD at the edges, in the middle or stretched.
 - Higher resolutions, anisotropic filtering, SMAA, AMD FSR 1, and FSR 3 with frame generation.
 - Frame rates above the original's: in the parts of the game that go by steps, pictures are drawn between them, and the game's speed stays as it was.
+- A Play page in the settings menu, all of it off until you choose: speeds and a difficulty for each part of the game, autosaves, a pause key, no films, and word of your food and crew. A Journal page keeps the messages at sea and your own notes.
 - Texture packs, and the game's textures saved out to make them.
 - Controllers, which the original doesn't support: they press the game's own keys and move the pointer, and the buttons follow the scene: the zoom at sea, the next unit on land, a thrust in a sword fight. Every control can be given other keys. Phones and tablets have a controller on the screen, and their own keyboard when the game asks for a name; with a controller, or where there is none, the port draws one.
 - A laptop's digits and letters stand in for the number pad, two fingers zoom and scroll, and the controls on the screen say what they do.

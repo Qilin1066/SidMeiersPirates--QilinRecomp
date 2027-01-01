@@ -221,6 +221,17 @@ int main() {
         CHECK(b.pointer_speed == 250);
         CHECK(!b.rumble && b.keys[kCtlA] == std::vector<std::string>({"Z", "Return"}) && b.keys[kCtlBlack].empty());
         CHECK(b.volume == 5 && b.sound_device == "USB interface" && b.language == 4);
+        {  // [play]: the game as it is, and each choice kept.
+            CHECK(default_settings().play == Settings::Play{});
+            Settings own = default_settings();
+            own.play = {.sail_speed = 250, .battle_speed = 50, .duel_speed = 75, .land_speed = 400, .sneak_speed = 25, .slow_near_ships = true, .hurry_key = ";", .pause_key = "Pause",
+                        .battle_level = 0, .duel_level = 1, .land_level = 2, .sneak_level = 3, .dance_level = 4,
+                        .films = Settings::Play::Films::None, .autosave_ports = true, .autosave_minutes = 15, .status = true, .warn_food = 3, .tell_food = true, .warn_mood = true,
+                        .message_time = 200, .keep_career = true};
+            std::vector<std::string> said;
+            CHECK(parse_settings(settings_text(own), said).play == own.play && said.empty());
+            CHECK(parse_settings("[play]\nduel_level = 5\nfilms = some\nsailing_speed = 401\n", said).play == Settings::Play{} && said.size() == 3);
+        }
         {  // The mute, the night mode and the buttons on the screen put elsewhere: off, and kept.
             const Settings usual = default_settings();
             CHECK(!usual.muted && usual.mute_key.empty() && usual.mute_button.empty() && !usual.night_mode && usual.touch_moved == TouchMoves{} && !usual.phone_rumble && !usual.touch_feel);

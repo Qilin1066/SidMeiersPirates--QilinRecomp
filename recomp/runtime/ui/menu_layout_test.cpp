@@ -94,6 +94,13 @@ GameHooks all_hooks() {
     h.reload_textures = h.capture = [] {};
     h.languages = {1, 2, 3, 4, 5};
     h.rumble = true;
+    h.play = [](const platform::Settings::Play&) {};
+    h.crew = [] {
+        return std::vector<std::string>{"Crew: 240, unhappy", "Without more gold they stay content for months: 12",
+                                        "Divided now, you keep 12500 gold and each of them has 104."};
+    };
+    static const std::vector<std::string> log(3, "December 24, 1660: A Spanish treasure fleet has left Cartagena for Havana.");
+    h.sea_log = [] -> const std::vector<std::string>& { return log; };
     return h;
 }
 
@@ -269,6 +276,8 @@ struct MenuLayoutTest {
         page("Game, with saves", {});
         page("Game, back to the defaults", press_on(2, "This page back to the defaults"));
         asked("the game");
+        page("Play", tab(3));
+        page("Journal", tab(4));
         page("Quit?", press("Quit the game"));
         asked("quit");
         ::ImGui::DestroyContext();

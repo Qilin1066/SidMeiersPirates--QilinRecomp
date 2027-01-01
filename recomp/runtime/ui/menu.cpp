@@ -1,5 +1,7 @@
 #include "menu.hpp"
 
+#include "file_store.hpp"
+
 #include <array>
 #include <SDL3/SDL.h>
 
@@ -468,6 +470,7 @@ bool Menu::handle(const SDL_Event& e) {
         io.ClearInputMouse();
     }
     if (preview_event.consume) return true;
+    if (pause_pressed(e)) return true;
     if (mute_pressed(e) && !(e.type == SDL_EVENT_KEY_DOWN && platform::key_reserved(s_.mute_key))) {  // (F1 written there by hand kept the menu shut)
         mute(!s_.muted);
         return true;
@@ -518,10 +521,11 @@ bool Menu::handle(const SDL_Event& e) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 capture_ = -1, note_ = "Unchanged.";
-            } else if (name && *name && (capture_ != kMuteCapture || !platform::key_reserved(name))) {
+            } else if (name && *name && (capture_ < kMuteCapture || !platform::key_reserved(name))) {
                 // (Two controls may press one key, as the stick and the D-pad do.)
                 note_.clear();
                 if (capture_ == kMuteCapture) s_.mute_key = name;
+                else if (std::string* const key = play_key(capture_)) *key = name;
                 else add_press(uint32_t(capture_), name);
                 capture_ = -1;
                 changed();
@@ -648,8 +652,9 @@ void Menu::close() {
     if (const bool full = window_.fullscreen(); full != window_full_ && !platform::Window::in_game_mode()) window_full_ = full, s_.fullscreen = full;
     if (bool full = false; window_.take_fullscreen_switch(&full)) s_.fullscreen = full;
     save();
+    keep_notes();
     if (open_) ImGui::SetWindowFocus(nullptr);
-    open_ = peek_ = false;
+    open_ = peek_ = paused_ = false;
     pause_why_.clear();
     about_note_.clear(), saves_note_.clear(), sets_note_.clear();
     earlier_listed_ = false;
@@ -879,7 +884,7 @@ void Menu::tick() {
     }
     if (!ok_ || gone_) return;
     for (std::string& said : platform::file_writes().take_notes()) banner(std::move(said));
-    window_.want_cursor(open_ && !peek_);
+    window_.want_cursor(open_ && !peek_ && !paused_);
     // The backend shows the cursor at each of its frames, the counter's and
     // the hint's too: only while the menu is up is that its to do.
     if (open_ && !peek_) ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
@@ -940,19 +945,20 @@ void Menu::tick() {
         if (notices_.front().left <= gone) notices_.erase(notices_.begin());
         else notices_.front().left -= gone;
     }
+    const std::string status = !open_ && hooks_.status ? hooks_.status() : std::string();
     const bool hint = !open_ && ((now < hint_until_ && !name_keys) || !notices_.empty());  // (it lay over its keys)
     const bool counter = !open_ && s_.performance_overlay;
     if (name_keys) place_name_keys();
     else if (name_finger_ || name_mouse_) name_finger_ = 0, name_mouse_ = false, name_keys_.up();
     const bool pointer = !open_ && pointer_.pixels;
-    if (!open_ && !hint && !counter && !touch && !name_keys && !pointer) {
+    if (!open_ && !hint && !counter && !touch && !name_keys && !pointer && status.empty()) {
         if (drawing_) renderer_.set_overlay({}), drawing_ = false;
         return;
     }
     // The controls alone, and nothing about them changed: what was drawn last
     // is drawn again, without a new frame of ImGui's.
     TouchPicture picture;
-    if (touch && !open_ && !hint && !counter && !name_keys && !pointer)
+    if (touch && !open_ && !hint && !counter && !name_keys && !pointer && status.empty())
         picture = {touch_.layout(), touch_.show(), touch_.left(), touch_.right(), touch_.pressed(), s_.touch_opacity, touch_.pad()};
     if (drawing_ && !textures_waiting_ && picture.show != platform::TouchControls::Show::None && picture == touch_drawn_) return;
     touch_drawn_ = picture;
@@ -1002,7 +1008,8 @@ void Menu::tick() {
     if (name_keys) draw_name_keys(ImGui::GetBackgroundDrawList());
     if (pointer) draw_pointer(ImGui::GetForegroundDrawList());
     if (counter) draw_frame_times();
-    if (hint) draw_hint();
+    if (!status.empty()) draw_status(status);
+    if (hint || paused_) draw_hint();
     else if (open_ && !peek_ && arranging_) draw_arranging();
     else if (open_ && !peek_) draw_menu();
     ImGui::Render();
@@ -1127,7 +1134,7 @@ void Menu::draw_hint() {
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     // (A capture's or a file's path can be longer than the window is wide.)
     ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 8, vp->WorkSize.x - 48));
-    ImGui::TextUnformatted(!notices_.empty() ? notices_.front().text.c_str() : touch_device_ ? kTouchHint : kHint);
+    ImGui::TextUnformatted(paused_ ? "Paused. Press any key to go on." : !notices_.empty() ? notices_.front().text.c_str() : touch_device_ ? kTouchHint : kHint);
     ImGui::PopTextWrapPos();
     ImGui::End();
 }
@@ -1297,18 +1304,19 @@ void Menu::draw_menu() {
     // buttons turn its pages, when they aren't a popup's, a list's or a value's.
     if (!nav_busy_ && capture_ < 0) {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close_asked_ = true;
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) select_page_ = (page_ + 2) % 3;
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) select_page_ = (page_ + 1) % 3;
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageUp)) select_page_ = (page_ + 2) % 3;
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageDown)) select_page_ = (page_ + 1) % 3;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) select_page_ = (page_ + kPages - 1) % kPages;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) select_page_ = (page_ + 1) % kPages;
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageUp)) select_page_ = (page_ + kPages - 1) % kPages;
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageDown)) select_page_ = (page_ + 1) % kPages;
     }
     if (!pause_why_.empty()) warn(pause_why_);
     ImGui::Separator();
     if (ImGui::BeginTabBar("pages")) {
         const std::pair<const char*, void (Menu::*)()> pages[] = {
-            {"Controls", &Menu::controls_page}, {"Display", &Menu::display_page}, {"Game", &Menu::game_page}};
+            {"Controls", &Menu::controls_page}, {"Display", &Menu::display_page}, {"Game", &Menu::game_page},
+            {"Play", &Menu::play_page}, {"Journal", &Menu::journal_page}};
         const int wanted = std::exchange(select_page_, -1);
-        for (int k = 0; k < 3; ++k)
+        for (int k = 0; k < kPages; ++k)
             if (ImGui::BeginTabItem(pages[k].first, nullptr, k == wanted ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
                 // (Turned with the mouse while a key was awaited, the next key
                 // pressed went to a control out of sight.)
@@ -2131,6 +2139,7 @@ void Menu::as_the_game_reads(int16_t* x, int16_t* y) const {
 }
 
 #include "menu_more.inc"
+#include "menu_play.inc"
 #include "name_keys.inc"
 #include "menu_own.inc"
 

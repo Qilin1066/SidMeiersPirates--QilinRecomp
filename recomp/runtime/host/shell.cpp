@@ -707,6 +707,16 @@ void wait_in_background() {
 }
 #endif
 
+// The key that hurries the game, as it is held.
+void hurry() {
+    if (!g->hooks.hurry) return;
+    const std::string& key = g->settings.play.hurry_key;
+    const SDL_Scancode code = key.empty() || !has_player() || !g->focused ? SDL_SCANCODE_UNKNOWN : SDL_GetScancodeFromName(key.c_str());
+    int count = 0;
+    const bool* const held = SDL_GetKeyboardState(&count);
+    g->hooks.hurry(code != SDL_SCANCODE_UNKNOWN && int(code) < count && held[code]);
+}
+
 void pump() {
     if (!g || g->stopped || g->pumping || !sched::on_main_thread()) return;
     g->pumping = true;
@@ -747,6 +757,7 @@ void pump() {
         for (uint32_t port = 0; port < platform::Input::kPorts; ++port)
             if (port != g->input.in_hand() && controller_used(g->input.state(port))) g->input.rumble(g->input.in_hand(), 0, 0), g->input.take_in_hand(port);
         g->input.rumble(g->input.in_hand(), step(heavy), step(light));
+        hurry();
         std::vector<platform::GameEvent> events = g->game.take();
         who_plays(pad, events);
         if (has_player() && win::typing_field()) std::erase_if(events, types_by_controller);

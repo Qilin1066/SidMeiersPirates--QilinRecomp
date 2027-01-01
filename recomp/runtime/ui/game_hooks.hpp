@@ -50,6 +50,15 @@ struct GameHooks {
     // The languages this copy of the game has (1 + their place in platform::kMenuLanguages). Two or more, and the menu
     // offers them; the host reads Settings::language at the next start.
     std::vector<uint32_t> languages;
+    // What makes playing easier (Settings::Play), and its key held that hurries the game.
+    std::function<void(const platform::Settings::Play&)> play;
+    std::function<void(bool held)> hurry;
+    // For the line at sea: the crew and the stores, in English; empty anywhere else.
+    std::function<std::string()> status;
+    // The same crew's prospects, a line each; empty without a career.
+    std::function<std::vector<std::string>()> crew;
+    // The messages the game has shown at sea in this run, the newest last, each with its month.
+    std::function<const std::vector<std::string>&()> sea_log;
     // The game drives a controller's motors (in its ship battles: win::motors).
     bool rumble = false;
 };
@@ -102,6 +111,7 @@ inline void apply_settings(const platform::Settings& s, const GameHooks& hooks, 
     }
     if (hooks.anisotropy) hooks.anisotropy(std::min(s.anisotropy, presenter.max_anisotropy()));
     if (hooks.scene) hooks.scene(s.fsr3);
+    if (hooks.play) hooks.play(s.play);
     if (hooks.textures) hooks.textures(s.texture_packs, s.dump_textures);
 }
 

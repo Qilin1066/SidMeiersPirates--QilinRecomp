@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "game_addresses.hpp"
+#include "game_repairs.hpp"
 #include "host.hpp"
 
 namespace qilin::host {
@@ -235,6 +236,7 @@ void GameView::before(rt::Context& c, uint32_t function) {
     }
     case at::kPlaceOf: place(c); return;
     case at::kText: text(c); return;
+    case at::kShowText: settle_daughter(c); return;
     case at::kLayoutToWorld: {
         if (!layout_.narrower()) return;
         const float x = 0.5f + (float(int32_t(arg(c, 0))) / at::kLayoutWidth - 0.5f) / widen_;
