@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "card_ease.hpp"
+#include "early_wait.hpp"
 #include "frame_times.hpp"
 #include "held_back.hpp"
 #include "menu_layout.hpp"
@@ -299,6 +300,32 @@ void card_easing() {
     CHECK(run(e, 9, 10, 9.5, whole) == 1 && e.sixty());
     CHECK(run(e, 50, 16.6, 0.5, eased) == 0 && e.sixty());
     CHECK(run(e, 20, 16.6, 0.5, eased) == 1 && !e.sixty());
+    // A resolution lowered comes back, before the rate does, where the larger one's work would fit as well.
+    CardEase f;
+    CardEase::Asked full{.target = 60, .wish = 144, .rate = true, .lines = 3, .size = true}, lower = full;
+    lower.lines = 2;
+    CHECK(run(f, 7, 25, 24.5, CardEase::Asked{.target = 144, .wish = 144, .rate = true, .lines = 3, .size = true}) == 1 && f.sixty());
+    CHECK(run(f, 9, 25, 24.5, full) == 1 && f.less() == 1);
+    CHECK(run(f, 60, 16.6, 5, lower) == 0 && f.less() == 1);
+    CHECK(run(f, 20, 16.6, 1, lower) == 1 && f.less() == 0 && f.sixty());
+}
+
+// The wait for the screen comes first only where the game's turn and the card's work surely fit one refresh.
+void waiting_early() {
+    qilin::ui::EarlyWait w;
+    const auto turns = [&](int count, double turn, double card) {
+        for (int k = 0; k < count; ++k) w.turn(turn, card);
+    };
+    turns(10, 1, 1);
+    CHECK(!w.fits(16.7));
+    turns(30, 1, 1);
+    CHECK(w.fits(16.7) && !w.fits(3));
+    turns(1, 12, 1);
+    CHECK(!w.fits(16.7));
+    turns(20, 1, 1);
+    CHECK(!w.fits(16.7));
+    turns(120, 1, 1);
+    CHECK(w.fits(16.7) && !w.fits(0));
 }
 
 // The controls on the screen: all of them inside the safe area and none over
@@ -736,6 +763,7 @@ int main() {
     touch_moved_parts();
     what_holds_back();
     card_easing();
+    waiting_early();
     touch_fingers();
     menu_touch();
     menu_size();

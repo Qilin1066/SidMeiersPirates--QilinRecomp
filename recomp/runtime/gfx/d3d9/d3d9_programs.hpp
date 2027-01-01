@@ -94,6 +94,8 @@ public:
     // them ready, and returns their number; damaged bytes or those of another version are ignored.
     [[nodiscard]] std::vector<std::byte> save() const;
     std::size_t load(std::span<const std::byte> saved);
+    // Likewise those of the fixed function that the game is known to draw with (tools/known_programs.py).
+    std::size_t load_known();
     // A program made or loaded before, by Program::identity, or null. With it a saved pipeline finds its programs.
     [[nodiscard]] ProgramRef find(std::uint64_t identity) const;
 
@@ -101,5 +103,8 @@ private:
     class Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// And the pipelines they are drawn with, as Renderer::save_pipelines has them after its mark.
+[[nodiscard]] std::span<const std::uint32_t> known_pipeline_words();
 
 } // namespace pirates::d3d9

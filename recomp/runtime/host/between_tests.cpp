@@ -349,6 +349,9 @@ void times() {
     CHECK(uneven.at(t0 + milliseconds(104)) < uneven.at(t0 + milliseconds(108)));
     c.drawn(shown);
     CHECK(c.due() == shown + milliseconds(8));
+    // One begun a little late shows its own moment, one begun too late the present.
+    CHECK(c.moment(shown + milliseconds(11)) == shown + milliseconds(8) && c.moment(shown + milliseconds(7)) == shown + milliseconds(7));
+    CHECK(c.moment(shown + milliseconds(16)) == shown + milliseconds(16));
     c.drawn(shown + milliseconds(50));  // behind: nothing is made up for, and no picture comes twice
     CHECK(c.due() == shown + milliseconds(56));
     c.drawn(shown + milliseconds(70));  // (a moment before one would be due: the one after)

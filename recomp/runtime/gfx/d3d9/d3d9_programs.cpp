@@ -332,6 +332,8 @@ struct MotionPrograms {
 
 // Saved recipes: this header, then for each program its stage, the number of bytecode words, the key and the words.
 // In the byte order of this computer; the file never leaves it.
+#include "d3d9_known_programs.inc"
+
 struct SavedHeader {
     std::uint32_t mark{0x53395144}; // "DQ9S"
     std::uint32_t version{1};
@@ -399,6 +401,7 @@ public:
     const Shader& translate(ProgramStage stage, std::span<const std::uint32_t> bytecode);
     std::vector<std::byte> save() const;
     std::size_t load(std::span<const std::byte> saved);
+    std::size_t load_known();
     ProgramRef find(std::uint64_t identity) const {
         if (const auto entry = by_identity_.find(identity); entry != by_identity_.end()) return entry->second;
         for (const auto mark : {motion_mark, cover_mark, solid_mark}) {
@@ -803,6 +806,24 @@ std::size_t ProgramBuilder::Impl::load(std::span<const std::byte> saved) {
     return prepared;
 }
 
+std::size_t ProgramBuilder::Impl::load_known() {
+    const std::span<const std::uint32_t> words(known_programs);
+    SavedHeader header;
+    if (header.version != known_programs_version || header.vertex_key != known_vertex_key ||
+        header.pixel_key != known_pixel_key) {
+        return 0;
+    }
+    header.words = static_cast<std::uint32_t>(words.size());
+    header.count = known_program_count;
+    header.hash = saved_hash(std::as_bytes(words));
+    std::vector<std::byte> bytes(sizeof(header) + words.size_bytes());
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    std::memcpy(bytes.data() + sizeof(header), words.data(), words.size_bytes());
+    return load(bytes);
+}
+
+std::span<const std::uint32_t> known_pipeline_words() { return known_pipelines; }
+
 std::optional<std::vector<Recipe>> detail::recipes(std::span<const std::byte> saved) {
     SavedHeader header;
     const SavedHeader expected;
@@ -850,6 +871,7 @@ void ProgramBuilder::update_constants(const ProgramInputs& inputs, bool vertex_o
 }
 std::vector<std::byte> ProgramBuilder::save() const { return impl_->save(); }
 std::size_t ProgramBuilder::load(std::span<const std::byte> saved) { return impl_->load(saved); }
+std::size_t ProgramBuilder::load_known() { return impl_->load_known(); }
 ProgramRef ProgramBuilder::find(std::uint64_t identity) const { return impl_->find(identity); }
 
 bool ProgramBuilder::accepts_shader(ProgramStage stage, std::span<const std::uint32_t> bytecode) const {

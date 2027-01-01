@@ -1426,7 +1426,7 @@ void Menu::display_page() {
             ImGui::Checkbox("Full screen at a multiple of 60 Hz", &s_.match_refresh)) changed();
 #endif
     }
-    if (ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency)) changed();
+    if (ImGui::Checkbox("Low latency (at most one frame waiting)", &s_.low_latency)) changed();
 #if defined(QILIN_MENU_HANDHELD)
     if (ImGui::Checkbox("Frame times", &s_.performance_overlay)) changed();
 #else

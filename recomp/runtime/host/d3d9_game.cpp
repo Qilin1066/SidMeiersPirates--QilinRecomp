@@ -226,8 +226,10 @@ void keep_programs(Game& g) {
 }
 void load_programs(Game& g) {
     std::string file;
-    if (g_options.cache_dir.empty() || !platform::read_file(programs_file(), file) || !file.starts_with(gfx::kCacheSeal)) return;
-    if (const auto text = gfx::unsealed_cache(file)) g.engine->load_programs(std::as_bytes(std::span(text->data(), text->size())));
+    std::string_view text;  // (with none: what the game is known to draw with)
+    if (!g_options.cache_dir.empty() && platform::read_file(programs_file(), file) && file.starts_with(gfx::kCacheSeal))
+        text = gfx::unsealed_cache(file).value_or(text);
+    g.engine->load_programs(std::as_bytes(std::span(text.data(), text.size())));
 }
 
 void dump(Game& g) {
@@ -302,7 +304,7 @@ void try_beside(Game& g) {
 // The next picture, drawn while the game goes on.
 void begin_beside(Game& g, clock::Clock::time_point now) {
     if (g.drawing || g_finished) return;  // (the game's end waits for what is being drawn, and not for more)
-    game_picture().start_between(g.between.at(now));
+    game_picture().start_between(g.between.at(g.between.moment(now)));
     g.drawing = true;
     try_beside(g);
 }
@@ -328,7 +330,7 @@ void while_drawing() {
         const double until = beside ? std::max(left, g->cost) + g->showing : left + g->cost;
         if (spent + until > double(game::at::kStepWaits[0].step) - 2) return;
     }
-    if (!beside) return show_between(*g, g->between.at(now));
+    if (!beside) return show_between(*g, g->between.at(g->between.moment(now)));
     begin_beside(*g, now);
 }
 
@@ -385,7 +387,7 @@ bool wait_for_step(rt::Context& c, uint32_t ms) {
             begin_beside(g, clock::now());
             break;
         }
-        show_between(g, g.between.at(clock::now()));
+        show_between(g, g.between.at(g.between.moment(clock::now())));
     }
     if (!site) g.pictures_ms = pictures_ms;  // (the sleep takes its time with and without them)
     if (clock::now() < end) sched::sleep_until(end);
@@ -409,7 +411,7 @@ bool step_over(Game& g, const d3d9::FinishedFrame& frame) {
     bool beside = false;
     g.began = false;
     if (!goes_on || !game_picture().two_steps()) show_between(g, 1);
-    else if (g.between.due() <= now && !(beside = step_is_long(g) && game_picture().can_start_between())) show_between(g, g.between.at(now));
+    else if (g.between.due() <= now && !(beside = step_is_long(g) && game_picture().can_start_between())) show_between(g, g.between.at(g.between.moment(now)));
     if (!goes_on) {
         game_picture().keep_steps(false);
         g.between.reset();
@@ -495,10 +497,13 @@ void renew(Game& g, const rt::Context& c) {
     g.drawing = false;
     g.device.stop();
     std::string why;
-    for (int tries = 1;; ++tries) {
-        if (g.presenter->renew(elsewhere || tries > 3, &why) && g.device.start(*g.presenter, report, &why)) break;
-        if (tries == 50) stop(c, "no graphics device again: " + why);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // (A driver brought up to date takes its card away for some seconds, and may need half a minute. Another card is no
+    // help before that: the game would stay on the slower one.)
+    for (const auto began = Steady::now();;) {
+        const auto gone = Steady::now() - began;
+        if (g.presenter->renew(elsewhere || gone > std::chrono::seconds(8), &why) && g.device.start(*g.presenter, report, &why)) break;
+        if (gone > std::chrono::seconds(60)) stop(c, "no graphics device again: " + why);
+        std::this_thread::sleep_for(std::chrono::milliseconds(gone > std::chrono::seconds(1) ? 250 : 100));
     }
     g.gamma_set = false;
     g.engine->replace_renderer(shared_renderer(g));

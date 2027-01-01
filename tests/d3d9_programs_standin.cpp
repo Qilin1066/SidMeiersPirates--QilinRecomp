@@ -47,6 +47,8 @@ bool ProgramBuilder::accepts_shader(ProgramStage, std::span<const std::uint32_t>
 
 std::vector<std::byte> ProgramBuilder::save() const { return {}; }
 std::size_t ProgramBuilder::load(std::span<const std::byte>) { return 0; }
+std::size_t ProgramBuilder::load_known() { return 0; }
+std::span<const std::uint32_t> known_pipeline_words() { return {}; }
 ProgramRef ProgramBuilder::find(std::uint64_t) const { return nullptr; }
 
 } // namespace pirates::d3d9

@@ -181,17 +181,31 @@ std::vector<std::byte> GuestEngine::save_programs() {
 
 void GuestEngine::load_programs(std::span<const std::byte> saved) {
     std::uint32_t size = 0;
-    if (saved.size() < sizeof(size)) {
-        return;
+    if (saved.size() >= sizeof(size)) {
+        std::memcpy(&size, saved.data(), sizeof(size));
+        saved = saved.subspan(sizeof(size));
     }
-    std::memcpy(&size, saved.data(), sizeof(size));
-    saved = saved.subspan(sizeof(size));
     if (size > saved.size()) {
-        return;
+        size = 0;
+        saved = {};
     }
     const std::lock_guard lock(dispatch_mutex_);
     programs_.load(saved.first(size));
-    renderer_->prepare_pipelines(saved.subspan(size),
+    programs_.load_known();
+    // The player's own first, and then what the game is known to need.
+    saved = saved.subspan(size);
+    std::uint32_t mark = 0;
+    if (saved.size() >= sizeof(mark)) {
+        std::memcpy(&mark, saved.data(), sizeof(mark));
+    }
+    std::vector<std::byte> pipelines(sizeof(mark));
+    std::memcpy(pipelines.data(), &saved_pipelines_mark, sizeof(mark));
+    if (mark == saved_pipelines_mark) {
+        pipelines.assign(saved.begin(), saved.end());
+    }
+    const auto known = std::as_bytes(known_pipeline_words());
+    pipelines.insert(pipelines.end(), known.begin(), known.end());
+    renderer_->prepare_pipelines(pipelines,
                                  [this](std::uint64_t identity) { return programs_.find(identity); });
 }
 

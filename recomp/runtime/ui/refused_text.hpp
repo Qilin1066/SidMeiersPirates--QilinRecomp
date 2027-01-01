@@ -8,8 +8,7 @@
 namespace qilin {
 
 inline std::string refused_option(const std::string& name, bool memory) {
-    return memory ? name + " is off: the graphics card has too little free memory for it. With a lower render resolution it may fit after "
-                           "restarting the game."
+    return memory ? name + " is off: the graphics card has too little free memory for it. It is tried again with a lower render resolution."
                   : name + " is off: this graphics card can't run it.";
 }
 

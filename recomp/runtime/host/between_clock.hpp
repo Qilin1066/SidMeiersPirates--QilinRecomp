@@ -44,6 +44,9 @@ public:
     }
     static constexpr float kBack = 0.3f;
     Time due() const { return next_; }
+    // The moment a picture begun now is to show: the one it was due at, where that is less than a picture's time ago. The
+    // screen shows them evenly, however late the computer comes round to each; what moves has to be as even.
+    Time moment(Time now) const { return now > next_ && now - next_ < period_ ? next_ : now; }
     void drawn(Time now) {
         next_ += period_;
         // Behind: what is missed isn't made up for, least of all by the same picture at once again. The next one is due in

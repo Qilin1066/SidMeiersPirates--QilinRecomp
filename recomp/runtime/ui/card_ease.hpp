@@ -2,7 +2,8 @@
 // a second, where the rate is the display's, then a multiple of the render resolution at a time, where that is
 // automatic. A rate or a resolution the player chose stays. Judged by the second: only where pictures are missed and the
 // card was busy all the while, so never for a slow processor. A rate lowered is raised again once the card's work for a
-// picture has long fitted the whole rate with much to spare; each time it has to be lowered after all, that takes longer.
+// picture has long fitted the whole rate with much to spare, and a resolution once the larger one's would; each time it
+// has to be lowered after all, that takes longer.
 #pragma once
 
 #include <algorithm>
@@ -35,10 +36,17 @@ public:
         now_ = {};
         if (settling_) return --settling_, false;
         const bool late = asked.target > 0 && double(s.pictures) * 1000 < 0.9 * asked.target * s.ms;
-        const bool roomy = sixty_ && !less_ && !late && asked.wish > 60 && s.card_ms * asked.wish < 500.0 * double(s.pictures);
+        // The last thing spared comes back first: a multiple of the resolution, whose work goes by its area, then the rate.
+        const bool larger = less_ && asked.size && asked.lines;
+        const double area = larger ? double(asked.lines + 1) * (asked.lines + 1) / (double(asked.lines) * asked.lines) : 1.0;
+        const double rate = larger ? asked.target : asked.wish;
+        const bool roomy = (larger || (sixty_ && !less_ && asked.wish > 60)) && !late && rate > 0 &&
+                           s.card_ms * area * rate < 500.0 * double(s.pictures);
         roomy_ = roomy ? roomy_ + 1 : 0;
         if (roomy_ >= long_) {
-            roomy_ = 0, settling_ = 2, sixty_ = false;
+            roomy_ = 0, settling_ = 2;
+            if (larger) --less_;
+            else sixty_ = false;
             long_ = std::min(long_ * 4, kLongest);
             return true;
         }

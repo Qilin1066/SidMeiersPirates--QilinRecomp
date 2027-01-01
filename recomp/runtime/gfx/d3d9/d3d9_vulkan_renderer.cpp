@@ -25,6 +25,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace pirates::d3d9 {
@@ -48,6 +49,7 @@ constexpr std::uint32_t device_lost = 0x88760868;
 constexpr std::size_t frames_in_flight = 3;
 constexpr vk::DeviceSize upload_chunk_size = 4u << 20;
 constexpr vk::DeviceSize frame_upload_limit = 96u << 20;
+constexpr std::size_t spare_chunks = 4;
 constexpr vk::DeviceSize memory_block_size = 64u << 20;
 constexpr std::uint32_t given_up_after = 30; // Seconds for one submission.
 constexpr std::uint32_t sets_per_pool = 256;
@@ -626,7 +628,10 @@ public:
 
     // Device-local memory. Images and buffers never share a block, so buffer-image granularity does not matter.
     // Lazy: for what never leaves the card's tiles, given pages only if it does.
-    [[nodiscard]] Slice allocate(const vk::MemoryRequirements& needed, bool images, bool lazy = false) {
+    // `anywhere`: may be in the computer's memory once the card's is full. What is drawn into may not: a smaller
+    // picture (PictureRenderer::set_scale) is faster than one the card draws over the bus.
+    [[nodiscard]] Slice allocate(const vk::MemoryRequirements& needed, bool images, bool lazy = false,
+                                 bool anywhere = true) {
         std::optional<std::uint32_t> type;
         if (lazy) {
             type = find_type(needed.memoryTypeBits, vk::MemoryPropertyFlagBits::eLazilyAllocated);
@@ -641,28 +646,68 @@ public:
         if (!type) {
             throw Refusal("No Vulkan memory type fits a resource", out_of_video_memory);
         }
-        const bool dedicated = lazy || needed.size > memory_block_size / 4;
-        if (!dedicated) {
-            for (const auto& block : blocks_) {
-                if (block->type == *type && block->images == images && !block->dedicated) {
-                    if (auto slice = carve(*block, needed)) {
-                        return std::move(*slice);
-                    }
+        if (lazy || needed.size > memory_block_size / 4) {
+            try {
+                return add_block(needed, *type, images, true);
+            } catch (const vk::OutOfDeviceMemoryError&) {
+                return elsewhere(needed, *type, images, anywhere);
+            }
+        }
+        for (const auto& block : blocks_) {
+            if (block->type == *type && block->images == images && !block->dedicated) {
+                if (auto slice = carve(*block, needed)) {
+                    return std::move(*slice);
                 }
             }
         }
+        try {
+            return add_block(needed, *type, images, false);
+        } catch (const vk::OutOfDeviceMemoryError&) {
+            return elsewhere(needed, *type, images, anywhere);
+        }
+    }
+
+private:
+    Slice add_block(const vk::MemoryRequirements& needed, std::uint32_t type, bool images, bool dedicated) {
         auto block = std::make_unique<Block>();
         block->size = dedicated ? needed.size : memory_block_size;
-        block->type = *type;
+        block->type = type;
         block->images = images;
         block->dedicated = dedicated;
-        block->memory = device_.allocateMemory({.allocationSize = block->size, .memoryTypeIndex = *type});
+        block->memory = device_.allocateMemory({.allocationSize = block->size, .memoryTypeIndex = type});
         block->free.emplace(0, block->size);
         blocks_.push_back(std::move(block));
         return std::move(*carve(*blocks_.back(), needed));
     }
 
-private:
+    // The card's memory is full: no more than is needed of it, or else of what the computer lends it. Slower to draw
+    // from, where without it the texture was missing.
+    Slice elsewhere(const vk::MemoryRequirements& needed, std::uint32_t full, bool images, bool anywhere) {
+        if (needed.size <= memory_block_size / 4) {
+            try {
+                return add_block(needed, full, images, true);
+            } catch (const vk::OutOfDeviceMemoryError&) {
+                // Not even that.
+            }
+        }
+        for (std::uint32_t type = 0; anywhere && type < properties_.memoryTypeCount; ++type) {
+            if (!(needed.memoryTypeBits & 1u << type) ||
+                properties_.memoryTypes[type].heapIndex == properties_.memoryTypes[full].heapIndex ||
+                (properties_.memoryTypes[type].propertyFlags & (vk::MemoryPropertyFlagBits::eLazilyAllocated |
+                                                                vk::MemoryPropertyFlagBits::eProtected))) {
+                continue;
+            }
+            try {
+                return add_block(needed, type, images, true);
+            } catch (const vk::OutOfDeviceMemoryError&) {
+                // The next.
+            } catch (const vk::OutOfHostMemoryError&) {
+                // Likewise.
+            }
+        }
+        throw Refusal("The graphics card's memory is full", out_of_video_memory);
+    }
+
     std::optional<Slice> carve(Block& block, const vk::MemoryRequirements& needed) {
         for (const auto [start, size] : block.free) {
             const auto offset = (start + needed.alignment - 1) / needed.alignment * needed.alignment;
@@ -697,10 +742,26 @@ private:
             const auto previous = std::prev(next);
             if (previous->first + previous->second == offset) {
                 previous->second += size;
+                drop_empty(block);
                 return;
             }
         }
         block.free.emplace(offset, size);
+        drop_empty(block);
+    }
+
+    // A block that nothing is in any more goes back to the card, but for one of a kind: the next scene begins with it.
+    void drop_empty(const Block& block) noexcept {
+        const auto empty = [](const Block& one) {
+            return one.free.size() == 1 && one.free.begin()->second == one.size;
+        };
+        if (!empty(block) || std::ranges::none_of(blocks_, [&](const auto& other) {
+                return other.get() != &block && !other->dedicated && other->type == block.type &&
+                       other->images == block.images && empty(*other);
+            })) {
+            return;
+        }
+        std::erase_if(blocks_, [&](const auto& candidate) { return candidate.get() == &block; });
     }
 
     const vk::raii::Device& device_;
@@ -852,8 +913,6 @@ struct WordKeyHash {
     }
 };
 using PipelineKey = WordKey<96>;
-// Before the saved keys; another number whenever their words change.
-constexpr std::uint32_t saved_pipelines_mark = 0x32504b51;
 using SamplerKey = WordKey<16>;
 using SetKey = WordKey<80>;
 using RecipeKey = WordKey<96>;
@@ -1586,29 +1645,21 @@ public:
                 add(key);
             }
         }
-        const auto card = physical_.getProperties().pipelineCacheUUID;
-        std::vector<std::byte> result(card.size() + words.size() * sizeof(std::uint32_t));
-        std::memcpy(result.data(), card.data(), card.size());
-        if (!words.empty()) {
-            std::memcpy(result.data() + card.size(), words.data(), words.size() * sizeof(std::uint32_t));
-        }
+        std::vector<std::byte> result(words.size() * sizeof(std::uint32_t));
+        std::memcpy(result.data(), words.data(), result.size());
         return result;
     }
 
     void prepare_pipelines(std::span<const std::byte> saved, const std::function<ProgramRef(std::uint64_t)>& find) {
-        const auto card = physical_.getProperties().pipelineCacheUUID;
-        if (preparer_.joinable() || saved.size() < card.size() ||
-            std::memcmp(saved.data(), card.data(), card.size()) != 0) {
+        std::vector<std::uint32_t> words(saved.size() / sizeof(std::uint32_t));
+        if (preparer_.joinable() || words.empty()) {
             return;
         }
-        std::vector<std::uint32_t> words((saved.size() - card.size()) / sizeof(std::uint32_t));
-        if (words.empty()) {
-            return;
-        }
-        std::memcpy(words.data(), saved.data() + card.size(), words.size() * sizeof(std::uint32_t));
+        std::memcpy(words.data(), saved.data(), words.size() * sizeof(std::uint32_t));
         if (words.front() != saved_pipelines_mark) {
             return;
         }
+        std::unordered_set<PipelineKey, WordKeyHash> seen;
         std::vector<std::unique_ptr<SavedPipeline>> list; // The parts point into themselves.
         for (std::size_t at = 1; at < words.size();) {
             PipelineKey key;
@@ -1618,9 +1669,10 @@ public:
             }
             std::copy_n(words.begin() + static_cast<std::ptrdiff_t>(at), key.count, key.words.begin());
             at += key.count;
+            for_this_card(key);
             auto entry = std::make_unique<SavedPipeline>();
             entry->key = key;
-            if (!pipelines_.contains(key) && from_key(key, find, *entry)) {
+            if (!pipelines_.contains(key) && seen.insert(key).second && from_key(key, find, *entry)) {
                 list.push_back(std::move(entry));
                 announced_.push_back(key);
             }
@@ -1907,6 +1959,15 @@ private:
                 free_chunks_.push_back(std::move(chunk.buffer));
             }
         }
+        // What a scene's loading took of them (a few hundred megabytes) isn't kept for good: those that no frame
+        // needed for a second go.
+        idle_chunks_ = std::min(idle_chunks_, free_chunks_.size());
+        if (serial_ % 64 == 0) {
+            if (idle_chunks_ > spare_chunks) {
+                free_chunks_.resize(free_chunks_.size() - (idle_chunks_ - spare_chunks));
+            }
+            idle_chunks_ = free_chunks_.size();
+        }
         frame.chunks.clear();
         for (auto& pool : frame.set_pools) {
             pool.reset();
@@ -2053,6 +2114,7 @@ private:
             if (size <= upload_chunk_size && !free_chunks_.empty()) {
                 chunk.buffer = std::move(free_chunks_.back());
                 free_chunks_.pop_back();
+                idle_chunks_ = std::min(idle_chunks_, free_chunks_.size());
             } else {
                 using BufferUsage = vk::BufferUsageFlagBits;
                 chunk.buffer = std::make_shared<HostBuffer>(create_host_buffer(
@@ -2120,7 +2182,8 @@ private:
             info.pNext = &list;
         }
         result->image = device_.createImage(info);
-        result->memory = memory_.allocate(result->image.getMemoryRequirements(), true, result->transient);
+        result->memory = memory_.allocate(result->image.getMemoryRequirements(), true, result->transient,
+                                            !desc.render_target && !desc.depth_stencil);
         result->image.bindMemory(result->memory.memory(), result->memory.offset());
         result->unwritten.assign(static_cast<std::size_t>(desc.levels) * result->faces(), true);
         if (!desc.depth_stencil) {
@@ -3105,6 +3168,8 @@ private:
         std::array<vk::VertexInputBindingDescription, 32> bindings{};
         std::array<vk::VertexInputAttributeDescription, 16> attributes{};
     };
+    void for_this_card(PipelineKey& key);
+    [[nodiscard]] bool can_make(const PipelineParts& parts);
     [[nodiscard]] bool from_key(const PipelineKey& key, const std::function<ProgramRef(std::uint64_t)>& find,
                                 SavedPipeline& result);
     // A pipeline that may still be in the making (work), and then what it is made from.
@@ -3184,6 +3249,7 @@ private:
     std::vector<std::uint32_t> free_slots_; // Outlives the frames, whose retired segments return their slots.
     std::shared_ptr<HostBuffer> readback_;
     std::vector<std::shared_ptr<HostBuffer>> free_chunks_;
+    std::size_t idle_chunks_{}; // The fewest of them lately: so many were not needed.
     std::array<Frame, frames_in_flight> frames_;
     std::size_t frame_index_{};
     Frame* current_{};
@@ -3421,7 +3487,50 @@ const Core::Recipe& Core::recipe(const DrawCall& call, const PassTargets& target
     return kept;
 }
 
-// The reverse of the key that pipeline() makes. False for a program that is gone.
+// Of two depth formats a card may have either (depth_format): a key made with the other one is one of this card's too.
+void Core::for_this_card(PipelineKey& key) {
+    using F = vk::Format;
+    constexpr std::uint32_t depth = 5;
+    if (key.count <= depth) {
+        return;
+    }
+    const auto usable = [&](F format) {
+        return static_cast<bool>(physical_features(format) & Feature::eDepthStencilAttachment);
+    };
+    const auto packed = usable(F::eD24UnormS8Uint) ? F::eD24UnormS8Uint : F::eD32SfloatS8Uint;
+    const auto format = static_cast<F>(key.words[depth]);
+    if (format == F::eD24UnormS8Uint || format == F::eD32SfloatS8Uint) {
+        key.words[depth] = static_cast<std::uint32_t>(packed);
+    } else if (format == F::eX8D24UnormPack32 && !usable(format)) {
+        key.words[depth] = static_cast<std::uint32_t>(F::eD32Sfloat);
+    }
+}
+
+// A saved pipeline may come from a card with more features than this one.
+bool Core::can_make(const PipelineParts& parts) {
+    if (parts.fill != vk::PolygonMode::eFill && !options_.features.fill_modes) {
+        return false;
+    }
+    if (parts.depth != vk::Format::eUndefined &&
+        !(physical_features(parts.depth) & Feature::eDepthStencilAttachment)) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < parts.color_count; ++i) {
+        const auto needed = Feature::eColorAttachment |
+            (parts.blends[i].blendEnable ? Feature::eColorAttachmentBlend : vk::FormatFeatureFlags{});
+        if ((parts.colors[i] != vk::Format::eUndefined && (physical_features(parts.colors[i]) & needed) != needed) ||
+            (i && !options_.features.independent_blend && parts.blends[i] != parts.blends[0])) {
+            return false;
+        }
+    }
+    return parts.bindings.size() <= limits_.maxVertexInputBindings &&
+           std::ranges::all_of(parts.attributes, [&](const auto& attribute) {
+               return static_cast<bool>(physical_.getFormatProperties(attribute.format).bufferFeatures &
+                                        Feature::eVertexBuffer);
+           });
+}
+
+// The reverse of the key that pipeline() makes. False for a program that is gone, or what this card can't draw.
 bool Core::from_key(const PipelineKey& key, const std::function<ProgramRef(std::uint64_t)>& find, SavedPipeline& result) {
     const auto& words = key.words;
     std::uint32_t at = 0;
@@ -3476,7 +3585,7 @@ bool Core::from_key(const PipelineKey& key, const std::function<ProgramRef(std::
     }
     parts.bindings = std::span(result.bindings).first(bindings);
     parts.attributes = std::span(result.attributes).first(attributes);
-    return true;
+    return can_make(parts);
 }
 
 const Core::Geometry& Core::geometry(const DrawCall& call, const VertexLayout& layout, bool fan) {

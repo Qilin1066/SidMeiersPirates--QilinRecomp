@@ -40,6 +40,7 @@
 #include "strf.hpp"
 #include "text_field.hpp"
 #include "ui/card_ease.hpp"
+#include "ui/early_wait.hpp"
 #include "ui/menu.hpp"
 #include "win32_window.hpp"
 #include "winhost.hpp"
@@ -87,6 +88,9 @@ struct Shell {
     float seen_refresh = 0;
     bool saving = false;
     ui::CardEase ease;
+    ui::EarlyWait early;
+    Steady::time_point turn_began{};     // when the last frame had been shown
+    double turn_ms = 0;                  // the game's last turn
     double card_ms = 0, showing_ms = 0;  // the graphics card's work as of the last picture; of it in showing them
     win::Size desktop{1920, 1080};
     bool by_controller = false, tapped = false;  // what the player last used, and whether the picture was just touched
@@ -182,6 +186,7 @@ void apply_settings() {
 void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     const double card = frame.card_ms + p.card_ms(), spent = card - std::exchange(g->card_ms, card);
     const double showing = p.card_ms() - std::exchange(g->showing_ms, p.card_ms());
+    if (spent >= 0) g->early.turn(g->turn_ms, spent);
     if (g->options.hidden || spent < 0) return;
     using Rate = platform::Settings::FrameRate;
     const platform::Settings& s = g->settings;
@@ -196,11 +201,13 @@ void ease_card(gfx::Presenter& p, const gfx::Frame& frame, double ms) {
     asked.size = !s.resolution;
     asked.lines = p.resolution_scale_y();
     const bool was_sixty = g->ease.sixty();
+    const uint32_t was_less = g->ease.less();
     if (!g->ease.picture(ms, spent, asked, showing)) return;
     const auto& second = g->ease.judged();
     const double pictures = std::max<double>(second.pictures, 1);
     log_out("qilin_run: the graphics card %s (%.0f of %.0f pictures a second, %.2f ms of its work for each, %.2f of it in showing them)\n",
-            was_sixty && !g->ease.sixty() ? "has room again: the screen's whole rate from now on"
+            g->ease.less() < was_less     ? "has room again: a higher render resolution from now on"
+            : was_sixty && !g->ease.sixty() ? "has room again: the screen's whole rate from now on"
             : g->ease.less()              ? "is too slow for the picture: a lower render resolution from now on"
                                           : "is too slow for the picture: 60 pictures a second from now on",
             pictures * 1000 / std::max(second.ms, 1.0), asked.target, second.card_ms / pictures, second.showing_ms / pictures);
@@ -961,11 +968,18 @@ void after_frame(gfx::Presenter& p) {
 
 void show_frame(gfx::Presenter& p, const gfx::Frame& frame) {
     const bool seen = g->window && !g->quitting;
+    if (g->turn_began != Steady::time_point{})
+        g->turn_ms = std::chrono::duration<double, std::milli>(Steady::now() - g->turn_began).count();
     if (seen) before_frame(p);
     show_picture(p, frame);
     if (p.lost() && seen) return;
     if (seen) after_frame(p);
+    if (seen && g->settings.low_latency && !clock::is_virtual()) p.stay_close();
+    if (seen && g->settings.vsync && g->settings.low_latency && !clock::is_virtual() && g->seen_refresh > 0 &&
+        g->early.fits(1000.0 / double(g->seen_refresh)))
+        p.acquire_early();
     pace();
+    g->turn_began = Steady::now();
 }
 
 void show_between(gfx::Presenter& p, const gfx::Frame& frame) { show_picture(p, frame); }

@@ -47,6 +47,7 @@ public:
     void present_again() override {}
     void park(bool) override {}
     bool acquire_early() override { return true; }
+    void stay_close() override {}
     uint64_t frames_presented() const override { return 0; }
     void set_picture(const gfx::Picture&) override {}
     Shown shown(uint32_t width, uint32_t height) const override { return {0, 0, width, height}; }

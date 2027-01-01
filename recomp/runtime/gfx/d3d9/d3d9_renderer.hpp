@@ -275,6 +275,9 @@ enum class CopyFilter : std::uint8_t { point, linear };
 
 // Calls are serialized. Work may be batched, but read_image observes every earlier call, and the renderer
 // copies any span it needs beyond the call. Errors leave the targets usable.
+// Another number whenever the words of save_pipelines change.
+inline constexpr std::uint32_t saved_pipelines_mark = 0x33504b51;
+
 class Renderer {
 public:
     virtual ~Renderer() = default;
@@ -309,7 +312,8 @@ public:
     virtual void forget_occlusion(std::uint64_t) noexcept {}
 
     // The pipelines made so far, for a file, by their programs' identities. prepare_pipelines makes them again in the
-    // background, before a draw asks for them; find gives the programs. Bytes of another graphics card are ignored.
+    // background, before a draw asks for them; find gives the programs. What another graphics card made them with and
+    // this one lacks is left out. First comes the mark, then each key's length and words.
     [[nodiscard]] virtual std::vector<std::byte> save_pipelines() const { return {}; }
     virtual void prepare_pipelines(std::span<const std::byte>, const std::function<ProgramRef(std::uint64_t)>&) {}
 };

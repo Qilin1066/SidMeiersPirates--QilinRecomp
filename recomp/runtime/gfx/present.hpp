@@ -217,6 +217,9 @@ public:
     // reads its input for the next frame just after it. False where there's
     // no window or nothing was waited for.
     virtual bool acquire_early() = 0;
+    // Once a frame, after it is shown: waits until the card has done the one
+    // before it, so that no more than one waits while it draws (low latency).
+    virtual void stay_close() = 0;
     virtual uint64_t frames_presented() const = 0;
     // The graphics card's time in this presenter's own work so far (scaling,
     // FSR 3, the overlay, the window's picture), by its clock; 0 without one.

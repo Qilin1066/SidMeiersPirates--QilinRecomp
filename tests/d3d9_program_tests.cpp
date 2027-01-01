@@ -472,6 +472,20 @@ void test_recipes() {
     require(later.build(device.inputs()).pixel == later.find(fixed.pixel->identity), "a fixed program was not found");
     require(later.find(1) == nullptr && fixed.pixel->identity != shown.pixel->identity, "identities are wrong");
 
+    // What the game is known to draw with: all of it can be made, and each pipeline finds its programs.
+    // (Another VertexKey or PixelKey wants the list made again: tools/known_programs.py.)
+    ProgramBuilder first_run;
+    require(first_run.load_known() > 50, "the known programs were not made");
+    const auto known = known_pipeline_words();
+    std::size_t at = 0;
+    for (; at < known.size(); at += 1 + known[at]) {
+        for (const std::size_t half : {1u, 3u}) {
+            require(first_run.find(known[at + half] | std::uint64_t{known[at + half + 1]} << 32) != nullptr,
+                    "a known pipeline's program is missing");
+        }
+    }
+    require(at == known.size() && at > 0, "the known pipelines are cut");
+
     saved[saved.size() / 2] ^= std::byte{1};
     require(ProgramBuilder().load(saved) == 0, "damaged recipes were used");
     saved.resize(saved.size() - 4);
