@@ -145,7 +145,7 @@ inline ColorBlitSourcePadding make_source_padding(vk::Extent2D original, vk::Ext
             if ((x == 1 && y == 1) || row.padded_begin == row.padded_end || column.padded_begin == column.padded_end) {
                 continue;
             }
-            padding.border[padding.border_count++] = {
+            padding.border[padding.border_count++] = vk::ImageBlit2{
                 .srcSubresource = layer,
                 .srcOffsets = std::array{vk::Offset3D{column.source_begin, row.source_begin, 0},
                                          vk::Offset3D{column.source_end, row.source_end, 1}},

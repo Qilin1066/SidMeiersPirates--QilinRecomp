@@ -137,7 +137,7 @@ struct VulkanFsr3Source::Impl {
     void prepare_shared(const vk::raii::CommandBuffer& command) const {
         std::array<vk::ImageMemoryBarrier2, 3> barriers{};
         for (std::size_t index = 0; index < barriers.size(); ++index) {
-            barriers[index] = {
+            barriers[index] = vk::ImageMemoryBarrier2{
                 .srcStageMask = has_history ? vk::PipelineStageFlagBits2::eAllCommands : vk::PipelineStageFlagBits2::eNone,
                 .srcAccessMask = has_history ? vk::AccessFlagBits2::eMemoryWrite : vk::AccessFlagBits2::eNone,
                 .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,

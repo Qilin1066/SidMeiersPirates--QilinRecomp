@@ -50,7 +50,7 @@ inline void record_depth_stencil_copy(const vk::raii::CommandBuffer& command, co
     for (const auto aspect : {vk::ImageAspectFlagBits::eDepth, vk::ImageAspectFlagBits::eStencil}) {
         if (aspects & aspect) {
             const vk::ImageSubresourceLayers layer{.aspectMask = aspect, .layerCount = 1};
-            regions[count++] = {
+            regions[count++] = vk::ImageCopy2{
                 .srcSubresource = layer, .dstSubresource = layer,
                 .extent = {source.extent.width, source.extent.height, 1},
             };

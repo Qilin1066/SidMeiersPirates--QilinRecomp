@@ -806,7 +806,7 @@ struct PassTargets {
         vk::Extent2D result{std::numeric_limits<std::uint32_t>::max(), std::numeric_limits<std::uint32_t>::max()};
         each([&](const Attachment& target) {
             const auto size = target.image->extent(target.level);
-            result = {std::min(result.width, size.width), std::min(result.height, size.height)};
+            result = vk::Extent2D{std::min(result.width, size.width), std::min(result.height, size.height)};
         });
         return result;
     }
@@ -2886,7 +2886,7 @@ private:
         std::array<vk::WriteDescriptorSet, texture_binding + pixel_samplers> writes{};
         std::uint32_t count = 0;
         for (std::uint32_t i = 0; i < buffers.size(); ++i) {
-            buffers[i] = {.buffer = constants_[i].buffer, .offset = 0, .range = constants_[i].size};
+            buffers[i] = vk::DescriptorBufferInfo{.buffer = constants_[i].buffer, .offset = 0, .range = constants_[i].size};
             writes[count++] = {.dstSet = set, .dstBinding = i, .descriptorCount = 1,
                                .descriptorType = vk::DescriptorType::eUniformBufferDynamic, .pBufferInfo = &buffers[i]};
         }
@@ -3063,7 +3063,7 @@ private:
             auto& binding = result.stream_binding[element.stream];
             if (binding < 0) {
                 binding = static_cast<std::int32_t>(result.binding_count);
-                result.bindings[result.binding_count++] = {.binding = static_cast<std::uint32_t>(binding),
+                result.bindings[result.binding_count++] = vk::VertexInputBindingDescription{.binding = static_cast<std::uint32_t>(binding),
                                                            .stride = stream.stride};
             }
             result.attributes[result.attribute_count++] = {
@@ -3076,7 +3076,7 @@ private:
         result.converted_count = converted_count;
         for (std::uint32_t i = 0; i < converted_count; ++i) {
             const auto binding = result.binding_count++;
-            result.bindings[binding] = {.binding = binding, .stride = 16};
+            result.bindings[binding] = vk::VertexInputBindingDescription{.binding = binding, .stride = 16};
             result.attributes[result.attribute_count++] = {.location = converted[i].location, .binding = binding,
                                                            .format = vk::Format::eR32G32B32A32Sfloat};
         }
@@ -3084,7 +3084,7 @@ private:
             const auto location = static_cast<std::uint32_t>(std::countr_zero(missing));
             if (!result.defaults) {
                 result.defaults = true;
-                result.bindings[result.binding_count] = {.binding = result.binding_count, .stride = 0};
+                result.bindings[result.binding_count] = vk::VertexInputBindingDescription{.binding = result.binding_count, .stride = 0};
                 ++result.binding_count;
             }
             result.attributes[result.attribute_count++] = {
@@ -3471,7 +3471,7 @@ bool Core::from_key(const PipelineKey& key, const std::function<ProgramRef(std::
     }
     const auto bindings = words[at];
     for (std::uint32_t i = 0; i < bindings; ++i) {
-        result.bindings[i] = {.binding = i};
+        result.bindings[i] = vk::VertexInputBindingDescription{.binding = i};
     }
     parts.bindings = std::span(result.bindings).first(bindings);
     parts.attributes = std::span(result.attributes).first(attributes);
@@ -3711,7 +3711,7 @@ void Core::draw(const DrawCall& call) {
         call.viewport.height > limits_.maxViewportDimensions[1] || call.viewport.x > 32768 || call.viewport.y > 32768) {
         throw Refusal("The viewport exceeds the device limits");
     }
-    dynamic.viewport = {
+    dynamic.viewport = vk::Viewport{
         .x = static_cast<float>(call.viewport.x), .y = static_cast<float>(call.viewport.y),
         .width = static_cast<float>(call.viewport.width), .height = static_cast<float>(call.viewport.height),
         .minDepth = std::clamp(call.viewport.min_z, 0.0f, 1.0f),
@@ -3931,7 +3931,7 @@ void Core::draw_copy(const ImageRef& source, const ImageView& source_view, const
                                     static_cast<float>(from.bottom - from.top) / height};
     DynamicState dynamic;
     dynamic.scissor = clipped(to, targets.extent());
-    dynamic.viewport = {.x = static_cast<float>(to.left), .y = static_cast<float>(to.top),
+    dynamic.viewport = vk::Viewport{.x = static_cast<float>(to.left), .y = static_cast<float>(to.top),
                         .width = static_cast<float>(to.right - to.left),
                         .height = static_cast<float>(to.bottom - to.top), .maxDepth = 1};
     dynamic.topology = vk::PrimitiveTopology::eTriangleList;

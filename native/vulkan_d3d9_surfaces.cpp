@@ -653,8 +653,8 @@ public:
         std::array<vk::DescriptorImageInfo, 2> images{};
         std::array<vk::WriteDescriptorSet, 2> writes{};
         for (std::uint32_t index = 0; index < texture_count_; ++index) {
-            images[index] = {.sampler = **sampler_, .imageView = textures[index]->view(), .imageLayout = up_texture_layout};
-            writes[index] = {.dstSet = *sets_.front(), .dstBinding = index, .descriptorCount = 1,
+            images[index] = vk::DescriptorImageInfo{.sampler = **sampler_, .imageView = textures[index]->view(), .imageLayout = up_texture_layout};
+            writes[index] = vk::WriteDescriptorSet{.dstSet = *sets_.front(), .dstBinding = index, .descriptorCount = 1,
                 .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &images[index]};
         }
         device_.updateDescriptorSets(std::span(writes).first(texture_count_), {});
