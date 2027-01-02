@@ -15,7 +15,7 @@ template <class... T>
 void Menu::resets(T platform::Settings::*... of) {
     part();
     const bool asked = std::exchange(part_, false);
-    if (((s_.*of == usual().*of) && ...)) return;
+    if ((true && ... && (s_.*of == usual().*of))) return;
     if (asked) {
         ((s_.*of = usual().*of), ...);
         changed();
@@ -28,7 +28,7 @@ void Menu::resets(T platform::Settings::Play::*... of) {
     part();
     const bool asked = std::exchange(part_, false);
     const platform::Settings::Play& own = usual().play;
-    if (((s_.play.*of == own.*of) && ...)) return;
+    if ((true && ... && (s_.play.*of == own.*of))) return;
     if (!asked) return mark_changed();
     ((s_.play.*of = own.*of), ...);
     changed();

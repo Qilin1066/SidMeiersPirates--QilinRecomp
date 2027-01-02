@@ -860,8 +860,8 @@ void GameInput::update(const PadState& pad, float seconds) {
         // A full push crosses the picture's height in a second at 100%; less, finer: the square of the push.
         const float length = std::hypot(right, down), capped = std::min(length, 1.0f);
         // (A worn stick that doesn't come back to its middle moves nothing by itself.)
-        constexpr float kRest = 0.12f;
-        const float past = std::max(capped - kRest, 0.0f) / (1 - kRest);
+        constexpr float kWorn = 0.12f;
+        const float past = std::max(capped - kWorn, 0.0f) / (1 - kWorn);
         const float way = past * past / length * seconds * float(speed_) / 100.0f * place_.game_height;
         const float dx = right * way, dy = down * way;
         if (past <= 0) return;
