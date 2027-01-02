@@ -270,6 +270,11 @@ void apply_menu_size(SDL_Window* window, uint32_t percent, float screen_scale = 
     set_menu_scale(menu_scale(width, height, shown_scale(window, screen_scale), uint32_t(std::lround(float(percent) * platform::system_text_size()))), fingers, contrast);
 }
 
+// Ctrl and a key. On a Mac, where Dear ImGui takes Cmd for Ctrl and the other way round, either of them.
+bool ctrl_and(ImGuiKey key) {
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | key)) return true;
+    return ImGui::GetIO().ConfigMacOSXBehaviors && ImGui::IsKeyChordPressed(ImGuiMod_Super | key);
+}
 }  // namespace
 
 void choose_language(uint32_t setting) { qilin::text::choose_language(setting); }
@@ -1411,9 +1416,9 @@ void Menu::draw_menu() {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close_asked_ = true;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) select_page_ = (page_ + kPages - 1) % kPages;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) select_page_ = (page_ + 1) % kPages;
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageUp)) select_page_ = (page_ + kPages - 1) % kPages;
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageDown)) select_page_ = (page_ + 1) % kPages;
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F)) select_page_ = kSearchPage;
+        if (ctrl_and(ImGuiKey_PageUp)) select_page_ = (page_ + kPages - 1) % kPages;
+        if (ctrl_and(ImGuiKey_PageDown)) select_page_ = (page_ + 1) % kPages;
+        if (ctrl_and(ImGuiKey_F)) select_page_ = kSearchPage;
         heading_keys();
     }
     if (!pause_why_.empty()) warn(pause_why_);

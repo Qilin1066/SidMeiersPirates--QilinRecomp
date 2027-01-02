@@ -76,8 +76,8 @@ void Menu::drawn(int what, const char* label, const char* value) {
 // The first option under the heading after, or before, the one the player is at.
 void Menu::heading_keys() {
     if (finger_menu_) return;
-    const bool on = ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false) || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_DownArrow);
-    const bool back = ImGui::IsKeyPressed(ImGuiKey_GamepadL2, false) || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_UpArrow);
+    const bool on = ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false) || ctrl_and(ImGuiKey_DownArrow);
+    const bool back = ImGui::IsKeyPressed(ImGuiKey_GamepadL2, false) || ctrl_and(ImGuiKey_UpArrow);
     if (on != back) to_heading_ = std::max(0, focus_heading_ + (on ? 1 : -1));
 }
 

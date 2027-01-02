@@ -515,8 +515,13 @@ struct MenuLayoutTest {
             expect(one == 1 && menu.focus_heading_ == 3 && g.NavId != first && g.NavCursorVisible, "Ctrl+Down goes from heading to heading");
             tap(ImGuiKey_GamepadL2), tap(ImGuiKey_GamepadL2);
             expect(menu.focus_heading_ == one && g.NavId == first, "the left trigger goes back");
-            chord(ImGuiKey_F);
-            expect(menu.page_ == 7, "Ctrl+F opens the search");
+            for (const bool mac : {!io.ConfigMacOSXBehaviors, io.ConfigMacOSXBehaviors}) {  // (this computer's own way last)
+                const bool own = std::exchange(io.ConfigMacOSXBehaviors, mac);
+                menu.select_page_ = 1, frames(4);
+                chord(ImGuiKey_F);
+                expect(menu.page_ == 7, mac ? "Ctrl+F opens the search on a Mac" : "Ctrl+F opens the search");
+                io.ConfigMacOSXBehaviors = own;
+            }
             io.AddInputCharactersUTF8("vsync"), frames(3);
             expect(std::string(menu.find_.data()) == "vsync", "the search's field takes what is typed at once");
             tap(ImGuiKey_Enter);
