@@ -442,6 +442,7 @@ uint64_t Window::create_surface(void* instance, std::string* error) const {
     return uint64_t(surface);
 }
 
+void Window::play_keys(bool, bool) {}  // (neither is an app's to ask for here)
 bool Window::in_background() const { return g_background.load(); }
 void Window::set_parked(bool parked) { g_parked.store(parked); }
 void Window::set_park_pause(void (*pause)()) { g_park_pause.store(pause); }
