@@ -4,7 +4,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-To be 0.1.0, the first version of the recompiled game.
+## [0.2.0] - 2027-01-02
+
+The first version of the recompiled game. (0.1.0 was the compatibility launcher.)
 
 - Sid Meier's Pirates! (Windows, 2004) runs as a native 64-bit program: your own computer translates the game's program into C++ and compiles it. GOG's release is supported; any other is named and refused.
 - Downloads for Windows, Linux (x86-64, and ARM64 for the Raspberry Pi), macOS and Android, and for the iPad and iPhone from the Mac. Each has a launcher that asks for your game's folder, builds the game once, and starts it. They bring or fetch the compiler they need.
@@ -13,7 +15,9 @@ To be 0.1.0, the first version of the recompiled game.
 - Pictures of any shape from an upright phone's to three screens in a row, which show more at the sides or above and below, with the HUD at the edges, in the middle or stretched, and as large as you like. Beside pages and films it is black, or the page itself, blurred.
 - Finer steps of colour (10 bits, no bands in the sky), films enlarged by a better filter, and the right colours on a wide-gamut screen: each an option.
 - Higher resolutions, anisotropic filtering, SMAA, AMD FSR 1, and FSR 3 with frame generation.
-- Frame rates above the original's: in the parts of the game that go by steps, pictures are drawn between them, and the game's speed stays as it was.
+- Frame rates above the original's: in the parts of the game that go by steps, pictures are drawn between them, and the game's speed stays as it was. Where the computer is too slow for the screen's whole rate, an even part of it.
+- The map fills a wide picture and shows more of the sea at both sides.
+- A photo mode, films of your play, an album of screenshots, goals, and a record of every career with its voyage on a map.
 - A Play page in the settings menu, all of it off until you choose: speeds and a difficulty for each part of the game, autosaves, a pause key, no films, and word of your food and crew. A Journal page keeps the messages at sea and your own notes.
 - Help in duels and dances, off until you choose it: what answers the opponent's move and which step comes next in large letters, steps that count when pressed early, and no waiting for the views before and after. Dolphins and parrots at sea, which the original has and never shows. The Journal keeps what you were told and the prices of the towns you know.
 - A Captain page with what your captain knows: prices, ports, nations, the fleet, the people you look for, the career; a course to a port, warnings at sea, and prices and "all at once" at the merchant's.
@@ -33,4 +37,5 @@ To be 0.1.0, the first version of the recompiled game.
 
 The compatibility launcher, which starts the original 32-bit program, is an older and separate tool and stays as it was: [docs/compatibility-launcher.md](docs/compatibility-launcher.md).
 
-[Unreleased]: https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/commits/main
+[Unreleased]: https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/releases/tag/v0.2.0

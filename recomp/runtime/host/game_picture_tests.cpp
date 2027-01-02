@@ -558,10 +558,10 @@ void cameras() {
 
     // Between the world and the 2D, there and back.
     const uint32_t x = room + 0x3000, y = x + 4;
-    const auto place = [&](uint32_t from, uint32_t seen, float to_x) {
+    const auto place = [&](uint32_t from, uint32_t shown, float to_x) {
         st32(c, c.esp, from), st32(c, c.esp + 8, x), st32(c, c.esp + 12, y);
         g.before(c, at::kPlaceOf);
-        stf(c, x, to_x), stf(c, y, 0.25f), c.eax = seen;
+        stf(c, x, to_x), stf(c, y, 0.25f), c.eax = shown;
         g.after(c, at::kPlaceOf);
         return ldf(c, x);
     };

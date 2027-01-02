@@ -2973,8 +2973,8 @@ void VulkanPresenter::record_present(Target& frame, VkImage image, VkImageView v
     const VkPipeline pl = present_pipeline(format, smooth || exact, crt, taps(frame.width, dw), taps(frame.height, dh), (turns & 1) != 0);
     // The vertices first: a full ring submits, which must come before the window's image is touched.
     const float sl = std::clamp(picture_.scanlines, 0.0f, 1.0f), mk = std::clamp(picture_.mask, 0.0f, 1.0f), on = crt ? 1.0f : 0.0f;
-    const Place a = upright_place({0, 0}, turns), b = upright_place({2, 0}, turns), c = upright_place({0, 2}, turns);
-    const float tri[24] = {-1, -1, a.x, a.y, 0, on, sl, mk, 3, -1, b.x, b.y, 0, on, sl, mk, -1, 3, c.x, c.y, 0, on, sl, mk};
+    const Place first = upright_place({0, 0}, turns), right = upright_place({2, 0}, turns), down = upright_place({0, 2}, turns);
+    const float tri[24] = {-1, -1, first.x, first.y, 0, on, sl, mk, 3, -1, right.x, right.y, 0, on, sl, mk, -1, 3, down.x, down.y, 0, on, sl, mk};
     const VkDeviceSize at = ring_alloc(sizeof tri, 16, tri);
     float rows[24] = {};  // (std140: a vec4 each)
     if (recoloured()) {

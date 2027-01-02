@@ -1563,9 +1563,9 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         } else if (section == "pictures") {
             Settings::Pictures& pics = s.pictures;
             const auto one_of = [&](std::initializer_list<uint32_t> all, const char* said, uint32_t* out) {
-                uint32_t n = 0;
+                uint32_t found = 0;
                 expect = said;
-                return std::ranges::any_of(all, [&](uint32_t each) { return lv == std::to_string(each) && (n = each, true); }) && (*out = n, true);
+                return std::ranges::any_of(all, [&](uint32_t each) { return lv == std::to_string(each) && (found = each, true); }) && (*out = found, true);
             };
             if (key == "jpeg") ok = flag(&pics.jpeg);
             else if (key == "quality") ok = number(50, 100, &pics.quality);

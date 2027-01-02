@@ -6,7 +6,7 @@ It has the same requirements and scope as its sister projects, down to the same 
 
 > **No game data is included, and none ever will be.** You need your own copy of the game. The game's code is made from it on your own computer and is never distributed. `.gitignore` and a check in CI keep game files and generated code out of the repository.
 
-**Version 0.1.0 is being prepared and has not been released.** What works and what hasn't been seen yet is under [Status](#status).
+**Version 0.2.0 is the first release of the recompiled game** (0.1.0 was the older [compatibility launcher](docs/compatibility-launcher.md)). What works and what hasn't been seen yet is under [Status](#status).
 
 ## Your copy of the game
 
@@ -25,7 +25,7 @@ Choose the folder the game is installed in, or the `Pirates!.exe` in it. The fol
 
 ### Downloads
 
-Each release will have a download for each system on the [Releases page](https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/releases):
+Each release has its downloads on the [Releases page](https://github.com/Qilin1066/SidMeiersPirates--QilinRecomp/releases):
 
 | System | Download | Then |
 |---|---|---|

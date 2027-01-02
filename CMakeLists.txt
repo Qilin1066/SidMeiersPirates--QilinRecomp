@@ -12,7 +12,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(SidMeiersPirates--QilinRecomp VERSION 0.1.0 LANGUAGES C CXX)
+project(SidMeiersPirates--QilinRecomp VERSION 0.2.0 LANGUAGES C CXX)
 
 # The 32-bit compatibility launcher (src/), which runs the original program:
 # a 32-bit Windows build of its own, and nothing else is built with it.

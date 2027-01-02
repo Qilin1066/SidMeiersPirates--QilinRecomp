@@ -7,7 +7,7 @@ Two things live in this repository, and this page keeps them apart:
 
 ## The recompiled game, January 2027
 
-Nothing has been released. Version 0.1.0 is being prepared.
+Version 0.2.0 is its first release.
 
 ### What runs
 
